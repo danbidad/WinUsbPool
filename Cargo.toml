@@ -1,3 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/usbpool-core", "crates/usbpool-fs", "crates/usbpool-cli", "crates/usbpool-win"]
+members = [
+    "crates/usbpool-core",
+    "crates/usbpool-fs",
+    "crates/usbpool-cli",
+    "crates/usbpool-win",
+    "crates/winusbpool-gui/src-tauri",
+]
