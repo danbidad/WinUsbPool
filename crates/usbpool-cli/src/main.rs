@@ -292,6 +292,7 @@ fn run(cli: Cli) -> Result<()> {
                     destage_limit_mbps,
                     destage_cooldown_ms,
                     auto_tier,
+                    ..PoolInitOptions::default()
                 },
             )?;
             println!("Initialized pool");

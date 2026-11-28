@@ -1,7 +1,9 @@
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{PoolError, Result};
+use crate::{PayloadMask, PoolError, Result};
 
 pub const FORMAT_VERSION: u32 = 4;
 pub const DEFAULT_STRIPE_SIZE: usize = 262_144;
@@ -123,6 +125,8 @@ pub struct PoolManifest {
     pub destage_limit_mbps: u32,
     pub destage_cooldown_ms: u64,
     pub auto_tier: AutoTierConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_mask_key: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -141,6 +145,7 @@ pub struct PoolInitOptions {
     pub destage_limit_mbps: u32,
     pub destage_cooldown_ms: u64,
     pub auto_tier: AutoTierConfig,
+    pub payload_mask: bool,
 }
 
 impl Default for PoolInitOptions {
@@ -160,6 +165,7 @@ impl Default for PoolInitOptions {
             destage_limit_mbps: 0,
             destage_cooldown_ms: 0,
             auto_tier: AutoTierConfig::default(),
+            payload_mask: true,
         }
     }
 }
@@ -266,6 +272,9 @@ pub fn validate_manifests(manifests: &[PoolManifest]) -> Result<()> {
             "metadata directory is empty".into(),
         ));
     }
+    if let Some(key) = &first.payload_mask_key {
+        PayloadMask::from_hex(key)?;
+    }
     let mut seen = std::collections::BTreeSet::new();
     for member in manifests {
         if member.format_version != FORMAT_VERSION {
@@ -295,6 +304,7 @@ pub fn validate_manifests(manifests: &[PoolManifest]) -> Result<()> {
             || member.destage_limit_mbps != first.destage_limit_mbps
             || member.destage_cooldown_ms != first.destage_cooldown_ms
             || member.auto_tier != first.auto_tier
+            || member.payload_mask_key != first.payload_mask_key
         {
             return Err(PoolError::MemberMismatch(
                 "inconsistent member manifests".into(),
@@ -306,4 +316,3 @@ pub fn validate_manifests(manifests: &[PoolManifest]) -> Result<()> {
     }
     Ok(())
 }
-use std::path::PathBuf;

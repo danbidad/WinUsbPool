@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use usbpool_core::io::shard_path;
-use usbpool_core::{MemberTarget, PoolEngine, PoolInitOptions, PoolOpenOptions};
+use usbpool_core::mask::DOMAIN_TAIL;
+use usbpool_core::{MemberTarget, PayloadMask, PoolEngine, PoolInitOptions, PoolOpenOptions};
 use usbpool_fs::{MountOptions, MountedPool};
 use windows_sys::Win32::Storage::FileSystem::{GetLogicalDrives, FILE_FLAG_NO_BUFFERING};
 
@@ -30,6 +31,7 @@ fn mount_and_remount_a_real_drive() {
     )
     .unwrap();
     let stripe = manifest.stripe_size;
+    let mask = PayloadMask::from_hex(manifest.payload_mask_key.as_deref().unwrap()).unwrap();
     assert!(meta.join("meta.db").is_file());
     for member in &members {
         assert!(!member.join("meta.db").try_exists().unwrap());
@@ -58,7 +60,7 @@ fn mount_and_remount_a_real_drive() {
     assert!(members
         .iter()
         .all(|member| shard_bytes(member, small_id) == 0));
-    assert_eq!(read_tail(&meta, small_id), small);
+    assert_eq!(read_tail(&meta, &mask, small_id), small);
 
     let big: Vec<_> = (0_u32..(2 * 1024 * 1024 + 237))
         .map(|index| (index.wrapping_mul(2_654_435_761) >> 21) as u8)
@@ -72,7 +74,7 @@ fn mount_and_remount_a_real_drive() {
     let big_id = pool.stat_path("/Source/big.bin").unwrap().id;
     mounted.unmount().unwrap();
     assert_eq!(logical_drives() & drive_bit(letter), 0);
-    assert_backing(&members, &meta, stripe, big_id, &big);
+    assert_backing(&members, &meta, &mask, stripe, big_id, &big);
 
     let new_member = scratch.path().join("member-2");
     let new_id = PoolEngine::add_member(&meta, &members, &new_member, false).unwrap();
@@ -143,7 +145,7 @@ fn mount_and_remount_a_real_drive() {
 
     mounted.unmount_with_mode(true).unwrap();
     assert_eq!(logical_drives() & drive_bit(letter), 0);
-    assert_backing(&members, &meta, stripe, big_id, &expected);
+    assert_backing(&members, &meta, &mask, stripe, big_id, &expected);
 
     let (mounted, pool) = mount(&members, &drive);
     let persisted = root.join("Renamed").join("big.bin");
@@ -178,7 +180,7 @@ fn mount_and_remount_a_real_drive() {
         PoolEngine::inspect(&members).unwrap().pending_dirty_stripes,
         0
     );
-    assert_backing(&members, &meta, stripe, fast_id, &fast_data);
+    assert_backing(&members, &meta, &mask, stripe, fast_id, &fast_data);
     let (mounted, _) = mount(&members, &drive);
     assert_eq!(fs::read(root.join("Fast.bin")).unwrap(), fast_data);
     if std::env::var_os("USBPOOL_TEST_MOUNT_BENCH").as_deref() == Some("1".as_ref()) {
@@ -294,11 +296,18 @@ fn mount(members: &[PathBuf], drive: &str) -> (MountedPool, Arc<PoolEngine>) {
     (mounted, pool)
 }
 
-fn assert_backing(members: &[PathBuf], meta: &Path, stripe: usize, id: u64, bytes: &[u8]) {
+fn assert_backing(
+    members: &[PathBuf],
+    meta: &Path,
+    mask: &PayloadMask,
+    stripe: usize,
+    id: u64,
+    bytes: &[u8],
+) {
     let full = bytes.len() / stripe * stripe;
     let stored: u64 = members.iter().map(|member| shard_bytes(member, id)).sum();
     assert!(stored > 0, "expected USB backing for file {id}");
-    assert_eq!(read_tail(meta, id), bytes[full..]);
+    assert_eq!(read_tail(meta, mask, id), bytes[full..]);
 }
 
 fn shard_bytes(member: &Path, id: u64) -> u64 {
@@ -309,8 +318,10 @@ fn shard_bytes(member: &Path, id: u64) -> u64 {
     }
 }
 
-fn read_tail(meta: &Path, id: u64) -> Vec<u8> {
-    fs::read(meta.join(format!("tails/{:02x}/{id:016x}.tail", id & 0xff))).unwrap()
+fn read_tail(meta: &Path, mask: &PayloadMask, id: u64) -> Vec<u8> {
+    let mut data = fs::read(meta.join(format!("tails/{:02x}/{id:016x}.tail", id & 0xff))).unwrap();
+    mask.apply(DOMAIN_TAIL, id, 0, 0, &mut data);
+    data
 }
 
 fn logical_drives() -> u32 {

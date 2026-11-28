@@ -19,6 +19,7 @@ use crate::config::{
 use crate::error::member_io;
 use crate::io::{rename_durable, shard_path, DiskBackend, FsDiskBackend, PendingIo};
 use crate::layout::{DiskReadOp, DiskWriteOp, LayoutEngine, Raid0Layout};
+use crate::mask::{PayloadMask, DOMAIN_STRIPE};
 use crate::meta::{
     now_ns, remove_if_present, require_file, FileEntry, FileTier, MetaStore, NodeKind,
     StripeExtent, DB_NAME,
@@ -99,6 +100,7 @@ struct Lifecycle {
 
 struct Shared {
     meta_dir: PathBuf,
+    payload_mask: Option<PayloadMask>,
     members: Vec<MemberRoot>,
     mode: CacheMode,
     cap: u64,
@@ -239,6 +241,7 @@ struct ReadPlan {
 }
 
 struct ReadSlice {
+    index: u64,
     codec: StoredCodec,
     stored_start: usize,
     stored_len: usize,
@@ -251,11 +254,14 @@ struct PendingRead {
     io: PendingIo,
     plan: ReadPlan,
     stripe: usize,
+    file_id: u64,
+    mask: Option<PayloadMask>,
 }
 
 impl ReadPlan {
     fn push(
         &mut self,
+        index: u64,
         extent: Option<StripeExtent>,
         within: usize,
         output_start: usize,
@@ -279,6 +285,7 @@ impl ReadPlan {
             len: stored_len,
         });
         self.slices.push(ReadSlice {
+            index,
             codec: extent.codec,
             stored_start: self.stored_bytes,
             stored_len,
@@ -289,13 +296,19 @@ impl ReadPlan {
         self.stored_bytes += stored_len;
     }
 
-    fn dispatch(self, backend: &FsDiskBackend, id: u64, stripe: usize) -> Result<PendingRead> {
-        let io =
-            backend.dispatch_extent_reads(id, &self.ops, self.stored_bytes, &self.disk_ends)?;
+    fn dispatch(self, pool: &Shared, id: u64) -> Result<PendingRead> {
+        let io = pool.backend.dispatch_extent_reads(
+            id,
+            &self.ops,
+            self.stored_bytes,
+            &self.disk_ends,
+        )?;
         Ok(PendingRead {
             io,
             plan: self,
-            stripe,
+            stripe: pool.stripe() as usize,
+            file_id: id,
+            mask: pool.payload_mask,
         })
     }
 }
@@ -306,7 +319,15 @@ impl PendingRead {
         self.io.read_into(&mut stored)?;
         let mut decoded = Vec::new();
         for slice in self.plan.slices {
-            let input = &stored[slice.stored_start..][..slice.stored_len];
+            let input = &mut stored[slice.stored_start..][..slice.stored_len];
+            if let Some(mask) = &self.mask {
+                let offset = if slice.codec == StoredCodec::Raw {
+                    slice.within as u64
+                } else {
+                    0
+                };
+                mask.apply(DOMAIN_STRIPE, self.file_id, slice.index, offset, input);
+            }
             let bytes = if slice.codec == StoredCodec::Raw {
                 input
             } else {
@@ -371,6 +392,7 @@ impl PoolEngine {
             destage_limit_mbps: opts.destage_limit_mbps,
             destage_cooldown_ms: opts.destage_cooldown_ms,
             auto_tier: opts.auto_tier,
+            payload_mask_key: opts.payload_mask.then(|| PayloadMask::random().to_hex()),
         };
         if manifest.meta_dir.join(DB_NAME).try_exists()? {
             return Err(PoolError::AlreadyExists);
@@ -381,6 +403,7 @@ impl PoolEngine {
                 return Err(PoolError::AlreadyExists);
             }
         }
+        protect_directory(&manifest.meta_dir);
         MetaStore::initialize(&manifest.meta_dir, &manifest, roots.len())?.sync()?;
         for directory in ["tails", "stage"] {
             fs::create_dir_all(manifest.meta_dir.join(directory))?;
@@ -482,8 +505,19 @@ impl PoolEngine {
         let faulted = Arc::new(AtomicBool::new(false));
         let backend = FsDiskBackend::with_members(&members, Arc::clone(&faulted))?;
         let size = layout.stripe_size() as u64;
-        let mut stage = StageStore::new(meta_dir.clone());
-        restore_undo(&mut meta, &meta_dir, &mut stage, size)?;
+        let payload_mask = manifest
+            .payload_mask_key
+            .as_deref()
+            .map(PayloadMask::from_hex)
+            .transpose()?;
+        let mut stage = StageStore::new(meta_dir.clone(), payload_mask);
+        restore_undo(
+            &mut meta,
+            &meta_dir,
+            &mut stage,
+            size,
+            payload_mask.as_ref(),
+        )?;
         let keys = meta.dirty_keys()?;
         let mut dirty = BTreeMap::new();
         let now = Instant::now();
@@ -513,6 +547,7 @@ impl PoolEngine {
         let placement = CapacityPlacement::new(manifest.stripe_size, &active_free(&volume));
         let shared = Arc::new(Shared {
             meta_dir,
+            payload_mask,
             members: members.clone(),
             placement: Mutex::new((placement, Instant::now())),
             mode,
@@ -1041,6 +1076,10 @@ pub(crate) fn lock_pool(input: &[PathBuf], override_dir: Option<&Path>) -> Resul
             "pool has no active members".into(),
         ));
     }
+    protect_directory(&meta_dir);
+    for (_, root, _) in &members {
+        protect_directory(root);
+    }
     Ok(LockedPool {
         manifest,
         meta_dir,
@@ -1145,8 +1184,37 @@ pub(crate) fn prepare_root(root: &Path, force: bool) -> std::io::Result<()> {
             Err(err) => return Err(err),
         }
     }
+    protect_directory(root);
     fs::create_dir_all(data)
 }
+
+#[cfg(windows)]
+fn protect_directory(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN,
+        FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, INVALID_FILE_ATTRIBUTES,
+    };
+
+    let mut flags = FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+    if path
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(".usbpool"))
+    {
+        flags |= FILE_ATTRIBUTE_HIDDEN;
+    }
+    let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    // The path is NUL-terminated and remains valid for both calls.
+    unsafe {
+        let current = GetFileAttributesW(path.as_ptr());
+        if current != INVALID_FILE_ATTRIBUTES && current & flags != flags {
+            SetFileAttributesW(path.as_ptr(), current | flags);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn protect_directory(_: &Path) {}
 
 pub(crate) fn space(roots: &[MemberRoot], reserve_percent: u8) -> Result<VolumeSpace> {
     let members = roots
@@ -1327,7 +1395,7 @@ impl Shared {
         if let Some(data) = state.tail_cache.get(id) {
             buf.copy_from_slice(&data[offset as usize..][..buf.len()]);
         } else {
-            tail::read(&self.meta_dir, id, offset, buf)?;
+            tail::read(&self.meta_dir, self.payload_mask.as_ref(), id, offset, buf)?;
         }
         state.stats.tail_bytes_read += buf.len() as u64;
         Ok(())
@@ -1335,7 +1403,10 @@ impl Shared {
 
     fn read_stage(&self, state: &mut State, id: u64, offset: u64, buf: &mut [u8]) -> Result<()> {
         let stripe = self.stripe();
-        if let Some(Some(data)) = state.pending_stripes.get(&(id, offset / stripe)) {
+        let key = (id, offset / stripe);
+        debug_assert!(state.dirty.contains_key(&key));
+        debug_assert!(buf.len() as u64 <= stripe - offset % stripe);
+        if let Some(Some(data)) = state.pending_stripes.get(&key) {
             buf.copy_from_slice(&data[(offset % stripe) as usize..][..buf.len()]);
         } else {
             state.stage.read(id, offset, buf)?;
@@ -1374,6 +1445,7 @@ impl Shared {
                 } else {
                     buf[copied..copied + count].fill(0);
                     clean.push(
+                        position / stripe,
                         state.extent(id, position / stripe),
                         (position % stripe) as usize,
                         copied,
@@ -1398,7 +1470,7 @@ impl Shared {
                         "USB shard replacement needs recovery".into(),
                     ));
                 }
-                Some(clean.dispatch(&self.backend, id, stripe as usize)?)
+                Some(clean.dispatch(self, id)?)
             };
             let end = offset + len as u64;
             let mut next = ahead
@@ -1424,6 +1496,7 @@ impl Shared {
                         let within = position % stripe;
                         let count = (stripe - within).min(limit - position);
                         ops.push(
+                            position / stripe,
                             state.extent(id, position / stripe),
                             within as usize,
                             (position - end) as usize,
@@ -1434,11 +1507,7 @@ impl Shared {
                     next = Some(ReadAhead {
                         offset: end,
                         len,
-                        data: Arc::new(Mutex::new(ReadAheadData::Pending(ops.dispatch(
-                            &self.backend,
-                            id,
-                            stripe as usize,
-                        )?))),
+                        data: Arc::new(Mutex::new(ReadAheadData::Pending(ops.dispatch(self, id)?))),
                     });
                 }
             }
@@ -1629,7 +1698,13 @@ impl Shared {
                 if state.dirty.contains_key(&(entry.id, idx)) {
                     self.read_stage(state, entry.id, pos, chunk)?;
                 } else if in_existing_full {
-                    reads.push(state.extent(entry.id, idx), 0, buf_offset, stripe as usize);
+                    reads.push(
+                        idx,
+                        state.extent(entry.id, idx),
+                        0,
+                        buf_offset,
+                        stripe as usize,
+                    );
                 } else if pos < entry.size {
                     self.read_tail(
                         state,
@@ -1644,7 +1719,7 @@ impl Shared {
         let pending = if reads.ops.is_empty() {
             None
         } else {
-            Some(reads.dispatch(&self.backend, entry.id, stripe as usize)?)
+            Some(reads.dispatch(self, entry.id)?)
         };
         Ok((buffer, pending))
     }
@@ -1776,20 +1851,20 @@ impl Shared {
         for (idx, codec, data) in stripes {
             let disk_idx = next.place(data.len() as u64)? as usize;
             let destination = per_disk.entry(disk_idx).or_default();
+            let start = destination.len();
             extents.push((
                 (id, idx),
                 StripeExtent {
                     disk_idx,
-                    disk_offset: if data.is_empty() {
-                        0
-                    } else {
-                        destination.len() as u64
-                    },
+                    disk_offset: if data.is_empty() { 0 } else { start as u64 },
                     stored_len: data.len(),
                     codec,
                 },
             ));
             destination.extend_from_slice(data);
+            if let Some(mask) = &self.payload_mask {
+                mask.apply(DOMAIN_STRIPE, id, idx, 0, &mut destination[start..]);
+            }
         }
         let length = per_disk.values().map(Vec::len).sum();
         let mut data = Vec::with_capacity(length);
@@ -1943,12 +2018,19 @@ impl Shared {
             if include_tails && state.tail_cache.peek(id).is_some() {
                 let mut before = vec![0; (pending.saved_size % stripe) as usize];
                 if !before.is_empty() {
-                    tail::read(&self.meta_dir, id, 0, &mut before)?;
+                    tail::read(
+                        &self.meta_dir,
+                        self.payload_mask.as_ref(),
+                        id,
+                        0,
+                        &mut before,
+                    )?;
                     undo.push((id, -1, before));
                 }
             }
             for (&key, data) in stripes {
                 if data.is_some() {
+                    // Pending overwrites retain the full previous stripe on SSD for undo.
                     let mut before = vec![0; stripe as usize];
                     state.stage.read(id, key.1 * stripe, &mut before)?;
                     undo.push((id, key.1 as i64, before));
@@ -1972,7 +2054,7 @@ impl Shared {
             let id = entry.id;
             if include_tails {
                 if let Some(data) = state.tail_cache.peek(id) {
-                    tail::replace(&self.meta_dir, id, data)?;
+                    tail::replace(&self.meta_dir, self.payload_mask.as_ref(), id, data)?;
                     state.stats.tail_bytes_written += data.len() as u64;
                 }
             }
@@ -2042,10 +2124,10 @@ impl Shared {
             if !new_tail.is_empty() {
                 if old_tail_len != 0 {
                     let mut old = vec![0; old_tail_len];
-                    tail::read(&self.meta_dir, id, 0, &mut old)?;
+                    tail::read(&self.meta_dir, self.payload_mask.as_ref(), id, 0, &mut old)?;
                     state.meta_mut().save_undo(&[(id, -1, old)])?;
                 }
-                tail::replace(&self.meta_dir, id, &new_tail)?;
+                tail::replace(&self.meta_dir, self.payload_mask.as_ref(), id, &new_tail)?;
                 state.stats.tail_bytes_written += new_tail.len() as u64;
             }
             state.meta_mut().publish_shrink(entry.clone(), shrink)?;
@@ -2689,6 +2771,7 @@ fn restore_undo(
     dir: &Path,
     stage: &mut StageStore,
     stripe: u64,
+    mask: Option<&PayloadMask>,
 ) -> Result<()> {
     let undo = meta.undo()?;
     if undo.is_empty() {
@@ -2703,7 +2786,7 @@ fn restore_undo(
                     "invalid tail undo record".into(),
                 ));
             }
-            tail::replace(dir, id, &data)?;
+            tail::replace(dir, mask, id, &data)?;
         } else {
             if !(0..entry.size / stripe).contains(&(idx as u64)) || data.len() as u64 != stripe {
                 return Err(PoolError::InvalidPoolState(
@@ -2915,7 +2998,16 @@ mod tests {
         assert_eq!(result, latest);
         let shard = crate::io::shard_path(&pool.members[0].1, id);
         pool.drain_cache().unwrap();
-        assert!(fs::read(&shard).unwrap().ends_with(&latest));
+        let mut stored = fs::read(&shard).unwrap();
+        let last_stripe = stored.len() - SIZE;
+        pool.shared.payload_mask.unwrap().apply(
+            DOMAIN_STRIPE,
+            id,
+            0,
+            0,
+            &mut stored[last_stripe..],
+        );
+        assert_eq!(stored[last_stripe..], latest);
         pool.read_at(id, 0, &mut result).unwrap();
         assert_eq!(result, latest);
         assert_eq!(pool.stats().pending_dirty_stripes, 0);
@@ -2948,6 +3040,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn destaging_an_earlier_stripe_preserves_the_later_stage_extent() {
+        use crate::mask::DOMAIN_STAGE;
         use std::os::windows::fs::MetadataExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_SPARSE_FILE;
 
@@ -2962,10 +3055,17 @@ mod tests {
         let path = stage::path(&pool.shared.meta_dir, id);
         let metadata = fs::metadata(&path).unwrap();
         assert_eq!(metadata.len(), (SIZE * 2) as u64);
-        let data = fs::read(path).unwrap();
+        let mut data = fs::read(path).unwrap();
         if metadata.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE != 0 {
             assert!(data[..SIZE].iter().all(|&byte| byte == 0));
         }
+        pool.shared.payload_mask.unwrap().apply(
+            DOMAIN_STAGE,
+            id,
+            0,
+            SIZE as u64,
+            &mut data[SIZE..],
+        );
         assert!(data[SIZE..].iter().all(|&byte| byte == 2));
         pool.drain_cache().unwrap();
     }

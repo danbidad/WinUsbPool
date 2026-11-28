@@ -1,9 +1,11 @@
+use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use lru::LruCache;
 
+use crate::mask::{PayloadMask, DOMAIN_TAIL};
 use crate::meta::remove_if_present;
 
 const MAX_DIRTY_BYTES: usize = 16 * 1024 * 1024;
@@ -58,13 +60,28 @@ pub(crate) fn path(root: &Path, id: u64) -> PathBuf {
         .join(format!("{id:016x}.tail"))
 }
 
-pub(crate) fn read(root: &Path, id: u64, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+pub(crate) fn read(
+    root: &Path,
+    mask: Option<&PayloadMask>,
+    id: u64,
+    offset: u64,
+    buf: &mut [u8],
+) -> io::Result<()> {
     let mut file = File::open(path(root, id))?;
     file.seek(SeekFrom::Start(offset))?;
-    file.read_exact(buf)
+    file.read_exact(buf)?;
+    if let Some(mask) = mask {
+        mask.apply(DOMAIN_TAIL, id, 0, offset, buf);
+    }
+    Ok(())
 }
 
-pub(crate) fn replace(root: &Path, id: u64, data: &[u8]) -> io::Result<()> {
+pub(crate) fn replace(
+    root: &Path,
+    mask: Option<&PayloadMask>,
+    id: u64,
+    data: &[u8],
+) -> io::Result<()> {
     let path = path(root, id);
     if data.is_empty() {
         return remove_if_present(&path);
@@ -75,7 +92,11 @@ pub(crate) fn replace(root: &Path, id: u64, data: &[u8]) -> io::Result<()> {
         .create(true)
         .truncate(true)
         .open(path)?;
-    file.write_all(data)?;
+    let mut bytes = Cow::Borrowed(data);
+    if let Some(mask) = mask {
+        mask.apply(DOMAIN_TAIL, id, 0, 0, bytes.to_mut());
+    }
+    file.write_all(&bytes)?;
     file.sync_all()
 }
 

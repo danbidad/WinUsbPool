@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -8,6 +9,7 @@ use std::time::Instant;
 use lru::LruCache;
 
 use crate::io::{read_positioned, write_positioned};
+use crate::mask::{PayloadMask, DOMAIN_STAGE};
 use crate::meta::remove_if_present;
 
 pub(crate) type StripeKey = (u64, u64);
@@ -26,14 +28,16 @@ pub(crate) fn path(root: &Path, id: u64) -> PathBuf {
 
 pub(crate) struct StageStore {
     root: PathBuf,
+    mask: Option<PayloadMask>,
     files: LruCache<u64, File>,
     dirty: BTreeSet<u64>,
 }
 
 impl StageStore {
-    pub(crate) fn new(root: PathBuf) -> Self {
+    pub(crate) fn new(root: PathBuf, mask: Option<PayloadMask>) -> Self {
         Self {
             root,
+            mask,
             files: LruCache::new(NonZeroUsize::new(64).unwrap()),
             dirty: BTreeSet::new(),
         }
@@ -58,23 +62,31 @@ impl StageStore {
         Ok(self.files.get(&id).unwrap())
     }
 
-    pub(crate) fn read(&mut self, id: u64, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+    // The caller must select a range within a written stripe using the dirty index.
+    pub(crate) fn read(&mut self, id: u64, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let mask = self.mask;
         let file = self.file(id, false)?;
-        while !buf.is_empty() {
-            match read_positioned(file, buf, offset) {
+        let mut filled = 0;
+        while filled < buf.len() {
+            match read_positioned(file, &mut buf[filled..], offset + filled as u64) {
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                Ok(len) => {
-                    offset += len as u64;
-                    buf = &mut buf[len..];
-                }
+                Ok(len) => filled += len,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => return Err(err),
             }
         }
+        if let Some(mask) = mask {
+            mask.apply(DOMAIN_STAGE, id, 0, offset, buf);
+        }
         Ok(())
     }
 
-    pub(crate) fn write(&mut self, id: u64, mut offset: u64, mut data: &[u8]) -> io::Result<()> {
+    pub(crate) fn write(&mut self, id: u64, mut offset: u64, data: &[u8]) -> io::Result<()> {
+        let mut bytes = Cow::Borrowed(data);
+        if let Some(mask) = self.mask {
+            mask.apply(DOMAIN_STAGE, id, 0, offset, bytes.to_mut());
+        }
+        let mut data = bytes.as_ref();
         self.dirty.insert(id);
         let file = self.file(id, true)?;
         while !data.is_empty() {

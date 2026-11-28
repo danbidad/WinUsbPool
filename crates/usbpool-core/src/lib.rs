@@ -6,6 +6,7 @@ pub mod error;
 pub mod io;
 pub mod layout;
 mod maintenance;
+pub mod mask;
 pub mod meta;
 pub mod placement;
 pub mod pool;
@@ -22,9 +23,13 @@ pub use config::{
 };
 pub use error::{PoolError, Result};
 pub use layout::{LayoutEngine, Raid0Layout};
+pub use mask::PayloadMask;
 pub use meta::{FileEntry, FileTier, NodeKind};
 pub use pool::{MemberSpace, PoolEngine, PoolInfo, VolumeSpace};
 pub use stats::{DiskStatsSnapshot, PoolStatsSnapshot};
 
-pub use maintenance::{MemberTarget, RebalanceSummary, RemoveSummary, TransferProgress};
+pub use maintenance::{
+    rebalance_cancellable, remove_member_cancellable, MemberTarget, RebalanceSummary,
+    RemoveSummary, TransferProgress, TransferReport,
+};
 pub use scan::{resolve_pool_members, scan_pools, ScannedMember, ScannedPool};

@@ -638,6 +638,7 @@ impl Worker {
         let mut source = File::open(&path)?;
         let mut target = File::create(&temp)?;
         let mut buffer = vec![0; 256 * 1024];
+        // Only physical offsets change, so the stored stripe bytes can be copied as-is.
         for &(offset, len) in ranges {
             source.seek(SeekFrom::Start(offset))?;
             let mut remaining = len;

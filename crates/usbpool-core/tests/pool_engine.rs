@@ -221,7 +221,10 @@ fn init_validates_options_and_force_preserves_unrelated_files() {
 
 #[test]
 fn small_files_are_stored_only_in_ssd_tails() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_options(PoolInitOptions {
+        payload_mask: false,
+        ..Fixture::options()
+    });
     let pool = fixture.open();
     for idx in 0..9 {
         let entry = pool.create_file(&format!("small-{idx}"), 0).unwrap();
@@ -543,7 +546,10 @@ fn sequential_reads_use_the_prefetched_row() {
 
 #[test]
 fn sequential_partial_writes_promote_without_creating_a_tail_file() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_options(PoolInitOptions {
+        payload_mask: false,
+        ..Fixture::options()
+    });
     let pool = fixture.delayed();
     let id = pool.create_file("promoted", 0).unwrap().id;
     let data = pattern(STRIPE, 471);
@@ -577,7 +583,10 @@ fn sequential_partial_writes_promote_without_creating_a_tail_file() {
 
 #[test]
 fn staged_append_drain_and_shrink_obey_the_stripe_boundary() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_options(PoolInitOptions {
+        payload_mask: false,
+        ..Fixture::options()
+    });
     let pool = fixture.delayed();
     let id = pool.create_file("append", 0).unwrap().id;
     let data = pattern(STRIPE + 150, 1337);

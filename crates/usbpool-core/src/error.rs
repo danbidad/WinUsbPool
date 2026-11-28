@@ -2,6 +2,8 @@ use crate::config::RaidMode;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PoolError {
+    #[error("operation cancelled")]
+    Cancelled,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]

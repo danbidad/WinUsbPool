@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::AtomicBool, Arc};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use crate::io::{DiskBackend, FsDiskBackend};
 use crate::layout::{DiskReadOp, DiskWriteOp};
@@ -44,6 +47,41 @@ pub struct RebalanceSummary {
     pub moved_stripes: u64,
     pub moved_bytes: u64,
     pub compacted_shards: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TransferReport {
+    pub moved_stripes: u64,
+    pub moved_bytes: u64,
+    pub removed_member_id: Option<u32>,
+    pub compacted_shards: u64,
+}
+
+/// Evacuate a member offline, honoring cancellation at committed batch boundaries.
+pub fn remove_member_cancellable<F>(
+    meta_dir: &Path,
+    member_roots: &[PathBuf],
+    target: MemberTarget,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> Result<TransferReport>
+where
+    F: FnMut(TransferProgress),
+{
+    PoolEngine::remove_member_cancellable(meta_dir, member_roots, target, cancel, on_progress)
+}
+
+/// Redistribute extents offline, honoring cancellation at committed batch boundaries.
+pub fn rebalance_cancellable<F>(
+    meta_dir: &Path,
+    member_roots: &[PathBuf],
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> Result<TransferReport>
+where
+    F: FnMut(TransferProgress),
+{
+    PoolEngine::rebalance_cancellable(meta_dir, member_roots, cancel, on_progress)
 }
 
 #[derive(Clone, Copy)]
@@ -119,16 +157,46 @@ impl PoolEngine {
         target: MemberTarget,
         on_progress: impl FnMut(TransferProgress),
     ) -> Result<RemoveSummary> {
-        Self::remove_with_space(meta_dir, member_roots, target, on_progress, space)
+        Self::remove_with_space(
+            meta_dir,
+            member_roots,
+            target,
+            &AtomicBool::new(false),
+            on_progress,
+            space,
+        )
+    }
+
+    /// A cancelled evacuation can resume with the same target and member paths.
+    pub fn remove_member_cancellable<F>(
+        meta_dir: &Path,
+        member_roots: &[PathBuf],
+        target: MemberTarget,
+        cancel: &AtomicBool,
+        on_progress: F,
+    ) -> Result<TransferReport>
+    where
+        F: FnMut(TransferProgress),
+    {
+        let summary =
+            Self::remove_with_space(meta_dir, member_roots, target, cancel, on_progress, space)?;
+        Ok(TransferReport {
+            moved_stripes: summary.moved_stripes,
+            moved_bytes: summary.moved_bytes,
+            removed_member_id: Some(summary.removed_member_id),
+            ..Default::default()
+        })
     }
 
     fn remove_with_space(
         meta_dir: &Path,
         member_roots: &[PathBuf],
         target: MemberTarget,
+        cancel: &AtomicBool,
         mut on_progress: impl FnMut(TransferProgress),
         measure: impl FnOnce(&[MemberRoot], u8) -> Result<VolumeSpace>,
     ) -> Result<RemoveSummary> {
+        check_cancel(cancel)?;
         let target = match target {
             MemberTarget::Id(id) => MemberTarget::Id(id),
             MemberTarget::Path(path) => MemberTarget::Path(canonicalize(&path)?),
@@ -147,6 +215,7 @@ impl PoolEngine {
                 .cloned()
                 .collect();
             let pool = lock_pool(&remaining, Some(meta_dir))?;
+            check_cancel(cancel)?;
             pool.meta.durable_maintenance()?;
             if pool.meta.retirements()?.contains(&(id, root.clone())) {
                 cleanup_retired(&pool, id, &root)?;
@@ -157,6 +226,7 @@ impl PoolEngine {
             });
         }
         let mut pool = lock_pool(member_roots, Some(meta_dir))?;
+        check_cancel(cancel)?;
         let index = pool
             .members
             .iter()
@@ -213,6 +283,7 @@ impl PoolEngine {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        check_cancel(cancel)?;
         pool.meta.mark_removing(target_id)?;
         execute_moves(
             &mut pool,
@@ -221,7 +292,9 @@ impl PoolEngine {
             false,
             &mut progress,
             &mut on_progress,
+            cancel,
         )?;
+        check_cancel(cancel)?;
         pool.meta.forget_member(target_id, &target_root)?;
         pool.meta.sync()?;
         backend.shutdown()?;
@@ -242,14 +315,52 @@ impl PoolEngine {
         member_roots: &[PathBuf],
         on_progress: impl FnMut(TransferProgress),
     ) -> Result<RebalanceSummary> {
+        Self::rebalance_inner(meta_dir, member_roots, &AtomicBool::new(false), on_progress)
+    }
+
+    /// A cancelled rebalance keeps relocated stripes and resumes pending reclamation on retry.
+    pub fn rebalance_cancellable<F>(
+        meta_dir: &Path,
+        member_roots: &[PathBuf],
+        cancel: &AtomicBool,
+        on_progress: F,
+    ) -> Result<TransferReport>
+    where
+        F: FnMut(TransferProgress),
+    {
+        let summary = Self::rebalance_inner(meta_dir, member_roots, cancel, on_progress)?;
+        Ok(TransferReport {
+            moved_stripes: summary.moved_stripes,
+            moved_bytes: summary.moved_bytes,
+            compacted_shards: summary.compacted_shards,
+            ..Default::default()
+        })
+    }
+
+    fn rebalance_inner(
+        meta_dir: &Path,
+        member_roots: &[PathBuf],
+        cancel: &AtomicBool,
+        on_progress: impl FnMut(TransferProgress),
+    ) -> Result<RebalanceSummary> {
+        check_cancel(cancel)?;
         let mut pool = lock_pool(member_roots, Some(meta_dir))?;
+        check_cancel(cancel)?;
         let backend = maintenance_backend(&mut pool)?;
-        let recovered = reclaim_sources(&mut pool, &backend)?;
+        let recovered = reclaim_sources(&mut pool, &backend, cancel)?;
         let volume = space(&pool.members, pool.manifest.reserve_percent)?;
-        let mut summary = rebalance_with_space(&mut pool, &backend, &volume.members, on_progress)?;
+        let mut summary =
+            rebalance_with_space(&mut pool, &backend, &volume.members, cancel, on_progress)?;
         summary.compacted_shards += recovered;
         Ok(summary)
     }
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(PoolError::Cancelled);
+    }
+    Ok(())
 }
 
 fn cleanup_retired(pool: &LockedPool, id: u32, root: &Path) -> Result<()> {
@@ -300,8 +411,10 @@ fn rebalance_with_space(
     pool: &mut LockedPool,
     backend: &FsDiskBackend,
     space: &[MemberSpace],
+    cancel: &AtomicBool,
     mut on_progress: impl FnMut(TransferProgress),
 ) -> Result<RebalanceSummary> {
+    check_cancel(cancel)?;
     let active: Vec<_> = space
         .iter()
         .filter(|m| m.state == MemberState::Active)
@@ -359,8 +472,16 @@ fn rebalance_with_space(
         total_bytes: plan.iter().map(|m| m.source.stored_len as u64).sum(),
         ..Default::default()
     };
-    execute_moves(pool, backend, &plan, true, &mut progress, &mut on_progress)?;
-    let compacted_shards = reclaim_sources(pool, backend)?;
+    execute_moves(
+        pool,
+        backend,
+        &plan,
+        true,
+        &mut progress,
+        &mut on_progress,
+        cancel,
+    )?;
+    let compacted_shards = reclaim_sources(pool, backend, cancel)?;
     Ok(RebalanceSummary {
         moved_stripes: progress.moved_stripes,
         moved_bytes: progress.moved_bytes,
@@ -379,8 +500,10 @@ fn execute_moves(
     reclaim: bool,
     progress: &mut TransferProgress,
     on_progress: &mut impl FnMut(TransferProgress),
+    cancel: &AtomicBool,
 ) -> Result<()> {
     for batch in plan.chunks(BATCH_SIZE) {
+        check_cancel(cancel)?;
         let mut ends = BTreeMap::new();
         let mut extents = Vec::with_capacity(batch.len());
         let mut writes = BTreeMap::<u64, Vec<DiskWriteOp>>::new();
@@ -415,6 +538,7 @@ fn execute_moves(
                     len: source.stored_len,
                 };
                 let required = source.disk_offset + source.stored_len as u64;
+                // Relocation preserves the file ID and stripe index of these stored bytes.
                 backend
                     .dispatch_extent_reads(
                         file,
@@ -450,13 +574,20 @@ fn execute_moves(
         progress.moved_stripes += batch.len() as u64;
         progress.moved_bytes += bytes;
         on_progress(*progress);
+        check_cancel(cancel)?;
     }
     Ok(())
 }
 
-fn reclaim_sources(pool: &mut LockedPool, backend: &FsDiskBackend) -> Result<u64> {
+fn reclaim_sources(
+    pool: &mut LockedPool,
+    backend: &FsDiskBackend,
+    cancel: &AtomicBool,
+) -> Result<u64> {
+    check_cancel(cancel)?;
     let mut count = 0;
     for (file, disk) in pool.meta.reclaims()? {
+        check_cancel(cancel)?;
         if !backend.is_writable(disk) {
             continue;
         }
@@ -481,6 +612,7 @@ fn reclaim_sources(pool: &mut LockedPool, backend: &FsDiskBackend) -> Result<u64
             count += 1;
         }
         pool.meta.clear_reclaim(file, disk)?;
+        check_cancel(cancel)?;
     }
     Ok(count)
 }
@@ -569,15 +701,16 @@ mod tests {
         // capacities while reading, moving and syncing actual shard files.
         let mut offline = lock_pool(&roots, Some(&meta)).unwrap();
         let backend = maintenance_backend(&mut offline).unwrap();
-        let bytes_per_member = |id: usize| {
-            offline
-                .meta
-                .all_extents()
+        let bytes_per_member = |meta: &MetaStore, id: usize| {
+            meta.all_extents()
                 .filter(|(_, e)| e.disk_idx == id)
                 .map(|(_, e)| e.stored_len as u64)
                 .sum::<u64>()
         };
-        let original = [bytes_per_member(0), bytes_per_member(1)];
+        let original = [
+            bytes_per_member(&offline.meta, 0),
+            bytes_per_member(&offline.meta, 1),
+        ];
         let volume = volume_from_members(vec![
             capacity(0, &roots[0], 180_000, original[0]),
             capacity(1, &roots[1], 160_000, original[1]),
@@ -588,14 +721,45 @@ mod tests {
             volume.effective_free_bytes,
             940_000 - original.iter().sum::<u64>()
         );
+        let mut completed = TransferProgress::default();
+        let cancel = AtomicBool::new(false);
+        let result = rebalance_with_space(&mut offline, &backend, &volume.members, &cancel, |p| {
+            completed = p;
+            cancel.store(true, Ordering::Release);
+        });
+        assert!(matches!(result, Err(PoolError::Cancelled)));
+        assert_eq!(completed.moved_stripes, BATCH_SIZE as u64);
+        assert!(completed.total_stripes > completed.moved_stripes);
+        assert_eq!(bytes_per_member(&offline.meta, 2), completed.moved_bytes);
+        drop(backend);
+        drop(offline);
+
+        cancel.store(false, Ordering::Release);
+        let mut offline = lock_pool(&roots, Some(&meta)).unwrap();
+        let backend = maintenance_backend(&mut offline).unwrap();
+        let reclaimed = reclaim_sources(&mut offline, &backend, &cancel).unwrap();
+        let members: Vec<_> = [180_000, 160_000, 600_000]
+            .into_iter()
+            .enumerate()
+            .map(|(id, total)| {
+                capacity(
+                    id as u32,
+                    &roots[id],
+                    total,
+                    bytes_per_member(&offline.meta, id),
+                )
+            })
+            .collect();
         let mut progress = TransferProgress::default();
-        let summary =
-            rebalance_with_space(&mut offline, &backend, &volume.members, |p| progress = p)
-                .unwrap();
-        assert!(summary.moved_stripes > 0 && summary.compacted_shards > 0);
+        let summary = rebalance_with_space(&mut offline, &backend, &members, &cancel, |p| {
+            progress = p;
+        })
+        .unwrap();
+        assert!(summary.moved_stripes > 0 && reclaimed + summary.compacted_shards > 0);
         assert_eq!(progress.moved_stripes, progress.total_stripes);
         assert_eq!(progress.moved_bytes, progress.total_bytes);
         assert_eq!(summary.moved_bytes, progress.moved_bytes);
+        let moved_bytes = completed.moved_bytes + summary.moved_bytes;
         let moved: Vec<_> = offline
             .meta
             .all_extents()
@@ -612,10 +776,10 @@ mod tests {
                 .sum::<u64>()
         };
         assert_eq!(
-            physical(&roots[..2]) + summary.moved_bytes,
+            physical(&roots[..2]) + moved_bytes,
             original.iter().sum::<u64>()
         );
-        assert_eq!(physical(&roots[2..]), summary.moved_bytes);
+        assert_eq!(physical(&roots[2..]), moved_bytes);
         drop(backend);
         drop(offline);
         let pool = PoolEngine::open(&roots).unwrap();
@@ -685,6 +849,7 @@ mod tests {
             &meta,
             &roots,
             MemberTarget::Id(1),
+            &AtomicBool::new(false),
             |_| {
                 panic!("insufficient space must fail before transfer");
             },
