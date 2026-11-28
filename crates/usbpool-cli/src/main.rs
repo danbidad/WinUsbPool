@@ -18,6 +18,8 @@ use usbpool_core::{
 mod bench;
 #[cfg(windows)]
 mod mount;
+#[cfg(windows)]
+mod windows_commands;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -68,6 +70,9 @@ enum Command {
         hot_ext: Vec<String>,
         #[arg(long)]
         no_auto_tier: bool,
+        /// Store new pool payloads without masking.
+        #[arg(long)]
+        no_mask: bool,
         #[arg(long)]
         force: bool,
     },
@@ -99,11 +104,37 @@ enum Command {
         pool: MaintenancePool,
         #[arg(long, value_name = "ID_OR_PATH")]
         remove: OsString,
+        #[cfg(windows)]
+        #[arg(long, conflicts_with = "restore_letter")]
+        keep_folder_mount: bool,
+        #[cfg(windows)]
+        #[arg(long, value_parser = windows_commands::drive_letter)]
+        restore_letter: Option<char>,
     },
     /// Redistribute stored data while the pool is offline.
     Rebalance {
         #[command(flatten)]
         pool: MaintenancePool,
+    },
+    /// Inspect and manage Windows volumes.
+    #[cfg(windows)]
+    Volume {
+        #[command(subcommand)]
+        command: windows_commands::VolumeCommand,
+    },
+    /// Inspect or apply Windows protection for usbpool backend folders.
+    #[cfg(windows)]
+    Protect {
+        #[command(subcommand)]
+        command: windows_commands::ProtectCommand,
+    },
+    #[cfg(windows)]
+    #[command(name = "__admin-helper", hide = true)]
+    AdminHelper {
+        #[arg(long)]
+        request: PathBuf,
+        #[arg(long)]
+        response: PathBuf,
     },
     /// Mount a pool on a Windows drive letter until Ctrl+C.
     #[cfg(windows)]
@@ -260,6 +291,7 @@ fn run(cli: Cli) -> Result<()> {
             cold_after_min,
             hot_ext,
             no_auto_tier,
+            no_mask,
             force,
         } => {
             let mut auto_tier = AutoTierConfig {
@@ -292,7 +324,7 @@ fn run(cli: Cli) -> Result<()> {
                     destage_limit_mbps,
                     destage_cooldown_ms,
                     auto_tier,
-                    ..PoolInitOptions::default()
+                    payload_mask: !no_mask,
                 },
             )?;
             println!("Initialized pool");
@@ -356,12 +388,23 @@ fn run(cli: Cli) -> Result<()> {
             let id = PoolEngine::add_member(&pool.meta, &existing, &new_disk, force)?;
             println!("Added member {id} at {}", new_disk.display());
         }
-        Command::RemoveMember { pool, remove } => {
+        Command::RemoveMember {
+            pool,
+            remove,
+            #[cfg(windows)]
+            keep_folder_mount,
+            #[cfg(windows)]
+            restore_letter,
+        } => {
             let existing = pool.member_paths()?;
             let target = match remove.to_str().and_then(|value| value.parse::<u32>().ok()) {
                 Some(id) => MemberTarget::Id(id),
                 None => MemberTarget::Path(PathBuf::from(remove)),
             };
+            #[cfg(windows)]
+            let restore_volume = (!keep_folder_mount)
+                .then(|| windows_commands::removed_member_volume(&target, &existing))
+                .flatten();
             let summary = PoolEngine::remove_member(&pool.meta, &existing, target, |progress| {
                 print_transfer("Evacuating", progress);
             })?;
@@ -371,6 +414,10 @@ fn run(cli: Cli) -> Result<()> {
                 summary.moved_stripes,
                 to_mib(summary.moved_bytes)
             );
+            #[cfg(windows)]
+            if let Some(guid) = restore_volume {
+                windows_commands::restore_removed_member(guid, restore_letter)?;
+            }
         }
         Command::Rebalance { pool } => {
             let existing = pool.member_paths()?;
@@ -383,6 +430,14 @@ fn run(cli: Cli) -> Result<()> {
                 to_mib(summary.moved_bytes),
                 summary.compacted_shards
             );
+        }
+        #[cfg(windows)]
+        Command::Volume { command } => windows_commands::volume(command)?,
+        #[cfg(windows)]
+        Command::Protect { command } => windows_commands::protect(command)?,
+        #[cfg(windows)]
+        Command::AdminHelper { request, response } => {
+            usbpool_win::admin::execute_admin_helper(&request, &response)?;
         }
         #[cfg(windows)]
         Command::Mount {

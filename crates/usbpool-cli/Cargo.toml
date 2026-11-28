@@ -13,8 +13,13 @@ usbpool-core = { path = "../usbpool-core" }
 
 [target.'cfg(windows)'.dependencies]
 ctrlc = "3"
+serde_json = "1"
 usbpool-fs = { path = "../usbpool-fs" }
+usbpool-win = { path = "../usbpool-win" }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winfsp = { version = "0.13", default-features = false, features = ["delayload", "system"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+tempfile = "3"

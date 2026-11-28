@@ -831,8 +831,11 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "ctrlc",
+ "serde_json",
+ "tempfile",
  "usbpool-core",
  "usbpool-fs",
+ "usbpool-win",
  "windows-sys",
  "winfsp",
 ]
@@ -862,6 +865,19 @@ dependencies = [
  "usbpool-core",
  "windows-sys",
  "winfsp",
+]
+
+[[package]]
+name = "usbpool-win"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "usbpool-core",
+ "uuid",
+ "windows-sys",
 ]
 
 [[package]]
