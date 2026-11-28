@@ -1,0 +1,15 @@
+[package]
+name = "usbpool-fs"
+version = "0.1.0"
+edition = "2021"
+
+[target.'cfg(windows)'.dependencies]
+usbpool-core = { path = "../usbpool-core" }
+windows-sys = { version = "0.61", features = ["Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem"] }
+winfsp = { version = "0.13", default-features = false, features = ["debug", "delayload", "system"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winfsp = { version = "0.13", default-features = false, features = ["delayload", "system"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+tempfile = "3"

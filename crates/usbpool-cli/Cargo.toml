@@ -1,0 +1,20 @@
+[package]
+name = "usbpool-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "usbpool"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+usbpool-core = { path = "../usbpool-core" }
+
+[target.'cfg(windows)'.dependencies]
+ctrlc = "3"
+usbpool-fs = { path = "../usbpool-fs" }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winfsp = { version = "0.13", default-features = false, features = ["delayload", "system"] }
