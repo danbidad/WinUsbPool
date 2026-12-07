@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use crate::config::validate_manifests;
+use crate::config::validate_manifest_set;
 use crate::meta::MetaStore;
 use crate::pool::{canonicalize, check_member_ids, disk_space, read_manifest, MANIFEST_NAME};
 use crate::{MemberState, PoolError, Result};
@@ -46,7 +46,7 @@ pub fn scan_pools(extra_dirs: &[PathBuf]) -> Result<Vec<ScannedPool>> {
         let Ok(manifest) = read_manifest(file) else {
             continue;
         };
-        if validate_manifests(std::slice::from_ref(&manifest)).is_err() {
+        if validate_manifest_set(std::slice::from_ref(&manifest), true).is_err() {
             continue;
         }
         let Ok(root) = canonicalize(&path) else {
@@ -183,10 +183,10 @@ fn volume_candidates() -> Vec<(PathBuf, Option<String>)> {
             let guid = guid.split(|&ch| ch == 0).next().unwrap_or_default();
             let first = paths.split(|&ch| ch == 0).next().unwrap_or_default();
             let root = if first.is_empty() { guid } else { first };
-            candidates.push((
-                PathBuf::from(OsString::from_wide(root)).join(".usbpool"),
-                Some(String::from_utf16_lossy(guid)),
-            ));
+            let root_path = PathBuf::from(OsString::from_wide(root));
+            let vol_name = Some(String::from_utf16_lossy(guid));
+            candidates.push((root_path.join(".usbpool"), vol_name.clone()));
+            candidates.push((root_path, vol_name));
         }
         // The search handle and buffer remain valid until the end of this loop.
         if unsafe { FindNextVolumeW(search.0, guid.as_mut_ptr(), guid.len() as u32) } == 0 {

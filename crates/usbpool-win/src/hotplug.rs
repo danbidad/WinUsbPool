@@ -24,6 +24,7 @@ pub enum HotplugEvent {
     Arrival,
     Removed,
     Changed,
+    SystemShutdown,
 }
 
 pub struct HotplugWatcher {
@@ -178,6 +179,16 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     let state = unsafe { (GetWindowLongPtrW(window, GWLP_USERDATA) as *const State).as_ref() };
     match message {
+        WM_QUERYENDSESSION => 1,
+        WM_ENDSESSION => {
+            if let Some(state) = state.filter(|_| wparam != 0) {
+                // A callback panic must never unwind across the Win32 callback ABI.
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    (state.callback.borrow_mut())(HotplugEvent::SystemShutdown);
+                }));
+            }
+            0
+        }
         WM_DEVICECHANGE if state.is_some() => {
             let event = match wparam as u32 {
                 DBT_DEVICEARRIVAL => 1,
@@ -260,5 +271,42 @@ mod tests {
         unsafe { window_proc(window.handle, WM_TIMER, TIMER, 0) };
         assert_eq!(rx.try_recv(), Ok(HotplugEvent::Arrival));
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn query_end_session_is_accepted() {
+        let state = State {
+            pending: Cell::new(0),
+            callback: RefCell::new(Box::new(|_| {})),
+        };
+        let window = Window::create(&state).unwrap();
+
+        assert_eq!(
+            unsafe { window_proc(window.handle, WM_QUERYENDSESSION, 0, 0) },
+            1
+        );
+    }
+
+    #[test]
+    fn end_session_notifies_only_when_shutdown_is_confirmed_and_does_not_use_a_timer() {
+        let (tx, rx) = mpsc::channel();
+        let state = State {
+            pending: Cell::new(0),
+            callback: RefCell::new(Box::new(move |event| tx.send(event).unwrap())),
+        };
+        let window = Window::create(&state).unwrap();
+
+        assert_eq!(
+            unsafe { window_proc(window.handle, WM_ENDSESSION, 0, 0) },
+            0
+        );
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        assert_eq!(
+            unsafe { window_proc(window.handle, WM_ENDSESSION, 1, 0) },
+            0
+        );
+        assert_eq!(rx.try_recv(), Ok(HotplugEvent::SystemShutdown));
+        assert_eq!(unsafe { KillTimer(window.handle, TIMER) }, 0);
     }
 }

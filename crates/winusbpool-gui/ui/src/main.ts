@@ -1,299 +1,571 @@
 import './styles.css';
 import { call, desktop, on, windowAction } from './api';
-import { badge, element, errorText, percent, size, toast } from './components';
-import { chooseVolume, confirm, formatDialog, maintenanceDialog, removeDialog, scanDialog, showJob, switchDialog, wizard } from './dialogs';
-import { previewConfig, previewDetail, previewHistory, previewVolumes } from './preview';
-import { formattable, poolsView, volumesView } from './views/catalog';
-import { renderDashboard, updateDashboard, type Dashboard } from './views/dashboard';
+import { badge, element, errorText, html, poolStatus, protectionIssues, size, toast } from './components';
+import { activityMarkup, builder, chooseTargetPoolDialog, chooseVolume, closeChoice, confirm, formatDialog, info, maintenanceDialog, mergeDiskDialog,
+  poolSettingsDialog, rebuildMetadataDialog, removeDialog, reviewPool, scanDialog, showJob, switchDialog, unregisterDialog, updateBuilder } from './dialogs';
+import { languageOptions, setLocale, t, themeOptions } from './i18n';
+import { previewConfig, previewDetails, previewHistory, previewProtection, previewVolumes } from './preview';
+import { volumeName, volumesView } from './views/catalog';
+import { renderCreatePoolDashboard, renderDashboard, renderProtectionBanner, updateDashboard, type Dashboard } from './views/dashboard';
 import { protectionView, settingsView } from './views/preferences';
-import type { Config, Drain, Job, PoolDetail, Protection, Settings, Telemetry, Theme, View, Volume } from './types';
+import type { Config, Drain, Job, Language, LogEntry, PoolDetail, PoolSnapshot, Protection, RegisteredPool, Settings, Telemetry, Theme, View, Volume } from './types';
 
+const previewParams = new URLSearchParams(location.search);
+const emptyPreview = !desktop && previewParams.has('empty');
+const forcedPreviewExpiry = !desktop && previewParams.has('expired');
+let validUntil = desktop ? '—' : __VALID_UNTIL__;
+let reportedExpired = false;
+let expired = forcedPreviewExpiry || (!desktop && localTodayYmd() > validUntil);
+const removeMembership = (volume: Volume) => ({ ...volume, pool_membership: null });
+const browserVolumes = emptyPreview ? previewVolumes.map(removeMembership) : previewVolumes;
 const initial: Config = {
-  mount_root: '', backup_root: '', theme: 'dark', minimize_to_tray: true, launch_on_startup: false,
-  pools: [], volume_registry: {},
+  pool_root: '', mount_root: '', backup_root: '', theme: 'system', language: 'auto', close_action: 'ask',
+  launch_on_startup: false, pools: [], volume_registry: {},
 };
-let config = desktop ? initial : previewConfig;
-let volumes: Volume[] = desktop ? [] : previewVolumes.filter(v => v.has_media);
+let config = desktop ? initial : { ...previewConfig, pools: emptyPreview ? [] : previewConfig.pools };
+let volumes: Volume[] = desktop ? [] : browserVolumes.filter(v => v.has_media);
+let letters = desktop ? [] : ['Z', 'Y', 'X', 'W'].filter(letter => !config.pools.some(p => p.mount_point === letter + ':'));
 let details = new Map<string, PoolDetail>();
 const telemetry = new Map<string, Telemetry>();
 const histories = new Map<string, Telemetry[]>();
 const drains = new Map<string, Drain>();
 const verification = new Map<string, string>();
-let protection: Protection | undefined;
+let logs: LogEntry[] = [];
+let protection: Protection | undefined = desktop ? undefined : previewProtection;
+let protectionRequest = 0;
+let protectionApplying = false;
+let winfspError: string | null = null;
+let systemLanguage = navigator.language;
 let view: View = 'dashboard';
-let selected = desktop ? '' : previewConfig.pools[0].pool_id;
+let selected = config.pools[0]?.pool_id ?? '';
+let creatingPool = false;
 let showEmpty = false;
-let paused = false;
+let pausedHistories: Map<string, Telemetry[]> | undefined;
 let settingsDirty = false;
+let configReady = !desktop;
 let detailRequest = 0;
 let volumeRequest = 0;
-let latestPathCheck = 0;
-let pathTimer: number | undefined;
+const pathTimers = new Map<string, number>();
+const pathChecks = new Map<string, number>();
 let refreshTimer: number | undefined;
-let actionInFlight = false;
+const storageActions = new Set([
+  'mount', 'unmount', 'unmount-all', 'scan', 'folder', 'restore', 'format', 'merge-disk', 'add', 'add-to-pool',
+  'remove', 'reset-assignment', 'rebalance', 'verify', 'rebuild-metadata', 'unregister', 'apply-protection',
+  'register-protection',
+]);
+let storageActionInFlight = false;
+let savingSettings = false;
+const media = matchMedia('(prefers-color-scheme: dark)');
+const diagnosticsDialog = element<HTMLDialogElement>('diagnostics');
+const stage = element('stage');
 
-if (!desktop) {
-  details.set(selected, previewDetail);
+function localTodayYmd(): string {
+  const now = new Date();
+  return [String(now.getFullYear()).padStart(4, '0'), now.getMonth() + 1, now.getDate()]
+    .map(value => String(value).padStart(2, '0')).join('-');
+}
+
+function expiryMessage(): string {
+  return t(
+    `사용 기한(${validUntil})이 종료되었습니다. 업데이트 버튼을 눌러 새 버전을 확인해 주세요.`,
+    `The usage period (${validUntil}) has expired. Click Updates to check for a new version.`,
+  );
+}
+
+function refreshExpiry(): void {
+  const next = forcedPreviewExpiry || reportedExpired || (validUntil !== '—' && localTodayYmd() > validUntil);
+  if (next === expired) return;
+  expired = next;
+  if (expired) {
+    for (const id of ['confirmDialog', 'dialog', 'diagnostics']) {
+      const dialog = element<HTMLDialogElement>(id);
+      if (dialog.open) dialog.close();
+    }
+  }
+  render(false, !expired);
+  if (expired) stage.closest('.frame')?.scrollTo(0, 0);
+}
+
+function disableControls(container: HTMLElement): void {
+  for (const control of container.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLSelectElement>('button, input, select')) {
+    control.disabled = true;
+  }
+}
+
+if (!desktop && !emptyPreview) {
+  details = new Map(previewDetails.map(detail => [detail.pool.pool_id, detail]));
   histories.set(selected, previewHistory);
   telemetry.set(selected, previewHistory.at(-1)!);
 }
 
-function setTheme(theme: Theme): void {
-  document.documentElement.dataset.theme = theme;
-  element('themeToggleLabel').textContent = theme === 'dark' ? '라이트 모드' : '다크 모드';
-  const moon = '<path d="M13.5 9.8A5.8 5.8 0 0 1 6.2 2.5a5.8 5.8 0 1 0 7.3 7.3Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>';
-  const sun = '<circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.4"/><path d="M8 1v2m0 10v2M1 8h2m10 0h2M3 3l1.4 1.4m7.2 7.2L13 13m0-10-1.4 1.4m-7.2 7.2L3 13" stroke="currentColor" stroke-width="1.4"/>';
-  element('themeIcon').innerHTML = theme === 'dark' ? sun : moon;
+function applyTheme(): void {
+  document.documentElement.dataset.theme = config.theme === 'system' ? (media.matches ? 'dark' : 'light') : config.theme;
+}
+media.addEventListener('change', applyTheme);
+
+function draftForm(id: string): HTMLFormElement | null {
+  return document.querySelector<HTMLFormElement>('#' + id);
+}
+
+const navigationIcons: Record<View, string> = {
+  dashboard: '<path d="M3 15V9m5 6V4m5 11v-4m5 4V6"/>',
+  volumes: '<rect x="5" y="6" width="10" height="12" rx="2"/><path d="M7 6V2h6v4m-4 5h2"/>',
+  settings: '<circle cx="10" cy="10" r="3"/><path d="M10 2v2m0 12v2M2 10h2m12 0h2M4 4l2 2m8 8 2 2m0-12-2 2m-8 8-2 2"/>',
+};
+
+function shell(): void {
+  const names: Record<View, string> = {
+    dashboard: t('대시보드', 'Dashboard'), volumes: t('USB 볼륨', 'USB volumes'), settings: t('설정', 'Settings'),
+  };
+  const navigation = element('navigation');
+  if (navigation.dataset.locale !== document.documentElement.lang) {
+    navigation.dataset.locale = document.documentElement.lang;
+    navigation.innerHTML = (Object.keys(names) as View[]).map(key => `<button type="button" data-view="${key}" aria-label="${names[key]}" title="${names[key]}">
+      <span class="icon" aria-hidden="true"><svg viewBox="0 0 20 20">${navigationIcons[key]}</svg></span>
+      <span class="nav-caption">${names[key]}</span></button>`).join('');
+    navigation.setAttribute('aria-label', t('주 탐색', 'Main navigation'));
+  }
+  for (const item of navigation.querySelectorAll<HTMLButtonElement>('button')) {
+    if (item.dataset.view === view) item.setAttribute('aria-current', 'page');
+    else item.removeAttribute('aria-current');
+  }
+  const theme = element<HTMLSelectElement>('theme');
+  theme.innerHTML = themeOptions(config.theme);
+  theme.setAttribute('aria-label', t('테마', 'Theme'));
+  const language = element<HTMLSelectElement>('language');
+  language.innerHTML = languageOptions(config.language);
+  language.setAttribute('aria-label', t('언어', 'Language'));
+  element('validityLabel').textContent = t('사용 기한', 'Valid until');
+  const validity = element('validity');
+  validity.textContent = validUntil;
+  validity.classList.toggle('is-expired', expired);
+  validity.closest('.release-info')?.classList.toggle('is-expired', expired);
+  element('updateLabel').textContent = t('업데이트', 'Updates');
+  const expiredBanner = element('expiredBanner');
+  const message = expired ? expiryMessage() : '';
+  expiredBanner.hidden = !expired;
+  if (expiredBanner.textContent !== message) expiredBanner.textContent = message;
+  if (expired) document.documentElement.dataset.expired = 'true';
+  else delete document.documentElement.dataset.expired;
+  navigation.inert = stage.inert = expired;
+  theme.disabled = language.disabled = element<HTMLButtonElement>('quitApp').disabled = expired;
+  if (expired) disableControls(navigation);
+  else for (const control of navigation.querySelectorAll('button')) control.disabled = false;
+  const preview = element('previewNote');
+  preview.hidden = desktop;
+  preview.textContent = t('브라우저 미리보기 · 장치 작업은 데스크톱 앱에서 실행', 'Browser preview · device operations run in the desktop app');
+  element('diagnosticsTitle').textContent = t('보호 및 진단', 'Protection and diagnostics');
+  element('diagnosticsClose').textContent = t('닫기', 'Close');
+  element('quitApp').textContent = t('완전 종료', 'Quit app');
+  element('quitApp').title = t('모든 풀을 안전하게 언마운트하고 앱을 종료합니다.', 'Safely unmount all pools and quit the app.');
+  const labels = [t('최소화', 'Minimize'), t('최대화 또는 복원', 'Maximize or restore'), t('닫기', 'Close')];
+  document.querySelectorAll<HTMLButtonElement>('[data-window]').forEach((control, i) => {
+    control.title = labels[i];
+    control.setAttribute('aria-label', labels[i]);
+  });
+}
+
+function snapshot(id: string): PoolSnapshot {
+  return { detail: details.get(id), sample: telemetry.get(id), drain: drains.get(id) };
 }
 
 function dashboard(): Dashboard {
   return {
-    pools: config.pools, selected, detail: details.get(selected), sample: telemetry.get(selected),
-    history: histories.get(selected) ?? [], paused, drain: drains.get(selected), protection, volumes, preview: !desktop,
+    pools: config.pools, selected, snapshot, ...snapshot(selected),
+    history: (pausedHistories ?? histories).get(selected) ?? [], paused: !!pausedHistories, volumes, preview: !desktop, winfspError,
+    protection, protectionApplying,
   };
 }
 
-function sidebar(): void {
-  const data = dashboard();
-  const pool = config.pools.find(pool => pool.pool_id === selected);
-  const count = volumes.filter(v => v.has_media).length;
-  const space = data.sample?.space ?? data.detail?.space;
-  const raw = (space?.total_bytes ?? 0) + (space?.reserved_bytes ?? 0);
-  const used = space ? Math.max(0, space.total_bytes - space.free_bytes) : undefined;
-  const mounted = data.detail?.status === 'mounted';
-  element('sbPoolName').textContent = pool?.name ?? '등록된 풀 없음';
-  element('sbPoolStateText').textContent = data.sample?.faulted ? '연결 오류' :
-    data.drain ? '드레인 중' : mounted ? '마운트 활성' : pool ? '오프라인' : '연결 대기';
-  element('sbDrivePlate').textContent = pool?.mount_point ?? '—';
-  element('sbDrivePlate').classList.toggle('is-offline', !mounted);
-  element('sbBarUsed').style.width = `${percent(used ?? 0, raw)}%`;
-  element('sbBarOp').style.width = `${percent(space?.reserved_bytes ?? 0, raw)}%`;
-  element('sbCapUsed').textContent = size(used);
-  element('sbCapTotal').textContent = `/ ${size(space?.total_bytes)}`;
-  element('sbStageVal').textContent = size(data.sample?.pending_stage_bytes);
-  element('sbMask').textContent = data.detail?.masking == null ? '—' : data.detail.masking ? '활성' : '해제';
-  element('navDashBadge').textContent = mounted ? pool?.mount_point ?? 'ON' : 'OFF';
-  element('navDashBadge').classList.toggle('nav-badge--ok', mounted);
-  element('navVolBadge').textContent = String(count);
-  element('navPoolBadge').textContent = String(config.pools.length);
-  element('sbUsbCount').textContent = `${count}대`;
+function selectRegisteredPool(pool: RegisteredPool): void {
+  selected = pool.pool_id;
+  creatingPool = false;
 }
 
-function render(preserveScroll = true): void {
-  sidebar();
-  const stage = element('stage');
-  const top = preserveScroll ? stage.firstElementChild?.scrollTop ?? 0 : 0;
-  const current = details.get(selected);
-  const result = verification.get(selected);
-  const markup = view === 'dashboard' ? renderDashboard(dashboard()) :
-    view === 'volumes' ? volumesView(volumes, showEmpty, !desktop) :
-    view === 'pools' ? poolsView(config.pools, selected, details, !desktop, result) :
-    view === 'protection' ? protectionView(protection, current, !desktop, result) :
-    settingsView(config, details, !desktop);
-  stage.innerHTML = `<section class="view-pane is-active" aria-label="${view}">
-    ${!desktop ? '<div class="preview-note">브라우저 미리보기 · 예시 데이터 · 장치 작업은 데스크톱 앱에서 실행해요.</div>' : ''}
-    ${markup}</section>`;
-  stage.firstElementChild?.scrollTo(0, top);
-  if (view === 'dashboard') updateDashboard(dashboard());
-  if (view === 'settings') validatePath(config.mount_root);
-  for (const item of document.querySelectorAll<HTMLButtonElement>('[data-view]')) {
-    const active = item.dataset.view === view;
-    item.classList.toggle('is-active', active);
-    if (active) item.setAttribute('aria-current', 'page');
-    else item.removeAttribute('aria-current');
+function render(focusHeading = false, preserveDraft = true): void {
+  shell();
+  const oldBuilder = draftForm('builderForm');
+  const draft = preserveDraft && oldBuilder ? new FormData(oldBuilder) : undefined;
+  if (draft && oldBuilder?.querySelector('details[open]')) draft.set('advanced-open', '');
+  const current = document.activeElement;
+  const focus = !focusHeading && current instanceof HTMLElement && stage.contains(current)
+    ? { id: current.id, name: current.getAttribute('name'), value: current instanceof HTMLInputElement ? current.value : null,
+      type: current.getAttribute('type'), action: current.dataset.action, key: current.dataset.key } : null;
+  if (view === 'dashboard') {
+    const data = dashboard();
+    stage.innerHTML = !configReady ? `<p role="status">${t('풀 상태를 확인 중이에요…', 'Checking pool status…')}</p>`
+      : config.pools.length && !creatingPool ? renderDashboard(data, verification.get(selected))
+      : renderCreatePoolDashboard(builder(config, volumes, letters, !desktop, draft), config.pools.length > 0, data);
+    updateDashboard(data);
+    const creation = draftForm('builderForm');
+    if (creation) updateBuilder(creation, volumes);
+  } else if (view === 'volumes') {
+    stage.innerHTML = volumesView(volumes, showEmpty, !desktop, config.pools);
+  } else {
+    const old = draftForm('settingsForm');
+    const values = preserveDraft && settingsDirty && old ? new FormData(old) : null;
+    stage.innerHTML = settingsView(config, !desktop);
+    const next = draftForm('settingsForm')!;
+    if (values) {
+      for (const item of next.elements) {
+        if (item instanceof HTMLInputElement && item.type === 'checkbox') item.checked = values.has(item.name);
+        else if ((item instanceof HTMLInputElement || item instanceof HTMLSelectElement) && !['theme', 'language'].includes(item.name)) {
+          item.value = String(values.get(item.name) ?? '');
+        }
+      }
+    }
+    const data = new FormData(next);
+    validatePath('poolRootBadge', String(data.get('pool_root') ?? ''));
+    validatePath('ntfsBadge', String(data.get('mount_root') ?? ''));
+  }
+  if (expired) {
+    disableControls(stage);
+    return;
+  }
+  if (focusHeading) {
+    const heading = stage.querySelector('h1') ?? stage;
+    heading.tabIndex = -1;
+    heading.focus();
+    stage.closest('.frame')?.scrollTo(0, 0);
+  } else if (focus) {
+    const next = [...stage.querySelectorAll<HTMLElement>('button, input, select, summary')].find(item =>
+      (focus.id && item.id === focus.id) ||
+      (focus.name && item.getAttribute('name') === focus.name &&
+        (focus.type !== 'checkbox' || focus.value === (item as HTMLInputElement).value)) ||
+      (focus.action && item.dataset.action === focus.action && item.dataset.key === focus.key) ||
+      (current?.tagName === 'SUMMARY' && item.tagName === 'SUMMARY'));
+    next?.focus({ preventScroll: true });
   }
 }
 
-function renderAfterRefresh(): void {
-  if (view === 'settings' && settingsDirty) sidebar();
-  else render();
-}
-
-function validatePath(path: string): void {
-  if (!desktop) return;
-  const seq = ++latestPathCheck;
-  window.clearTimeout(pathTimer);
-  const status = document.getElementById('ntfsBadge');
+function validatePath(badgeId: 'ntfsBadge' | 'poolRootBadge', path: string): void {
+  if (!desktop || expired) return;
+  const seq = (pathChecks.get(badgeId) ?? 0) + 1;
+  pathChecks.set(badgeId, seq);
+  window.clearTimeout(pathTimers.get(badgeId));
+  const status = document.getElementById(badgeId);
   if (!status) return;
-  status.textContent = 'NTFS 확인 중…';
-  pathTimer = window.setTimeout(async () => {
+  status.textContent = t('NTFS 확인 중…', 'Checking for NTFS…');
+  pathTimers.set(badgeId, window.setTimeout(async () => {
+    if (expired) return;
     try {
       await call<void>('validate_mount_root', { path });
-      if (seq === latestPathCheck) status.innerHTML = badge('NTFS 확인', 'emerald');
-    } catch (err) {
-      if (seq === latestPathCheck) {
-        status.textContent = errorText(err);
-        status.className = 'inline-error';
-      }
+      if (seq === pathChecks.get(badgeId)) status.innerHTML = badge(t('NTFS 확인', 'NTFS confirmed'), 'emerald');
+    } catch (error) {
+      if (seq === pathChecks.get(badgeId)) status.textContent = errorText(error);
     }
-  }, 200);
+  }, 200));
+}
+
+function renderDiagnostics(): void {
+  const current = details.get(selected);
+  element('diagnosticsBody').innerHTML = protectionView(protection, current, !desktop, verification.get(selected), config.pools.find(p => p.pool_id === selected), poolStatus(snapshot(selected)), volumes);
 }
 
 async function refreshDetails(): Promise<void> {
   if (!desktop) return;
   const seq = ++detailRequest;
   const next = await call<Config>('get_config');
-  const results = await Promise.all(next.pools.map(p => call<PoolDetail>('get_pool_detail', { poolId: p.pool_id })));
+  const results = await Promise.all(next.pools.map(async p => {
+    try {
+      return await call<PoolDetail>('get_pool_detail', { poolId: p.pool_id });
+    } catch (error) {
+      return { ...details.get(p.pool_id), pool: p, error: errorText(error), space: null, masking: null } satisfies PoolDetail;
+    }
+  }));
   if (seq !== detailRequest) return;
   config = next;
-  setTheme(next.theme);
+  configReady = true;
+  setLocale(next.language, systemLanguage);
+  applyTheme();
   details = new Map(results.map(result => [result.pool.pool_id, result]));
   if (!next.pools.some(p => p.pool_id === selected)) selected = next.pools[0]?.pool_id ?? '';
-  for (const [id, current] of details) {
-    if (current.status !== 'mounted') telemetry.delete(id);
-    if (current.status === 'offline') histories.delete(id);
+  for (const id of new Set([...telemetry.keys(), ...histories.keys(), ...verification.keys()])) {
+    const current = details.get(id);
+    if (current?.status !== 'mounted' && !drains.has(id)) telemetry.delete(id);
+    if (!current || current.status === 'offline') {
+      histories.delete(id);
+      pausedHistories?.delete(id);
+    }
+    if (!current) verification.delete(id);
   }
-  renderAfterRefresh();
+  render();
+  if (diagnosticsDialog.open) renderDiagnostics();
 }
 
 async function refreshVolumes(): Promise<void> {
   if (!desktop) {
-    volumes = showEmpty ? previewVolumes : previewVolumes.filter(v => v.has_media);
+    volumes = showEmpty ? browserVolumes : browserVolumes.filter(v => v.has_media);
     render();
     return;
   }
   const seq = ++volumeRequest;
-  const next = await call<Volume[]>('list_volumes', { includeEmptyReaders: showEmpty });
+  const [next, available] = await Promise.all([
+    call<Volume[]>('list_volumes', { includeEmptyReaders: showEmpty }), call<string[]>('get_available_drive_letters'),
+  ]);
   if (seq !== volumeRequest) return;
   volumes = next;
-  if (view === 'volumes' || view === 'dashboard') render();
-  else sidebar();
+  letters = [...available].reverse();
+  if (view !== 'settings') render();
+  if (diagnosticsDialog.open) renderDiagnostics();
+}
+
+function syncProtectionBanner(): void {
+  const banner = view === 'dashboard' ? document.getElementById('protectionBanner') : null;
+  if (!banner) return;
+  const focused = document.activeElement;
+  const focusedAction = focused instanceof HTMLButtonElement && banner.contains(focused) ? focused.dataset.action : undefined;
+  banner.outerHTML = renderProtectionBanner(protection, !desktop, protectionApplying);
+  if (expired) disableControls(element('protectionBanner'));
+  if (focusedAction) {
+    const buttons = [...element('protectionBanner').querySelectorAll<HTMLButtonElement>('button:enabled')];
+    (buttons.find(button => button.dataset.action === focusedAction) ?? buttons[0])?.focus({ preventScroll: true });
+  }
 }
 
 async function refreshProtection(): Promise<void> {
-  if (!desktop) return;
-  protection = await call<Protection>('inspect_protection');
-  if (view === 'protection' || view === 'dashboard') render();
+  if (!desktop || protectionApplying) return;
+  const request = ++protectionRequest;
+  try {
+    const next = await call<Protection>('inspect_protection');
+    if (request !== protectionRequest) return;
+    protection = next;
+  } catch (error) {
+    if (request === protectionRequest) throw error;
+    return;
+  }
+  syncProtectionBanner();
+  if (diagnosticsDialog.open) renderDiagnostics();
 }
 
-function report(error: unknown): void {
+async function applyProtection(): Promise<void> {
+  if (!desktop || protectionApplying) return;
+  protectionRequest++;
+  protectionApplying = true;
+  syncProtectionBanner();
+  try {
+    const next = await call<Protection>('apply_protection');
+    protection = next;
+    const { unregistered, defenderUnverified } = protectionIssues(next);
+    const searchError = next.search_enabled !== false && next.search_error;
+    const defenderError = next.defender_realtime_enabled !== false && next.defender_error;
+    const compressionUnverified = next.backend_paths.some(path => path.ntfs_compressed == null);
+    if (searchError || defenderError || unregistered.length || defenderUnverified || compressionUnverified) {
+      toast(t('일부 보호 규칙을 적용하거나 확인하지 못했어요. 상세 진단을 확인해 주세요.',
+        'Some protection rules could not be applied or verified. See Details.'), 'amber');
+    } else {
+      toast(t('보호 규칙을 적용했어요.', 'Protection rules applied.'), 'emerald');
+    }
+  } finally {
+    protectionApplying = false;
+    syncProtectionBanner();
+    if (diagnosticsDialog.open) renderDiagnostics();
+  }
+}
+
+function report(error: unknown, persistent = false): void {
   const message = errorText(error);
   element('jobStatus').textContent = message;
-  toast(message, 'coral');
+  toast(message, 'coral', persistent);
 }
 
 async function refresh(): Promise<void> {
-  const results = await Promise.allSettled([refreshDetails(), refreshVolumes()]);
+  const results = await Promise.allSettled([refreshDetails(), refreshVolumes(), refreshProtection()]);
   for (const result of results) if (result.status === 'rejected') report(result.reason);
 }
 
-function selectPool(id: string): void {
-  selected = id;
-  render();
-}
-
-function navigate(next: View): void {
-  if (view === next) return;
-  view = next;
-  settingsDirty = false;
-  render(false);
-  if (view === 'protection' && !protection) void refreshProtection().catch(report);
-}
-
-async function save(settings: Settings): Promise<void> {
-  config = desktop ? await call<Config>('save_config', { settings }) : { ...config, ...settings };
-  setTheme(config.theme);
-  settingsDirty = false;
-  render();
+async function save(settings: Settings, preserveDraft: boolean): Promise<void> {
+  if (savingSettings) return;
+  savingSettings = true;
+  detailRequest++;
+  try {
+    config = desktop ? await call<Config>('save_config', { settings }) : { ...config, ...settings };
+    detailRequest++;
+    setLocale(config.language, systemLanguage);
+    applyTheme();
+    if (!preserveDraft) settingsDirty = false;
+    render();
+    if (diagnosticsDialog.open) renderDiagnostics();
+    void refreshProtection().catch(report);
+  } finally {
+    savingSettings = false;
+  }
 }
 
 async function action(name: string, key: string): Promise<void> {
   const pool = details.get(key || selected);
-  const v = volumes.find(volume => volume.volume_guid === key);
-  const offlinePools = config.pools.filter(p => {
-    const detail = details.get(p.pool_id);
-    return detail?.status === 'offline' && !detail.error;
-  });
+  const volume = volumes.find(v => v.volume_guid === key);
   switch (name) {
-    case 'go': navigate(key as View); break;
-    case 'select-pool': selectPool(key); break;
-    case 'pause': paused = !paused; render(); break;
-    case 'theme': {
-      const draft = view === 'settings' && settingsDirty ? document.querySelector<HTMLFormElement>('#settingsForm') : null;
-      if (draft) {
-        config = desktop ? await call<Config>('save_config', { settings: { ...config, theme: key } }) :
-          { ...config, theme: key as Theme };
-        setTheme(config.theme);
-        for (const control of draft.querySelectorAll<HTMLButtonElement>('[data-action=theme]'))
-          control.classList.toggle('btn--primary', control.dataset.key === key);
-      } else await save({ ...config, theme: key as Theme });
+    case 'exit-app': await call('exit_app'); break;
+    case 'select-pool': selected = key; render(); break;
+    case 'new-pool':
+      creatingPool = true;
+      render(true, false);
+      await refreshVolumes();
       break;
-    }
+    case 'cancel-create':
+      creatingPool = false;
+      render(true, false);
+      break;
+    case 'pause':
+      pausedHistories = pausedHistories ? undefined : new Map([...histories].map(([id, points]) => [id, [...points]]));
+      render();
+      break;
+    case 'updates':
+      info(t('업데이트', 'Updates'),
+        `${expired ? `<p class="notice warning">${html(expiryMessage())}</p>` : ''}
+          <p>${t('업데이트 확인 주소가 설정되어 있지 않습니다.', 'An update source has yet to be configured.')}</p>`, 'updates');
+      break;
+    case 'activity':
+      info(t('작업 기록', 'Activity'), `<div id="activityEntries">${activityMarkup(logs)}</div>`);
+      break;
+    case 'diagnostics':
+      renderDiagnostics();
+      diagnosticsDialog.showModal();
+      element('diagnosticsClose').focus();
+      await refreshProtection();
+      break;
     case 'toggle-empty': showEmpty = !showEmpty; await refreshVolumes(); break;
     case 'refresh-volumes': await refreshVolumes(); break;
     case 'refresh-protection': await refreshProtection(); break;
     case 'mount':
       await call('mount_pool', { poolId: key });
-      toast('풀을 마운트했어요.', 'emerald');
+      toast(t('풀을 마운트했어요.', 'Pool mounted.'), 'emerald');
       await refreshDetails();
       break;
     case 'unmount':
-      if (view !== 'dashboard') {
-        selected = key;
-        navigate('dashboard');
-      }
       try {
         await call('unmount_pool', { poolId: key, fastMode: false });
-        toast('풀을 언마운트했어요.', 'emerald');
+        toast(t('풀을 언마운트했어요.', 'Pool unmounted.'), 'emerald');
       } finally {
         await refreshDetails();
       }
       break;
-    case 'explore': await call('open_in_explorer', { poolId: key }); break;
-    case 'scan': await scanDialog(refresh); break;
-    case 'new-pool':
-      await wizard(config, volumes, refresh, p => { selected = p.pool_id; });
+    case 'unmount-all':
+      if (!desktop) break;
+      try {
+        await call('unmount_all_pools', { fastMode: false });
+        toast(t('모든 풀을 안전하게 언마운트했어요.', 'All pools safely unmounted.'), 'emerald');
+      } finally {
+        await refreshDetails().catch(report);
+      }
       break;
+    case 'explore': await call('open_in_explorer', { poolId: key }); break;
+    case 'pool-settings': {
+      const target = config.pools.find(p => p.pool_id === (key || selected));
+      const detail = target ? details.get(target.pool_id) : undefined;
+      if (!target || drains.has(target.pool_id) || detail?.status !== 'offline') break;
+      poolSettingsDialog(target, letters, !desktop, refresh);
+      break;
+    }
+    case 'scan': if (desktop) await scanDialog(refresh, selectRegisteredPool); else info(t('기존 풀 스캔', 'Scan for existing pools'),
+      `<p>${t('데스크톱 앱에서 연결된 USB를 스캔할 수 있어요.', 'Use the desktop app to scan connected USB devices.')}</p>`); break;
     case 'folder':
     case 'restore':
-      if (v) switchDialog(v, name === 'folder', refresh);
+      if (volume) switchDialog(volume, name === 'folder', refresh);
       break;
     case 'format':
-      if (v) await formatDialog(v, config, [], undefined, refresh);
+      if (volume) await formatDialog(volume, config, [], undefined, refresh);
       break;
-    case 'add':
-    case 'add-to-pool':
-      if (!offlinePools.length) {
-        toast('사용 가능한 오프라인 풀을 먼저 준비해 주세요.', 'amber');
+    case 'reset-assignment': {
+      const membership = volume?.pool_membership;
+      if (!desktop || !volume || !membership) break;
+      const title = t('할당 해제', 'Release assignment');
+      if (config.pools.some(p => p.pool_id === membership.pool_id)) {
+        const owner = details.get(membership.pool_id);
+        if (owner?.status === 'offline') {
+          const members = owner.space?.members;
+          if (members?.length === 1 && members[0].member_id === membership.member_id) {
+            info(title, `<p>${t('풀의 마지막 멤버예요. 대시보드에서 풀을 등록 해제한 뒤 다시 시도해 주세요.',
+              'This is the last pool member. Unregister the pool from the dashboard and try again.')}</p>`);
+          } else {
+            removeDialog(owner, membership.member_id, refresh, volume.volume_guid);
+          }
+        } else {
+          info(title, `<p>${t('소속 풀을 안전하게 언마운트한 뒤 다시 시도해 주세요.',
+            'Safely unmount the owning pool and try again.')}</p>`);
+        }
         break;
       }
-      if (name === 'add' && v) await formatDialog(v, config, offlinePools, selected, refresh);
-      else chooseVolume(volumes.filter(formattable), volume => formatDialog(volume, config, offlinePools, key, refresh));
+      confirm(title, t(
+        `${volumeName(volume)}의 풀 할당을 해제할까요? 기존 풀 데이터는 같은 USB에 보관됩니다. 이 볼륨이 필요한 기존 풀은 열 수 없게 될 수 있어요.`,
+        `Release ${volumeName(volume)} from its pool? Existing pool data will be kept on the same USB volume. The original pool may require this member to open.`,
+      ), title, async () => {
+        await call('reset_volume_assignment', {
+          volumeGuid: key, poolId: membership.pool_id, memberId: membership.member_id,
+        });
+        await refresh();
+        toast(t('볼륨의 할당을 해제했어요.', 'Volume assignment released.'), 'emerald');
+      });
       break;
+    }
+    case 'merge-disk': {
+      if (!desktop || !key) break;
+      const diskNumber = Number(key);
+      const diskVolumes = volumes.filter(v => v.disk_number === diskNumber);
+      if (!diskVolumes.some(v => v.can_merge_disk_format)) {
+        toast(t('디스크 상태가 바뀌었어요. 볼륨 목록을 새로 고쳐요.', 'Disk status changed. Refreshing the volume list.'), 'amber');
+        void refreshVolumes().catch(report);
+      }
+      await mergeDiskDialog(diskNumber, diskVolumes, config, refresh);
+      break;
+    }
+    case 'add':
+      if (volume) chooseTargetPoolDialog(volume, config.pools, id => poolStatus(snapshot(id)), !desktop,
+        target => formatDialog(volume, config, [target], target.pool_id, refresh));
+      break;
+    case 'add-to-pool': {
+      const target = config.pools.find(p => p.pool_id === key);
+      if (target && poolStatus(snapshot(key)) === 'offline') {
+        chooseVolume(volumes, v => formatDialog(v, config, [target], target.pool_id, refresh));
+      }
+      break;
+    }
     case 'remove': {
-      const current = details.get(selected);
-      if (current) removeDialog(current, Number(key), refresh);
+      const target = details.get(selected);
+      if (target) removeDialog(target, Number(key), refresh);
       break;
     }
     case 'rebalance':
     case 'verify':
       if (pool) maintenanceDialog(pool, name === 'verify', refresh, message => verification.set(pool.pool.pool_id, message));
       break;
+    case 'rebuild-metadata':
+      if (pool?.metadata_missing) rebuildMetadataDialog(pool, refresh);
+      break;
     case 'unregister':
-      if (pool) confirm('풀 등록 해제', `${pool.pool.name}을 앱 목록에서 제거해요. 저장된 데이터는 유지돼요.`, '등록 해제', async () => {
-        await call('unregister_pool', { poolId: key });
-        await refresh();
-      });
+      if (pool) unregisterDialog(pool, refresh);
+      break;
+    case 'register-protection':
+      await applyProtection();
       break;
     case 'apply-protection':
-      confirm('보호 규칙 일괄 적용', '저장소 폴더에 Defender 및 Windows Search 제외 규칙을 추가해요. 관리자 승인이 필요해요.',
-        '적용', async () => {
-          protection = await call<Protection>('apply_protection');
-          render();
-          toast('보호 상태를 새로 조회했어요.', 'emerald');
-        });
+      confirm(t('보호 규칙 일괄 적용', 'Apply protection rules'),
+        t('저장소에 Defender 및 Windows Search 제외 규칙을 적용하고 NTFS 압축을 해제합니다. 관리자 승인이 필요해요.',
+          'Applies Defender and Windows Search exclusions and disables NTFS compression in storage folders. Administrator approval is required.'), t('적용', 'Apply'), applyProtection);
       break;
     case 'copy-path':
     case 'copy-all': {
-      const text = name === 'copy-path' ? key : protection?.backend_paths.map(p => p.path).join('\r\n') ?? '';
-      if (text) {
-        await navigator.clipboard.writeText(text);
-        toast('제외 경로를 복사했어요.');
+      const contents = name === 'copy-path' ? key : protection?.backend_paths.map(p => p.path).join('\r\n');
+      if (contents) {
+        await navigator.clipboard.writeText(contents);
+        toast(t('제외 경로를 복사했어요.', 'Exclusion paths copied.'));
       }
       break;
     }
-    case 'exit': await call('exit_app'); break;
   }
+}
+
+// Capture before dialog handlers and native link or form actions.
+for (const type of ['click', 'change', 'input', 'submit']) {
+  document.addEventListener(type, event => {
+    refreshExpiry();
+    if (!expired) return;
+    if (type === 'click' && event.target instanceof Element &&
+      event.target.closest('#updateLabel, .win-controls button[data-window], #dialog [data-dialog-close]')) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }, { capture: true });
 }
 
 document.addEventListener('click', event => {
@@ -301,7 +573,15 @@ document.addEventListener('click', event => {
   const control = event.target.closest<HTMLButtonElement>('button');
   if (!control || control.disabled) return;
   const { view: nav, action: name, key = '', window: command } = control.dataset;
-  if (nav) return navigate(nav as View);
+  if (nav) {
+    if (view !== nav || creatingPool) {
+      view = nav as View;
+      creatingPool = false;
+      settingsDirty = false;
+      render(true, false);
+    }
+    return;
+  }
   if (command) {
     void windowAction(command).catch(report);
     return;
@@ -309,36 +589,82 @@ document.addEventListener('click', event => {
   if (name === 'cancel-job') {
     control.disabled = true;
     void call('cancel_job', { jobId: key }).then(() => {
-      element('jobStatus').textContent = '취소 요청을 보냈어요.';
-    }).catch(report);
+      element('jobStatus').textContent = t('취소를 요청했어요.', 'Cancellation requested.');
+    }).catch(error => {
+      control.disabled = false;
+      report(error);
+    });
     return;
   }
-  if (!name || actionInFlight) return;
-  actionInFlight = true;
-  void action(name, key).catch(report).finally(() => { actionInFlight = false; });
+  if (!name) return;
+  const storageAction = storageActions.has(name);
+  if (storageAction && storageActionInFlight) {
+    toast(t('진행 중인 저장소 작업이 끝난 뒤 다시 시도해 주세요.', 'Wait for the active storage operation to finish.'), 'amber');
+    return;
+  }
+  if (storageAction) storageActionInFlight = true;
+  void action(name, key).catch(error => report(error, name === 'mount')).finally(() => {
+    if (storageAction) storageActionInFlight = false;
+  });
 });
 
-element('themeToggleBtn').addEventListener('click', () => {
-  void action('theme', config.theme === 'dark' ? 'light' : 'dark').catch(report);
-});
+element('diagnosticsClose').addEventListener('click', () => diagnosticsDialog.close());
 document.addEventListener('change', event => {
-  if (event.target instanceof HTMLSelectElement && event.target.id === 'dashboardPoolSelect') selectPool(event.target.value);
-});
-document.addEventListener('input', event => {
-  if (event.target instanceof HTMLInputElement && event.target.form?.id === 'settingsForm') {
-    settingsDirty = true;
-    if (event.target.name === 'mount_root') validatePath(event.target.value);
+  const control = event.target;
+  if (!(control instanceof HTMLSelectElement)) return;
+  const theme = control.id === 'theme' || control.id === 'settingsTheme';
+  if (theme || control.id === 'language' || control.id === 'settingsLanguage') {
+    const next = theme ? { ...config, theme: control.value as Theme } : { ...config, language: control.value as Language };
+    void save(next, true).catch(error => {
+      shell();
+      const settingsTheme = document.querySelector<HTMLSelectElement>('#settingsTheme');
+      const settingsLanguage = document.querySelector<HTMLSelectElement>('#settingsLanguage');
+      if (settingsTheme) settingsTheme.value = config.theme;
+      if (settingsLanguage) settingsLanguage.value = config.language;
+      report(error);
+    });
   }
 });
+
+document.addEventListener('input', event => {
+  const control = event.target;
+  if (!(control instanceof HTMLInputElement || control instanceof HTMLSelectElement)) return;
+  if (control.form?.id === 'settingsForm' && !['theme', 'language'].includes(control.name)) {
+    settingsDirty = true;
+    if (control.name === 'mount_root') validatePath('ntfsBadge', control.value);
+    else if (control.name === 'pool_root') validatePath('poolRootBadge', control.value);
+  }
+  if (control.form?.id === 'builderForm') {
+    updateBuilder(control.form, volumes);
+    element('builderError').textContent = '';
+  }
+});
+
 document.addEventListener('submit', event => {
-  if (!(event.target instanceof HTMLFormElement) || event.target.id !== 'settingsForm') return;
-  event.preventDefault();
-  const data = new FormData(event.target);
-  void save({
-    mount_root: String(data.get('mount_root') ?? '').trim(),
-    backup_root: String(data.get('backup_root') ?? '').trim(), theme: config.theme,
-    minimize_to_tray: data.has('minimize_to_tray'), launch_on_startup: data.has('launch_on_startup'),
-  }).then(() => toast('설정을 저장했어요.', 'emerald')).catch(report);
+  const form = event.target;
+  if (!(form instanceof HTMLFormElement)) return;
+  const data = new FormData(form);
+  if (form.id === 'builderForm') {
+    event.preventDefault();
+    if (!desktop || storageActionInFlight) return;
+    const errorRegion = form.querySelector<HTMLElement>('#builderError')!;
+    errorRegion.textContent = '';
+    try {
+      reviewPool(data, config, volumes, refresh, selectRegisteredPool);
+    } catch (error) {
+      errorRegion.textContent = errorText(error);
+    }
+  } else if (form.id === 'settingsForm') {
+    event.preventDefault();
+    if (!desktop) return;
+    void save({
+      pool_root: String(data.get('pool_root') ?? '').trim(),
+      mount_root: String(data.get('mount_root') ?? '').trim(),
+      backup_root: String(data.get('backup_root') ?? '').trim(),
+      theme: config.theme, language: config.language, close_action: data.get('close_action') as Settings['close_action'],
+      launch_on_startup: data.has('launch_on_startup'),
+    }, false).then(() => toast(t('설정을 저장했어요.', 'Settings saved.'), 'emerald')).catch(report);
+  }
 });
 
 function queueRefresh(): void {
@@ -349,51 +675,86 @@ function queueRefresh(): void {
 async function connect(): Promise<void> {
   await Promise.all([
     on<Telemetry>('pool://telemetry', sample => {
-      if (drains.has(sample.pool_id)) return;
+      if (drains.has(sample.pool_id) || details.get(sample.pool_id)?.status === 'draining') return;
+      const previous = poolStatus(snapshot(sample.pool_id));
       telemetry.set(sample.pool_id, sample);
-      if (!paused) {
-        const points = histories.get(sample.pool_id) ?? [];
-        points.push(sample);
-        if (points.length > 60) points.shift();
-        histories.set(sample.pool_id, points);
-      }
-      if (sample.pool_id === selected) {
-        sidebar();
-        if (view === 'dashboard') updateDashboard(dashboard());
+      const points = histories.get(sample.pool_id) ?? [];
+      points.push(sample);
+      if (points.length > 60) points.shift();
+      histories.set(sample.pool_id, points);
+      if (view === 'dashboard' && !creatingPool) {
+        if (config.pools.some(p => p.pool_id === sample.pool_id) && previous !== poolStatus(snapshot(sample.pool_id))) render();
+        else updateDashboard(dashboard(), sample.pool_id);
       }
     }),
     on<Drain>('pool://drain-progress', drain => {
+      const id = drain.pool_id;
+      const first = !drains.has(id);
+      if (first || drain.done) detailRequest++;
       if (drain.done) {
-        drains.delete(drain.pool_id);
+        drains.delete(id);
+        telemetry.delete(id);
+        histories.delete(id);
+        pausedHistories?.delete(id);
+        const detail = details.get(id);
+        if (detail) details.set(id, { ...detail, status: 'offline', faulted: false });
+        element('jobStatus').textContent = drain.phase;
         queueRefresh();
       } else {
-        drains.set(drain.pool_id, drain);
-        telemetry.delete(drain.pool_id);
+        drains.set(id, drain);
         element('jobStatus').textContent = `${drain.phase} · ${size(drain.remaining_bytes)}`;
       }
-      if (view === 'dashboard' && selected === drain.pool_id) updateDashboard(dashboard());
-      if (drain.done) element('jobStatus').textContent = '드레인 작업 종료';
+      if (view === 'dashboard' && !creatingPool) {
+        if (first || drain.done) render();
+        else {
+          updateDashboard(dashboard(), id);
+          if (expired) disableControls(stage);
+        }
+      }
+      if ((first || drain.done) && diagnosticsDialog.open) renderDiagnostics();
     }),
     on<Job>('job://progress', job => {
       element('jobStatus').textContent = job.phase;
       showJob(job);
     }),
     on('pool://changed', queueRefresh),
-    on<string>('usb://devices-changed', event => {
-      const message = event === 'Arrival' ? 'USB 장치 연결 감지' : event === 'Removed' ? 'USB 장치 분리 감지' : '볼륨 변경 감지';
-      element('hotplugStatus').textContent = message;
-      queueRefresh();
-    }),
-    on<string>('pool://fault', id => report(`${config.pools.find(p => p.pool_id === id)?.name ?? id} · USB 멤버 연결 또는 I/O 오류`)),
+    on('usb://devices-changed', queueRefresh),
+    on<string>('pool://fault', id => report(t(`${config.pools.find(p => p.pool_id === id)?.name ?? id} · USB 연결 또는 I/O 오류`,
+      `${config.pools.find(p => p.pool_id === id)?.name ?? id} · USB connection or I/O error`))),
     on<string>('app://error', report),
+    on('app://close-requested', closeChoice),
+    on<LogEntry>('app://log', log => {
+      logs.push(log);
+      if (logs.length > 500) logs.shift();
+      const list = document.getElementById('activityEntries');
+      if (list) list.innerHTML = activityMarkup(logs);
+    }),
   ]);
+  const startup = await Promise.allSettled([
+    call<{ version: string; build_time: string; valid_until: string; expired: boolean; system_language: string; winfsp_error: string | null }>('get_app_info').then(app => {
+      element('version').textContent = app.build_time;
+      element('version').title = 'v' + app.version;
+      systemLanguage = app.system_language;
+      winfspError = app.winfsp_error;
+      validUntil = app.valid_until;
+      reportedExpired = app.expired;
+      refreshExpiry();
+      shell();
+    }),
+    call<LogEntry[]>('get_logs').then(current => { logs = current; }),
+  ]);
+  for (const result of startup) if (result.status === 'rejected') report(result.reason);
   await refresh();
-  void refreshProtection().catch(report);
 }
 
-element('connection').textContent = desktop ? 'WinFsp · 로컬 백엔드' : '브라우저 미리보기';
-element('hotplugStatus').textContent = desktop ? 'USB 장치 감시' : '예시 데이터';
-for (const windowButton of document.querySelectorAll<HTMLButtonElement>('[data-window]')) windowButton.disabled = !desktop;
-setTheme(config.theme);
-render(false);
+document.querySelector<HTMLElement>('.win-controls')!.hidden = !desktop;
+element('quitApp').hidden = !desktop;
+setLocale(config.language, systemLanguage);
+applyTheme();
+render();
+window.setInterval(refreshExpiry, 1000);
 if (desktop) void connect().catch(report);
+else void import('../../src-tauri/tauri.conf.json').then(({ default: metadata }) => {
+  element('version').textContent = __BUILD_TIME__;
+  element('version').title = 'v' + metadata.version;
+});

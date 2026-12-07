@@ -20,15 +20,20 @@ pub struct MountedPool {
     pool: Arc<PoolEngine>,
 }
 
+pub fn check_winfsp() -> Result<()> {
+    static WINFSP_INIT: OnceLock<Result<winfsp::FspInit>> = OnceLock::new();
+    match WINFSP_INIT.get_or_init(winfsp::winfsp_init) {
+        Ok(_) => Ok(()),
+        Err(FspError::WIN32(code)) => Err(FspError::WIN32(*code)),
+        Err(_) => Err(FspError::WIN32(
+            windows_sys::Win32::Foundation::ERROR_DELAY_LOAD_FAILED,
+        )),
+    }
+}
+
 impl MountedPool {
     pub fn mount(pool: Arc<PoolEngine>, opts: MountOptions) -> Result<Self> {
-        static WINFSP_INIT: OnceLock<Result<winfsp::FspInit>> = OnceLock::new();
-        if let Err(error) = WINFSP_INIT.get_or_init(winfsp::winfsp_init) {
-            return Err(match *error {
-                FspError::WIN32(code) => FspError::WIN32(code),
-                _ => FspError::WIN32(windows_sys::Win32::Foundation::ERROR_DELAY_LOAD_FAILED),
-            });
-        }
+        check_winfsp()?;
         let manifest = pool.manifest();
         let serial = manifest
             .pool_id
@@ -45,12 +50,22 @@ impl MountedPool {
                 manifest.created_at_unix_ms.saturating_mul(1_000_000),
             ))
             .file_info_timeout(1000)
+            .volume_info_timeout(1000)
+            .security_timeout(1000)
             .case_sensitive_search(false)
             .case_preserved_names(true)
             .unicode_on_disk(true)
             .persistent_acls(false)
+            .pass_query_directory_pattern(true)
+            .device_control(true)
+            // The core removes file data on unlink, even when other handles are open.
+            .supports_posix_unlink_rename(false)
+            .post_cleanup_when_modified_only(true)
             .max_component_length(255)
             .filesystem_name("USBPOOL");
+        if pool.is_degraded() {
+            volume.read_only_volume(true);
+        }
         let debug = if opts.debug {
             DebugMode::all()
         } else {

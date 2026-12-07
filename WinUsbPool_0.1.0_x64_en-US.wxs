@@ -1,0 +1,131 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+    <Product Id="{D2725921-30EE-492B-B58B-D524B4F2D773}" Codepage="1252" Language="1033" Manufacturer="winusbpool" Name="WinUsbPool" UpgradeCode="{53824276-3C79-5AE8-B2D2-945FCFE2083E}" Version="0.1.0">
+        <Package Comments="This installer database contains the logic and data required to install WinUsbPool." Compressed="yes" Description="WinUsbPool" InstallerVersion="450" Languages="0" Manufacturer="winusbpool" Platform="x64" />
+        <Binary Id="WINFSPMSI" SourceFile="C:\Users\pocketoy\AppData\Local\Temp\winfsp-verify\Binary\WINFSPMSI" />
+        <CustomAction Id="LaunchApplication" FileKey="Path" ExeCommand="[LAUNCHAPPARGS]" Return="asyncNoWait" />
+        <CustomAction Id="SetINSTALL_WINFSP" Property="INSTALL_WINFSP" Value="1" />
+        <CustomAction Id="SetARPNOMODIFY" Property="ARPNOMODIFY" Value="1" />
+        <CustomAction Id="InstallWinFsp" BinaryKey="WINFSPMSI" ExeCommand="/qn /norestart" Execute="deferred" Impersonate="no" />
+        <CustomAction Id="DownloadAndInvokeBootstrapper" Directory="INSTALLDIR" ExeCommand="powershell.exe -NoProfile -windowstyle hidden try [\{] [\[]Net.ServicePointManager[\]]::SecurityProtocol = [\[]Net.SecurityProtocolType[\]]::Tls12 [\}] catch [\{][\}]; Invoke-WebRequest -Uri &quot;https://go.microsoft.com/fwlink/p/?LinkId=2124703&quot; -OutFile &quot;$env:TEMP\MicrosoftEdgeWebview2Setup.exe&quot; ; Start-Process -FilePath &quot;$env:TEMP\MicrosoftEdgeWebview2Setup.exe&quot; -ArgumentList ('/silent', '/install') -Wait" Execute="deferred" />
+        <CustomAction Id="SetARPINSTALLLOCATION" Property="ARPINSTALLLOCATION" Value="[INSTALLDIR]" />
+        <Directory Id="TARGETDIR" Name="SourceDir">
+            <Directory Id="DesktopFolder" Name="Desktop">
+                <Component Id="ApplicationShortcutDesktop" Guid="{9E21A88A-EE8B-598F-8E36-ABEE930504D9}" Win64="yes">
+                    <Condition>NOT WIX_UPGRADE_DETECTED OR DESKTOPSHORTCUTEXISTS</Condition>
+                    <RegistryValue Id="regBBA45C6678724B8DADAE1DA0DB1AEACD" Root="HKCU" Key="Software\winusbpool\WinUsbPool" Name="Desktop Shortcut" Value="1" Type="integer" KeyPath="yes" />
+                    <RemoveFolder Id="DesktopFolder" Directory="DesktopFolder" On="uninstall" />
+                    <Shortcut Id="ApplicationDesktopShortcut" Directory="DesktopFolder" Name="WinUsbPool" ShortName="i_9qjj2h" Target="[!Path]" Description="Runs WinUsbPool" WorkingDirectory="INSTALLDIR" />
+                </Component>
+            </Directory>
+            <Directory Id="ProgramFiles64Folder" Name="PFiles">
+                <Directory Id="INSTALLDIR" Name="WinUsbPool" ShortName="3oz0edcu">
+                    <Component Id="Path" Guid="{C20EEBEA-0665-5944-BF9E-A5DDBDE9000D}" Win64="yes">
+                        <File Id="Path" Name="winusbpool.exe" KeyPath="yes" ShortName="akjnvhv6.exe" Checksum="yes" DiskId="1" Source="C:\Users\pocketoy\AppData\Local\Temp\winfsp-verify\File\Path" />
+                    </Component>
+                    <Component Id="RegistryEntries" Guid="{72480DC2-3410-5FF7-AF8F-1694D5AA8F44}" Win64="yes">
+                        <RegistryValue Id="regA1D3121E6C6AFB5156531D52FDFBF488" Root="HKCU" Key="Software\winusbpool\WinUsbPool" Name="InstallDir" Value="[INSTALLDIR]" Type="string" KeyPath="yes" />
+                    </Component>
+                    <Component Id="usbpool.exe" Guid="{87CEB7CA-2739-4AA8-A8D1-AFA9DA5EF3C1}" Win64="yes">
+                        <File Id="Bin_usbpool.exe" Name="usbpool.exe" KeyPath="yes" DiskId="1" Source="C:\Users\pocketoy\AppData\Local\Temp\winfsp-verify\File\Bin_usbpool.exe" />
+                    </Component>
+                    <Component Id="CMP_UninstallShortcut" Guid="{5AF4B00A-546E-5877-890B-84E79CC527A0}" Win64="yes">
+                        <RegistryValue Id="reg99E0955BA3EC704F7559E79804F59197" Root="HKCU" Key="Software\winusbpool\WinUsbPool" Name="Uninstaller Shortcut" Value="1" Type="integer" KeyPath="yes" />
+                        <RemoveFolder Id="INSTALLDIR" Directory="INSTALLDIR" On="uninstall" />
+                        <Shortcut Id="UninstallShortcut" Directory="INSTALLDIR" Name="Uninstall WinUsbPool" ShortName="3yhihi3t" Description="Uninstalls WinUsbPool" Arguments="/x [ProductCode]" Advertise="yes" />
+                    </Component>
+                </Directory>
+            </Directory>
+            <Directory Id="ProgramMenuFolder">
+                <Directory Id="ApplicationProgramsFolder" Name="WinUsbPool" ShortName="yzrsiwyu">
+                    <Component Id="ApplicationShortcut" Guid="{A8A9FF27-C085-5E4F-9F4E-052F3882FE12}" Win64="yes">
+                        <RegistryValue Id="regB4175E5A245A47AEF4B4959F9950F6B0" Root="HKCU" Key="Software\winusbpool\WinUsbPool" Name="Start Menu Shortcut" Value="1" Type="integer" KeyPath="yes" />
+                        <RemoveFolder Id="ApplicationProgramsFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+                        <Shortcut Id="ApplicationStartMenuShortcut" Directory="ApplicationProgramsFolder" Name="WinUsbPool" ShortName="qv3xvhul" Target="[!Path]" Description="Runs WinUsbPool" Icon="ProductIcon" WorkingDirectory="INSTALLDIR">
+                            <ShortcutProperty Id="scpA928DBE89B302EBC9C3D7CA666BC5A03" Key="System.AppUserModel.ID" Value="io.winusbpool.app" />
+                        </Shortcut>
+                    </Component>
+                </Directory>
+            </Directory>
+        </Directory>
+        <Feature Id="MainProgram" Absent="disallow" AllowAdvertise="no" ConfigurableDirectory="INSTALLDIR" Description="Installs WinUsbPool." Display="expand" Level="1" Title="Application">
+            <ComponentRef Id="RegistryEntries" />
+            <Feature Id="ShortcutsFeature" Level="1" Title="Shortcuts">
+                <ComponentRef Id="Path" />
+                <ComponentRef Id="ApplicationShortcutDesktop" />
+                <ComponentRef Id="CMP_UninstallShortcut" />
+                <ComponentRef Id="ApplicationShortcut" />
+            </Feature>
+            <Feature Id="Environment" Description="Add the install location of the WinUsbPool executable to the PATH system environment variable. This allows the WinUsbPool executable to be called from any location." Level="1" Title="PATH Environment Variable">
+                <ComponentRef Id="Path" />
+                <ComponentRef Id="usbpool.exe" />
+            </Feature>
+        </Feature>
+        <Feature Id="External" Absent="disallow" AllowAdvertise="no" Level="1" />
+        <Icon Id="ProductIcon" SourceFile="C:\Users\pocketoy\AppData\Local\Temp\winfsp-verify\Icon\ProductIcon" />
+        <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of WinUsbPool is already installed." Schedule="afterInstallFinalize" />
+        <Media Id="1" Cabinet="app.cab" EmbedCab="yes" />
+        <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+        <Property Id="ALLUSERS" Value="1" />
+        <Property Id="ARPNOREPAIR" Value="yes" Secure="yes" />
+        <Property Id="REINSTALLMODE" Value="amus" />
+        <Property Id="MSIINSTALLWINFSP" Value="1" Secure="yes" />
+        <Property Id="ARPPRODUCTICON" Value="ProductIcon" />
+        <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch WinUsbPool" />
+        <Property Id="AUTOLAUNCHAPP" Secure="yes" />
+        <Property Id="DESKTOPSHORTCUTEXISTS" Secure="yes">
+            <DirectorySearch Id="DesktopShortcutSearch" Path="[DesktopFolder]" Depth="0">
+                <DirectorySearch Id="DesktopShortcutFile">
+                    <FileSearch Id="DesktopShortcutFile" Name="WinUsbPool.lnk" />
+                </DirectorySearch>
+            </DirectorySearch>
+        </Property>
+        <Property Id="INSTALL_WINFSP" Secure="yes" />
+        <Property Id="LAUNCHAPPARGS" Secure="yes" />
+        <Property Id="WIX_DOWNGRADE_DETECTED" Secure="yes" />
+        <Property Id="WIX_UPGRADE_DETECTED" Secure="yes" />
+        <Property Id="INSTALLDIR">
+            <RegistrySearch Id="PrevInstallDirWithName" Root="HKCU" Key="Software\winusbpool\WinUsbPool" Name="InstallDir" Type="raw" Win64="yes" />
+            <RegistrySearch Id="PrevInstallDirNoName" Root="HKCU" Key="Software\winusbpool\WinUsbPool" Type="raw" Win64="yes" />
+        </Property>
+        <Property Id="INSTALLED_WEBVIEW2_VERSION">
+            <RegistrySearch Id="Webview2VersionSystemx64" Root="HKLM" Key="SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" Name="pv" Type="raw" Win64="yes" />
+            <RegistrySearch Id="Webview2VersionSystemx86" Root="HKLM" Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" Name="pv" Type="raw" Win64="yes" />
+            <RegistrySearch Id="Webview2VersionUser" Root="HKCU" Key="SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" Name="pv" Type="raw" Win64="yes" />
+        </Property>
+        <UIRef Id="WixUI_InstallDir" />
+        <InstallExecuteSequence>
+            <Custom Action="SetARPINSTALLLOCATION" Sequence="1001" />
+            <Custom Action="SetARPNOMODIFY" Sequence="1401" />
+            <Custom Action="SetINSTALL_WINFSP" Sequence="1502">MSIINSTALLWINFSP = "1"</Custom>
+            <Custom Action="DownloadAndInvokeBootstrapper" Sequence="6598">NOT(REMOVE OR INSTALLED_WEBVIEW2_VERSION)</Custom>
+            <Custom Action="InstallWinFsp" Sequence="6599">INSTALL_WINFSP</Custom>
+            <Custom Action="LaunchApplication" Sequence="6601">AUTOLAUNCHAPP AND NOT Installed</Custom>
+            <LaunchConditions Sequence="100" />
+            <FindRelatedProducts Sequence="25" />
+            <ValidateProductID Sequence="700" />
+            <CostInitialize Sequence="800" />
+            <FileCost Sequence="900" />
+            <CostFinalize Sequence="1000" />
+            <MigrateFeatureStates Sequence="1200" />
+            <InstallValidate Sequence="1400" />
+            <InstallInitialize Sequence="1500" />
+            <ProcessComponents Sequence="1600" />
+            <UnpublishFeatures Sequence="1800" />
+            <RemoveRegistryValues Sequence="2600" />
+            <RemoveShortcuts Sequence="3200">Installed AND NOT UPGRADINGPRODUCTCODE</RemoveShortcuts>
+            <RemoveFiles Sequence="3500" />
+            <InstallFiles Sequence="4000" />
+            <CreateShortcuts Sequence="4500" />
+            <WriteRegistryValues Sequence="5000" />
+            <RegisterUser Sequence="6000" />
+            <RegisterProduct Sequence="6100" />
+            <PublishFeatures Sequence="6300" />
+            <PublishProduct Sequence="6400" />
+            <InstallFinalize Sequence="6600" />
+        </InstallExecuteSequence>
+        <InstallUISequence>
+            <Custom Action="SetARPINSTALLLOCATION" After="CostFinalize" />
+        </InstallUISequence>
+    </Product>
+</Wix>

@@ -1,9 +1,10 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use usbpool_core::{CacheMode, PoolEngine, PoolInitOptions, PoolOpenOptions};
 #[cfg(windows)]
@@ -14,6 +15,329 @@ use windows_sys::Win32::Storage::FileSystem::{
 use crate::{compression_label, mib, print_stats, Result, MIB};
 
 const ALIGNMENT: usize = 4096;
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub(crate) enum Suite {
+    All,
+    Seq,
+    #[value(name = "rand4k")]
+    Rand4k,
+    Small,
+    Sustained,
+}
+
+pub(crate) fn run_suite(
+    dir: &Path,
+    suite: Suite,
+    size_mb: u64,
+    block: usize,
+    small_files: usize,
+) -> Result<()> {
+    static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
+    let mut scratch = Scratch::default();
+    let root = loop {
+        let id = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".usbpool-bench-{}-{id}", std::process::id()));
+        match scratch.create(path) {
+            Ok(root) => break root,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    if matches!(suite, Suite::Small) {
+        small_file_workload(&root, small_files)?;
+    } else {
+        let size = mib(size_mb)?;
+        if size > i64::MAX as u64 {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidInput, "file size is too large").into(),
+            );
+        }
+        if matches!(suite, Suite::All | Suite::Seq) {
+            sequential_workload(&root.join("seq.bin"), size, block, false)?;
+        }
+        if matches!(suite, Suite::All | Suite::Rand4k) {
+            random_workload(&root.join("rand4k.bin"), size)?;
+        }
+        if matches!(suite, Suite::All) {
+            small_file_workload(&root, small_files)?;
+        }
+        if matches!(suite, Suite::All | Suite::Sustained) {
+            sequential_workload(&root.join("sustained.bin"), size, block, true)?;
+        }
+    }
+    scratch.clean()?;
+    Ok(())
+}
+
+fn sequential_workload(path: &Path, size: u64, block: usize, sustained: bool) -> Result<()> {
+    if block == 0 {
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidInput, "block size must be positive").into(),
+        );
+    }
+    let block = (block as u64).min(size) as usize;
+    let mut data = pattern(block)?;
+    let mut buffer = zeroed_buffer(block)?;
+    let mut output = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let started = Instant::now();
+    let mut sample = (started, 0);
+    for (offset, len) in chunks(size, block) {
+        stamp_sequential(&mut data[..len], offset);
+        output.write_all(&data[..len])?;
+        if sustained {
+            sample_throughput("write", offset + len as u64, &mut sample);
+        }
+    }
+    output.sync_all()?;
+    let write = rate(size, started);
+    drop(output);
+
+    let mut input = File::open(path)?;
+    let started = Instant::now();
+    let mut sample = (started, 0);
+    for (offset, len) in chunks(size, block) {
+        input.read_exact(&mut buffer[..len])?;
+        if sustained {
+            sample_throughput("read", offset + len as u64, &mut sample);
+        }
+    }
+    let read = rate(size, started);
+    if input.metadata()?.len() != size {
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidData, "unexpected benchmark file size").into(),
+        );
+    }
+
+    // Keep hashing outside the timed transfer so it does not limit the measured I/O rate.
+    input.rewind()?;
+    let mut expected = 0xcbf2_9ce4_8422_2325_u64;
+    let mut actual = expected;
+    for (offset, len) in chunks(size, block) {
+        stamp_sequential(&mut data[..len], offset);
+        input.read_exact(&mut buffer[..len])?;
+        expected = fnv1a(expected, &data[..len]);
+        actual = fnv1a(actual, &buffer[..len]);
+    }
+    if expected != actual {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} FNV-1a mismatch: expected {expected:016x}, read {actual:016x}",
+                path.display()
+            ),
+        )
+        .into());
+    }
+    let label = if sustained { "sustained" } else { "seq" };
+    println!(
+        "{label}: write {write:.2} MiB/s, read {read:.2} MiB/s, FNV-1a {actual:016x} verified"
+    );
+    drop(input);
+    fs::remove_file(path)?;
+    Ok(())
+}
+
+fn sample_throughput(operation: &str, bytes: u64, sample: &mut (Instant, u64)) {
+    let now = Instant::now();
+    let elapsed = now.duration_since(sample.0);
+    if elapsed >= Duration::from_secs(1) {
+        let transferred = bytes - sample.1;
+        let throughput = transferred as f64 / MIB as f64 / elapsed.as_secs_f64();
+        println!(
+            "sustained {operation}: {throughput:.2} MiB/s over {:.2} s",
+            elapsed.as_secs_f64()
+        );
+        *sample = (now, bytes);
+    }
+}
+
+fn random_workload(path: &Path, size: u64) -> Result<()> {
+    let blocks = usize::try_from(size / ALIGNMENT as u64)?;
+    let mut order = Vec::new();
+    order.try_reserve_exact(blocks)?;
+    order.extend(0..blocks);
+    let mut seed = 0xb863_c091_70a6_4ae1;
+    shuffle(&mut order, &mut seed);
+    let mut data = pattern(ALIGNMENT)?;
+    let mut buffer = [0; ALIGNMENT];
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.set_len(size)?;
+    let mut write_time = Duration::ZERO;
+    for &index in &order {
+        let offset = index as u64 * ALIGNMENT as u64;
+        stamp(&mut data, offset);
+        let start = Instant::now();
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(&data)?;
+        write_time += start.elapsed();
+    }
+    let sync = Instant::now();
+    file.sync_all()?;
+    let sync_time = sync.elapsed();
+    drop(file);
+
+    shuffle(&mut order, &mut seed);
+    let mut file = File::open(path)?;
+    let mut read_time = Duration::ZERO;
+    for index in order {
+        let offset = index as u64 * ALIGNMENT as u64;
+        stamp(&mut data, offset);
+        let start = Instant::now();
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut buffer)?;
+        read_time += start.elapsed();
+        if buffer.as_slice() != data {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("rand4k data mismatch at byte {offset}"),
+            )
+            .into());
+        }
+    }
+    for (operation, time) in [("write", write_time), ("read", read_time)] {
+        let count = blocks as f64;
+        let seconds = time.as_secs_f64();
+        let iops = count / seconds.max(f64::EPSILON);
+        let average_ms = seconds * 1000.0 / count;
+        println!("rand4k {operation}: {iops:.2} IOPS, {average_ms:.4} ms average latency");
+    }
+    println!(
+        "rand4k: final write sync {:.3} s, data verified",
+        sync_time.as_secs_f64()
+    );
+    drop(file);
+    fs::remove_file(path)?;
+    Ok(())
+}
+
+fn small_file_workload(root: &Path, count: usize) -> Result<()> {
+    if count == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--small-files must be positive",
+        )
+        .into());
+    }
+    let dir = root.join("small");
+    fs::create_dir(&dir)?;
+    let mut data = pattern(8 * 1024)?;
+    let started = Instant::now();
+    for index in 0..count {
+        stamp(&mut data, index as u64);
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(format!("{index}.bin")))?;
+        output.write_all(&data[..small_file_size(index)])?;
+    }
+    let create = started.elapsed();
+
+    let started = Instant::now();
+    let entries = fs::read_dir(&dir)?.collect::<io::Result<Vec<_>>>()?;
+    let enumerate = started.elapsed();
+    if entries.len() != count {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "small file enumeration count mismatch",
+        )
+        .into());
+    }
+
+    let started = Instant::now();
+    for entry in &entries {
+        let path = entry.path();
+        let index = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.parse::<usize>().ok())
+            .filter(|&index| index < count)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "unexpected small file name")
+            })?;
+        stamp(&mut data, index as u64);
+        if fs::read(&path)? != data[..small_file_size(index)] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("small file data mismatch: {}", path.display()),
+            )
+            .into());
+        }
+    }
+    let read = started.elapsed();
+
+    let started = Instant::now();
+    for entry in entries {
+        fs::remove_file(entry.path())?;
+    }
+    let delete = started.elapsed();
+    for (phase, time) in [
+        ("create", create),
+        ("enumerate", enumerate),
+        ("read and verify", read),
+        ("delete", delete),
+    ] {
+        let seconds = time.as_secs_f64();
+        let per_second = count as f64 / seconds.max(f64::EPSILON);
+        println!("small {phase}: {count} files in {seconds:.3} s, {per_second:.2} files/sec");
+    }
+    Ok(())
+}
+
+fn small_file_size(index: usize) -> usize {
+    (1 + index.wrapping_mul(5) % 8) * 1024
+}
+
+fn zeroed_buffer(len: usize) -> Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(len)?;
+    buffer.resize(len, 0);
+    Ok(buffer)
+}
+
+fn pattern(len: usize) -> Result<Vec<u8>> {
+    let mut data = zeroed_buffer(len)?;
+    let mut seed = 0x4cf5_ad43_2745_937f;
+    for chunk in data.chunks_mut(8) {
+        chunk.copy_from_slice(&next_random(&mut seed).to_le_bytes()[..chunk.len()]);
+    }
+    Ok(data)
+}
+
+fn stamp(data: &mut [u8], value: u64) {
+    let len = data.len().min(8);
+    data[..len].copy_from_slice(&value.to_le_bytes()[..len]);
+}
+
+fn stamp_sequential(data: &mut [u8], offset: u64) {
+    for (index, page) in data.chunks_mut(ALIGNMENT).enumerate() {
+        stamp(page, offset + index as u64 * ALIGNMENT as u64);
+    }
+}
+
+fn fnv1a(mut digest: u64, data: &[u8]) -> u64 {
+    for &byte in data {
+        digest = (digest ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    digest
+}
+
+fn next_random(seed: &mut u64) -> u64 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    *seed
+}
+
+fn shuffle(order: &mut [usize], seed: &mut u64) {
+    for index in (1..order.len()).rev() {
+        order.swap(index, (next_random(seed) % (index as u64 + 1)) as usize);
+    }
+}
 
 pub(crate) fn run(
     disks: &[PathBuf],
@@ -101,7 +425,12 @@ pub(crate) fn run(
         },
     )?;
 
-    println!("Phase 3: RAID 0 SSD write-back ({size_mb} MiB), compression: {compression}");
+    let cache = if options.max_cache_bytes == 0 {
+        "RAM-only"
+    } else {
+        "RAM + local disk"
+    };
+    println!("Phase 3: RAID 0 write-back ({cache}, {size_mb} MiB), compression: {compression}");
     let (write_back, drained_write) = transfer.measure_pool(
         &members,
         &meta_root,
@@ -287,5 +616,30 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = self.clean();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::{run_suite, Suite};
+    use std::fs;
+
+    #[test]
+    fn benchmark_suites_verify_data_and_clean_temporary_directories() {
+        for suite in [
+            Suite::Seq,
+            Suite::Rand4k,
+            Suite::Small,
+            Suite::Sustained,
+            Suite::All,
+        ] {
+            let temporary = tempfile::tempdir().unwrap();
+            run_suite(temporary.path(), suite, 1, 4096, 50).unwrap();
+            assert_eq!(
+                fs::read_dir(temporary.path()).unwrap().count(),
+                0,
+                "benchmark left scratch files behind"
+            );
+        }
     }
 }

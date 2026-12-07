@@ -3,6 +3,8 @@ use crate::{PoolError, Result};
 pub const DOMAIN_STRIPE: u32 = 1;
 pub const DOMAIN_TAIL: u32 = 2;
 pub const DOMAIN_STAGE: u32 = 3;
+pub const DOMAIN_PACK: u32 = 4;
+pub const DOMAIN_META_BACKUP: u32 = 5;
 
 /// Reversible on-disk payload masking with a key stored in the pool manifest.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -11,6 +13,10 @@ pub struct PayloadMask {
 }
 
 impl PayloadMask {
+    pub const fn from_key(key: [u8; 32]) -> Self {
+        Self { key }
+    }
+
     pub fn random() -> Self {
         let mut key = [0; 32];
         for chunk in key.as_chunks_mut::<16>().0 {
@@ -78,7 +84,7 @@ impl PayloadMask {
         while !buf.is_empty() {
             state[12] = counter as u32;
             state[13] = (counter >> 32) as u32;
-            let stream = block(&state);
+            let stream = chacha_block(&state, 4);
             let count = buf.len().min(stream.len() - within);
             for (byte, mask) in buf[..count].iter_mut().zip(&stream[within..]) {
                 *byte ^= mask;
@@ -90,9 +96,9 @@ impl PayloadMask {
     }
 }
 
-fn block(state: &[u32; 16]) -> [u8; 64] {
+pub(crate) fn chacha_block(state: &[u32; 16], double_rounds: usize) -> [u8; 64] {
     let mut words = *state;
-    for _ in 0..4 {
+    for _ in 0..double_rounds {
         quarter_round(&mut words, 0, 4, 8, 12);
         quarter_round(&mut words, 1, 5, 9, 13);
         quarter_round(&mut words, 2, 6, 10, 14);

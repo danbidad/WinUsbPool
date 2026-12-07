@@ -1,10 +1,13 @@
-export type Theme = 'dark' | 'light';
-export type View = 'dashboard' | 'volumes' | 'pools' | 'protection' | 'settings';
+export type Theme = 'system' | 'dark' | 'light';
+export type Language = 'auto' | 'ko' | 'en';
+export type View = 'dashboard' | 'volumes' | 'settings';
 export type Settings = {
+  pool_root: string;
   mount_root: string;
   backup_root: string;
   theme: Theme;
-  minimize_to_tray: boolean;
+  language: Language;
+  close_action: 'ask' | 'tray' | 'exit';
   launch_on_startup: boolean;
 };
 export type RegisteredPool = {
@@ -14,8 +17,10 @@ export type RegisteredPool = {
   mount_point: string;
   auto_mount: boolean;
   cache_mode: 'write-back' | 'write-through';
+  ram_cache_mb: number;
+  cache_mb: number;
   compression: 'none' | 'lz4' | 'zstd';
-  destage_limit_mbps: number;
+  usb_speed_limit_percent: number;
   auto_tier_enabled: boolean;
 };
 export type Config = Settings & {
@@ -37,20 +42,46 @@ export type Volume = {
   drive_type: string;
   bus_type: string | { Other: number };
   product_name: string;
+  disk_number: number | null;
+  partition_number: number | null;
+  disk_partition_count: number;
+  disk_total_bytes: number;
+  can_merge_disk_format: boolean;
+  merge_block_reason: string | null;
   total_bytes: number;
   free_bytes: number;
   has_media: boolean;
   is_system_protected: boolean;
   protection_reason: string | null;
-  pool_membership: { pool_name: string; member_id: number } | null;
+  pool_membership: { pool_id: string; pool_name: string; member_id: number } | null;
 };
 export type DataReport = {
+  root: string;
+  fingerprint: string;
+  has_usbpool_dir: boolean;
   user_file_count: number;
   user_dir_count: number;
   user_total_bytes: number;
   has_user_data: boolean;
   sample_entries: string[];
 };
+export interface DiskVolumeDataReport {
+  volume_guid: string;
+  label: string;
+  readable: boolean;
+  report: DataReport | null;
+}
+export interface DiskDataReport {
+  disk_number: number;
+  disk_total_bytes: number;
+  disk_partition_count: number;
+  product_name: string;
+  volumes: DiskVolumeDataReport[];
+  has_usbpool_dir: boolean;
+  total_user_file_count: number;
+  total_user_dir_count: number;
+  total_user_bytes: number;
+}
 export type Member = {
   member_id: number;
   state: 'active' | 'removing';
@@ -65,22 +96,39 @@ export type Member = {
 export type Space = {
   total_bytes: number;
   free_bytes: number;
+  physical_total_bytes: number;
+  physical_free_bytes: number;
   reserved_bytes: number;
   members: Member[];
 };
 export type PoolDetail = {
   pool: RegisteredPool;
-  status: 'mounted' | 'offline' | 'draining';
+  status?: 'mounted' | 'offline' | 'draining';
   masking: boolean | null;
   space: Space | null;
   error?: string;
+  metadata_missing?: boolean;
+  faulted?: boolean;
+  reserve_percent?: number;
 };
+export type PoolStatus = 'mounted' | 'offline' | 'draining' | 'faulted' | 'checking';
+export type PoolSnapshot = { detail?: PoolDetail; sample?: Telemetry; drain?: Drain };
+export type LogEntry = { ts_ms: number; level: 'info' | 'warn' | 'error' | 'canceled'; message: string };
 export type Telemetry = {
   pool_id: string;
   read_mbps: number;
   write_mbps: number;
   destage_mbps: number;
+  ram_cache_cap_bytes: number;
+  ram_dirty_bytes: number;
+  ram_clean_bytes: number;
+  ram_tail_bytes: number;
+  ram_clean_hits: number;
+  stage_cache_cap_bytes: number;
   pending_stage_bytes: number;
+  pending_tail_bytes: number;
+  pending_drain_bytes: number;
+  clean_cache_hits: number;
   pending_dirty_stripes: number;
   hot_tier_bytes: number;
   hot_files_count: number;
@@ -97,28 +145,39 @@ export type Drain = {
   job_id: string | null;
   cancellable: boolean;
 };
-export type Job = { job_id: string; phase: string; completed: number; total: number; cancellable: boolean };
+export type Job = {
+  job_id: string; phase: string; completed: number; total: number; cancellable: boolean; step?: string | null;
+};
 export type Scan = {
   pool_id: string;
   name: string;
   meta_dir: string;
   found_count: number;
+  expected_count: number | null;
   missing_ids: number[];
   metadata_available: boolean;
+  meta_dir_exists: boolean;
+  storage_bytes: number;
   registered: boolean;
+  deletable: boolean;
 };
 export type Protection = {
   antivirus_products: { display_name: string; active: boolean; is_defender: boolean }[];
   third_party_antivirus_active: boolean | null;
   antivirus_error: string | null;
+  defender_enabled?: boolean | null;
+  defender_mode?: string | null;
   defender_realtime_enabled: boolean | null;
   defender_exclusions_readable: boolean;
+  verified_defender_paths?: string[];
   defender_error: string | null;
+  search_enabled?: boolean | null;
   search_error: string | null;
   backend_paths: {
     path: string;
     not_content_indexed: boolean | null;
     defender_excluded: boolean | null;
     search_excluded: boolean | null;
+    ntfs_compressed?: boolean | null;
   }[];
 };

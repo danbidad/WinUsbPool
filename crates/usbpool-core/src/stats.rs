@@ -6,6 +6,9 @@ pub struct DiskStats {
     pub bytes_written: AtomicU64,
     pub read_ops: AtomicU64,
     pub write_ops: AtomicU64,
+    pub write_latency_ewma_us: AtomicU64,
+    pub read_latency_ewma_us: AtomicU64,
+    pub pending_ops: AtomicU64,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -14,6 +17,9 @@ pub struct DiskStatsSnapshot {
     pub bytes_written: u64,
     pub read_ops: u64,
     pub write_ops: u64,
+    pub write_latency_ewma_us: u64,
+    pub read_latency_ewma_us: u64,
+    pub pending_ops: u64,
 }
 
 #[derive(Debug, Default)]
@@ -29,7 +35,18 @@ pub struct PoolStatsSnapshot {
     pub stage_bytes_read: u64,
     pub stage_bytes_written: u64,
     pub destaged_bytes: u64,
+    pub ram_cache_cap_bytes: u64,
+    pub ram_dirty_bytes: u64,
+    pub ram_clean_bytes: u64,
+    pub ram_dirty_stripes: u64,
+    pub ram_tail_bytes: u64,
+    pub ram_clean_hits: u64,
+    pub stage_cache_cap_bytes: u64,
+    pub pending_tail_bytes: u64,
+    pub pending_drain_bytes: u64,
     pub pending_stage_bytes: u64,
+    pub clean_cache_bytes: u64,
+    pub clean_cache_hits: u64,
     pub pending_dirty_stripes: u64,
     pub logical_usb_bytes: u64,
     pub physical_usb_bytes: u64,
@@ -57,6 +74,9 @@ impl PoolStats {
                     bytes_written: disk.bytes_written.load(Relaxed),
                     read_ops: disk.read_ops.load(Relaxed),
                     write_ops: disk.write_ops.load(Relaxed),
+                    write_latency_ewma_us: disk.write_latency_ewma_us.load(Relaxed),
+                    read_latency_ewma_us: disk.read_latency_ewma_us.load(Relaxed),
+                    pending_ops: disk.pending_ops.load(Relaxed),
                 })
                 .collect(),
             ..PoolStatsSnapshot::default()

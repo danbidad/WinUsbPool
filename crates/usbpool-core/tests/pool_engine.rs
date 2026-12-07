@@ -13,6 +13,10 @@ const STRIPE: usize = 4096;
 const DISKS: usize = 3;
 const ROW: usize = STRIPE * DISKS;
 
+fn framed_bytes(path: &str, stripes: u64, shards: u64) -> u64 {
+    stripes * (STRIPE as u64 + 44) + shards * (42 + path.len() as u64)
+}
+
 struct Fixture {
     roots: Vec<PathBuf>,
     meta: PathBuf,
@@ -184,8 +188,8 @@ fn init_validates_options_and_force_preserves_unrelated_files() {
         ..Fixture::options()
     };
     assert!(matches!(
-        PoolEngine::init(&fixture.roots, opts),
-        Err(PoolError::UnsupportedRaidMode(RaidMode::Raid5))
+        PoolEngine::init(&fixture.roots[..1], opts),
+        Err(PoolError::InvalidConfig(_))
     ));
     let opts = PoolInitOptions {
         stripe_size: STRIPE + 1,
@@ -202,6 +206,11 @@ fn init_validates_options_and_force_preserves_unrelated_files() {
     pool.shutdown().unwrap();
     let keep = fixture.roots[0].join("keep.txt");
     fs::write(&keep, b"unrelated").unwrap();
+    for directory in ["data", "packs", "meta_backups"] {
+        let path = fixture.roots[0].join(directory);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("old artifact"), b"owned").unwrap();
+    }
     let opts = PoolInitOptions {
         force: true,
         meta_dir: Some(fixture._dir.path().join("replacement-ssd")),
@@ -210,6 +219,9 @@ fn init_validates_options_and_force_preserves_unrelated_files() {
     let fresh = PoolEngine::init(&fixture.roots, opts).unwrap();
     assert_ne!(original.pool_id, fresh.pool_id);
     assert_eq!(fs::read(keep).unwrap(), b"unrelated");
+    for directory in ["data", "packs", "meta_backups"] {
+        assert!(!fixture.roots[0].join(directory).join("old artifact").exists());
+    }
     assert!(fixture
         .roots
         .iter()
@@ -220,7 +232,52 @@ fn init_validates_options_and_force_preserves_unrelated_files() {
 }
 
 #[test]
-fn small_files_are_stored_only_in_ssd_tails() {
+fn force_init_and_add_member_preserve_unowned_pool_paths() {
+    let fixture = Fixture::new();
+    let replacement_meta = fixture._dir.path().join("replacement-ssd");
+    let contents = b"irreplaceable\0family photos";
+    for conflict in [
+        "data",
+        "packs",
+        "meta_backups",
+        "meta.db",
+        "pool.json.tmp",
+        "pool.json",
+    ] {
+        let candidate = fixture._dir.path().join(format!("candidate-{conflict}"));
+        fs::create_dir(&candidate).unwrap();
+        let candidate = fs::canonicalize(candidate).unwrap();
+        let path = candidate.join(conflict);
+        let file = if ["data", "packs", "meta_backups"].contains(&conflict) {
+            path.join("photos").join("family.txt")
+        } else {
+            path.clone()
+        };
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, contents).unwrap();
+
+        let result = PoolEngine::init(
+            std::slice::from_ref(&candidate),
+            PoolInitOptions {
+                force: true,
+                meta_dir: Some(replacement_meta.clone()),
+                ..Fixture::options()
+            },
+        );
+        assert!(matches!(result, Err(PoolError::InvalidPoolState(message))
+            if message.contains(&*path.to_string_lossy())));
+        assert_eq!(fs::read(&file).unwrap(), contents);
+        assert!(!replacement_meta.exists());
+
+        let result = PoolEngine::add_member(&fixture.meta, &fixture.roots, &candidate, true);
+        assert!(matches!(result, Err(PoolError::InvalidPoolState(message))
+            if message.contains(&*path.to_string_lossy())));
+        assert_eq!(fs::read(&file).unwrap(), contents);
+    }
+}
+
+#[test]
+fn small_files_spill_to_ssd_on_flush_and_pack_on_drain() {
     let fixture = Fixture::with_options(PoolInitOptions {
         payload_mask: false,
         ..Fixture::options()
@@ -240,11 +297,8 @@ fn small_files_are_stored_only_in_ssd_tails() {
         assert_read(&pool, entry.id, &data, 0, data.len());
     }
     pool.drain_cache().unwrap();
-    assert!(pool
-        .stats()
-        .disks
-        .iter()
-        .all(|disk| disk.bytes_written == 0));
+    assert_eq!(pool.stats().pending_tail_bytes, 0);
+    assert!(pool.stats().disks.iter().any(|disk| disk.bytes_written > 0));
     pool.shutdown().unwrap();
 }
 
@@ -264,10 +318,15 @@ fn coalesced_and_random_io_remains_byte_exact() {
     assert_eq!(pool.stat_id(id).unwrap().size, expected.len() as u64);
     pool.drain_cache().unwrap();
     let full_rows = pool.stats();
-    assert!(full_rows
-        .disks
-        .iter()
-        .all(|disk| disk.bytes_written >= (7 * STRIPE) as u64));
+    assert!(full_rows.disks.iter().all(|disk| disk.bytes_written > 0));
+    assert!(
+        full_rows
+            .disks
+            .iter()
+            .map(|disk| disk.bytes_written)
+            .sum::<u64>()
+            >= (ROW * 7) as u64
+    );
     for (i, (start, len)) in [
         (STRIPE - 9, 43),
         (ROW - 31, 75),
@@ -562,7 +621,7 @@ fn sequential_partial_writes_promote_without_creating_a_tail_file() {
         assert_read(&pool, id, &data[..end], 0, end);
         assert!(!fixture.tail(id).exists());
     }
-    assert_eq!(fs::read(fixture.stage(id)).unwrap(), data);
+    assert!(!fixture.stage(id).exists());
     assert_eq!(
         PoolEngine::inspect(&fixture.roots)
             .unwrap()
@@ -577,6 +636,7 @@ fn sequential_partial_writes_promote_without_creating_a_tail_file() {
         1
     );
     assert!(!fixture.tail(id).exists());
+    assert_eq!(fs::read(fixture.stage(id)).unwrap(), data);
     fixture.assert_no_shards(id);
     pool.shutdown_with_mode(false).unwrap();
 }
@@ -617,7 +677,7 @@ fn staged_append_drain_and_shrink_obey_the_stripe_boundary() {
     assert_eq!(info.ssd_tail_bytes, 100);
     assert_eq!(pool.stats().pending_stage_bytes, STRIPE as u64);
     pool.drain_cache().unwrap();
-    assert_eq!(fixture.shard_bytes(id), STRIPE as u64);
+    assert_eq!(fixture.shard_bytes(id), framed_bytes("append", 1, 1));
     assert!(!fixture.stage(id).exists());
     let stats = pool.stats();
     assert_eq!(stats.pending_stage_bytes, 0);
@@ -625,7 +685,8 @@ fn staged_append_drain_and_shrink_obey_the_stripe_boundary() {
     assert_eq!(stats.destaged_bytes, STRIPE as u64);
     assert!(stats.stage_bytes_read >= STRIPE as u64);
     assert_eq!(stats.stage_bytes_written, STRIPE as u64);
-    assert!(stats.tail_bytes_read >= 100 && stats.tail_bytes_written >= 200);
+    assert!(stats.tail_bytes_written >= 200);
+    assert!(!fixture.tail(id).exists());
 
     pool.write_at(id, (STRIPE + 100) as u64, &data[STRIPE + 100..])
         .unwrap();
@@ -658,7 +719,8 @@ fn temporary_files_and_rename_replacements_discard_dirty_stripes() {
     let id = pool.create_file("temp", 0).unwrap().id;
     let data = pattern(ROW + 11, 153);
     pool.write_at(id, 0, &data).unwrap();
-    assert!(fixture.stage(id).is_file());
+    assert!(!fixture.stage(id).exists());
+    assert_eq!(pool.stats().ram_dirty_stripes, 3);
     fixture.assert_no_shards(id);
     pool.delete_path("temp").unwrap();
     assert!(!fixture.stage(id).exists());
@@ -698,7 +760,7 @@ fn fast_unmount_preserves_staged_data_and_reopen_drains_it() {
     assert_read(&pool, id, &data, 0, data.len() + 1);
     pool.drain_cache().unwrap();
     assert!(!fixture.stage(id).exists());
-    assert_eq!(fixture.shard_bytes(id), (ROW * 17) as u64);
+    assert_eq!(fixture.shard_bytes(id), framed_bytes("persist", 51, 3));
     assert_read(&pool, id, &data, 0, data.len());
 }
 
@@ -723,7 +785,10 @@ fn background_destages_after_the_grace_period() {
         assert!(Instant::now() < deadline, "background destage timed out");
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(fixture.shard_bytes(id), ROW as u64);
+    assert_eq!(fixture.shard_bytes(id), framed_bytes("background", 3, 3));
+    let stats = pool.stats();
+    assert_eq!(stats.clean_cache_bytes, ROW as u64);
+    assert_eq!(stats.ram_clean_bytes, ROW as u64);
     assert!(!fixture.stage(id).exists());
 }
 
@@ -769,6 +834,10 @@ fn write_through_and_write_back_rmw_are_byte_exact() {
                         let mut snapshot = a.clone();
                         snapshot.bytes_read = b.bytes_read;
                         snapshot.read_ops = b.read_ops;
+                        if b.read_ops > a.read_ops {
+                            assert!(b.read_latency_ewma_us > 0);
+                            snapshot.read_latency_ewma_us = b.read_latency_ewma_us;
+                        }
                         snapshot
                     })
                     .collect::<Vec<_>>()
@@ -795,6 +864,7 @@ fn write_back_capacity_applies_backpressure_to_large_writes() {
         &fixture.roots,
         PoolOpenOptions {
             max_cache_bytes_override: Some(limit),
+            ram_cache_bytes_override: Some(limit),
             destage_grace_ms: Some(60_000),
             ..PoolOpenOptions::default()
         },
@@ -811,10 +881,10 @@ fn write_back_capacity_applies_backpressure_to_large_writes() {
         assert_eq!(writer.join().unwrap().unwrap(), data.len());
     });
     assert!(pool.stats().pending_stage_bytes <= limit);
-    assert!(pool.stats().destaged_bytes >= (ROW * 7) as u64);
+    assert!(pool.stats().destaged_bytes >= (ROW * 5) as u64);
     assert_read(&pool, id, &data, 0, data.len());
     pool.drain_cache().unwrap();
-    assert_eq!(fixture.shard_bytes(id), (ROW * 9) as u64);
+    assert_eq!(fixture.shard_bytes(id), framed_bytes("large", 27, 3));
     assert_read(&pool, id, &data, 0, data.len());
 }
 
@@ -828,7 +898,7 @@ fn v1_manifests_and_invalid_cache_limits_are_rejected() {
         Err(PoolError::InvalidConfig(_))
     ));
     let bad = PoolOpenOptions {
-        max_cache_bytes_override: Some(0),
+        max_cache_bytes_override: Some(1),
         ..PoolOpenOptions::default()
     };
     assert!(matches!(
@@ -913,7 +983,7 @@ fn destage_disconnect_retains_dirty_data_for_reopen() {
         Err(PoolError::MemberDisconnected { member_index, .. }) if member_index == disk
     ));
     assert!(pool.is_faulted());
-    assert_eq!(pool.stats().pending_stage_bytes, STRIPE as u64);
+    assert_eq!(pool.stats().ram_dirty_bytes, STRIPE as u64);
     assert_read(&pool, id, &data, 0, data.len());
     assert!(matches!(
         pool.write_at(id, 0, b"blocked"),
@@ -932,7 +1002,7 @@ fn destage_disconnect_retains_dirty_data_for_reopen() {
     .unwrap();
     assert_read(&pool, id, &data, 0, data.len());
     assert_eq!(pool.stats().pending_stage_bytes, 0);
-    assert_eq!(fixture.shard_bytes(id), STRIPE as u64);
+    assert_eq!(fixture.shard_bytes(id), framed_bytes("interrupted", 1, 1));
 }
 
 #[test]

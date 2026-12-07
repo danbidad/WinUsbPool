@@ -7,7 +7,7 @@ use std::{
 use windows_sys::{
     core::{BOOL, GUID, HRESULT, PCWSTR},
     Win32::{
-        Foundation::RPC_E_CHANGED_MODE,
+        Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, RPC_E_CHANGED_MODE},
         System::{
             Com::{
                 CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_LOCAL_SERVER,
@@ -188,7 +188,7 @@ impl CrawlScope {
     }
 }
 
-fn ensure_search_running() -> Result<()> {
+pub(crate) fn is_search_running() -> Result<bool> {
     struct ServiceHandle(SC_HANDLE);
     impl ServiceHandle {
         fn new(handle: SC_HANDLE) -> std::io::Result<Self> {
@@ -206,12 +206,22 @@ fn ensure_search_running() -> Result<()> {
     }
     let manager =
         ServiceHandle::new(unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) })?;
-    let service = ServiceHandle::new(unsafe {
+    let service = match ServiceHandle::new(unsafe {
         OpenServiceW(manager.0, wide("WSearch").as_ptr(), SERVICE_QUERY_STATUS)
-    })?;
+    }) {
+        Ok(service) => service,
+        Err(error) if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) => {
+            return Ok(false);
+        }
+        Err(error) => return Err(error.into()),
+    };
     let mut status = SERVICE_STATUS::default();
     ok(unsafe { QueryServiceStatus(service.0, &mut status) })?;
-    if status.dwCurrentState != SERVICE_RUNNING {
+    Ok(status.dwCurrentState == SERVICE_RUNNING)
+}
+
+fn ensure_search_running() -> Result<()> {
+    if !is_search_running()? {
         return Err(WinError::CommandFailed(
             "Windows Search (WSearch) is not running".into(),
         ));

@@ -1,54 +1,126 @@
-import type { Config, Member, PoolDetail, Telemetry, Volume } from './types';
+import { normalizeProtectionKey } from './components';
+import type { Config, Member, PoolDetail, Protection, Telemetry, Volume } from './types';
 
 const GB = 1e9;
 const MB = 1e6;
+const MIB = 1024 * 1024;
 const pool = {
   pool_id: 'preview-pool',
   name: 'MainPool',
-  meta_dir: '%LOCALAPPDATA%\\usbpool\\pools\\preview',
+  meta_dir: '%LOCALAPPDATA%\\winusbpool\\pools\\preview',
   mount_point: 'Z:',
   auto_mount: true,
   cache_mode: 'write-back',
+  ram_cache_mb: 512,
+  cache_mb: 4096,
   compression: 'zstd',
-  destage_limit_mbps: 0,
+  usb_speed_limit_percent: 100,
   auto_tier_enabled: true,
 } as const;
 
-const members: Member[] = [96, 64, 48].map((capacity, index) => ({
-  member_id: index,
-  state: 'active',
-  root: `%LOCALAPPDATA%\\usbpool\\mounts\\MainPool_m${index + 1}`,
-  total_bytes: capacity * GB,
-  free_bytes: capacity * GB * 0.32,
-  reserved_bytes: capacity * GB * 0.15,
-  usable_free_bytes: capacity * GB * 0.17,
-  hidden: true,
-  not_content_indexed: true,
-}));
+function makeMembers(name: string, capacities: number[]): Member[] {
+  return capacities.map((capacity, index) => ({
+    member_id: index,
+    state: 'active',
+    root: `%LOCALAPPDATA%\\winusbpool\\mounts\\${name}_m${index + 1}`,
+    total_bytes: capacity * GB,
+    free_bytes: capacity * GB * 0.32,
+    reserved_bytes: capacity * GB * 0.15,
+    usable_free_bytes: capacity * GB * 0.17,
+    hidden: true,
+    not_content_indexed: true,
+  }));
+}
+const members = makeMembers(pool.name, [96, 64, 48]);
 const space = {
-  total_bytes: 208 * GB * 0.85,
-  free_bytes: 208 * GB * 0.17,
+  total_bytes: 112 * GB * 0.85,
+  free_bytes: 112 * GB * 0.17,
+  physical_total_bytes: 208 * GB * 0.85,
+  physical_free_bytes: 208 * GB * 0.17,
   reserved_bytes: 208 * GB * 0.15,
   members,
 };
 
+const archive = {
+  ...pool, pool_id: 'preview-archive', name: 'ArchivePool', mount_point: 'Y:',
+  meta_dir: '%LOCALAPPDATA%\\winusbpool\\pools\\ArchivePool', auto_mount: false,
+  ram_cache_mb: 256, cache_mb: 1024, compression: 'lz4',
+} as const;
+const media = {
+  ...pool, pool_id: 'preview-media', name: 'MediaScratch', mount_point: 'X:',
+  meta_dir: '%LOCALAPPDATA%\\winusbpool\\pools\\MediaScratch', auto_mount: false,
+  ram_cache_mb: 256, cache_mb: 0, compression: 'none', auto_tier_enabled: false,
+} as const;
+const archiveMembers = makeMembers(archive.name, [128, 64]);
+const mediaMembers = makeMembers(media.name, [64, 0]);
+const archiveSpace = {
+  total_bytes: 192 * GB * 0.85,
+  free_bytes: 192 * GB * 0.17,
+  physical_total_bytes: 192 * GB * 0.85,
+  physical_free_bytes: 192 * GB * 0.17,
+  reserved_bytes: 192 * GB * 0.15,
+  members: archiveMembers,
+};
+const mediaSpace = {
+  total_bytes: 64 * GB * 0.85,
+  free_bytes: 64 * GB * 0.17,
+  physical_total_bytes: 64 * GB * 0.85,
+  physical_free_bytes: 64 * GB * 0.17,
+  reserved_bytes: 64 * GB * 0.15,
+  members: mediaMembers,
+};
+
 export const previewConfig: Config = {
-  mount_root: '%LOCALAPPDATA%\\usbpool\\mounts',
-  backup_root: '%LOCALAPPDATA%\\usbpool\\backups',
+  pool_root: '%LOCALAPPDATA%\\winusbpool\\pools',
+  mount_root: '%LOCALAPPDATA%\\winusbpool\\mounts',
+  backup_root: '%LOCALAPPDATA%\\winusbpool\\backups',
   theme: 'dark',
-  minimize_to_tray: true,
+  language: 'ko',
+  close_action: 'ask',
   launch_on_startup: false,
-  pools: [pool, { ...pool, pool_id: 'preview-archive', name: 'ArchivePool', mount_point: 'Y:', auto_mount: false }],
+  pools: [pool, archive, media],
   volume_registry: {},
 };
 
-export const previewDetail: PoolDetail = { pool, space, status: 'mounted', masking: true };
+const previewProtectionPaths = [previewConfig.mount_root, previewConfig.pool_root, previewConfig.pools[0].meta_dir];
+
+export const previewProtection: Protection = {
+  antivirus_products: [{ display_name: 'Microsoft Defender Antivirus', active: true, is_defender: true }],
+  third_party_antivirus_active: false,
+  antivirus_error: null,
+  defender_enabled: true,
+  defender_mode: 'Normal',
+  defender_realtime_enabled: true,
+  defender_exclusions_readable: true,
+  verified_defender_paths: previewProtectionPaths.map(normalizeProtectionKey),
+  defender_error: null,
+  search_enabled: true,
+  search_error: null,
+  backend_paths: previewProtectionPaths.map(path => ({
+    path, not_content_indexed: true, search_excluded: true, defender_excluded: true, ntfs_compressed: false,
+  })),
+};
+
+export const previewDetails: PoolDetail[] = [
+  { pool, space, status: 'mounted', masking: true, reserve_percent: 15 },
+  { pool: archive, space: archiveSpace, status: 'offline', masking: true, reserve_percent: 15 },
+  { pool: media, space: mediaSpace, status: 'offline', faulted: true, masking: null, reserve_percent: 15 },
+];
 export const previewHistory: Telemetry[] = Array.from({ length: 60 }, (_, i) => ({
   pool_id: pool.pool_id,
   read_mbps: 72 + 28 * Math.sin(i / 5) + (i * 47 % 23),
   write_mbps: 120 + 27 * Math.cos(i / 4) + (i * 39 % 19),
   destage_mbps: 24 + (i % 17 < 8 ? 34 : 0),
+  ram_cache_cap_bytes: pool.ram_cache_mb * MIB,
+  ram_dirty_bytes: 64 * MIB,
+  ram_clean_bytes: 32 * MIB,
+  ram_tail_bytes: 2 * MIB,
+  ram_clean_hits: 720 + 8 * i,
+  stage_cache_cap_bytes: pool.cache_mb * MIB,
   pending_stage_bytes: 128 * MB,
+  pending_tail_bytes: 2 * MIB,
+  pending_drain_bytes: 66 * MIB + 128 * MB,
+  clean_cache_hits: 210 + 3 * i,
   pending_dirty_stripes: 128,
   hot_tier_bytes: 410 * MB,
   hot_files_count: 12,
@@ -58,25 +130,43 @@ export const previewHistory: Telemetry[] = Array.from({ length: 60 }, (_, i) => 
 }));
 
 export const previewVolumes: Volume[] = [
-  ...members.map(m => ({
-    volume_guid: `preview-${m.member_id}`,
+  ...previewDetails.flatMap(({ pool: owner, space }) => (space?.members ?? []).filter(m => m.total_bytes > 0).map(m => ({
+    volume_guid: `${owner.pool_id}-${m.member_id}`,
     drive_letter: null,
     mount_folders: [m.root],
-    label: `USB Cartridge ${m.member_id + 1}`,
+    label: `${owner.name} USB ${m.member_id + 1}`,
     filesystem: 'exFAT',
     drive_type: 'Removable',
     bus_type: 'Usb',
     product_name: 'USB Flash Storage',
+    disk_number: null,
+    partition_number: null,
+    disk_partition_count: 0,
+    disk_total_bytes: 0,
+    can_merge_disk_format: false,
+    merge_block_reason: null,
     total_bytes: m.total_bytes,
     free_bytes: m.free_bytes,
     has_media: true,
     is_system_protected: false,
     protection_reason: null,
-    pool_membership: { pool_name: pool.name, member_id: m.member_id },
+    pool_membership: { pool_id: owner.pool_id, pool_name: owner.name, member_id: m.member_id },
+  }))),
+  ...[
+    { letter: 'E', name: 'SanDisk Ultra Fit', capacity: 128, free: 101, filesystem: 'exFAT' },
+    { letter: 'F', name: 'Kingston DataTraveler', capacity: 64, free: 48, filesystem: 'NTFS' },
+  ].map((usb, i) => ({
+    volume_guid: `preview-free-${usb.letter}`, drive_letter: usb.letter, mount_folders: [], label: usb.name,
+    filesystem: usb.filesystem, drive_type: 'Removable', bus_type: 'Usb', product_name: usb.name,
+    total_bytes: usb.capacity * GB, free_bytes: usb.free * GB, disk_number: i + 5, partition_number: 1,
+    disk_partition_count: 1, disk_total_bytes: usb.capacity * GB, can_merge_disk_format: false, merge_block_reason: null,
+    has_media: true, is_system_protected: false, protection_reason: null, pool_membership: null,
   })),
   {
     volume_guid: 'preview-reader', drive_letter: 'M', mount_folders: [], label: '', filesystem: '',
     drive_type: 'Removable', bus_type: 'Usb', product_name: 'USB Card Reader', total_bytes: 0, free_bytes: 0,
+    disk_number: null, partition_number: null, disk_partition_count: 0, disk_total_bytes: 0,
+    can_merge_disk_format: false, merge_block_reason: null,
     has_media: false, is_system_protected: false, protection_reason: null, pool_membership: null,
   },
 ];

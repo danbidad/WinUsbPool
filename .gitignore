@@ -3,3 +3,5 @@
 **/*.rs.bk
 node_modules/
 /crates/winusbpool-gui/ui/dist/
+HANDOFF.md
+/installer/resources/*.msi

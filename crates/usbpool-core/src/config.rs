@@ -1,4 +1,6 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -6,12 +8,36 @@ use uuid::Uuid;
 use crate::{PayloadMask, PoolError, Result};
 
 pub const FORMAT_VERSION: u32 = 4;
+pub const APP_DATA_DIR: &str = "winusbpool";
 pub const DEFAULT_STRIPE_SIZE: usize = 262_144;
+pub const DEFAULT_RAM_CACHE_BYTES: u64 = 512 * 1024 * 1024;
+
+fn default_ram_cache_bytes() -> u64 {
+    DEFAULT_RAM_CACHE_BYTES
+}
+
 pub const DEFAULT_MAX_CACHE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const DEFAULT_COMPRESSION_LEVEL: i32 = 3;
 pub const DEFAULT_DESTAGE_GRACE_SECS: u64 = 15;
 pub const DEFAULT_DESTAGE_GRACE_MS: u64 = DEFAULT_DESTAGE_GRACE_SECS * 1000;
 pub const DEFAULT_RESERVE_PERCENT: u8 = 15;
+pub const DEFAULT_USB_SPEED_LIMIT_PERCENT: u8 = 100;
+pub const DEFAULT_USB_SPEED_FULL_GRACE_MS: u64 = 10_000;
+pub const DEFAULT_USB_SPEED_RAMP_MS: u64 = 20_000;
+pub const DEFAULT_USB_SPEED_COOL_DELAY_MS: u64 = 2_000;
+
+fn default_usb_speed_limit_percent() -> u8 {
+    DEFAULT_USB_SPEED_LIMIT_PERCENT
+}
+
+pub(crate) fn validate_speed_limit_percent(percent: u8) -> Result<()> {
+    if !(1..=100).contains(&percent) {
+        return Err(PoolError::InvalidConfig(
+            "USB speed limit percent must be 1 through 100".into(),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -117,14 +143,23 @@ pub struct PoolManifest {
     pub created_at_unix_ms: i64,
     pub meta_dir: PathBuf,
     pub cache_mode: CacheMode,
+    #[serde(default = "default_ram_cache_bytes")]
+    pub ram_cache_bytes: u64,
+    /// Local spillover limit in bytes. Zero disables local spillover during normal operation.
     pub max_cache_bytes: u64,
     pub compression: CompressionCodec,
     pub compression_level: i32,
     pub destage_grace_secs: u64,
     pub reserve_percent: u8,
+    #[serde(default)]
     pub destage_limit_mbps: u32,
+    /// Sustained read and write speed for USB 3.x members. 100 disables the limit.
+    #[serde(default = "default_usb_speed_limit_percent")]
+    pub usb_speed_limit_percent: u8,
     pub destage_cooldown_ms: u64,
     pub auto_tier: AutoTierConfig,
+    #[serde(default = "default_pack_replication")]
+    pub pack_replication: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload_mask_key: Option<String>,
 }
@@ -137,15 +172,23 @@ pub struct PoolInitOptions {
     pub force: bool,
     pub meta_dir: Option<PathBuf>,
     pub cache_mode: CacheMode,
+    pub ram_cache_bytes: u64,
+    /// Local spillover limit in bytes. Zero disables local spillover during normal operation.
     pub max_cache_bytes: u64,
     pub compression: CompressionCodec,
     pub compression_level: i32,
     pub destage_grace_secs: u64,
     pub reserve_percent: u8,
     pub destage_limit_mbps: u32,
+    pub usb_speed_limit_percent: u8,
     pub destage_cooldown_ms: u64,
     pub auto_tier: AutoTierConfig,
     pub payload_mask: bool,
+    pub pack_replication: u8,
+}
+
+fn default_pack_replication() -> u8 {
+    1
 }
 
 impl Default for PoolInitOptions {
@@ -157,15 +200,18 @@ impl Default for PoolInitOptions {
             force: false,
             meta_dir: None,
             cache_mode: CacheMode::default(),
+            ram_cache_bytes: DEFAULT_RAM_CACHE_BYTES,
             max_cache_bytes: DEFAULT_MAX_CACHE_BYTES,
             compression: CompressionCodec::default(),
             compression_level: DEFAULT_COMPRESSION_LEVEL,
             destage_grace_secs: DEFAULT_DESTAGE_GRACE_SECS,
             reserve_percent: DEFAULT_RESERVE_PERCENT,
             destage_limit_mbps: 0,
+            usb_speed_limit_percent: DEFAULT_USB_SPEED_LIMIT_PERCENT,
             destage_cooldown_ms: 0,
             auto_tier: AutoTierConfig::default(),
             payload_mask: true,
+            pack_replication: default_pack_replication(),
         }
     }
 }
@@ -173,16 +219,28 @@ impl Default for PoolInitOptions {
 #[derive(Clone, Debug, Default)]
 pub struct PoolOpenOptions {
     pub meta_dir_override: Option<PathBuf>,
+    pub compression_override: Option<CompressionCodec>,
     pub cache_mode_override: Option<CacheMode>,
+    pub ram_cache_bytes_override: Option<u64>,
     pub max_cache_bytes_override: Option<u64>,
     pub destage_grace_ms: Option<u64>,
     pub destage_limit_mbps_override: Option<u32>,
+    pub usb_speed_limit_percent_override: Option<u8>,
+    /// Member roots confirmed to be connected at USB 3.x speeds for this open.
+    pub usb3_member_roots: BTreeSet<PathBuf>,
+    pub usb_speed_full_grace_ms_override: Option<u64>,
+    pub usb_speed_ramp_ms_override: Option<u64>,
+    pub usb_speed_cool_delay_ms_override: Option<u64>,
     pub destage_cooldown_ms_override: Option<u64>,
     pub cold_after_secs_override: Option<u64>,
     pub auto_tier_enabled_override: Option<bool>,
 }
 
-pub(crate) fn validate_cache(disks: usize, stripe_size: usize, limit: u64) -> Result<()> {
+pub(crate) fn default_retry_delays() -> Vec<Duration> {
+    [200, 400, 800, 1600].map(Duration::from_millis).to_vec()
+}
+
+pub(crate) fn validate_ram_cache(disks: usize, stripe_size: usize, limit: u64) -> Result<()> {
     let minimum = disks as u64 * stripe_size as u64 * 2;
     if limit < minimum {
         return Err(PoolError::InvalidConfig(format!(
@@ -192,11 +250,19 @@ pub(crate) fn validate_cache(disks: usize, stripe_size: usize, limit: u64) -> Re
     Ok(())
 }
 
+pub(crate) fn validate_stage_cache(disks: usize, stripe_size: usize, limit: u64) -> Result<()> {
+    if limit == 0 {
+        return Ok(());
+    }
+    validate_ram_cache(disks, stripe_size, limit)
+}
+
 pub(crate) fn validate_geometry(disks: usize, stripe_size: usize, mode: RaidMode) -> Result<()> {
-    if mode != RaidMode::Raid0 {
+    if !matches!(mode, RaidMode::Raid0 | RaidMode::Raid5) {
         return Err(PoolError::UnsupportedRaidMode(mode));
     }
-    if disks == 0
+    let minimum_members = if mode == RaidMode::Raid5 { 2 } else { 1 };
+    if disks < minimum_members
         || stripe_size < 4096
         || !stripe_size.is_multiple_of(4096)
         || stripe_size
@@ -243,6 +309,10 @@ pub(crate) fn validate_v3(
 }
 
 pub fn validate_manifests(manifests: &[PoolManifest]) -> Result<()> {
+    validate_manifest_set(manifests, false)
+}
+
+pub(crate) fn validate_manifest_set(manifests: &[PoolManifest], partial: bool) -> Result<()> {
     let first = manifests
         .first()
         .ok_or_else(|| PoolError::InvalidConfig("no members".into()))?;
@@ -259,8 +329,14 @@ pub fn validate_manifests(manifests: &[PoolManifest]) -> Result<()> {
     {
         return Err(PoolError::InvalidConfig("pool ID is not a UUID v4".into()));
     }
-    validate_geometry(manifests.len(), first.stripe_size, first.raid_mode)?;
-    validate_cache(1, first.stripe_size, first.max_cache_bytes)?;
+    let count = if partial && first.raid_mode == RaidMode::Raid5 {
+        manifests.len().max(2)
+    } else {
+        manifests.len()
+    };
+    validate_geometry(count, first.stripe_size, first.raid_mode)?;
+    validate_ram_cache(1, first.stripe_size, first.ram_cache_bytes)?;
+    validate_stage_cache(1, first.stripe_size, first.max_cache_bytes)?;
     validate_v3(
         first.compression,
         first.compression_level,
@@ -289,6 +365,7 @@ pub fn validate_manifests(manifests: &[PoolManifest]) -> Result<()> {
             member.reserve_percent,
             &member.auto_tier,
         )?;
+        validate_speed_limit_percent(member.usb_speed_limit_percent)?;
         if member.pool_id != first.pool_id
             || member.stripe_size != first.stripe_size
             || member.raid_mode != first.raid_mode
@@ -296,14 +373,17 @@ pub fn validate_manifests(manifests: &[PoolManifest]) -> Result<()> {
             || member.created_at_unix_ms != first.created_at_unix_ms
             || member.meta_dir != first.meta_dir
             || member.cache_mode != first.cache_mode
+            || member.ram_cache_bytes != first.ram_cache_bytes
             || member.max_cache_bytes != first.max_cache_bytes
             || member.compression != first.compression
             || member.compression_level != first.compression_level
             || member.destage_grace_secs != first.destage_grace_secs
             || member.reserve_percent != first.reserve_percent
             || member.destage_limit_mbps != first.destage_limit_mbps
+            || member.usb_speed_limit_percent != first.usb_speed_limit_percent
             || member.destage_cooldown_ms != first.destage_cooldown_ms
             || member.auto_tier != first.auto_tier
+            || member.pack_replication != first.pack_replication
             || member.payload_mask_key != first.payload_mask_key
         {
             return Err(PoolError::MemberMismatch(

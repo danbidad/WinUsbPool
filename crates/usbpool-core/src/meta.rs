@@ -10,8 +10,42 @@ use crate::stage::StripeKey;
 use crate::stats::PoolStatsSnapshot;
 use crate::{MemberRecord, MemberState, PoolError, PoolManifest, Result};
 
+#[path = "meta_packs.rs"]
+mod packs;
+
+pub(crate) use packs::{SmallPackEntry, SmallPackRecord};
+
 const ROOT_ID: u64 = 1;
 pub(crate) const DB_NAME: &str = "meta.db";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InspectedMetaDir {
+    pub pool_id: String,
+    pub pool_name: String,
+    pub expected_member_ids: Vec<u32>,
+}
+
+/// Read the pool identity and expected membership from an existing metadata DB.
+pub fn inspect_meta_dir(root: &Path) -> Result<InspectedMetaDir> {
+    let conn = Connection::open_with_flags(root.join(DB_NAME), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let (pool_id, settings): (String, String) = conn.query_row(
+        "SELECT pool_id, settings FROM meta_state WHERE id = 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let pool_name = serde_json::from_str::<PoolManifest>(&settings)
+        .map(|settings| settings.pool_name)
+        .unwrap_or_default();
+    let expected_member_ids = read_members(&conn)?
+        .into_iter()
+        .map(|member| member.member_id)
+        .collect();
+    Ok(InspectedMetaDir {
+        pool_id,
+        pool_name,
+        expected_member_ids,
+    })
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NodeKind {
@@ -55,17 +89,35 @@ pub struct FileEntry {
 }
 
 pub struct MetaStore {
-    conn: Connection,
+    pub(crate) conn: Connection,
     nodes: HashMap<u64, FileEntry>,
     children: HashMap<u64, HashMap<String, u64>>,
     hot: BTreeSet<u64>,
+    pack_entries: HashMap<u64, SmallPackEntry>,
     extents: BTreeMap<StripeKey, StripeExtent>,
     live_bytes: BTreeMap<(u64, usize), u64>,
+    lost_ranges: BTreeMap<u64, Vec<(u64, u64)>>,
+    stripe_size: u64,
     next_file_id: u64,
     generation: i64,
 }
 
 impl MetaStore {
+    pub(crate) fn can_reinitialize(db: &Path, prior_pools: &BTreeSet<String>) -> bool {
+        let Ok(conn) = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+            return false;
+        };
+        let pool: rusqlite::Result<String> = conn.query_row(
+            "SELECT pool_id FROM meta_state WHERE id = 1",
+            [],
+            |row| row.get(0),
+        );
+        pool.is_ok_and(|id| prior_pools.contains(&id))
+            || conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM nodes WHERE id != 1)", [], |row| {
+                row.get::<_, bool>(0)
+            }).unwrap_or(false)
+    }
+
     pub(crate) fn initialize(root: &Path, manifest: &PoolManifest, count: usize) -> Result<Self> {
         let source = root.join(DB_NAME);
         fs::OpenOptions::new()
@@ -183,6 +235,8 @@ impl MetaStore {
             },
         )?;
         tx.commit()?;
+        packs::ensure_pack_schema(&conn)?;
+        crate::parity::ensure_schema(&conn)?;
         Self::load(conn)
     }
 
@@ -199,7 +253,7 @@ impl MetaStore {
         read_members(&self.conn)
     }
 
-    pub(crate) fn check_settings(&self, manifest: &PoolManifest) -> Result<()> {
+    pub(crate) fn check_settings(&self, manifest: &PoolManifest, meta_dir: &Path) -> Result<()> {
         let json: String =
             self.conn
                 .query_row("SELECT settings FROM meta_state WHERE id = 1", [], |row| {
@@ -207,6 +261,9 @@ impl MetaStore {
                 })?;
         let mut stored: PoolManifest = serde_json::from_str(&json)?;
         stored.member_id = manifest.member_id;
+        if stored.meta_dir == meta_dir {
+            stored.meta_dir = manifest.meta_dir.clone();
+        }
         if &stored != manifest {
             return Err(PoolError::MemberMismatch(
                 "manifest settings differ from metadata".into(),
@@ -242,36 +299,37 @@ impl MetaStore {
     }
 
     pub(crate) fn register_member(&mut self, id: u32) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO members VALUES (?1, 0, ?2)",
-            params![id, now_ns() / 1_000_000],
-        )?;
-        tx.execute(
-            "UPDATE meta_state SET next_member_id = ?1 WHERE id = 1",
-            [u64::from(id) + 1],
-        )?;
-        tx.execute("DELETE FROM pending_add WHERE member_id = ?1", [id])?;
-        tx.commit()?;
-        Ok(())
+        self.commit(self.next_file_id, |tx| {
+            tx.execute(
+                "INSERT INTO members VALUES (?1, 0, ?2)",
+                params![id, now_ns() / 1_000_000],
+            )?;
+            tx.execute(
+                "UPDATE meta_state SET next_member_id = ?1 WHERE id = 1",
+                [u64::from(id) + 1],
+            )?;
+            tx.execute("DELETE FROM pending_add WHERE member_id = ?1", [id])?;
+            Ok(())
+        })
     }
 
-    pub(crate) fn mark_removing(&self, id: u32) -> Result<()> {
-        self.conn
-            .execute("UPDATE members SET state = 1 WHERE member_id = ?1", [id])?;
-        Ok(())
+    pub(crate) fn mark_removing(&mut self, id: u32) -> Result<()> {
+        self.commit(self.next_file_id, |tx| {
+            tx.execute("UPDATE members SET state = 1 WHERE member_id = ?1", [id])?;
+            Ok(())
+        })
     }
 
     pub(crate) fn forget_member(&mut self, id: u32, root: &Path) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM members WHERE member_id = ?1", [id])?;
-        tx.execute("DELETE FROM pending_reclaim WHERE disk_idx = ?1", [id])?;
-        tx.execute(
-            "INSERT INTO pending_remove VALUES (?1, ?2)",
-            params![id, encode_path(root)],
-        )?;
-        tx.commit()?;
-        Ok(())
+        self.commit(self.next_file_id, |tx| {
+            tx.execute("DELETE FROM members WHERE member_id = ?1", [id])?;
+            tx.execute("DELETE FROM pending_reclaim WHERE disk_idx = ?1", [id])?;
+            tx.execute(
+                "INSERT INTO pending_remove VALUES (?1, ?2)",
+                params![id, encode_path(root)],
+            )?;
+            Ok(())
+        })
     }
 
     pub(crate) fn inspect_retirements(root: &Path) -> Result<Vec<(u32, PathBuf)>> {
@@ -299,6 +357,31 @@ impl MetaStore {
     pub(crate) fn durable_maintenance(&self) -> Result<()> {
         self.conn.pragma_update(None, "synchronous", "FULL")?;
         Ok(())
+    }
+
+    pub(crate) fn with_full_sync<T>(
+        &mut self,
+        action: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let previous: i64 = self
+            .conn
+            .pragma_query_value(None, "synchronous", |row| row.get(0))?;
+        if previous == 2 {
+            // Offline maintenance already uses FULL throughout.
+            return action(self);
+        }
+        self.conn.pragma_update(None, "synchronous", "FULL")?;
+        let result = action(self);
+        let restored = self.conn.pragma_update(None, "synchronous", "NORMAL");
+        let value = result?;
+        restored?;
+        Ok(value)
+    }
+
+    pub(crate) fn flush_wal(&mut self) -> Result<()> {
+        // Advance the generation to ensure this transaction writes a WAL frame.
+        // This syncs earlier commits even while a backup reader pins the WAL.
+        self.commit_full(|_| Ok(()))
     }
 
     pub(crate) fn begin_relocation(&mut self, destinations: &[(u64, usize)]) -> Result<()> {
@@ -371,6 +454,8 @@ impl MetaStore {
             return Err(PoolError::InvalidPoolState(check));
         }
         configure(&conn)?;
+        packs::ensure_pack_schema(&conn)?;
+        crate::parity::ensure_schema(&conn)?;
         Self::load(conn)
     }
 
@@ -384,7 +469,7 @@ impl MetaStore {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         check_pool_id(&conn, pool_id)?;
         let tx = conn.transaction()?;
-        let (stripes, physical_usb_bytes, zero_stripes_skipped) = tx.query_row(
+        let (stripes, physical_usb_bytes, zero_stripes_skipped): (u64, u64, u64) = tx.query_row(
             "SELECT count(*), coalesce(sum(stored_len), 0), count(CASE WHEN codec = 3 THEN 1 END)
              FROM stripe_map",
             [],
@@ -407,9 +492,20 @@ impl MetaStore {
             [],
             |row| row.get(0),
         )?;
+        let has_packs: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'small_packs')",
+            [], |row| row.get(0),
+        )?;
+        let (packed_logical, packed_physical) = if has_packs {
+            packs::packed_usage(&tx)?
+        } else {
+            (0, 0)
+        };
         Ok(PoolStatsSnapshot {
-            logical_usb_bytes: stripes.saturating_mul(stripe),
-            physical_usb_bytes,
+            logical_usb_bytes: stripes
+                .saturating_mul(stripe)
+                .saturating_add(packed_logical),
+            physical_usb_bytes: physical_usb_bytes.saturating_add(packed_physical),
             zero_stripes_skipped,
             pending_dirty_stripes,
             hot_files_count,
@@ -420,18 +516,48 @@ impl MetaStore {
     }
 
     fn load(conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS lost_ranges (
+                file_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                offset INTEGER NOT NULL CHECK(offset >= 0),
+                len INTEGER NOT NULL CHECK(len > 0),
+                PRIMARY KEY (file_id, offset)
+            );",
+        )?;
+        let settings: String =
+            conn.query_row("SELECT settings FROM meta_state WHERE id = 1", [], |row| {
+                row.get(0)
+            })?;
+        let stripe_size = serde_json::from_str::<PoolManifest>(&settings)?.stripe_size as u64;
+        let lost_ranges = {
+            let mut query = conn
+                .prepare("SELECT file_id, offset, len FROM lost_ranges ORDER BY file_id, offset")?;
+            let mut rows = query.query([])?;
+            let mut ranges = BTreeMap::<u64, Vec<(u64, u64)>>::new();
+            while let Some(row) = rows.next()? {
+                ranges
+                    .entry(row.get(0)?)
+                    .or_default()
+                    .push((row.get(1)?, row.get(2)?));
+            }
+            ranges
+        };
         let (next_file_id, generation): (u64, i64) = conn.query_row(
             "SELECT next_file_id, generation FROM meta_state WHERE id = 1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let pack_entries = packs::load_entries(&conn)?;
         let mut store = Self {
             conn,
             nodes: HashMap::new(),
             children: HashMap::new(),
             hot: BTreeSet::new(),
+            pack_entries,
             extents: BTreeMap::new(),
             live_bytes: BTreeMap::new(),
+            lost_ranges,
+            stripe_size,
             next_file_id,
             generation,
         };
@@ -549,6 +675,44 @@ impl MetaStore {
         self.generation
     }
 
+    pub(crate) fn start_delta_journal(&self) -> Result<()> {
+        // Temporary triggers journal only live-engine mutations. Rebuild and
+        // maintenance connections can update the same v4 schema without them.
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta_delta (
+                seq INTEGER PRIMARY KEY, generation INTEGER NOT NULL, record TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS meta_delta_generation ON meta_delta(generation);",
+        )?;
+        for (event, row, filter, op, previous_size) in [
+            ("INSERT", "new", "", "'Create'", "0"),
+            ("DELETE", "old", "", "'Delete'", "old.size"),
+            ("UPDATE", "new",
+             "WHEN old.parent_id <> new.parent_id OR old.name <> new.name OR old.size <> new.size
+                OR old.attributes <> new.attributes OR old.created_ns <> new.created_ns
+                OR old.modified_ns <> new.modified_ns OR old.accessed_ns <> new.accessed_ns",
+             "CASE WHEN old.parent_id <> new.parent_id OR old.name <> new.name THEN 'Rename'
+                   WHEN old.size <> new.size THEN 'SetSize' ELSE 'SetAttrs' END",
+             "old.size"),
+        ] {
+            self.conn.execute_batch(&format!(
+                "CREATE TEMP TRIGGER journal_nodes_{event} AFTER {event} ON main.nodes {filter}
+                 BEGIN
+                   INSERT INTO meta_delta(generation, record)
+                   SELECT generation + 1, json_object(
+                       'generation', generation + 1, 'op', {op}, 'file_id', {row}.id,
+                       'parent_id', {row}.parent_id, 'name', {row}.name, 'kind', {row}.kind,
+                       'attributes', {row}.attributes, 'size', {row}.size,
+                       'previous_size', {previous_size}, 'created_ns', {row}.created_ns,
+                       'modified_ns', {row}.modified_ns, 'accessed_ns', {row}.accessed_ns,
+                       'next_write_gen', next_write_gen)
+                   FROM meta_state CROSS JOIN pack_state;
+                 END;"
+            ))?;
+        }
+        Ok(())
+    }
+
     pub fn stat_path(&self, path: &str) -> Result<FileEntry> {
         let parts = path_parts(path)?;
         self.resolve(&parts).cloned()
@@ -642,11 +806,23 @@ impl MetaStore {
     }
 
     pub fn delete(&mut self, path: &str) -> Result<FileEntry> {
+        self.delete_with_cleanup(path).map(|(entry, _)| entry)
+    }
+
+    pub(crate) fn delete_with_cleanup(&mut self, path: &str) -> Result<(FileEntry, bool)> {
         let entry = self.stat_path(path)?;
+        self.delete_entry_with_cleanup(entry)
+    }
+
+    pub(crate) fn delete_entry_with_cleanup(
+        &mut self,
+        entry: FileEntry,
+    ) -> Result<(FileEntry, bool)> {
         self.require_removable(&entry)?;
-        self.commit(self.next_file_id, |tx| remove(tx, entry.id))?;
+        let has_extents = self.extents(entry.id).next().is_some();
+        let needs_cleanup = self.commit(self.next_file_id, |tx| remove(tx, entry.id, has_extents))?;
         self.remove_entry(&entry);
-        Ok(entry)
+        Ok((entry, needs_cleanup))
     }
 
     pub fn can_delete_path(&self, path: &str) -> Result<()> {
@@ -674,6 +850,7 @@ impl MetaStore {
         replace: bool,
     ) -> Result<Option<FileEntry>> {
         self.rename_with_tier(old_path, new_path, replace, None)
+            .map(|target| target.map(|(entry, _)| entry))
     }
 
     pub(crate) fn rename_with_tier(
@@ -682,7 +859,7 @@ impl MetaStore {
         new_path: &str,
         replace: bool,
         tier: Option<FileTier>,
-    ) -> Result<Option<FileEntry>> {
+    ) -> Result<Option<(FileEntry, bool)>> {
         let old = self.stat_path(old_path)?;
         if old.id == ROOT_ID {
             return Err(PoolError::InvalidPath);
@@ -726,15 +903,20 @@ impl MetaStore {
         if target.is_some() {
             renamed.incompressible = false;
         }
-        self.commit(self.next_file_id, |tx| {
-            if let Some(entry) = &target {
-                remove(tx, entry.id)?;
-            }
+        let has_extents = target
+            .as_ref()
+            .is_some_and(|entry| self.extents(entry.id).next().is_some());
+        let needs_cleanup = self.commit(self.next_file_id, |tx| {
+            let needs_cleanup = match &target {
+                Some(entry) => remove(tx, entry.id, has_extents)?,
+                None => false,
+            };
             tx.execute(
                 "UPDATE nodes SET parent_id = ?1, name = ?2 WHERE id = ?3",
                 params![parent_id, name, old.id],
             )?;
-            update(tx, &renamed)
+            update(tx, &renamed)?;
+            Ok(needs_cleanup)
         })?;
         if let Some(entry) = &target {
             self.remove_entry(entry);
@@ -742,7 +924,7 @@ impl MetaStore {
         self.remove_child(&old);
         self.add_child(&renamed);
         self.update_live(renamed);
-        Ok(target)
+        Ok(target.map(|entry| (entry, needs_cleanup)))
     }
 
     fn add_child(&mut self, entry: &FileEntry) {
@@ -759,6 +941,8 @@ impl MetaStore {
     }
 
     fn remove_entry(&mut self, entry: &FileEntry) {
+        self.pack_entries.remove(&entry.id);
+        self.lost_ranges.remove(&entry.id);
         self.remove_child(entry);
         self.nodes.remove(&entry.id);
         self.hot.remove(&entry.id);
@@ -809,6 +993,7 @@ impl MetaStore {
         self.nodes.insert(entry.id, entry);
     }
 
+    #[cfg(test)]
     pub(crate) fn publish_batch(
         &mut self,
         entries: &[FileEntry],
@@ -816,10 +1001,52 @@ impl MetaStore {
         removed: &[StripeKey],
         extents: &[(StripeKey, StripeExtent)],
     ) -> Result<()> {
-        self.commit(self.next_file_id, |tx| {
+        self.publish_cache(entries, added, removed, extents, &[], &[], &[])
+    }
+
+    pub(crate) fn publish_cache(
+        &mut self,
+        entries: &[FileEntry],
+        added: &[StripeKey],
+        removed: &[StripeKey],
+        extents: &[(StripeKey, StripeExtent)],
+        groups: &[crate::parity::Group],
+        unpacked: &[u64],
+        persisted_tails: &[(u64, u64, u64)],
+    ) -> Result<()> {
+        let mut changed_ranges = BTreeMap::new();
+        for key in added
+            .iter()
+            .copied()
+            .chain(extents.iter().map(|(key, _)| *key))
+        {
+            let (id, idx) = key;
+            if !self.lost_ranges(id).is_empty() {
+                let start = idx * self.stripe_size;
+                let ranges = changed_ranges
+                    .entry(id)
+                    .or_insert_with(|| self.lost_ranges(id).to_vec());
+                subtract_range(ranges, start, start + self.stripe_size);
+            }
+        }
+        for &(id, start, len) in persisted_tails {
+            if !self.lost_ranges(id).is_empty() {
+                let ranges = changed_ranges
+                    .entry(id)
+                    .or_insert_with(|| self.lost_ranges(id).to_vec());
+                subtract_range(ranges, start, start + len);
+            }
+        }
+        let replaced_files: BTreeSet<_> = extents
+            .iter()
+            .filter_map(|&(key, _)| self.extent(key).map(|_| key.0))
+            .collect();
+        self.commit_full(|tx| {
             for entry in entries {
                 update(tx, entry)?;
-                tx.execute("DELETE FROM pending_cleanup WHERE file_id = ?1", [entry.id])?;
+            }
+            for &id in unpacked {
+                packs::invalidate_entry(tx, id)?;
             }
             let mut insert = tx.prepare("INSERT INTO dirty_stripes VALUES (?1, ?2)")?;
             for key in added {
@@ -831,10 +1058,102 @@ impl MetaStore {
                 delete.execute(params![key.0, key.1])?;
             }
             put_extents(tx, extents)?;
+            let published_files: BTreeSet<_> = extents.iter().map(|(key, _)| key.0).collect();
+            let mut clean = tx.prepare("DELETE FROM pending_cleanup WHERE file_id = ?1")?;
+            for id in published_files {
+                clean.execute([id])?;
+            }
+            for (&id, ranges) in &changed_ranges {
+                put_lost_ranges(tx, id, ranges)?;
+            }
+            for group in groups {
+                crate::parity::insert(tx, group)?;
+            }
+            for file in replaced_files {
+                crate::parity::prune(tx, file)?;
+            }
             tx.execute("DELETE FROM ssd_undo", [])?;
             Ok(())
         })?;
+        for id in unpacked {
+            self.pack_entries.remove(id);
+        }
+        for (id, ranges) in changed_ranges {
+            self.update_lost_ranges(id, ranges);
+        }
         self.update_extents(extents);
+        Ok(())
+    }
+
+    pub(crate) fn lost_ranges(&self, file_id: u64) -> &[(u64, u64)] {
+        self.lost_ranges.get(&file_id).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn all_lost_ranges(&self) -> Vec<(u64, u64, u64)> {
+        self.lost_ranges
+            .iter()
+            .flat_map(|(&id, ranges)| ranges.iter().map(move |&(offset, len)| (id, offset, len)))
+            .collect()
+    }
+
+    fn update_lost_ranges(&mut self, id: u64, ranges: Vec<(u64, u64)>) {
+        if ranges.is_empty() {
+            self.lost_ranges.remove(&id);
+        } else {
+            self.lost_ranges.insert(id, ranges);
+        }
+    }
+
+    pub(crate) fn allocate_parity_group_id(&mut self) -> Result<u64> {
+        let tx = self.conn.transaction()?;
+        let id = crate::parity::allocate_group_id(&tx)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub(crate) fn commit_parity_compaction(
+        &mut self,
+        disk: u32,
+        offsets: &[(u64, u64)],
+    ) -> Result<()> {
+        self.commit_full(|tx| {
+            crate::parity::commit_compaction(tx, disk, offsets)
+        })
+    }
+
+    pub(crate) fn replace_parity_group(
+        &mut self,
+        old_group_id: u64,
+        new_group: &crate::parity::Group,
+    ) -> Result<()> {
+        self.commit_full(|tx| {
+            tx.execute(
+                "DELETE FROM parity_groups WHERE group_id = ?1",
+                [old_group_id],
+            )?;
+            crate::parity::insert(tx, new_group)
+        })
+    }
+
+    pub(crate) fn publish_repair(
+        &mut self,
+        group: u64,
+        key: StripeKey,
+        old: StripeExtent,
+        new: StripeExtent,
+    ) -> Result<()> {
+        let extents = [(key, new)];
+        self.commit_full(|tx| {
+            put_extents(tx, &extents)?;
+            tx.execute(
+                "UPDATE parity_group_stripes SET disk_offset = ?1, stored_len = ?2, codec = ?3
+                 WHERE group_id = ?4 AND file_id = ?5 AND stripe_idx = ?6 AND disk_offset = ?7",
+                params![new.disk_offset, new.stored_len, new.codec as u8, group, key.0, key.1, old.disk_offset],
+            )?;
+            tx.execute("DELETE FROM pending_cleanup WHERE file_id = ?1", [key.0])?;
+            Ok(())
+        })?;
+        self.update_extents(&extents);
         Ok(())
     }
 
@@ -958,11 +1277,14 @@ impl MetaStore {
     }
 
     pub(crate) fn begin_compaction(&mut self, id: u64, disk: usize) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO pending_compaction VALUES (?1, ?2, 0)",
-            params![id, disk],
-        )?;
-        self.sync()
+        // Recovery must be able to discard the temporary shard if copying stops.
+        self.with_full_sync(|meta| {
+            meta.conn.execute(
+                "INSERT INTO pending_compaction VALUES (?1, ?2, 0)",
+                params![id, disk],
+            )?;
+            Ok(())
+        })
     }
 
     pub(crate) fn prepare_compaction(
@@ -970,16 +1292,18 @@ impl MetaStore {
         id: u64,
         disk: usize,
         extents: &[(StripeKey, StripeExtent)],
+        parity_moves: &[(u64, u64, u64)],
     ) -> Result<()> {
-        self.commit(self.next_file_id, |tx| {
+        self.commit_full(|tx| {
             tx.execute(
                 "UPDATE pending_compaction SET ready = 1 WHERE file_id = ?1 AND disk_idx = ?2",
                 params![id, disk],
             )?;
+            crate::parity::relocate(tx, id, disk, parity_moves)?;
             put_extents(tx, extents)
         })?;
         self.update_extents(extents);
-        self.sync()
+        Ok(())
     }
 
     pub(crate) fn compactions(&self) -> Result<Vec<(u64, usize, bool)>> {
@@ -995,23 +1319,23 @@ impl MetaStore {
             "DELETE FROM pending_compaction WHERE file_id = ?1 AND disk_idx = ?2",
             params![id, disk],
         )?;
-        // Persist marker removal before the temporary name can be reused.
-        self.sync()
+        Ok(())
     }
 
     pub(crate) fn save_undo(&mut self, undo: &[(u64, i64, Vec<u8>)]) -> Result<()> {
         if undo.is_empty() {
             return Ok(());
         }
-        let tx = self.conn.transaction()?;
-        {
+        self.with_full_sync(|meta| {
+            let tx = meta.conn.transaction()?;
             let mut stmt = tx.prepare("INSERT INTO ssd_undo VALUES (?1, ?2, ?3)")?;
             for (id, stripe, data) in undo {
                 stmt.execute(params![id, stripe, data])?;
             }
-        }
-        tx.commit()?;
-        self.sync()
+            drop(stmt);
+            tx.commit()?;
+            Ok(())
+        })
     }
 
     pub(crate) fn undo(&self) -> Result<Vec<(u64, i64, Vec<u8>)>> {
@@ -1035,16 +1359,38 @@ impl MetaStore {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    #[cfg(test)]
+    pub(crate) fn needs_file_cleanup(&self, id: u64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_cleanup WHERE file_id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn clear_cleanup(&self, id: u64) -> Result<()> {
         self.conn
             .execute("DELETE FROM pending_cleanup WHERE file_id = ?1", [id])?;
         Ok(())
     }
 
-    pub(crate) fn prepare_usb_append(&self, id: u64) -> Result<()> {
-        self.conn
-            .execute("INSERT OR IGNORE INTO pending_cleanup VALUES (?1, 0)", [id])?;
+    pub(crate) fn clear_cleanups(&mut self, ids: &[u64]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached("DELETE FROM pending_cleanup WHERE file_id = ?1")?;
+            for id in ids {
+                stmt.execute([id])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
+    }
+
+    pub(crate) fn prepare_usb_append(&self, id: u64) -> Result<bool> {
+        let inserted = self
+            .conn
+            .execute("INSERT OR IGNORE INTO pending_cleanup VALUES (?1, 0)", [id])?;
+        Ok(inserted != 0)
     }
 
     pub(crate) fn publish_shrink(
@@ -1052,7 +1398,14 @@ impl MetaStore {
         entry: FileEntry,
         shrink: Option<(u64, u64)>,
     ) -> Result<()> {
-        self.commit(self.next_file_id, |tx| {
+        let mut ranges = self.lost_ranges(entry.id).to_vec();
+        subtract_range(&mut ranges, entry.size, u64::MAX);
+        let changed = ranges != self.lost_ranges(entry.id);
+        self.commit_full(|tx| {
+            if changed {
+                put_lost_ranges(tx, entry.id, &ranges)?;
+            }
+            packs::invalidate_entry(tx, entry.id)?;
             update(tx, &entry)?;
             if let Some((full_stripes, full_bytes)) = shrink {
                 tx.execute(
@@ -1063,6 +1416,7 @@ impl MetaStore {
                     "DELETE FROM stripe_map WHERE file_id = ?1 AND stripe_idx >= ?2",
                     params![entry.id, full_stripes],
                 )?;
+                crate::parity::prune(tx, entry.id)?;
                 tx.execute(
                     "INSERT OR REPLACE INTO pending_cleanup VALUES (?1, ?2)",
                     params![entry.id, full_bytes],
@@ -1073,6 +1427,8 @@ impl MetaStore {
             tx.execute("DELETE FROM ssd_undo WHERE file_id = ?1", [entry.id])?;
             Ok(())
         })?;
+        self.pack_entries.remove(&entry.id);
+        self.update_lost_ranges(entry.id, ranges);
         if let Some((full, _)) = shrink {
             self.remove_extents(entry.id, full);
         }
@@ -1080,17 +1436,21 @@ impl MetaStore {
         Ok(())
     }
 
-    fn commit(
+    fn commit_full(&mut self, action: impl FnOnce(&Transaction<'_>) -> Result<()>) -> Result<()> {
+        self.with_full_sync(|meta| meta.commit(meta.next_file_id, action))
+    }
+
+    fn commit<T>(
         &mut self,
         next: u64,
-        action: impl FnOnce(&Transaction<'_>) -> Result<()>,
-    ) -> Result<()> {
+        action: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         let generation = self
             .generation
             .checked_add(1)
             .ok_or_else(|| PoolError::InvalidPoolState("metadata generation exhausted".into()))?;
         let tx = self.conn.transaction()?;
-        action(&tx)?;
+        let value = action(&tx)?;
         tx.execute(
             "UPDATE meta_state SET next_file_id = ?1, generation = ?2 WHERE id = 1",
             params![next, generation],
@@ -1098,7 +1458,16 @@ impl MetaStore {
         tx.commit()?;
         self.next_file_id = next;
         self.generation = generation;
-        Ok(())
+        Ok(value)
+    }
+
+    pub(crate) fn checkpoint_passive(&self) -> Result<bool> {
+        let (busy, frames, checkpointed) =
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+                })?;
+        Ok(busy == 0 && frames == checkpointed)
     }
 
     pub fn sync(&mut self) -> Result<()> {
@@ -1192,7 +1561,7 @@ fn invalid_tree() -> PoolError {
     PoolError::InvalidPoolState("invalid metadata tree or state".into())
 }
 
-fn put_extents(tx: &Transaction<'_>, extents: &[(StripeKey, StripeExtent)]) -> Result<()> {
+pub(crate) fn put_extents(tx: &Transaction<'_>, extents: &[(StripeKey, StripeExtent)]) -> Result<()> {
     let mut stmt =
         tx.prepare("INSERT OR REPLACE INTO stripe_map VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
     for &((id, stripe), extent) in extents {
@@ -1208,7 +1577,7 @@ fn put_extents(tx: &Transaction<'_>, extents: &[(StripeKey, StripeExtent)]) -> R
     Ok(())
 }
 
-fn insert(tx: &Transaction<'_>, entry: &FileEntry) -> Result<()> {
+pub(crate) fn insert(tx: &Transaction<'_>, entry: &FileEntry) -> Result<()> {
     tx.execute(
         "INSERT INTO nodes VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
@@ -1238,12 +1607,47 @@ fn update(tx: &Transaction<'_>, entry: &FileEntry) -> Result<()> {
     Ok(())
 }
 
-fn remove(tx: &Transaction<'_>, id: u64) -> Result<()> {
-    tx.execute(
-        "INSERT OR REPLACE INTO pending_cleanup SELECT id, NULL FROM nodes WHERE id = ?1 AND kind = 0",
-        [id],
-    )?;
+fn remove(tx: &Transaction<'_>, id: u64, has_extents: bool) -> Result<bool> {
+    let packed = packs::invalidate_entry(tx, id)?.is_some();
+    let needs_cleanup = !packed || has_extents;
+    if needs_cleanup {
+        tx.execute(
+            "INSERT OR REPLACE INTO pending_cleanup SELECT id, NULL FROM nodes WHERE id = ?1 AND kind = 0",
+            [id],
+        )?;
+    }
     tx.execute("DELETE FROM nodes WHERE id = ?1", [id])?;
+    Ok(needs_cleanup)
+}
+
+fn subtract_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    let mut right = None;
+    ranges.retain_mut(|(offset, len)| {
+        let stop = *offset + *len;
+        if stop <= start || *offset >= end {
+            return true;
+        }
+        if stop > end {
+            right = Some((end, stop - end));
+        }
+        if *offset < start {
+            *len = start - *offset;
+            return true;
+        }
+        false
+    });
+    if let Some(range) = right {
+        let index = ranges.partition_point(|&(offset, _)| offset < range.0);
+        ranges.insert(index, range);
+    }
+}
+
+fn put_lost_ranges(tx: &Transaction<'_>, id: u64, ranges: &[(u64, u64)]) -> Result<()> {
+    tx.execute("DELETE FROM lost_ranges WHERE file_id = ?1", [id])?;
+    let mut insert = tx.prepare("INSERT INTO lost_ranges VALUES (?1, ?2, ?3)")?;
+    for &(offset, len) in ranges {
+        insert.execute(params![id, offset, len])?;
+    }
     Ok(())
 }
 
@@ -1268,7 +1672,7 @@ fn require_directory(entry: &FileEntry) -> Result<()> {
     }
 }
 
-fn path_parts(path: &str) -> Result<Vec<&str>> {
+pub(crate) fn path_parts(path: &str) -> Result<Vec<&str>> {
     let parts: Vec<_> = path
         .split(['/', '\\'])
         .filter(|part| !part.is_empty())
@@ -1287,7 +1691,7 @@ fn valid_name(name: &str) -> bool {
         })
 }
 
-fn name_key(name: &str) -> String {
+pub(crate) fn name_key(name: &str) -> String {
     name.chars()
         .map(|ch| {
             let mut upper = ch.to_uppercase();
@@ -1307,4 +1711,103 @@ pub(crate) fn now_ns() -> i64 {
         .unwrap_or_default()
         .as_nanos()
         .min(i64::MAX as u128) as i64
+}
+
+#[cfg(test)]
+mod inspect_meta_dir_tests {
+    use super::*;
+    use crate::{PoolEngine, PoolInitOptions};
+
+    fn make_pool(temp: &Path, members: usize) -> PoolManifest {
+        let roots: Vec<_> = (0..members)
+            .map(|index| temp.join(format!("member-{index}")))
+            .collect();
+        PoolEngine::init(
+            &roots,
+            PoolInitOptions {
+                pool_name: "Inspected pool".into(),
+                meta_dir: Some(temp.join("metadata")),
+                payload_mask: false,
+                ..PoolInitOptions::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn wal_sync_restores_normal_even_with_a_reader_or_an_action_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let manifest = make_pool(temp.path(), 2);
+        let mut meta = MetaStore::open(&manifest.meta_dir, &manifest.pool_id).unwrap();
+        let synchronous = |meta: &MetaStore| {
+            meta.conn
+                .pragma_query_value(None, "synchronous", |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(synchronous(&meta), 1);
+        let reader = Connection::open(manifest.meta_dir.join(DB_NAME)).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let before: i64 = reader
+            .query_row("SELECT generation FROM meta_state", [], |row| row.get(0))
+            .unwrap();
+        meta.create("file", NodeKind::File, 0).unwrap();
+        let created = meta.generation();
+        meta.flush_wal().unwrap();
+        assert!(meta.generation() > created);
+        assert_eq!(synchronous(&meta), 1);
+        let pinned: i64 = reader
+            .query_row("SELECT generation FROM meta_state", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(pinned, before);
+
+        let result = meta.with_full_sync(|meta| {
+            assert_eq!(synchronous(meta), 2);
+            Err::<(), _>(PoolError::NotFound)
+        });
+        assert!(matches!(result, Err(PoolError::NotFound)));
+        assert_eq!(synchronous(&meta), 1);
+
+        meta.durable_maintenance().unwrap();
+        meta.flush_wal().unwrap();
+        assert_eq!(synchronous(&meta), 2);
+    }
+
+    #[test]
+    fn inspect_meta_dir_reads_identity_and_members_without_changing_existing_db() {
+        // Existing metadata is inspected for recovery/re-registration. Inspection must not
+        // migrate or otherwise rewrite the metadata database.
+        let temp = tempfile::tempdir().unwrap();
+        let manifest = make_pool(temp.path(), 3);
+        let db_path = manifest.meta_dir.join(DB_NAME);
+        let before = fs::read(&db_path).unwrap();
+
+        let inspected = inspect_meta_dir(&manifest.meta_dir).unwrap();
+
+        assert_eq!(inspected.pool_id, manifest.pool_id);
+        assert_eq!(inspected.pool_name, "Inspected pool");
+        assert_eq!(inspected.expected_member_ids, vec![0, 1, 2]);
+        assert_eq!(fs::read(db_path).unwrap(), before);
+    }
+
+    #[test]
+    fn inspect_meta_dir_keeps_members_when_manifest_settings_cannot_be_parsed() {
+        // A damaged settings JSON should only remove the display name; pool identity and member
+        // IDs still come from their independent metadata columns.
+        let temp = tempfile::tempdir().unwrap();
+        let manifest = make_pool(temp.path(), 2);
+        let db_path = manifest.meta_dir.join(DB_NAME);
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE meta_state SET settings = ?1 WHERE id = 1",
+            ["not a manifest"],
+        )
+        .unwrap();
+        drop(conn);
+
+        let inspected = inspect_meta_dir(&manifest.meta_dir).unwrap();
+
+        assert_eq!(inspected.pool_id, manifest.pool_id);
+        assert_eq!(inspected.pool_name, "");
+        assert_eq!(inspected.expected_member_ids, vec![0, 1]);
+    }
 }

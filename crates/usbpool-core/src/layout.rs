@@ -33,6 +33,7 @@ pub trait LayoutEngine: Send + Sync {
     fn shard_sizes_for_file(&self, file_id: u64, file_size: u64) -> Vec<u64>;
 }
 
+/// Fixed RAID 0 stripe mapping for callers with contiguous member indices.
 #[derive(Clone, Debug)]
 pub struct Raid0Layout {
     disks: usize,

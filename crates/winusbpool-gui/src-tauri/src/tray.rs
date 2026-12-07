@@ -1,4 +1,4 @@
-use std::sync::atomic::Ordering;
+use std::{collections::BTreeSet, sync::atomic::Ordering};
 
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -6,7 +6,14 @@ use tauri::{
     AppHandle, Emitter, Manager,
 };
 
-use crate::{commands, state::AppState};
+use crate::{
+    commands,
+    config::RegisteredPool,
+    i18n::{is_ko, t},
+    log::{log, Level},
+    state::{AppState, RecoverLock},
+    Result,
+};
 
 const TRAY: &str = "winusbpool";
 
@@ -16,14 +23,123 @@ pub fn show_window(app: &AppHandle) {
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
+    if let Some(tray) = app.tray_by_id(TRAY) {
+        let _ = tray.set_tooltip(Some("WinUsbPool"));
+    }
+}
+
+pub fn hide_window(app: &AppHandle) -> Result<()> {
+    if let Some(window) = app.get_webview_window("main") {
+        crate::fallible(window.hide())?;
+    }
+    if let Some(tray) = app.tray_by_id(TRAY) {
+        let _ = tray.set_tooltip(Some(t(
+            "WinUsbPool · 트레이에서 실행 중 (아이콘을 클릭하면 열려요)",
+            "WinUsbPool · Running in the tray (click the icon to open)",
+        )));
+    }
+    log(
+        app,
+        Level::Info,
+        t("트레이에서 계속 실행 중", "Running in the tray."),
+    );
+    Ok(())
 }
 
 pub fn notify_error(app: &AppHandle, error: String) {
+    log(app, Level::Error, error.clone());
     if let Some(tray) = app.tray_by_id(TRAY) {
         let tooltip: String = format!("WinUsbPool · {error}").chars().take(120).collect();
         let _ = tray.set_tooltip(Some(tooltip));
     }
     let _ = app.emit("app://error", error);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TrayMenuEntry {
+    Separator,
+    Item {
+        id: String,
+        label: String,
+        enabled: bool,
+    },
+}
+
+impl TrayMenuEntry {
+    fn item(id: impl Into<String>, label: impl Into<String>, enabled: bool) -> Self {
+        Self::Item {
+            id: id.into(),
+            label: label.into(),
+            enabled,
+        }
+    }
+}
+
+fn tray_menu_entries(
+    pools: &[RegisteredPool],
+    mounted: &BTreeSet<String>,
+    draining: &BTreeSet<String>,
+    korean: bool,
+    expired: bool,
+) -> Vec<TrayMenuEntry> {
+    use TrayMenuEntry::Separator;
+
+    let label = |ko: &'static str, en: &'static str| if korean { ko } else { en };
+    let mut entries = vec![TrayMenuEntry::item(
+        "show",
+        label("열기", "Open WinUsbPool"),
+        true,
+    )];
+    let mut mounted_count = 0;
+    for pool in if expired { &[] } else { pools } {
+        entries.push(Separator);
+        let is_mounted = mounted.contains(&pool.pool_id);
+        let is_draining = draining.contains(&pool.pool_id);
+        let action = if is_draining {
+            label("드레인 중", "Draining")
+        } else if is_mounted {
+            label("안전 언마운트", "Safely unmount")
+        } else {
+            label("마운트", "Mount")
+        };
+        entries.push(TrayMenuEntry::item(
+            format!("toggle:{}", pool.pool_id),
+            format!("{} ({}) · {action}", pool.name, pool.mount_point),
+            !is_draining,
+        ));
+        if is_mounted {
+            mounted_count += 1;
+            let point = &pool.mount_point;
+            let open_label = if korean {
+                format!("탐색기에서 {point} 열기")
+            } else {
+                format!("Open {point} in File Explorer")
+            };
+            entries.push(TrayMenuEntry::item(
+                format!("open:{}", pool.pool_id),
+                open_label,
+                true,
+            ));
+        }
+    }
+    if mounted_count >= 2 {
+        entries.push(Separator);
+        entries.push(TrayMenuEntry::item(
+            "unmount_all",
+            label("모두 안전 언마운트", "Safely unmount all"),
+            true,
+        ));
+    }
+    entries.push(Separator);
+    entries.push(TrayMenuEntry::item(
+        "quit",
+        label(
+            "완전 종료 (모두 안전 언마운트)",
+            "Quit completely (safely unmount all)",
+        ),
+        true,
+    ));
+    entries
 }
 
 pub fn refresh_tray_menu(app: &AppHandle) -> tauri::Result<()> {
@@ -32,53 +148,23 @@ pub fn refresh_tray_menu(app: &AppHandle) -> tauri::Result<()> {
     };
     let state = app.state::<AppState>();
     let config = state.config();
-    let active: Vec<_> = state.mounts.lock().unwrap().keys().cloned().collect();
-    let draining = state.draining.lock().unwrap().clone();
+    let mounted = state.mounts.lock_recover().keys().cloned().collect();
+    let draining = state.draining.lock_recover().clone();
     let menu = Menu::new(app)?;
-    menu.append(&MenuItem::with_id(
-        app,
-        "show",
-        "WinUsbPool 열기",
-        true,
-        None::<&str>,
-    )?)?;
-    if !config.pools.is_empty() {
-        menu.append(&PredefinedMenuItem::separator(app)?)?;
-    }
-    for pool in config.pools {
-        let mounted = active.contains(&pool.pool_id);
-        let action = if mounted {
-            "안전 언마운트"
-        } else if draining.contains(&pool.pool_id) {
-            "드레인 중"
-        } else {
-            "마운트"
-        };
-        menu.append(&MenuItem::with_id(
-            app,
-            format!("toggle:{}", pool.pool_id),
-            format!("{} ({}) · {action}", pool.name, pool.mount_point),
-            !draining.contains(&pool.pool_id),
-            None::<&str>,
-        )?)?;
-        if mounted {
-            menu.append(&MenuItem::with_id(
-                app,
-                format!("open:{}", pool.pool_id),
-                format!("{} 탐색기 열기", pool.mount_point),
-                true,
-                None::<&str>,
-            )?)?;
+    for entry in tray_menu_entries(
+        &config.pools,
+        &mounted,
+        &draining,
+        is_ko(),
+        commands::is_usage_expired(),
+    ) {
+        match entry {
+            TrayMenuEntry::Separator => menu.append(&PredefinedMenuItem::separator(app)?)?,
+            TrayMenuEntry::Item { id, label, enabled } => {
+                menu.append(&MenuItem::with_id(app, id, label, enabled, None::<&str>)?)?;
+            }
         }
     }
-    menu.append(&PredefinedMenuItem::separator(app)?)?;
-    menu.append(&MenuItem::with_id(
-        app,
-        "quit",
-        "모두 안전 언마운트 후 종료",
-        true,
-        None::<&str>,
-    )?)?;
     tray.set_menu(Some(menu))
 }
 
@@ -106,6 +192,15 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
             match id {
                 "show" => show_window(app),
                 "quit" => request_exit(app),
+                _ if commands::is_usage_expired() => return,
+                "unmount_all" => {
+                    let app = app.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        if let Err(error) = commands::unmount_all_registered(&app, false) {
+                            notify_error(&app, error);
+                        }
+                    });
+                }
                 _ => {
                     let Some((action, pool_id)) = id.split_once(':') else {
                         return;
@@ -113,8 +208,7 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
                     let state = app.state::<AppState>();
                     let point = state
                         .mounts
-                        .lock()
-                        .unwrap()
+                        .lock_recover()
                         .get(pool_id)
                         .map(|m| m.mount_point.clone());
                     if action == "open" {
@@ -149,25 +243,188 @@ pub fn request_exit(app: &AppHandle) {
     if state.exiting.swap(true, Ordering::AcqRel) {
         return;
     }
+    log(
+        app,
+        Level::Info,
+        t("완전 종료를 요청했어요.", "Quit requested."),
+    );
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let _guard = state.operation.lock().unwrap();
-        let ids: Vec<_> = state.mounts.lock().unwrap().keys().cloned().collect();
-        let mut errors = Vec::new();
-        for id in ids {
-            if let Err(error) = commands::unmount_locked(&app, &state, &id, false) {
-                errors.push(error);
+        let errors = {
+            let _guard = state.operation.lock_recover();
+            let errors = commands::unmount_all_locked(&state, |id| {
+                commands::unmount_locked(&app, &state, id, true)
+            });
+            if !errors.is_empty() {
+                state.exiting.store(false, Ordering::Release);
             }
-        }
+            errors
+        };
         if !errors.is_empty() {
-            state.exiting.store(false, Ordering::Release);
             show_window(&app);
             notify_error(&app, errors.join(" / "));
             return;
         }
-        state.watcher.lock().unwrap().take();
+        let watcher = state.watcher.lock_recover().take();
+        drop(watcher);
         state.exit_ready.store(true, Ordering::Release);
+        log(
+            &app,
+            Level::Info,
+            t("WinUsbPool을 종료해요.", "WinUsbPool is exiting."),
+        );
         app.exit(0);
     });
+}
+
+pub fn request_fast_shutdown(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state.exiting.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
+    finish_fast_shutdown(app);
+    // Drop outside the lock. The watcher recognizes its own callback thread.
+    let watcher = state.watcher.lock_recover().take();
+    drop(watcher);
+    app.exit(0);
+}
+
+pub fn finish_fast_shutdown(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    state.exiting.store(true, Ordering::Release);
+    let errors = {
+        let _guard = state.operation.lock_recover();
+        if state.exit_ready.load(Ordering::Acquire) {
+            return;
+        }
+        // A failed graceful quit can clear the flag while this call waits for the lock.
+        state.exiting.store(true, Ordering::Release);
+        let errors = commands::unmount_all_locked(&state, |id| {
+            commands::unmount_locked(app, &state, id, false)
+        });
+        state.exit_ready.store(true, Ordering::Release);
+        errors
+    };
+    for error in errors {
+        log(app, Level::Error, error);
+    }
+    log(
+        app,
+        Level::Info,
+        t(
+            "Windows 종료 요청을 처리했어요.",
+            "Windows shutdown handled.",
+        ),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{tray_menu_entries, TrayMenuEntry};
+    use crate::config::{default_cache_mb, default_ram_cache_mb, RegisteredPool};
+    use std::collections::BTreeSet;
+    use usbpool_core::{CacheMode, CompressionCodec};
+    use TrayMenuEntry::Separator;
+
+    fn pool(id: &str, name: &str, point: &str) -> RegisteredPool {
+        RegisteredPool {
+            pool_id: id.into(),
+            name: name.into(),
+            meta_dir: id.into(),
+            mount_point: point.into(),
+            auto_mount: false,
+            cache_mode: CacheMode::WriteBack,
+            ram_cache_mb: default_ram_cache_mb(),
+            cache_mb: default_cache_mb(),
+            compression: CompressionCodec::Zstd,
+            usb_speed_limit_percent: crate::config::default_usb_speed_limit_percent(),
+            auto_tier_enabled: false,
+        }
+    }
+
+    #[test]
+    fn tray_lists_each_pool_and_offers_bulk_unmount_for_two_mounts() {
+        // Each pool gets its own toggle. Mounted pools also get an Explorer item,
+        // and a drain in progress disables that pool's toggle.
+        let pools = [
+            pool("archive", "Archive", "X:"),
+            pool("media", "Media", "Y:"),
+            pool("photos", "Photos", "Z:"),
+            pool("backup", "Backup", "W:"),
+        ];
+        let mounted = BTreeSet::from(["archive".into(), "media".into()]);
+        let draining = BTreeSet::from(["photos".into()]);
+        let item = TrayMenuEntry::item;
+        assert_eq!(
+            tray_menu_entries(&pools, &mounted, &draining, false, false),
+            vec![
+                item("show", "Open WinUsbPool", true),
+                Separator,
+                item("toggle:archive", "Archive (X:) · Safely unmount", true),
+                item("open:archive", "Open X: in File Explorer", true),
+                Separator,
+                item("toggle:media", "Media (Y:) · Safely unmount", true),
+                item("open:media", "Open Y: in File Explorer", true),
+                Separator,
+                item("toggle:photos", "Photos (Z:) · Draining", false),
+                Separator,
+                item("toggle:backup", "Backup (W:) · Mount", true),
+                Separator,
+                item("unmount_all", "Safely unmount all", true),
+                Separator,
+                item("quit", "Quit completely (safely unmount all)", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn tray_omits_bulk_unmount_with_only_one_mounted_pool() {
+        // A detached pool that's still draining does not count as a mounted pool.
+        let pools = [pool("media", "미디어", "Y:"), pool("photos", "사진", "Z:")];
+        let mounted = BTreeSet::from(["media".into()]);
+        let draining = BTreeSet::from(["photos".into()]);
+        let item = TrayMenuEntry::item;
+        assert_eq!(
+            tray_menu_entries(&pools, &mounted, &draining, true, false),
+            vec![
+                item("show", "열기", true),
+                Separator,
+                item("toggle:media", "미디어 (Y:) · 안전 언마운트", true),
+                item("open:media", "탐색기에서 Y: 열기", true),
+                Separator,
+                item("toggle:photos", "사진 (Z:) · 드레인 중", false),
+                Separator,
+                item("quit", "완전 종료 (모두 안전 언마운트)", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn tray_without_registered_pools_shows_open_and_quit() {
+        // The shared actions are available even before the user registers a pool.
+        assert_eq!(
+            tray_menu_entries(&[], &BTreeSet::new(), &BTreeSet::new(), true, false),
+            vec![
+                TrayMenuEntry::item("show", "열기", true),
+                Separator,
+                TrayMenuEntry::item("quit", "완전 종료 (모두 안전 언마운트)", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn expired_tray_only_offers_open_and_quit() {
+        let pools = [pool("media", "Media", "Y:"), pool("photos", "Photos", "Z:")];
+        let mounted = BTreeSet::from(["media".into(), "photos".into()]);
+        assert_eq!(
+            tray_menu_entries(&pools, &mounted, &BTreeSet::new(), false, true),
+            vec![
+                TrayMenuEntry::item("show", "Open WinUsbPool", true),
+                Separator,
+                TrayMenuEntry::item("quit", "Quit completely (safely unmount all)", true),
+            ]
+        );
+    }
 }

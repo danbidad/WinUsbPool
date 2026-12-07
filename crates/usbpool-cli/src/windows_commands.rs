@@ -12,8 +12,10 @@ use clap::{Args, Subcommand};
 use usbpool_core::{MemberTarget, PoolManifest};
 use usbpool_win::{
     admin::{run_admin_batch, AdminBatchRequest, AdminOp, AdminOpResult},
-    backup::{backup_volume_data, inspect_existing_data},
-    mount_ops::validate_exfat_format,
+    backup::{
+        backup_volume_data, inspect_existing_data, inspect_reviewed_data, BackupVerificationLevel,
+    },
+    mount_ops::{validate_exfat_format, verify_volume_before_format},
     protection::{default_meta_root, inspect_protection},
     volumes::{
         default_backup_root, default_mount_root, list_volumes, mount_point_volume_guid,
@@ -67,9 +69,9 @@ pub(crate) enum VolumeCommand {
 
 #[derive(Subcommand)]
 pub(crate) enum ProtectCommand {
-    /// Show Defender, antivirus, and Windows Search status without elevation.
+    /// Show Defender, antivirus, Windows Search, and NTFS compression status without elevation.
     Status(BackendPaths),
-    /// Apply Defender and Windows Search exclusions to backend folders.
+    /// Apply Defender and Windows Search exclusions and clear NTFS compression in backend folders.
     Apply(BackendPaths),
 }
 
@@ -83,8 +85,10 @@ pub(crate) struct BackendPaths {
 
 pub(crate) fn drive_letter(input: &str) -> std::result::Result<char, String> {
     match input.as_bytes() {
-        [letter] if letter.is_ascii_alphabetic() => Ok(letter.to_ascii_uppercase().into()),
-        _ => Err("expected one drive letter (A–Z)".into()),
+        [letter] if matches!(letter.to_ascii_uppercase(), b'C'..=b'Z') => {
+            Ok(letter.to_ascii_uppercase().into())
+        }
+        _ => Err("expected one drive letter (C–Z)".into()),
     }
 }
 
@@ -181,7 +185,9 @@ fn format(
         .into());
     }
     let root = Path::new(&info.volume_guid);
-    let data = inspect_existing_data(root)?;
+    let data = inspect_reviewed_data(root, &AtomicBool::new(false))?;
+    let approved_fingerprint = data.fingerprint.clone();
+    let expected_counts = data.user_data_counts();
     if !yes {
         eprintln!(
             "Format {} ({}, {}) as exFAT? This erases the volume. {} user files, {} folders. {}",
@@ -206,11 +212,11 @@ fn format(
             return Err(WinError::Cancelled.into());
         }
     }
-    let expected_data = if data.has_user_data && !no_backup {
-        let cancel = Arc::new(AtomicBool::new(false));
+    let backup_dir = backup_dir.unwrap_or_else(default_backup_root);
+    let cancel = Arc::new(AtomicBool::new(false));
+    if data.has_user_data && !no_backup {
         let ctrl_c = Arc::clone(&cancel);
         ctrlc::set_handler(move || ctrl_c.store(true, Ordering::Relaxed))?;
-        let backup_dir = backup_dir.unwrap_or_else(default_backup_root);
         let mut last_percent = None;
         let manifest = backup_volume_data(
             root,
@@ -230,22 +236,31 @@ fn format(
                 }
             },
         )?;
-        eprintln!("Backup verified at {}", manifest.backup_dir.display());
         if cancel.load(Ordering::Relaxed) {
             return Err(WinError::Cancelled.into());
         }
-        Some(manifest.user_data_counts())
-    } else if no_backup {
-        None
-    } else {
-        Some(data.user_data_counts())
-    };
+        if manifest.source_fingerprint.as_deref() != Some(approved_fingerprint.as_str())
+            || manifest.verification_level() != BackupVerificationLevel::ContentHashes
+        {
+            return Err(WinError::CommandFailed(
+                "backup does not match the reviewed volume data; retry the format command".into(),
+            )
+            .into());
+        }
+        eprintln!("Backup verified at {}", manifest.backup_dir.display());
+    }
+    verify_volume_before_format(root, Some(expected_counts), Some(&approved_fingerprint))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(WinError::Cancelled.into());
+    }
     if !matches!(
         run_admin(AdminOp::FormatExfat {
             volume_guid: info.volume_guid,
             label: label.into(),
             cluster_bytes: cluster,
-            expected_data,
+            expected_data: Some(expected_counts),
+            expected_fingerprint: Some(approved_fingerprint),
+            storage_paths: vec![default_meta_root(), default_mount_root(), backup_dir],
         })?,
         AdminOpResult::FormatExfat
     ) {

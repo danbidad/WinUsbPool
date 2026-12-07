@@ -119,21 +119,25 @@ fn compressed_shards_reopen_with_parallel_and_unaligned_reads() {
         pool.drain_cache().unwrap();
         let physical = fixture.shard_bytes(id);
         assert!(physical > 0 && physical < data.len() as u64 * 30 / 100);
-        assert_eq!(pool.stats().physical_usb_bytes, physical);
-        assert_eq!(pool.stats().logical_usb_bytes, (20 * STRIPE) as u64);
-        assert_eq!(
-            pool.stats()
-                .disks
-                .iter()
-                .map(|disk| disk.write_ops)
-                .sum::<u64>(),
-            6
-        );
+        let frame_bytes = 20 * 44 + 3 * (42 + "bulk.txt".len() as u64);
+        let db = Connection::open(fixture.meta.join("meta.db")).unwrap();
+        let pack_bytes: u64 = db.query_row(
+            "SELECT sum(stored_len + 36) FROM small_packs", [], |row| row.get(0)
+        ).unwrap();
+        drop(db);
+        assert_eq!(pool.stats().physical_usb_bytes + frame_bytes, physical + pack_bytes);
+        assert_eq!(pool.stats().logical_usb_bytes, data.len() as u64);
+        let stats = pool.stats();
+        assert!(stats.disks.iter().all(|disk| disk.write_ops > 0));
+        let write_ops: u64 = stats.disks.iter().map(|disk| disk.write_ops).sum();
+        // Scheduling and placement can vary the number of members touched
+        // per batch. Writes must still be coalesced by member.
+        assert!(write_ops < 20, "uncoalesced member writes: {write_ops}");
         assert!(!fixture.stage(id).exists());
         pool.shutdown().unwrap();
 
         let info = PoolEngine::inspect(&fixture.roots).unwrap();
-        assert_eq!(info.physical_usb_bytes, physical);
+        assert_eq!(info.physical_usb_bytes + frame_bytes, physical + pack_bytes);
         let pool = fixture.open(PoolOpenOptions::default());
         read(&pool, id, 0, &data);
         for start in [17, STRIPE - 29, 5 * STRIPE + 923, 18 * STRIPE - 107] {
@@ -243,7 +247,10 @@ fn compaction_reclaims_appended_compressed_extents_and_preserves_data() {
         read(&pool, id, 0, &data);
         if physical < peak {
             assert!(peak - physical > 850_000);
-            assert_eq!(physical, pool.stats().physical_usb_bytes);
+            assert_eq!(
+                physical,
+                pool.stats().physical_usb_bytes + 44 + 42 + "compact.bin".len() as u64
+            );
             pool.shutdown().unwrap();
             let pool = fixture.open(PoolOpenOptions::default());
             read(&pool, id, 0, &data);
@@ -293,31 +300,35 @@ fn reserved_capacity_is_excluded_per_member() {
 
 #[test]
 fn cooldown_and_limit_pause_background_batches_but_drain_interrupts() {
+    const BATCH: usize = 16 * STRIPE;
     for (limit, cooldown) in [(1, 0), (0, 5000)] {
         let fixture = Fixture::new(
             1,
             PoolInitOptions {
                 compression: CompressionCodec::None,
                 reserve_percent: 0,
+                ram_cache_bytes: (2 * BATCH) as u64,
                 ..PoolInitOptions::default()
             },
         );
         let pool = fixture.open(PoolOpenOptions {
-            destage_grace_ms: Some(0),
+            destage_grace_ms: Some(60_000),
             destage_limit_mbps_override: Some(limit),
             destage_cooldown_ms_override: Some(cooldown),
             ..PoolOpenOptions::default()
         });
         let id = pool.create_file("regular.bin", 0).unwrap().id;
-        let data = vec![42; STRIPE * 20];
+        // Each write reaches the force threshold, isolating the pause from grace.
+        let data = vec![42; BATCH];
         pool.write_at(id, 0, &data).unwrap();
-        until(|| pool.stats().logical_usb_bytes >= (STRIPE * 16) as u64);
+        until(|| pool.stats().logical_usb_bytes == BATCH as u64);
+        pool.write_at(id, BATCH as u64, &data).unwrap();
         std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(pool.stats().logical_usb_bytes, (STRIPE * 16) as u64);
+        assert_eq!(pool.stats().logical_usb_bytes, BATCH as u64);
         let drain = Instant::now();
         pool.drain_cache().unwrap();
         assert!(drain.elapsed() < Duration::from_secs(3));
-        assert_eq!(pool.stats().logical_usb_bytes, data.len() as u64);
+        assert_eq!(pool.stats().logical_usb_bytes, (2 * BATCH) as u64);
     }
 }
 
@@ -395,8 +406,10 @@ fn idle_time_and_lru_budget_demote_and_reclaim_staging() {
     pool.write_at(first, 0, &data).unwrap();
     pool.write_at(second, 0, &data).unwrap();
     until(|| {
-        pool.stat_id(first).unwrap().tier == FileTier::Normal && !fixture.stage(first).exists()
+        pool.stat_id(first).unwrap().tier == FileTier::Normal
+            && pool.stats().clean_cache_bytes == (2 * STRIPE) as u64
     });
+    assert!(fixture.stage(first).is_file());
     assert_eq!(pool.stat_id(second).unwrap().tier, FileTier::HotRule);
     assert!(fixture.shard_bytes(first) > 0);
     assert_eq!(fixture.shard_bytes(second), 0);
@@ -406,8 +419,12 @@ fn idle_time_and_lru_budget_demote_and_reclaim_staging() {
         ..PoolOpenOptions::default()
     });
     until(|| {
-        pool.stat_id(second).unwrap().tier == FileTier::Normal && !fixture.stage(second).exists()
+        pool.stat_id(second).unwrap().tier == FileTier::Normal
+            && pool.stats().pending_dirty_stripes == 0
+            && pool.stats().clean_cache_bytes == (2 * STRIPE) as u64
     });
+    assert!(fixture.stage(second).is_file());
+    assert_eq!(pool.stats().clean_cache_bytes, (2 * STRIPE) as u64);
     for id in [first, second] {
         assert!(fixture.shard_bytes(id) < data.len() as u64 / 10);
         read(&pool, id, 0, &data);
@@ -556,6 +573,7 @@ fn reopening_trims_unindexed_appends_and_preserves_dirty_ssd_data() {
     pool.write_at(id, 0, &latest).unwrap();
     pool.shutdown_with_mode(false).unwrap();
     let shard = shard_path(&fixture.roots[0], id);
+    let committed_end = file_bytes(&shard);
     fs::OpenOptions::new()
         .append(true)
         .open(&shard)
@@ -564,7 +582,7 @@ fn reopening_trims_unindexed_appends_and_preserves_dirty_ssd_data() {
         .unwrap();
 
     let pool = fixture.open(PoolOpenOptions::default());
-    assert_eq!(file_bytes(&shard), STRIPE as u64);
+    assert_eq!(file_bytes(&shard), committed_end);
     read(&pool, id, 0, &latest);
     pool.drain_cache().unwrap();
     read(&pool, id, 0, &latest);

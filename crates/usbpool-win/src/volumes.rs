@@ -1,18 +1,19 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap, HashSet},
     ffi::OsString,
     fs, io, mem,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
-use usbpool_core::PoolManifest;
+use usbpool_core::{config::APP_DATA_DIR, PoolManifest};
 use uuid::Uuid;
 use windows_sys::{
     core::GUID,
     Win32::{
-        Foundation::{ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE},
+        Foundation::{ERROR_NO_MORE_FILES, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE},
         Storage::FileSystem::*,
         System::{
             Ioctl::*,
@@ -27,11 +28,15 @@ use windows_sys::{
 };
 
 use crate::{
+    usb_topology::UsbTopologyProbe,
     win::{
-        existing_ancestor, from_wide, ok, path_with_slash, powershell, wide, Handle, QuietVolumes,
+        existing_ancestor, from_wide, ok, path_with_slash, powershell_with_timeout, wide, Handle,
+        QuietVolumes,
     },
     Result, WinError,
 };
+
+pub use crate::usb_topology::{analyze_usb_hub_groups, detect_shared_hub_warnings, UsbLinkSpeed};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DriveKind {
@@ -58,6 +63,17 @@ pub enum BusKind {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LocalStorageCheck {
+    pub is_ssd: Option<bool>,
+    pub has_seek_penalty: Option<bool>,
+    pub bus_type: BusKind,
+    pub is_removable: bool,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VolumePoolMembership {
     pub pool_id: String,
     pub pool_name: String,
@@ -70,6 +86,14 @@ pub struct VolumeInfo {
     pub volume_guid: String,
     pub disk_number: Option<u32>,
     pub partition_number: Option<u32>,
+    #[serde(default)]
+    pub disk_partition_count: u32,
+    #[serde(default)]
+    pub disk_total_bytes: u64,
+    #[serde(default)]
+    pub can_merge_disk_format: bool,
+    #[serde(default)]
+    pub merge_block_reason: Option<String>,
     pub drive_letter: Option<char>,
     pub mount_folders: Vec<PathBuf>,
     pub access_paths: Vec<String>,
@@ -77,6 +101,12 @@ pub struct VolumeInfo {
     pub filesystem: String,
     pub drive_type: DriveKind,
     pub bus_type: BusKind,
+    #[serde(default)]
+    pub usb_hub_id: Option<String>,
+    #[serde(default)]
+    pub usb_speed: UsbLinkSpeed,
+    #[serde(default)]
+    pub usb_speed_warning: Option<String>,
     pub product_name: String,
     pub total_bytes: u64,
     pub free_bytes: u64,
@@ -122,9 +152,51 @@ impl Drop for VolumeSearch {
     }
 }
 
+/// Check the current volume names without opening or inspecting any volume.
+pub fn volume_guid_exists(guid: &str) -> Result<bool> {
+    let guid = canonical_guid(guid)
+        .ok_or_else(|| WinError::InvalidInput("expected a volume GUID".into()))?;
+    let _quiet = QuietVolumes::new()?;
+    let mut name = [0u16; 64];
+    let handle = unsafe { FindFirstVolumeW(name.as_mut_ptr(), name.len() as u32) };
+    if handle == INVALID_HANDLE_VALUE {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+            Ok(false)
+        } else {
+            Err(error.into())
+        };
+    }
+    let search = VolumeSearch(handle);
+    loop {
+        if from_wide(&name)
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&guid)
+        {
+            return Ok(true);
+        }
+        if unsafe { FindNextVolumeW(search.0, name.as_mut_ptr(), name.len() as u32) } == 0 {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                Ok(false)
+            } else {
+                Err(error.into())
+            };
+        }
+    }
+}
+
 pub fn list_volumes(include_empty_readers: bool) -> Result<Vec<VolumeInfo>> {
     let _quiet = QuietVolumes::new()?;
     let protection = ProtectionInventory::read();
+    let mut volumes = enumerate_volumes(&protection)?;
+    if !include_empty_readers {
+        volumes.retain(|info| info.has_media && info.total_bytes != 0);
+    }
+    Ok(volumes)
+}
+
+fn enumerate_volumes(protection: &ProtectionInventory) -> Result<Vec<VolumeInfo>> {
     let mut name = [0u16; 64];
     let handle = unsafe { FindFirstVolumeW(name.as_mut_ptr(), name.len() as u32) };
     if handle == INVALID_HANDLE_VALUE {
@@ -132,11 +204,15 @@ pub fn list_volumes(include_empty_readers: bool) -> Result<Vec<VolumeInfo>> {
     }
     let search = VolumeSearch(handle);
     let mut volumes = Vec::new();
+    let mut usb_topology = UsbTopologyProbe::default();
+    let mut disks = HashMap::new();
     loop {
-        let info = inspect_volume(from_wide(&name).to_string_lossy().into_owned(), &protection);
-        if include_empty_readers || (info.has_media && info.total_bytes != 0) {
-            volumes.push(info);
-        }
+        volumes.push(inspect_volume(
+            from_wide(&name).to_string_lossy().into_owned(),
+            protection,
+            &mut usb_topology,
+            &mut disks,
+        ));
         if unsafe { FindNextVolumeW(search.0, name.as_mut_ptr(), name.len() as u32) } == 0 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
@@ -145,7 +221,132 @@ pub fn list_volumes(include_empty_readers: bool) -> Result<Vec<VolumeInfo>> {
             return Err(error.into());
         }
     }
+    let mut disk_volumes = HashMap::<_, Vec<_>>::new();
+    for (index, volume) in volumes.iter().enumerate() {
+        if let Some(number) = volume.disk_number {
+            disk_volumes.entry(number).or_default().push(index);
+        }
+    }
+    for (number, indices) in disk_volumes {
+        let group: Vec<_> = indices.iter().map(|&index| &volumes[index]).collect();
+        if !has_multiple_partitions(&group) {
+            continue;
+        }
+        let reason = protection.disk_merge_block_reason(number, &group);
+        for index in indices {
+            volumes[index].can_merge_disk_format = reason.is_none();
+            volumes[index].merge_block_reason = reason.map(str::to_owned);
+        }
+    }
     Ok(volumes)
+}
+
+fn has_multiple_partitions(volumes: &[&VolumeInfo]) -> bool {
+    volumes.len() >= 2 || volumes.iter().any(|v| v.disk_partition_count >= 2)
+}
+
+pub fn ensure_disk_mergeable(
+    disk_number: u32,
+    storage_paths: &[PathBuf],
+) -> Result<Vec<VolumeInfo>> {
+    let _quiet = QuietVolumes::new()?;
+    ensure_disk_mergeable_with_inventory(disk_number, storage_paths, &ProtectionInventory::read())
+}
+
+pub(crate) fn ensure_disk_mergeable_with_inventory(
+    disk_number: u32,
+    storage_paths: &[PathBuf],
+    protection: &ProtectionInventory,
+) -> Result<Vec<VolumeInfo>> {
+    let targets: Vec<_> = enumerate_volumes(protection)?
+        .into_iter()
+        .filter(|v| v.disk_number == Some(disk_number))
+        .collect();
+    let first = targets
+        .first()
+        .ok_or_else(|| WinError::VolumeNotFound(format!("disk {disk_number}")))?;
+    if !first.can_merge_disk_format {
+        return Err(WinError::ProtectedVolume(format!(
+            "disk {disk_number}: {}",
+            first
+                .merge_block_reason
+                .as_deref()
+                .unwrap_or("the disk does not have multiple partitions or volumes")
+        )));
+    }
+    ensure_storage_paths_outside(&targets, storage_paths)?;
+    Ok(targets)
+}
+
+pub fn verify_disk_volume_guids<'a>(
+    volumes: &[VolumeInfo],
+    reviewed_guids: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    let current: HashSet<_> = volumes
+        .iter()
+        .map(|v| v.volume_guid.to_ascii_lowercase())
+        .collect();
+    let mut reviewed = HashSet::new();
+    for guid in reviewed_guids {
+        if !reviewed.insert(guid.to_ascii_lowercase()) {
+            return Err(WinError::InvalidInput(
+                "a disk volume was reviewed twice".into(),
+            ));
+        }
+    }
+    if current != reviewed {
+        return Err(WinError::InvalidInput(
+            "the disk's volume list changed; inspect the disk again".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Identify pool members on volumes currently connected at USB 3.x speeds.
+pub fn usb3_member_roots(member_roots: &[PathBuf]) -> BTreeSet<PathBuf> {
+    let Ok(volumes) = list_volumes(true) else {
+        return BTreeSet::new();
+    };
+    member_roots
+        .iter()
+        .filter(|root| {
+            // Follow junctions and symlinks to the volume that will serve the I/O.
+            let resolved = fs::canonicalize(root)
+                .or_else(|_| std::path::absolute(root))
+                .unwrap_or_else(|_| (*root).clone());
+            let guid = containing_volume_guid(&resolved)
+                .ok()
+                .or_else(|| {
+                    resolved
+                        .ancestors()
+                        .find_map(|path| canonical_guid(&path.to_string_lossy()))
+                });
+            let volume = if let Some(guid) = guid {
+                volumes
+                    .iter()
+                    .find(|volume| volume.volume_guid.eq_ignore_ascii_case(&guid))
+            } else {
+                let root_key = access_key(&resolved.to_string_lossy());
+                // Prefer the deepest mount point when one volume is mounted inside another.
+                volumes
+                    .iter()
+                    .flat_map(|volume| volume.access_paths.iter().map(move |path| (volume, path)))
+                    .filter_map(|(volume, path)| {
+                        let key = access_key(path);
+                        let matches_root = root_key == key
+                            || root_key
+                                .strip_prefix(&key)
+                                .is_some_and(|rest| rest.starts_with('\\'));
+                        matches_root.then_some((volume, key.len()))
+                    })
+                    .max_by_key(|(_, len)| *len)
+                    .map(|(volume, _)| volume)
+            };
+            volume
+                .is_some_and(|volume| volume.bus_type == BusKind::Usb && volume.usb_speed.is_usb3())
+        })
+        .cloned()
+        .collect()
 }
 
 pub fn resolve_volume(query: &str) -> Result<VolumeInfo> {
@@ -185,11 +386,25 @@ pub fn resolve_volume(query: &str) -> Result<VolumeInfo> {
     Ok(volume)
 }
 
+#[allow(dead_code)] // Standalone counterpart to the batch helper.
 pub(crate) fn volume_for_change(guid: &str) -> Result<VolumeInfo> {
+    let _quiet = QuietVolumes::new()?;
+    volume_for_change_with_inventory(guid, &ProtectionInventory::read())
+}
+
+pub(crate) fn volume_for_change_with_inventory(
+    guid: &str,
+    protection: &ProtectionInventory,
+) -> Result<VolumeInfo> {
     let _quiet = QuietVolumes::new()?;
     let guid = canonical_guid(guid)
         .ok_or_else(|| WinError::InvalidInput("expected a volume GUID".into()))?;
-    let info = inspect_volume(guid, &ProtectionInventory::read());
+    let info = inspect_volume(
+        guid,
+        protection,
+        &mut UsbTopologyProbe::default(),
+        &mut HashMap::new(),
+    );
     info.ensure_mutable()?;
     Ok(info)
 }
@@ -226,38 +441,57 @@ struct CimVolume {
     page_file_present: Option<bool>,
 }
 
-struct ProtectionInventory {
+pub(crate) struct ProtectionInventory {
     windows_volume: Option<String>,
     system_drive: Option<String>,
     volumes: HashMap<String, CimVolume>,
+    protected_disk_numbers: HashSet<u32>,
 }
 
 impl ProtectionInventory {
-    fn read() -> Self {
+    pub(crate) fn read() -> Self {
         let mut dir = [0; 32768];
         let len = unsafe { GetWindowsDirectoryW(dir.as_mut_ptr(), dir.len() as u32) };
         let windows_volume = (len != 0 && (len as usize) < dir.len())
             .then(|| PathBuf::from(from_wide(&dir)))
             .and_then(|path| containing_volume_guid(&path).ok());
         let script = r"
-            $volumes = @(Get-CimInstance Win32_Volume | Select-Object DeviceID,BootVolume,SystemVolume,PageFilePresent)
+            $volumes = @(Get-CimInstance Win32_Volume -OperationTimeoutSec 10 | Select-Object DeviceID,BootVolume,SystemVolume,PageFilePresent)
             ConvertTo-Json -InputObject $volumes -Compress
         ";
-        let volumes = powershell(script, &[])
+        let volumes: HashMap<_, _> = powershell_with_timeout(script, &[], Duration::from_secs(15))
             .ok()
             .and_then(|json| serde_json::from_str::<Vec<CimVolume>>(&json).ok())
             .unwrap_or_default()
             .into_iter()
             .filter_map(|volume| Some((canonical_guid(&volume.device_id)?, volume)))
             .collect();
+        let system_drive = std::env::var("SystemDrive").ok();
+        let system_volume = system_drive.as_deref().and_then(|drive| {
+            let root = format!("{drive}\\");
+            mount_point_volume_guid(Path::new(&root)).ok()
+        });
+        let protected_disk_numbers = windows_volume
+            .iter()
+            .chain(system_volume.iter())
+            .chain(
+                volumes
+                    .iter()
+                    .filter(|(_, v)| v.is_protected())
+                    .map(|(guid, _)| guid),
+            )
+            .filter_map(|guid| device(guid.trim_end_matches('\\')))
+            .flat_map(|handle| volume_disk_numbers(&handle))
+            .collect();
         Self {
             windows_volume,
-            system_drive: std::env::var("SystemDrive").ok(),
+            system_drive,
             volumes,
+            protected_disk_numbers,
         }
     }
 
-    fn reason(&self, info: &VolumeInfo, partition: PartitionSafety) -> Option<&'static str> {
+    fn system_volume_reason(&self, info: &VolumeInfo) -> Option<&'static str> {
         if self
             .windows_volume
             .as_ref()
@@ -270,14 +504,43 @@ impl ProtectionInventory {
         {
             return Some("Windows system drive");
         }
-        let identity = self.volumes.get(&info.volume_guid);
-        if let Some(identity) = identity {
-            if identity.boot_volume == Some(true)
-                || identity.system_volume == Some(true)
-                || identity.page_file_present == Some(true)
-            {
-                return Some("boot, system or pagefile volume");
-            }
+        if self
+            .volume_identity(info)
+            .is_some_and(CimVolume::is_protected)
+        {
+            return Some("boot, system or pagefile volume");
+        }
+        None
+    }
+
+    fn volume_identity(&self, info: &VolumeInfo) -> Option<&CimVolume> {
+        self.volumes.get(&canonical_guid(&info.volume_guid)?)
+    }
+
+    fn disk_merge_block_reason(&self, number: u32, group: &[&VolumeInfo]) -> Option<&'static str> {
+        if self.windows_volume.is_none() || self.volumes.is_empty() {
+            Some("Windows could not verify boot, system and pagefile safety")
+        } else if self.protected_disk_numbers.contains(&number)
+            || group.iter().any(|v| self.system_volume_reason(v).is_some())
+        {
+            Some("the disk contains a Windows system, boot or pagefile volume")
+        } else if !group.iter().any(|v| v.has_media) {
+            Some("media is unavailable")
+        } else if group
+            .iter()
+            .any(|v| v.drive_type != DriveKind::Removable && v.bus_type != BusKind::Usb)
+        {
+            Some("the disk contains a volume that is neither USB nor removable")
+        } else if group.iter().any(|v| v.pool_membership.is_some()) {
+            Some("remove all volumes on the disk from their pools before formatting")
+        } else {
+            None
+        }
+    }
+
+    fn reason(&self, info: &VolumeInfo, partition: PartitionSafety) -> Option<&'static str> {
+        if let Some(reason) = self.system_volume_reason(info) {
+            return Some(reason);
         }
         if partition == PartitionSafety::Reserved {
             return Some("EFI, recovery, active or reserved partition");
@@ -290,7 +553,7 @@ impl ProtectionInventory {
         }
         if self.windows_volume.is_none()
             || partition != PartitionSafety::Data
-            || !identity.is_some_and(|entry| {
+            || !self.volume_identity(info).is_some_and(|entry| {
                 entry.boot_volume == Some(false)
                     && entry.system_volume == Some(false)
                     && entry.page_file_present == Some(false)
@@ -302,7 +565,20 @@ impl ProtectionInventory {
     }
 }
 
-fn inspect_volume(guid: String, protection: &ProtectionInventory) -> VolumeInfo {
+impl CimVolume {
+    fn is_protected(&self) -> bool {
+        self.boot_volume == Some(true)
+            || self.system_volume == Some(true)
+            || self.page_file_present == Some(true)
+    }
+}
+
+fn inspect_volume(
+    guid: String,
+    protection: &ProtectionInventory,
+    usb_topology: &mut UsbTopologyProbe,
+    disks: &mut HashMap<u32, DiskDetails>,
+) -> VolumeInfo {
     let path = wide(&guid);
     let paths = access_paths(&path).unwrap_or_default();
     let letter = paths.iter().find_map(|path| drive_letter(path));
@@ -337,6 +613,21 @@ fn inspect_volume(guid: String, protection: &ProtectionInventory) -> VolumeInfo 
         _ => DriveKind::Unknown,
     };
     let storage = storage_details(&guid);
+    let disk_number = physical_disk_number(storage.number.as_ref());
+    let disk = disk_number
+        .map(|number| {
+            *disks
+                .entry(number)
+                .or_insert_with(|| DiskDetails::read(number))
+        })
+        .unwrap_or_default();
+    let topology = if storage.bus == BusKind::Usb {
+        disk_number
+            .and_then(|number| usb_topology.inspect(number))
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
     let pool_membership = if has_media {
         membership(Path::new(&guid))
     } else {
@@ -344,16 +635,16 @@ fn inspect_volume(guid: String, protection: &ProtectionInventory) -> VolumeInfo 
     };
     let mut info = VolumeInfo {
         volume_guid: guid,
-        disk_number: storage
-            .number
-            .as_ref()
-            .map(|number| number.DeviceNumber)
-            .filter(|&n| n != u32::MAX),
+        disk_number,
         partition_number: storage
             .number
             .as_ref()
             .map(|number| number.PartitionNumber)
             .filter(|&n| n != u32::MAX),
+        disk_partition_count: disk.partition_count,
+        disk_total_bytes: disk.total_bytes,
+        can_merge_disk_format: false,
+        merge_block_reason: None,
         drive_letter: letter,
         mount_folders,
         access_paths: paths,
@@ -361,6 +652,9 @@ fn inspect_volume(guid: String, protection: &ProtectionInventory) -> VolumeInfo 
         filesystem: from_wide(&filesystem).to_string_lossy().into_owned(),
         drive_type,
         bus_type: storage.bus,
+        usb_hub_id: topology.hub_id,
+        usb_speed: topology.link_speed,
+        usb_speed_warning: topology.speed_warning,
         product_name: storage.product,
         total_bytes,
         free_bytes,
@@ -426,10 +720,17 @@ pub(crate) fn drive_letter(path: &str) -> Option<char> {
 }
 
 fn device(path: &str) -> Option<Handle> {
+    open_device(&wide(path), 0)
+}
+
+pub(crate) fn open_device(path: &[u16], access: u32) -> Option<Handle> {
+    if path.last() != Some(&0) {
+        return None;
+    }
     let handle = unsafe {
         CreateFileW(
-            wide(path).as_ptr(),
-            0,
+            path.as_ptr(),
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             null(),
             OPEN_EXISTING,
@@ -458,6 +759,141 @@ fn query<T: Default>(device: &Handle, code: u32) -> Option<T> {
     (success != 0 && bytes as usize >= mem::size_of::<T>()).then_some(result)
 }
 
+fn physical_disk_number(number: Option<&STORAGE_DEVICE_NUMBER>) -> Option<u32> {
+    number
+        .filter(|number| number.DeviceType == FILE_DEVICE_DISK && number.DeviceNumber != u32::MAX)
+        .map(|number| number.DeviceNumber)
+}
+
+pub(crate) fn device_disk_number(handle: &Handle) -> Option<u32> {
+    let number = query(handle, IOCTL_STORAGE_GET_DEVICE_NUMBER);
+    physical_disk_number(number.as_ref())
+}
+
+fn physical_disk(number: u32) -> Option<Handle> {
+    device(&format!(r"\\.\PhysicalDrive{number}"))
+}
+
+fn query_buffer(device: &Handle, code: u32, buffer: &mut [u8]) -> Option<usize> {
+    let mut bytes = 0;
+    let success = unsafe {
+        DeviceIoControl(
+            device.0,
+            code,
+            null(),
+            0,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as u32,
+            &mut bytes,
+            null_mut(),
+        )
+    };
+    (success != 0 && bytes as usize <= buffer.len()).then_some(bytes as usize)
+}
+
+fn volume_disk_numbers(volume: &Handle) -> Vec<u32> {
+    let mut buffer = vec![0; 64 * 1024];
+    if let Some(bytes) = query_buffer(volume, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &mut buffer) {
+        buffer.truncate(bytes);
+        let count_offset = mem::offset_of!(VOLUME_DISK_EXTENTS, NumberOfDiskExtents);
+        let entries_offset = mem::offset_of!(VOLUME_DISK_EXTENTS, Extents);
+        let number_offset = mem::offset_of!(DISK_EXTENT, DiskNumber);
+        if let Some((count, entries)) =
+            read_u32(&buffer, count_offset).zip(buffer.get(entries_offset..))
+        {
+            let entries = entries.chunks_exact(mem::size_of::<DISK_EXTENT>());
+            if count > 0 && count as usize <= entries.len() {
+                return entries
+                    .take(count as usize)
+                    .filter_map(|entry| read_u32(entry, number_offset))
+                    .collect();
+            }
+        }
+    }
+    device_disk_number(volume).into_iter().collect()
+}
+
+#[derive(Clone, Copy, Default)]
+struct DiskDetails {
+    total_bytes: u64,
+    partition_count: u32,
+}
+
+impl DiskDetails {
+    fn read(number: u32) -> Self {
+        let path = wide(format!(r"\\.\PhysicalDrive{number}"));
+        let Some(disk) = open_device(&path, GENERIC_READ).or_else(|| open_device(&path, 0)) else {
+            return Self::default();
+        };
+        // The length IOCTL requires read access. A standard user can still query geometry.
+        let total_bytes = query::<GET_LENGTH_INFORMATION>(&disk, IOCTL_DISK_GET_LENGTH_INFO)
+            .and_then(|info| u64::try_from(info.Length).ok())
+            .or_else(|| {
+                let mut buffer = [0; 1024];
+                let bytes = query_buffer(&disk, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &mut buffer)?;
+                let offset = mem::offset_of!(DISK_GEOMETRY_EX, DiskSize);
+                u64::try_from(read_i64(&buffer[..bytes], offset)?).ok()
+            })
+            .unwrap_or_default();
+        // Allocate enough space for the layout in one call, including MBR padding entries.
+        let mut buffer = vec![0; 64 * 1024];
+        let partition_count = query_buffer(&disk, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &mut buffer)
+            .and_then(|bytes| count_disk_partitions(&buffer[..bytes]))
+            .unwrap_or_default();
+        Self {
+            total_bytes,
+            partition_count,
+        }
+    }
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        bytes.get(offset..offset + 4)?.try_into().ok()?,
+    ))
+}
+
+fn read_i64(bytes: &[u8], offset: usize) -> Option<i64> {
+    Some(i64::from_le_bytes(
+        bytes.get(offset..offset + 8)?.try_into().ok()?,
+    ))
+}
+
+fn count_disk_partitions(layout: &[u8]) -> Option<u32> {
+    let count = read_u32(
+        layout,
+        mem::offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionCount),
+    )?;
+    let entries = layout
+        .get(mem::offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry)..)?
+        .chunks_exact(mem::size_of::<PARTITION_INFORMATION_EX>());
+    if count as usize > entries.len() {
+        return None;
+    }
+    // Decode the layout as bytes so no Win32 BOOLEAN is read as a Rust bool.
+    let valid = entries.take(count as usize).filter(|entry| {
+        let length = mem::offset_of!(PARTITION_INFORMATION_EX, PartitionLength);
+        let style = mem::offset_of!(PARTITION_INFORMATION_EX, PartitionStyle);
+        let data = mem::offset_of!(PARTITION_INFORMATION_EX, Anonymous);
+        if read_i64(entry, length).unwrap_or_default() <= 0 {
+            return false;
+        }
+        match read_u32(entry, style).map(|value| value as PARTITION_STYLE) {
+            Some(PARTITION_STYLE_MBR) => {
+                entry[data + mem::offset_of!(PARTITION_INFORMATION_MBR, PartitionType)] != 0
+            }
+            Some(PARTITION_STYLE_GPT) => {
+                let offset = data + mem::offset_of!(PARTITION_INFORMATION_GPT, PartitionType);
+                entry[offset..offset + mem::size_of::<GUID>()]
+                    .iter()
+                    .any(|&byte| byte != 0)
+            }
+            _ => false,
+        }
+    });
+    Some(valid.count() as u32)
+}
+
 struct StorageDetails {
     number: Option<STORAGE_DEVICE_NUMBER>,
     bus: BusKind,
@@ -476,28 +912,27 @@ fn storage_details(guid: &str) -> StorageDetails {
         details.number = query(&volume, IOCTL_STORAGE_GET_DEVICE_NUMBER);
         details.partition = query(&volume, IOCTL_DISK_GET_PARTITION_INFO_EX)
             .map_or(PartitionSafety::Unknown, partition_safety);
-        if let Some((bus, product)) = device_description(&volume).or_else(|| {
-            let number = details.number.as_ref()?;
-            if number.DeviceType != FILE_DEVICE_DISK {
-                return None;
-            }
-            device(&format!(r"\\.\PhysicalDrive{}", number.DeviceNumber))
-                .and_then(|handle| device_description(&handle))
+        if let Some(description) = device_description(&volume).or_else(|| {
+            let number = physical_disk_number(details.number.as_ref())?;
+            device_description(&physical_disk(number)?)
         }) {
-            details.bus = bus;
-            details.product = product;
+            details.bus = description.bus;
+            details.product = description.product;
         }
     }
     details
 }
 
-fn device_description(handle: &Handle) -> Option<(BusKind, String)> {
+fn storage_property(
+    handle: &Handle,
+    property: STORAGE_PROPERTY_ID,
+    buffer: &mut [u8],
+) -> Option<usize> {
     let query = STORAGE_PROPERTY_QUERY {
-        PropertyId: StorageDeviceProperty,
+        PropertyId: property,
         QueryType: PropertyStandardQuery,
         ..Default::default()
     };
-    let mut buf = [0u8; 4096];
     let mut count = 0u32;
     let success = unsafe {
         DeviceIoControl(
@@ -505,22 +940,33 @@ fn device_description(handle: &Handle) -> Option<(BusKind, String)> {
             IOCTL_STORAGE_QUERY_PROPERTY,
             (&query as *const STORAGE_PROPERTY_QUERY).cast(),
             mem::size_of_val(&query) as u32,
-            buf.as_mut_ptr().cast(),
-            buf.len() as u32,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as u32,
             &mut count,
             null_mut(),
         )
     };
-    if success == 0 || (count as usize) < mem::size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+    (success != 0 && count as usize <= buffer.len()).then_some(count as usize)
+}
+
+struct DeviceDescription {
+    bus: BusKind,
+    product: String,
+    removable: bool,
+}
+
+fn device_description(handle: &Handle) -> Option<DeviceDescription> {
+    let mut buf = [0u8; 4096];
+    let count = storage_property(handle, StorageDeviceProperty, &mut buf)?;
+    let header_len = mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, RawDeviceProperties);
+    if count < header_len {
         return None;
     }
-    let descriptor = unsafe {
-        buf.as_ptr()
-            .cast::<STORAGE_DEVICE_DESCRIPTOR>()
-            .read_unaligned()
-    };
+    // Decode individual fields because Windows BOOLEAN can be any nonzero byte.
+    let field = |offset: usize| buf[offset..][..4].try_into().unwrap();
+    let bus_type = i32::from_le_bytes(field(mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType)));
     #[allow(non_upper_case_globals)] // Win32 SDK constant names.
-    let bus = match descriptor.BusType {
+    let bus = match bus_type {
         BusTypeUnknown => BusKind::Unknown,
         BusTypeUsb => BusKind::Usb,
         BusTypeScsi => BusKind::Scsi,
@@ -531,14 +977,22 @@ fn device_description(handle: &Handle) -> Option<(BusKind, String)> {
         BusTypeMmc => BusKind::Mmc,
         value => BusKind::Other(value),
     };
-    let product = buf[..(count as usize).min(buf.len())]
-        .get(descriptor.ProductIdOffset as usize..)
-        .filter(|_| descriptor.ProductIdOffset != 0)
+    let product_offset = u32::from_le_bytes(field(mem::offset_of!(
+        STORAGE_DEVICE_DESCRIPTOR,
+        ProductIdOffset
+    ))) as usize;
+    let product = buf[..count]
+        .get(product_offset..)
+        .filter(|_| product_offset >= header_len)
         .and_then(|tail| tail.split(|&ch| ch == 0).next())
         .map_or_else(String::new, |data| {
             String::from_utf8_lossy(data).trim().into()
         });
-    Some((bus, product))
+    Some(DeviceDescription {
+        bus,
+        product,
+        removable: buf[mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, RemovableMedia)] != 0,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -588,7 +1042,7 @@ pub fn available_drive_letters() -> Vec<char> {
         return Vec::new();
     }
     ('E'..='Z')
-        .chain('A'..='D')
+        .chain('C'..='D')
         .filter(|&letter| mask & (1 << (letter as u32 - 'A' as u32)) == 0)
         .collect()
 }
@@ -597,7 +1051,7 @@ pub(crate) fn app_root() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .filter(|value| !value.is_empty())
         .map_or_else(std::env::temp_dir, PathBuf::from)
-        .join("usbpool")
+        .join(APP_DATA_DIR)
 }
 
 pub fn default_mount_root() -> PathBuf {
@@ -633,10 +1087,112 @@ pub(crate) fn containing_volume_guid(path: &Path) -> Result<String> {
     mount_point_volume_guid(Path::new(&containing_volume_root(path)?))
 }
 
+/// Inspect the volume that would contain a local metadata directory.
+pub fn inspect_local_storage(path: &Path) -> Result<LocalStorageCheck> {
+    let _quiet = QuietVolumes::new()?;
+    let ancestor = existing_ancestor(path)?;
+    let directory = if fs::metadata(&ancestor)?.is_dir() {
+        &ancestor
+    } else {
+        ancestor
+            .parent()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?
+    };
+    // Resolve junctions and symlinks before querying their backing volume.
+    let directory = fs::canonicalize(directory)?;
+    let root = containing_volume_root(&directory)?;
+    let (total_bytes, free_bytes) = disk_space(&directory)?;
+    let volume = mount_point_volume_guid(Path::new(&root))
+        .ok()
+        .and_then(|guid| device(guid.trim_end_matches('\\')));
+    let disk = volume
+        .as_ref()
+        .and_then(device_disk_number)
+        .and_then(physical_disk);
+    let mut handles = [disk.as_ref(), volume.as_ref()].into_iter().flatten();
+    let description = handles.clone().find_map(device_description);
+    let has_seek_penalty = handles.find_map(seek_penalty);
+    let bus_type = description
+        .as_ref()
+        .map_or(BusKind::Unknown, |desc| desc.bus);
+    let is_removable = unsafe { GetDriveTypeW(wide(root).as_ptr()) } == DRIVE_REMOVABLE
+        || description.is_some_and(|desc| desc.removable);
+    Ok(LocalStorageCheck {
+        is_ssd: has_seek_penalty.map(|penalty| !penalty),
+        has_seek_penalty,
+        bus_type,
+        is_removable,
+        free_bytes,
+        total_bytes,
+        warnings: local_storage_warnings(has_seek_penalty, bus_type, is_removable, free_bytes),
+    })
+}
+
+fn seek_penalty(handle: &Handle) -> Option<bool> {
+    let mut buf = [0u8; mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>()];
+    let count = storage_property(handle, StorageDeviceSeekPenaltyProperty, &mut buf)?;
+    let offset = mem::offset_of!(DEVICE_SEEK_PENALTY_DESCRIPTOR, IncursSeekPenalty);
+    buf[..count].get(offset).map(|&penalty| penalty != 0)
+}
+
+fn local_storage_warnings(
+    has_seek_penalty: Option<bool>,
+    bus_type: BusKind,
+    is_removable: bool,
+    free_bytes: u64,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if has_seek_penalty == Some(true) {
+        warnings.push("The metadata directory is on a drive with a seek penalty (HDD).".into());
+    }
+    if bus_type == BusKind::Usb || is_removable {
+        warnings.push("The metadata directory is on USB or removable storage.".into());
+    }
+    if free_bytes < 1024 * 1024 * 1024 {
+        warnings.push("The metadata directory has less than 1 GiB of available space.".into());
+    }
+    warnings
+}
+
+#[cfg(test)]
+#[path = "../tests/phase3b/storage_warnings.rs"]
+mod storage_warnings_tests;
+
+#[cfg(test)]
+#[path = "../tests/phase3b/volume_safety.rs"]
+mod volume_safety_tests;
+
+pub fn ensure_storage_paths_outside(
+    targets: &[VolumeInfo],
+    storage_paths: &[PathBuf],
+) -> Result<()> {
+    let _quiet = QuietVolumes::new()?;
+    for path in storage_paths {
+        let ancestor = existing_ancestor(path)?;
+        for host in [&ancestor, &fs::canonicalize(&ancestor)?] {
+            let guid = containing_volume_guid(host)?;
+            let disk_numbers = device(guid.trim_end_matches('\\'))
+                .map_or_else(Vec::new, |handle| volume_disk_numbers(&handle));
+            if targets.iter().any(|v| {
+                guid.eq_ignore_ascii_case(&v.volume_guid)
+                    || v.disk_number
+                        .is_some_and(|number| disk_numbers.contains(&number))
+            }) {
+                return Err(WinError::InvalidInput(format!(
+                    "The target disk contains an application storage path: {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn verify_ntfs_mount_root(path: &Path) -> Result<()> {
     let _quiet = QuietVolumes::new()?;
     let ancestor = existing_ancestor(path)?;
-    let root = containing_volume_root(&ancestor)?;
+    let canonical = fs::canonicalize(&ancestor)?;
+    let root = containing_volume_root(&canonical)?;
     let mut filesystem = [0u16; 64];
     ok(unsafe {
         GetVolumeInformationW(

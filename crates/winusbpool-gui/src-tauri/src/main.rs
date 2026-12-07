@@ -1,13 +1,32 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(test)]
+#[path = "../build_date.rs"]
+mod build_date;
+mod clock;
 mod commands;
 mod config;
+mod diagnostics;
+mod i18n;
+mod log;
+mod mount_stderr;
 mod state;
 mod tray;
 
-use std::{ffi::OsString, path::PathBuf, sync::atomic::Ordering};
+use std::{
+    ffi::OsString,
+    path::PathBuf,
+    sync::{atomic::Ordering, mpsc},
+    thread,
+};
 
-use tauri::{Manager, RunEvent, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+use usbpool_win::admin::{ADMIN_HELPER_TIMEOUT, ADMIN_HELPER_TIMEOUT_EXIT_CODE};
+
+use crate::{
+    i18n::{resolved_language, set_language, t},
+    log::{log, Level},
+};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -15,24 +34,39 @@ fn fallible<T>(result: std::result::Result<T, impl std::fmt::Display>) -> Result
     result.map_err(|error| error.to_string())
 }
 
-fn helper_paths(args: &[OsString]) -> Result<(PathBuf, PathBuf)> {
+fn helper_paths(args: &[OsString]) -> Result<(PathBuf, PathBuf, Option<PathBuf>)> {
     let arg = |name| {
         args.windows(2)
             .find(|pair| pair[0] == name)
-            .filter(|pair| !pair[1].is_empty())
+            .filter(|pair| !pair[1].is_empty() && !pair[1].to_string_lossy().starts_with("--"))
             .map(|pair| PathBuf::from(&pair[1]))
             .ok_or_else(|| format!("Missing {name} path"))
     };
-    Ok((arg("--request")?, arg("--response")?))
+    let progress = args
+        .iter()
+        .any(|value| value == "--progress")
+        .then(|| arg("--progress"))
+        .transpose()?;
+    Ok((arg("--request")?, arg("--response")?, progress))
 }
 
 fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.iter().any(|arg| arg == "__admin-helper") {
-        return match helper_paths(&args).and_then(|(request, response)| {
-            fallible(usbpool_win::admin::execute_admin_helper(
-                &request, &response,
-            ))
+        return match helper_paths(&args).and_then(|(request, response, progress)| {
+            // This process only serves the elevated request. The GUI runs in the caller.
+            let (finished, wait) = mpsc::channel::<()>();
+            let watchdog = thread::spawn(move || {
+                if wait.recv_timeout(ADMIN_HELPER_TIMEOUT) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    std::process::exit(ADMIN_HELPER_TIMEOUT_EXIT_CODE as i32);
+                }
+            });
+            let result = fallible(usbpool_win::admin::execute_admin_helper_with_progress(
+                &request, &response, progress.as_deref(),
+            ));
+            drop(finished);
+            let _ = watchdog.join();
+            result
         }) {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(error) => {
@@ -42,6 +76,7 @@ fn main() -> std::process::ExitCode {
         };
     }
 
+    diagnostics::install_panic_hook();
     let minimized = args.iter().any(|arg| arg == "--minimized");
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -50,59 +85,85 @@ fn main() -> std::process::ExitCode {
             }
         }))
         .setup(move |app| {
-            app.manage(state::AppState::load().map_err(std::io::Error::other)?);
+            let state = state::AppState::load().map_err(std::io::Error::other)?;
+            set_language(resolved_language(&state.config().language));
+            app.manage(state);
+            log(
+                app.handle(),
+                Level::Info,
+                t("WinUsbPool을 시작했어요.", "WinUsbPool started."),
+            );
             tray::install(app.handle())?;
             if let Err(error) = state::start_monitoring(app.handle()) {
                 tray::notify_error(app.handle(), error);
             }
-            if minimized {
-                let app = app.handle().clone();
-                tauri::async_runtime::spawn_blocking(move || {
-                    for p in app
-                        .state::<state::AppState>()
-                        .config()
-                        .pools
-                        .into_iter()
-                        .filter(|p| p.auto_mount)
-                    {
-                        if let Err(error) = commands::mount_registered(&app, &p.pool_id) {
-                            tray::notify_error(&app, format!("{} · {error}", p.name));
-                        }
-                    }
-                });
-            } else {
+            if !minimized {
                 tray::show_window(app.handle());
             }
+            let app = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                commands::try_auto_mount_registered(&app);
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                if window.state::<state::AppState>().config().minimize_to_tray {
-                    let _ = window.hide();
-                } else {
-                    tray::request_exit(window.app_handle());
+                let app = window.app_handle();
+                if commands::is_usage_expired() {
+                    tray::request_exit(app);
+                    return;
+                }
+                match app
+                    .state::<state::AppState>()
+                    .config()
+                    .close_action
+                    .as_str()
+                {
+                    "tray" => {
+                        if let Err(error) = tray::hide_window(app) {
+                            tray::notify_error(app, error);
+                        }
+                    }
+                    "exit" => tray::request_exit(app),
+                    _ => {
+                        log(
+                            app,
+                            Level::Info,
+                            t("닫기 동작을 물어봤어요.", "Close choice requested."),
+                        );
+                        let _ = app.emit("app://close-requested", ());
+                    }
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_config,
+            commands::get_app_info,
             commands::save_config,
+            commands::update_pool_cache,
             commands::validate_mount_root,
             commands::get_available_drive_letters,
             commands::open_in_explorer,
             commands::list_volumes,
+            commands::reset_volume_assignment,
             commands::inspect_volume_data,
+            commands::inspect_disk_data,
             commands::switch_volume_to_folder,
             commands::restore_volume_to_letter,
             commands::format_volume_with_backup,
+            commands::merge_disk_to_single_exfat,
+            commands::clear_exfat_data,
             commands::scan_pools,
+            commands::delete_unregistered_pool_storage,
             commands::register_scanned_pool,
             commands::unregister_pool,
             commands::create_pool_wizard,
             commands::mount_pool,
             commands::unmount_pool,
+            commands::unmount_all_pools,
             commands::get_pool_detail,
+            commands::rebuild_pool_metadata,
             commands::add_pool_member,
             commands::remove_pool_member,
             commands::rebalance_pool,
@@ -110,21 +171,28 @@ fn main() -> std::process::ExitCode {
             commands::cancel_job,
             commands::inspect_protection,
             commands::apply_protection,
+            commands::get_logs,
+            commands::clear_logs,
+            commands::close_choice,
             commands::exit_app,
         ])
         .build(tauri::generate_context!());
     match result {
         Ok(app) => {
             app.run(|app, event| {
-                if let RunEvent::ExitRequested { api, .. } = event {
-                    if !app
-                        .state::<state::AppState>()
+                let exit_ready = || {
+                    app.state::<state::AppState>()
                         .exit_ready
                         .load(Ordering::Acquire)
-                    {
+                };
+                match event {
+                    RunEvent::ExitRequested { api, .. } if !exit_ready() => {
                         api.prevent_exit();
                         tray::request_exit(app);
                     }
+                    // On Windows, Tao can exit directly on WM_ENDSESSION.
+                    RunEvent::Exit if !exit_ready() => tray::finish_fast_shutdown(app),
+                    _ => {}
                 }
             });
             std::process::ExitCode::SUCCESS

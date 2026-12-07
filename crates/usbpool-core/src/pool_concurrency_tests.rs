@@ -1,0 +1,326 @@
+use super::*;
+use std::io::{Seek, SeekFrom, Write};
+use std::sync::mpsc;
+
+const STRIPE: usize = 4096;
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+fn open(mode: RaidMode) -> (tempfile::TempDir, PoolEngine) {
+    let dir = tempfile::tempdir().unwrap();
+    let members = if mode == RaidMode::Raid5 { 3 } else { 2 };
+    let roots: Vec<_> = (0..members)
+        .map(|id| dir.path().join(format!("member{id}")))
+        .collect();
+    PoolEngine::init(
+        &roots,
+        PoolInitOptions {
+            raid_mode: mode,
+            stripe_size: STRIPE,
+            cache_mode: CacheMode::WriteThrough,
+            compression: CompressionCodec::None,
+            reserve_percent: 0,
+            max_cache_bytes: 16 * STRIPE as u64,
+            meta_dir: Some(dir.path().join("ssd")),
+            ..PoolInitOptions::default()
+        },
+    )
+    .unwrap();
+    let pool = PoolEngine::open(&roots).unwrap();
+    (dir, pool)
+}
+
+fn pause() -> (
+    impl Fn() + Send + Sync,
+    mpsc::Receiver<()>,
+    mpsc::Sender<()>,
+) {
+    let (entered, wait) = mpsc::channel();
+    let (resume, released) = mpsc::channel();
+    let released = Mutex::new(Some(released));
+    let pause = move || {
+        if let Some(released) = released.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            released.recv_timeout(TIMEOUT).unwrap();
+        }
+    };
+    (pause, wait, resume)
+}
+
+fn read(pool: &PoolEngine, id: u64, expected: &[u8]) {
+    let mut data = vec![0; expected.len()];
+    assert_eq!(pool.read_at(id, 0, &mut data).unwrap(), expected.len());
+    assert_eq!(data, expected);
+}
+
+#[test]
+fn p01_delete_and_shrink_cancel_compaction_before_touching_the_shard() {
+    // P-01. Same-file cleanup must signal the copy and wait until it releases
+    // the shard. It can then safely delete or truncate without faulting the pool.
+    for delete in [false, true] {
+        let (_dir, pool) = open(RaidMode::Raid0);
+        let file = pool.create_file("target", 0).unwrap();
+        let data = vec![0x42; STRIPE * 2];
+        pool.write_at(file.id, 0, &data).unwrap();
+        let disk = pool
+            .shared
+            .lock_open()
+            .unwrap()
+            .extent(file.id, 1)
+            .unwrap()
+            .disk_idx;
+        let (pause, entered, resume) = pause();
+        *pool.shared.maintenance_test_hook.lock().unwrap() = Some(Arc::new(move |event| {
+            if event == MaintenanceTestEvent::ShardCopy {
+                pause();
+            }
+        }));
+        thread::scope(|scope| {
+            let copy = scope.spawn(|| {
+                let state = pool.shared.lock_open().unwrap();
+                drop(
+                    pool.shared
+                        .compact_shard(state, file.id, disk, Vec::new())
+                        .unwrap(),
+                );
+            });
+            entered.recv_timeout(TIMEOUT).unwrap();
+            let token = Arc::clone(
+                &pool
+                    .shared
+                    .lock_open()
+                    .unwrap()
+                    .compacting
+                    .as_ref()
+                    .unwrap()
+                    .1,
+            );
+            let cleanup = scope.spawn(|| {
+                if delete {
+                    pool.delete_path("target").unwrap();
+                } else {
+                    pool.set_file_size(file.id, STRIPE as u64).unwrap();
+                }
+            });
+            let start = Instant::now();
+            while !token.load(Ordering::Acquire) && start.elapsed() < TIMEOUT / 2 {
+                thread::yield_now();
+            }
+            let waited = token.load(Ordering::Acquire) && !cleanup.is_finished();
+            let still_exists = shard_path(pool.shared.root(disk), file.id).is_file();
+            resume.send(()).unwrap();
+            copy.join().unwrap();
+            cleanup.join().unwrap();
+            assert!(
+                waited && still_exists,
+                "cleanup must wait for compaction (delete={delete})"
+            );
+        });
+        assert!(pool.shared.lock_open().unwrap().compacting.is_none());
+        assert!(!pool.shared.faulted.load(Ordering::Acquire));
+        if delete {
+            assert!(matches!(pool.stat_path("target"), Err(PoolError::NotFound)));
+        } else {
+            assert_eq!(pool.stat_path("target").unwrap().size, STRIPE as u64);
+            read(&pool, file.id, &data[..STRIPE]);
+        }
+        let path = shard_path(pool.shared.root(disk), file.id);
+        assert!(!path.with_extension("shd.compact").exists());
+        pool.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn p02_raid5_member_read_and_partial_write_release_state_and_recover_by_parity() {
+    // P-02. Pause a real member read during a cache miss and during the read
+    // preceding a partial write. Metadata and an unrelated cached stripe remain
+    // accessible, and the partial write preserves data recovered by XOR.
+    let (_dir, pool) = open(RaidMode::Raid5);
+    let target = pool.create_file("target", 0).unwrap().id;
+    let cached = pool.create_file("cached", 0).unwrap().id;
+    let mut data = vec![0x22; STRIPE * 2];
+    let other = vec![0xa5; STRIPE];
+    pool.write_at(target, 0, &data).unwrap();
+    pool.write_at(cached, 0, &other).unwrap();
+    read(&pool, cached, &other);
+
+    for partial_write in [false, true] {
+        let extent = {
+            let mut state = pool.shared.lock_open().unwrap();
+            state.raid5_cache.pop(&(target, 0));
+            state.remove_ram_clean((target, 0));
+            state.extent(target, 0).unwrap()
+        };
+        if partial_write {
+            let path = shard_path(pool.shared.root(extent.disk_idx), target);
+            let mut shard = fs::OpenOptions::new().write(true).open(path).unwrap();
+            shard.seek(SeekFrom::Start(extent.disk_offset)).unwrap();
+            shard.write_all(&[0xee]).unwrap();
+            shard.sync_all().unwrap();
+        }
+        let (pause, entered, resume) = pause();
+        *pool.shared.backend.read_test_hook.lock().unwrap() = Some(Arc::new(move |disk, file| {
+            if file == target && disk == extent.disk_idx {
+                pause();
+            }
+        }));
+        thread::scope(|scope| {
+            let operation = scope.spawn(|| {
+                if partial_write {
+                    pool.write_at(target, 17, b"patch").unwrap();
+                } else {
+                    read(&pool, target, &data[..STRIPE]);
+                }
+            });
+            entered.recv_timeout(TIMEOUT).unwrap();
+            let (done, checked) = mpsc::channel();
+            let shared_pool = &pool;
+            let expected = &other;
+            let unrelated = scope.spawn(move || {
+                assert_eq!(shared_pool.stat_path("cached").unwrap().size, STRIPE as u64);
+                read(shared_pool, cached, expected);
+                done.send(()).unwrap();
+            });
+            let responsive = checked.recv_timeout(TIMEOUT / 2);
+            resume.send(()).unwrap();
+            unrelated.join().unwrap();
+            operation.join().unwrap();
+            responsive.unwrap();
+        });
+        *pool.shared.backend.read_test_hook.lock().unwrap() = None;
+    }
+    data[17..22].copy_from_slice(b"patch");
+    read(&pool, target, &data);
+    pool.shutdown().unwrap();
+}
+
+#[test]
+fn p03_parity_copy_releases_state_and_holds_appends_until_install() {
+    // P-03. Reclamation must map capacity probe disconnects and let metadata
+    // reads run while it copies live parity. A new append must wait for install.
+    let (_dir, pool) = open(RaidMode::Raid5);
+    let target = pool.create_file("target", 0).unwrap().id;
+    let later = pool.create_file("later", 0).unwrap().id;
+    let data = vec![0x31; STRIPE * 2];
+    pool.write_at(target, 0, &data).unwrap();
+    let group = parity::all_groups(&pool.shared.lock_open().unwrap().meta().conn)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let path = pool
+        .shared
+        .root(group.disk as usize)
+        .join("data/parity.par");
+    let durable_len = fs::metadata(&path).unwrap().len();
+    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    file.write_all(b"stale parity bytes").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let mut state = pool.shared.lock_open().unwrap();
+    while state.parity_compacting {
+        state = pool.shared.changed.wait(state).unwrap();
+    }
+    let result = pool
+        .shared
+        .reclaim_parity_space_with(state, true, |_| {
+            Err(std::io::ErrorKind::NotConnected.into())
+        })
+        .map(|_| ());
+    assert!(
+        matches!(result, Err(PoolError::MemberDisconnected { member_index, .. })
+        if member_index == group.disk as usize)
+    );
+    let (pause, entered, resume) = pause();
+    *pool.shared.maintenance_test_hook.lock().unwrap() = Some(Arc::new(move |event| {
+        if event == MaintenanceTestEvent::ParityCopy {
+            pause();
+        }
+    }));
+    thread::scope(|scope| {
+        let copy = scope.spawn(|| {
+            let state = pool.shared.lock_open().unwrap();
+            drop(pool.shared.reclaim_parity_space(state, true).unwrap());
+        });
+        entered.recv_timeout(TIMEOUT).unwrap();
+        let append = scope.spawn(|| pool.write_at(later, 0, &data[..STRIPE]).unwrap());
+        let (done, checked) = mpsc::channel();
+        let shared_pool = &pool;
+        let expected_len = data.len() as u64;
+        let unrelated = scope.spawn(move || {
+            assert_eq!(shared_pool.stat_path("target").unwrap().size, expected_len);
+            done.send(()).unwrap();
+        });
+        let responsive = checked.recv_timeout(TIMEOUT / 2);
+        let still_copying = fs::metadata(&path).unwrap().len() > durable_len;
+        let append_waits = !append.is_finished();
+        resume.send(()).unwrap();
+        unrelated.join().unwrap();
+        copy.join().unwrap();
+        assert_eq!(append.join().unwrap(), STRIPE);
+        responsive.unwrap();
+        assert!(still_copying && append_waits);
+    });
+    assert!(!path.with_extension("par.compact").exists());
+    read(&pool, target, &data);
+    read(&pool, later, &data[..STRIPE]);
+    let report = pool.scrub_with_repair(false).unwrap();
+    assert_eq!(report.parity_corrupt, 0);
+    assert!(report.parity_checked >= 2);
+    pool.shutdown().unwrap();
+}
+
+#[test]
+fn p04_large_write_through_usb_write_releases_state_for_unrelated_io() {
+    // A WriteThrough USB submit may block on the backend, so it must not keep
+    // the pool state locked: an unrelated caller must be able to create, write,
+    // and read a small file before the large write is released. This protects
+    // the responsiveness contract for concurrent filesystem requests.
+    let (_dir, pool) = open(RaidMode::Raid0);
+    let target = pool.create_file("large-write", 0).unwrap().id;
+    let data: Vec<_> = (0..64 * STRIPE).map(|index| (index % 239) as u8).collect();
+    let small_data = vec![0xa7; 73];
+    let (pause, entered, resume) = pause();
+    *pool.shared.backend.write_test_hook.lock().unwrap() = Some(Arc::new(move |_disk, file| {
+        if file == target {
+            pause();
+        }
+    }));
+
+    thread::scope(|scope| {
+        let large_pool = &pool;
+        let large_data = &data;
+        let large = scope.spawn(move || {
+            assert_eq!(
+                large_pool.write_at(target, 0, large_data).unwrap(),
+                large_data.len()
+            );
+        });
+        entered.recv_timeout(TIMEOUT).unwrap();
+
+        let (done, checked) = mpsc::channel();
+        let small_pool = &pool;
+        let small_data = &small_data;
+        let unrelated = scope.spawn(move || {
+            let file = small_pool.create_file("unrelated-small", 0).unwrap();
+            assert_eq!(
+                small_pool.write_at(file.id, 0, small_data).unwrap(),
+                small_data.len()
+            );
+            let mut actual = vec![0; small_data.len()];
+            assert_eq!(
+                small_pool.read_at(file.id, 0, &mut actual).unwrap(),
+                small_data.len()
+            );
+            assert_eq!(actual.as_slice(), small_data.as_slice());
+            done.send(()).unwrap();
+        });
+        let responsive = checked.recv_timeout(TIMEOUT / 2);
+        resume.send(()).unwrap();
+        unrelated.join().unwrap();
+        large.join().unwrap();
+        responsive.unwrap();
+    });
+
+    *pool.shared.backend.write_test_hook.lock().unwrap() = None;
+    read(&pool, target, &data);
+    pool.shutdown().unwrap();
+}

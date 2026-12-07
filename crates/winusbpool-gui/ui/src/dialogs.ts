@@ -1,332 +1,919 @@
 import { call } from './api';
-import { badge, button, element, empty, errorText, field, html, options, percent, size, toast, toggle } from './components';
-import { formattable } from './views/catalog';
-import type { Config, DataReport, Job, PoolDetail, RegisteredPool, Scan, Volume } from './types';
+import { badge, button, cacheSizeFields, driveBadge, element, empty, errorText, field, html, options, panel, percent, size,
+  syncCacheTiering, toast, toggle } from './components';
+import { t } from './i18n';
+import { formattable, isExfat, membershipBadge, volumeName, volumePaths } from './views/catalog';
+import type { Config, DataReport, DiskDataReport, Job, LogEntry, PoolDetail, PoolStatus, RegisteredPool, Scan, Volume } from './types';
 
 const dialog = element<HTMLDialogElement>('dialog');
 const form = element<HTMLFormElement>('dialogForm');
-let submit: (values: FormData, intent: string) => void | Promise<void>;
+const confirmDialog = element<HTMLDialogElement>('confirmDialog');
+const confirmForm = element<HTMLFormElement>('confirmForm');
+type DialogKind = 'none' | 'info' | 'updates' | 'close' | 'interactive';
+type SubmitHandler = (values: FormData) => void | Promise<void>;
+let dialogKind: DialogKind = 'none';
+let submit: SubmitHandler;
+let submitConfirmation: SubmitHandler;
 let busy = false;
-let activeJob = '';
+type JobStep = { key: string; label: string };
+let activeJob: {
+  id: string; target?: string; current?: () => boolean; steps?: JobStep[]; stepIndex: number;
+} | undefined;
+let lastPhase = '';
 let submitting = false;
-const submitButton = (label: string, intent = 'next', tone = 'primary') =>
-  `<button class="btn btn--${tone}" type="submit" value="${intent}">${label}</button>`;
-const closeButton = '<button class="btn" type="button" data-dialog-close>닫기</button>';
+let returnFocus: HTMLElement | null = null;
+const submitButton = (label: string, danger = false) =>
+  `<button class="button ${danger ? 'danger' : 'primary'}" type="submit">${html(label)}</button>`;
+const str = (values: FormData, name: string) => String(values.get(name) ?? '').trim();
+const textInput = (name: string, value = '', extra = '') =>
+  `<input class="input" name="${name}" value="${html(value)}" ${extra}>`;
+const select = (name: string, choices: string) => `<select name="${name}" required>${choices}</select>`;
+const choice = (value: string, label: string, selected: string) =>
+  `<option value="${html(value)}" ${value === selected ? 'selected' : ''}>${html(label)}</option>`;
+const backupLabel = () => t('기존 파일 백업', 'Back up existing files');
 
-function show(title: string, body: string, footer: string, handler: typeof submit = () => {}): void {
+function show(title: string, body: string, footer = '', handler: SubmitHandler = () => {},
+  kind: Exclude<DialogKind, 'none'> = 'interactive'): void {
+  if (document.documentElement.dataset.expired === 'true' && kind !== 'updates') return;
+  if (!dialog.open) returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  dialogKind = kind;
   submit = handler;
   element('dialogTitle').textContent = title;
   element('dialogBody').innerHTML = body;
-  element('dialogFooter').innerHTML = closeButton + `<div class="action-row">${footer}</div>`;
+  element('dialogFooter').innerHTML =
+    `<button class="button" type="button" data-dialog-close>${t('닫기', 'Close')}</button>${footer}`;
   element('dialogProgress').hidden = true;
   if (!dialog.open) dialog.showModal();
-  dialog.querySelector<HTMLElement>('input:not([type="hidden"]), select, button[data-dialog-close]')?.focus();
+  const focus = dialog.querySelector<HTMLElement>('[data-dialog-close]');
+  focus?.focus();
+}
+
+function showConfirm(title: string, body: string, footer: string, handler: SubmitHandler): void {
+  if (document.documentElement.dataset.expired === 'true') return;
+  submitConfirmation = handler;
+  element('confirmTitle').textContent = title;
+  element('confirmBody').innerHTML = body;
+  element('confirmFooter').innerHTML =
+    `<button class="button" type="button" data-confirm-close autofocus>${t('이전으로', 'Back')}</button>${footer}`;
+  confirmDialog.showModal();
+}
+
+function showOperationProgress(title: string): void {
+  confirmDialog.close();
+  show(title, `<p>${t('작업을 진행하고 있어요. 마칠 때까지 창을 닫지 마세요.',
+    'Operation in progress. Keep this window open until it finishes.')}</p>`);
+}
+
+function cancelled(error: unknown): boolean {
+  return [
+    'operation cancelled', 'uac elevation was cancelled', 'job canceled.', '작업을 취소했어요.',
+    'background task canceled.', '백그라운드 작업이 취소됐어요.',
+  ].includes(errorText(error).toLowerCase());
 }
 
 export function showJob(progress: Job): void {
-  if (progress.job_id !== activeJob) return;
+  if (document.documentElement.dataset.expired === 'true' || progress.job_id !== activeJob?.id || activeJob.current?.() === false) return;
+  lastPhase = progress.phase;
   const region = element('dialogProgress');
   region.hidden = false;
   const label = progress.total > 0 ? `${size(progress.completed)} / ${size(progress.total)}` :
-    progress.completed ? size(progress.completed) : '';
+    progress.completed > 0 ? size(progress.completed) : '';
   const bar = progress.total > 0 ? `<progress max="100" value="${percent(progress.completed, progress.total)}"></progress>` : '<progress></progress>';
   const focused = region.contains(document.activeElement);
-  region.innerHTML = `<div class="detail-line"><span>${html(progress.phase)} <span class="mono">${label}</span></span>
-    ${progress.cancellable ? button('작업 취소', 'cancel-job', progress.job_id, 'amber') : ''}</div>${bar}`;
+  const phase = activeJob.target ? `${activeJob.target} · ${progress.phase}` : progress.phase;
+  const index = activeJob.steps?.findIndex(step => step.key === progress.step) ?? -1;
+  if (index >= 0) activeJob.stepIndex = index;
+  const lastStep = activeJob.stepIndex;
+  const steps = activeJob.steps?.map((step, i) => {
+    const done = i < lastStep || (i === lastStep && index < 0);
+    const current = i === index;
+    const status = done ? t('완료', 'Done') : current ? t('진행 중', 'In progress') : t('대기', 'Pending');
+    return `<li${current ? ' aria-current="step"' : ''}><span>${html(step.label)}</span>
+      <span class="${done ? 'step-done' : ''}">${status}</span></li>`;
+  }).join('');
+  region.innerHTML = `<div class="detail-line"><span>${html(phase)} <span class="mono">${label}</span></span>
+    ${progress.cancellable ? button(t('작업 취소', 'Cancel operation'), 'cancel-job', progress.job_id, 'mini') : ''}</div>${bar}
+    ${steps ? `<ol class="job-steps">${steps}</ol>` : ''}`;
   if (focused) region.querySelector('button')?.focus();
 }
 
-form.addEventListener('submit', async event => {
+async function handleSubmit(event: SubmitEvent, source: HTMLFormElement, handler: SubmitHandler): Promise<void> {
   event.preventDefault();
-  if (busy || submitting) return;
+  if (busy || submitting || !(event.submitter instanceof HTMLButtonElement) || event.submitter.disabled) return;
   submitting = true;
-  const intent = (event.submitter as HTMLButtonElement | null)?.value ?? 'next';
   try {
-    await submit(new FormData(form), intent);
+    await handler(new FormData(source));
   } catch (error) {
-    toast(errorText(error), 'coral');
+    if (document.documentElement.dataset.expired === 'true') return;
+    const alert = document.createElement('p');
+    alert.className = 'notice warning';
+    alert.setAttribute('role', 'alert');
+    alert.dataset.submitError = '';
+    alert.textContent = errorText(error);
+    const body = element(source === confirmForm && confirmDialog.open ? 'confirmBody' : 'dialogBody');
+    body.querySelector('[data-submit-error]')?.remove();
+    body.append(alert);
   } finally {
     submitting = false;
   }
+}
+form.addEventListener('submit', event => handleSubmit(event, form, submit));
+confirmForm.addEventListener('submit', event => handleSubmit(event, confirmForm, submitConfirmation));
+
+confirmDialog.addEventListener('cancel', event => {
+  if (busy || submitting) event.preventDefault();
+});
+confirmDialog.addEventListener('click', event => {
+  if (event.target instanceof Element && event.target.closest('[data-confirm-close]') && !busy && !submitting) {
+    confirmDialog.close();
+  }
+});
+confirmDialog.addEventListener('close', () => {
+  if (!confirmDialog.open && dialog.open) dialog.querySelector<HTMLButtonElement>('button[type=submit]')?.focus();
 });
 dialog.addEventListener('cancel', event => {
-  if (busy) event.preventDefault();
+  if (dialogKind !== 'updates' && (busy || submitting)) event.preventDefault();
 });
 dialog.addEventListener('click', event => {
-  if (event.target instanceof Element && event.target.closest('[data-dialog-close]') && !busy) dialog.close();
+  if (event.target instanceof Element && event.target.closest('[data-dialog-close]') &&
+    (dialogKind === 'updates' || (!busy && !submitting))) dialog.close();
 });
+dialog.addEventListener('close', () => {
+  // A queued close event may arrive after the dialog has already reopened.
+  if (dialog.open) return;
+  dialogKind = 'none';
+  if (returnFocus?.isConnected && !returnFocus.matches(':disabled')) returnFocus.focus();
+  else if (document.querySelector<HTMLDialogElement>('#diagnostics')?.open) element('diagnosticsClose').focus();
+  else element('stage').focus({ preventScroll: true });
+});
+
+export function info(title: string, body: string, kind: 'info' | 'updates' = 'info'): void {
+  if ((!busy && !submitting) || (kind === 'updates' && document.documentElement.dataset.expired === 'true')) {
+    show(title, body, '', undefined, kind);
+  }
+}
 
 export function confirm(title: string, description: string, action: string, execute: () => Promise<void>): void {
   show(title, `<p>${html(description)}</p>`, submitButton(action), async () => {
     busy = true;
     try {
       await execute();
-      dialog.close();
+      if (dialogKind !== 'updates') dialog.close();
     } finally {
       busy = false;
     }
   });
 }
 
-async function runJob<T>(command: string, args: (jobId: string) => Record<string, unknown>, done: (result: T) => void, refresh: () => Promise<void>): Promise<void> {
+export function closeChoice(): void {
+  if (busy) {
+    toast(t('진행 중인 작업이 끝난 뒤 닫을 수 있어요.', 'Wait for the active operation to finish before closing.'), 'amber');
+    return;
+  }
+  if (confirmDialog.open || (dialog.open && dialogKind === 'interactive')) {
+    toast(t('열려 있는 대화상자를 먼저 닫아 주세요.', 'Close the open dialog first.'), 'amber');
+    return;
+  }
+  if (dialog.open) {
+    if (dialogKind === 'close') return;
+    if (dialogKind === 'info' || dialogKind === 'updates') dialog.close();
+  }
+  show(t('WinUsbPool 닫기', 'Close WinUsbPool'),
+    field(t('창 닫기 동작', 'When closing the window'), select('choice',
+      choice('tray', t('트레이로 최소화', 'Minimize to tray'), 'tray') +
+      choice('exit', t('안전 언마운트 후 종료', 'Safely unmount and exit'), 'tray'))) +
+    toggle(t('이 선택 기억하기', 'Remember this choice'), 'remember', false),
+    submitButton(t('계속', 'Continue')), async values => {
+      await call('close_choice', { choice: str(values, 'choice'), remember: values.has('remember') });
+      if (dialogKind !== 'updates') dialog.close();
+    }, 'close');
+}
+
+export function activityMarkup(logs: LogEntry[]): string {
+  return logs.length ? `<ol class="activity">${logs.slice().reverse().map(log =>
+    `<li><time class="small muted">${html(new Date(log.ts_ms).toLocaleTimeString(document.documentElement.lang))}</time>
+      ${log.level === 'error' ? badge(t('실패', 'Error'), 'coral')
+        : log.level === 'canceled' ? badge(t('취소', 'Canceled'), 'amber')
+        : log.level === 'warn' ? badge(t('주의', 'Notice'), 'amber') : ''}
+      ${html(log.message)}</li>`).join('')}</ol>` : empty(t('아직 작업 기록이 없어요.', 'No activity yet.'));
+}
+
+async function runJob<T>(command: string, args: (jobId: string) => Record<string, unknown>,
+  done: (result: T) => void, refresh: () => Promise<void>,
+  options: { failed?: (message: string) => void; steps?: JobStep[] } = {}): Promise<void> {
   busy = true;
   const jobId = crypto.randomUUID();
-  activeJob = jobId;
-  const controls = Array.from(dialog.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement>('input, button, select'));
-  const enabled = controls.filter(item => !item.disabled);
-  for (const item of enabled) item.disabled = true;
-  showJob({ job_id: jobId, phase: '작업 준비 중', completed: 0, total: 0, cancellable: false });
+  const started = Date.now();
+  activeJob = { id: jobId, steps: options.steps, stepIndex: -1 };
+  const controls = dialog.querySelectorAll<HTMLInputElement | HTMLButtonElement | HTMLSelectElement>('input, button, select');
+  for (const item of controls) item.disabled = true;
+  showJob({ job_id: jobId, phase: t('작업 준비 중', 'Preparing operation'), completed: 0, total: 0, cancellable: false });
   try {
-    const result = await call<T>(command, args(jobId));
-    done(result);
+    done(await call<T>(command, args(jobId)));
+    if (dialogKind !== 'updates') dialog.close();
+  } catch (error) {
+    const message = errorText(error);
+    const title = cancelled(error) ? t('작업이 취소됐어요.', 'Operation canceled') : t('작업을 마치지 못했어요.', 'Operation did not finish');
+    if (!cancelled(error)) options.failed?.(message);
+    const logs = await call<LogEntry[]>('get_logs').catch(() => []);
+    show(title, `<p class="notice warning">${html(message)}</p>
+      <p class="muted small">${t('마지막 단계', 'Last phase')} · ${html(lastPhase)}</p>
+      ${activityMarkup(logs.filter(log => log.ts_ms >= started))}`);
   } finally {
     busy = false;
-    activeJob = '';
-    for (const item of enabled) item.disabled = false;
-    dialog.close();
-    await refresh();
+    activeJob = undefined;
+    void refresh().catch(error => toast(errorText(error), 'coral'));
   }
 }
 
-const str = (values: FormData, name: string) => String(values.get(name) ?? '').trim();
-const checked = (values: FormData, name: string) => values.has(name);
-const textInput = (name: string, value = '', extra = '') =>
-  `<input class="text-input" name="${name}" value="${html(value)}" ${extra}>`;
-const select = (name: string, choices: string) => `<select class="select-control" name="${name}" required>${choices}</select>`;
-const volumeName = (v: Volume) => v.label || v.product_name || v.volume_guid;
+function reportCounts(report: DataReport): string {
+  return report.has_user_data
+    ? t(`파일 ${report.user_file_count}개 · 폴더 ${report.user_dir_count}개`,
+      `${report.user_file_count} files · ${report.user_dir_count} folders`) + ` · ${size(report.user_total_bytes)}`
+    : t('기존 사용자 데이터 없음', 'No existing user files');
+}
 
 function describeReport(report: DataReport): string {
-  const count = report.has_user_data
-    ? `파일 ${report.user_file_count}개 · 폴더 ${report.user_dir_count}개 · ${size(report.user_total_bytes)}`
-    : '기존 사용자 데이터가 없어요.';
-  return `<div class="option-card"><strong>기존 데이터</strong><span class="mono">${count}</span>
-    ${report.sample_entries.length ? `<small class="subtle">${html(report.sample_entries.join(' · '))}</small>` : ''}</div>`;
+  return `<div><strong>${reportCounts(report)}</strong>
+    ${report.sample_entries.length ? `<div class="small muted path">${html(report.sample_entries.join(' · '))}</div>` : ''}</div>`;
+}
+
+function targetDescription(v: Volume): string {
+  return `<strong>${html(volumeName(v))}</strong>
+    <div class="small muted path">${html(volumePaths(v).join(' · ') || v.volume_guid)} · ${html(v.filesystem)} · ${size(v.total_bytes)}</div>`;
+}
+
+async function inspect(v: Volume, jobId?: string): Promise<DataReport> {
+  const report = await call<DataReport>('inspect_volume_data', { volumeGuid: v.volume_guid, jobId });
+  if (report.has_usbpool_dir) throw new Error(t('이 볼륨에 풀 저장소가 있어요. 기존 풀을 스캔해 주세요.', 'This volume contains pool storage. Scan for an existing pool.'));
+  return report;
+}
+
+function inspectionSummary(): string {
+  return `<div id="inspectSummary" aria-live="polite">${t('파일 목록 확인 중...', 'Checking the file list...')}</div>`;
+}
+
+type InspectionStep = <T>(check: (jobId: string) => Promise<T>, target?: string) => Promise<T | undefined>;
+
+function inspectInDialog<T>(scan: (step: InspectionStep) => Promise<T | undefined>,
+  describe: (report: T) => string, steps?: JobStep[]): Promise<T | undefined> {
+  const summary = element('inspectSummary');
+  const reviewButton = form.querySelector<HTMLButtonElement>('[type=submit]')!;
+  reviewButton.disabled = true;
+  let jobId = '';
+  let dismissed = false;
+  const current = () => !dismissed && dialog.open && summary.isConnected;
+  const cancel = () => {
+    if (dismissed) return;
+    dismissed = true;
+    if (jobId) void call('cancel_job', { jobId }).catch(() => {});
+  };
+  const cancelOnClose = () => {
+    if (!current()) cancel();
+  };
+  const cancelOnClick = (event: MouseEvent) => {
+    const control = event.target instanceof Element
+      ? event.target.closest<HTMLButtonElement>('button[data-action="cancel-job"]') : null;
+    if (!current() || !jobId || control?.dataset.key !== jobId) return;
+    event.stopPropagation();
+    cancel();
+    dialog.close();
+  };
+  const step: InspectionStep = async (check, target = '') => {
+    if (!current()) return;
+    jobId = crypto.randomUUID();
+    activeJob = { id: jobId, target, current, steps, stepIndex: -1 };
+    showJob({ job_id: jobId, phase: t('기존 데이터를 검사하고 있어요', 'Inspecting existing data'), completed: 0, total: 0, cancellable: true });
+    const report = await check(jobId);
+    return current() ? report : undefined;
+  };
+  dialog.addEventListener('close', cancelOnClose);
+  dialog.addEventListener('click', cancelOnClick);
+  return scan(step).then(report => {
+    if (!current() || report === undefined) return;
+    summary.innerHTML = describe(report);
+    reviewButton.disabled = false;
+    return report;
+  }).catch((error): undefined => {
+    if (!current()) return;
+    if (cancelled(error)) {
+      dialog.close();
+    } else {
+      summary.innerHTML = `<p class="notice warning" role="alert">${html(errorText(error))}</p>`;
+    }
+    return undefined;
+  }).finally(() => {
+    dialog.removeEventListener('close', cancelOnClose);
+    dialog.removeEventListener('click', cancelOnClick);
+    if (activeJob?.id === jobId) {
+      activeJob = undefined;
+      if (current()) element('dialogProgress').hidden = true;
+    }
+  });
+}
+
+function usedCapacity(bytes: number): string {
+  return t(`사용 용량 ${size(bytes)}`, `Used space ${size(bytes)}`);
+}
+
+function backupControl(cfg: Config, backup: boolean): string {
+  return `<div class="backup-path">${toggle(backupLabel(), 'backup', backup)}<div class="path muted">${html(cfg.backup_root)}</div></div>`;
+}
+
+function backupPlan(report: DataReport): string {
+  return report.has_user_data
+    ? `<div class="small muted"><span data-backup-plan="yes">${t('포맷 전에 백업', 'Back up before formatting')}</span>
+      <span data-backup-plan="no">${t('백업 없이 진행', 'Continue without backup')}</span></div>`
+    : `<div class="small muted">${t('백업할 기존 파일 없음', 'No existing files to back up')}</div>`;
 }
 
 export function switchDialog(v: Volume, toFolder: boolean, refresh: () => Promise<void>): void {
-  const title = toFolder ? '폴더 마운트로 전환' : '드라이브 문자 복원';
-  show(title, `<p>${html(volumeName(v))} · 관리자 승인이 필요해요.</p>
-    ${field(toFolder ? '폴더 이름 (선택)' : '선호 드라이브 문자 (선택)',
-      textInput(toFolder ? 'folder' : 'letter', '', toFolder ? 'maxlength="80" placeholder="자동 생성"' : 'maxlength="1" pattern="[A-Za-z]" placeholder="원래 문자 또는 빈 문자"'))}`,
-    submitButton(title), async values => {
-      busy = true;
-      try {
-        const result = toFolder
-          ? await call<string>('switch_volume_to_folder', { volumeGuid: v.volume_guid, folderName: str(values, 'folder') || null })
-          : await call<string>('restore_volume_to_letter', { volumeGuid: v.volume_guid, preferredLetter: str(values, 'letter') || null });
-        dialog.close();
-        toast(toFolder ? `폴더 마운트 완료 · ${result}` : `드라이브 문자 복원 완료 · ${result}:`, 'emerald');
-      } finally {
-        busy = false;
-        await refresh();
-      }
-    });
+  const title = toFolder ? t('폴더 마운트로 전환', 'Mount in folder') : t('드라이브 문자 복원', 'Restore drive letter');
+  const name = toFolder ? 'folder' : 'letter';
+  show(title, `${targetDescription(v)}<p>${t('관리자 승인이 필요합니다.', 'Administrator approval is required.')}</p>
+    ${field(toFolder ? t('폴더 이름 (선택)', 'Folder name (optional)') : t('선호 드라이브 문자 (선택)', 'Preferred drive letter (optional)'),
+      textInput(name, '', toFolder ? 'maxlength="80"' : 'maxlength="1" pattern="[C-Zc-z]"'))}`, submitButton(title), async values => {
+    busy = true;
+    try {
+      const result = toFolder
+        ? await call<string>('switch_volume_to_folder', { volumeGuid: v.volume_guid, folderName: str(values, name) || null })
+        : await call<string>('restore_volume_to_letter', { volumeGuid: v.volume_guid, preferredLetter: str(values, name) || null });
+      if (dialogKind !== 'updates') dialog.close();
+      toast(toFolder ? t(`폴더 마운트 완료 · ${result}`, `Mounted in folder · ${result}`) : t(`문자 복원 완료 · ${result}:`, `Letter restored · ${result}:`), 'emerald');
+    } finally {
+      busy = false;
+      await refresh();
+    }
+  });
 }
 
 type Mutation = { warning?: string; pool?: RegisteredPool; letter?: string; moved_bytes?: number };
 
+function memberInput(v: Volume, report: DataReport, backup: boolean) {
+  return { volume_guid: v.volume_guid, fingerprint: report.fingerprint, backup, allow_data_loss: !backup };
+}
+
+function exfatFields(defaultLabel: string): string {
+  const trimmed = defaultLabel.replace(/[\\/:*?"<>|]/g, '').slice(0, 11);
+  const label = trimmed.replace(/[\uD800-\uDBFF]$/, '') || 'WinUsbPool';
+  return `<div class="split">
+    ${field(t('새 볼륨 레이블', 'New volume label'), textInput('label', label, 'maxlength="11" required'))}
+    ${field(t('클러스터 크기', 'Allocation unit size'), select('cluster',
+      '<option value="131072">128 KiB</option><option value="32768">32 KiB</option><option value="4096">4 KiB</option>'))}
+  </div>`;
+}
+
 export async function formatDialog(v: Volume, cfg: Config, pools: RegisteredPool[], selected: string | undefined,
   refresh: () => Promise<void>): Promise<void> {
   const adding = selected !== undefined;
-  const report = await call<DataReport>('inspect_volume_data', { volumeGuid: v.volume_guid });
-  const title = adding ? '풀에 멤버 추가' : '백업 후 exFAT 포맷';
-  const poolOptions = pools.map(p => `<option value="${html(p.pool_id)}" ${selected === p.pool_id ? 'selected' : ''}>
-    ${html(p.name)} (${html(p.mount_point)})</option>`).join('');
-  const label = v.label.replace(/[\\/:*?"<>|]/g, '').slice(0, 11) || 'WinUsbPool';
-  show(title, `<p><strong>${html(volumeName(v))}</strong> · ${html(v.filesystem)} · ${size(v.total_bytes)}</p>
-    ${describeReport(report)}
-    ${adding ? field('오프라인 풀', select('pool', poolOptions)) : `<div class="form-grid-2">
-      ${field('새 볼륨 레이블', textInput('label', label, 'maxlength="11"'))}
-      ${field('클러스터 크기', select('cluster', '<option value="131072">128 KiB</option><option value="32768">32 KiB</option><option value="4096">4 KiB</option>'))}</div>`}
-    ${toggle('기존 데이터 자동 백업', 'backup', true)}
-    <div class="mono path-cell" title="${html(cfg.backup_root)}">${html(cfg.backup_root)}</div>
-    <label class="confirm-loss"><input required type="checkbox" name="confirm">선택한 USB가 exFAT으로 포맷되며 기존 데이터가 삭제되는 것을 확인했어요.</label>`,
-    submitButton(adding ? '백업 · 포맷 · 멤버 추가' : '포맷 실행', 'next', 'coral'), async values => {
-      const member = { volume_guid: v.volume_guid, backup: checked(values, 'backup'),
-        allow_data_loss: checked(values, 'confirm') && !checked(values, 'backup') };
-      await runJob<Mutation | null>(adding ? 'add_pool_member' : 'format_volume_with_backup',
-        job_id => ({ req: adding ? { job_id, member, pool_id: str(values, 'pool') } :
-          { job_id, ...member, label: str(values, 'label'), cluster_bytes: Number(str(values, 'cluster')) } }),
-        result => toast(result?.warning ?? (adding ? '멤버를 추가했어요.' : 'exFAT 포맷을 완료했어요.'), result?.warning ? 'amber' : 'emerald'), refresh);
+  const canClear = !adding && isExfat(v);
+  const title = adding ? t('풀에 멤버 추가', 'Add pool member') : canClear ? t('데이터 지우기', 'Clear data') : t('exFAT 포맷', 'Format as exFAT');
+  const volumeInfo = `${targetDescription(v)}<div class="small muted">${usedCapacity(Math.max(0, v.total_bytes - v.free_bytes))}</div>`;
+  show(t(`${title} (1/2 · 데이터 확인)`, `${title} (1/2 · Check data)`),
+    `<div class="notice">${volumeInfo}${inspectionSummary()}</div>
+    <p>${t('작업 전에 기존 파일을 백업할까요?', 'Back up existing files before continuing?')}</p>
+    ${backupControl(cfg, true)}`, submitButton(t('작업 내용 확인', 'Review operation')), async values => {
+    const report = await inspection;
+    if (!report) return;
+    const name = volumeName(v);
+    const formatFields = exfatFields(v.label);
+    showConfirm(t(`최종 삭제 확인 · ${title}`, `Final deletion check · ${title}`),
+      `<div class="notice danger-banner" role="alert">${html(t(
+        `“${name}” 볼륨의 기존 데이터가 영구적으로 삭제됩니다.`,
+        `All existing data on the “${name}” volume will be permanently deleted.`))}</div>
+      <p class="small muted">${reportCounts(report)}</p>
+      ${adding ? field(t('포맷 후 추가할 오프라인 풀', 'Offline pool to join after formatting'), select('pool',
+        pools.map(p => choice(p.pool_id, p.name + ' (' + p.mount_point + ')', selected)).join(''))) : canClear
+        ? `<p>${t('데이터를 지우면 파일시스템, 레이블 및 클러스터 크기가 유지됩니다.', 'Clearing data preserves the file system, volume label, and allocation unit size.')}</p>
+        <details class="advanced"><summary>${t('고급 옵션', 'Advanced options')}</summary>
+          ${toggle(t('exFAT으로 재포맷', 'Reformat as exFAT'), 'reformat', false)}
+          <fieldset id="reformatFields" disabled>${formatFields}</fieldset></details>` : formatFields}
+      ${adding ? `<p>${t('선택한 USB를 exFAT으로 포맷합니다.', 'The selected USB will be formatted as exFAT.')}</p>${backupPlan(report)}` : ''}
+      ${backupControl(cfg, values.has('backup'))}
+      <label class="choice"><input required type="checkbox" name="confirm">
+        ${t('위 USB에서 기존 데이터가 삭제되는 것을 확인했어요.', 'I confirm that existing data on the USB volume shown above will be deleted.')}</label>`,
+      submitButton(canClear ? t('데이터 지우기', 'Clear data') : adding ?
+        t('포맷 후 멤버 추가', 'Format and add member') : t('exFAT 포맷', 'Format as exFAT'), true), async final => {
+        const member = memberInput(v, report, final.has('backup'));
+        const clear = canClear && !final.has('reformat');
+        showOperationProgress(title);
+        await runJob<Mutation | null>(adding ? 'add_pool_member' : clear ? 'clear_exfat_data' : 'format_volume_with_backup',
+          job_id => adding ? { req: { job_id, member, pool_id: str(final, 'pool') } } : clear ? { jobId: job_id, req: member } :
+            { req: { job_id, ...member, label: str(final, 'label'), cluster_bytes: Number(str(final, 'cluster')) } },
+          result => toast(result?.warning ?? (adding ? t('멤버를 추가했어요.', 'Member added.') :
+            clear ? t('데이터를 지웠어요.', 'Data cleared.') : t('exFAT 포맷을 완료했어요.', 'exFAT format completed.')),
+          result?.warning ? 'amber' : 'emerald'), refresh, adding ? {} : { steps: [
+            { key: 'inspect_volumes', label: t('기존 데이터 검사', 'Check existing data') },
+            ...backupSteps(final.has('backup') && report.has_user_data),
+            verifyTargetStep(),
+            clear ? { key: 'clear_volume', label: t('볼륨 데이터 삭제', 'Clear volume data') } : formatStep(),
+          ] });
+      });
+    if (canClear) {
+      confirmForm.querySelector<HTMLInputElement>('[name=reformat]')!.addEventListener('change', event => {
+        const enabled = (event.target as HTMLInputElement).checked;
+        element<HTMLFieldSetElement>('reformatFields').disabled = !enabled;
+        confirmForm.querySelector<HTMLButtonElement>('[type=submit]')!.textContent = enabled ?
+          t('exFAT으로 재포맷', 'Reformat as exFAT') : t('데이터 지우기', 'Clear data');
+      });
+    }
+  });
+  const inspection = inspectInDialog(step => step(jobId => inspect(v, jobId)), describeReport);
+}
+
+function describeDiskReport(disk: DiskDataReport): string {
+  return `<ol class="review-list">${disk.volumes.map(v => `<li>
+      <strong>${html(v.label || t('이름 없는 볼륨', 'Unnamed volume'))}</strong>
+      <div class="path small muted">${html(v.volume_guid)}</div>
+      ${v.readable && v.report
+        ? `<span class="small muted">${t('접근 가능', 'Accessible')}</span>${describeReport(v.report)}`
+        : `<span>${t('접근할 수 없어 백업할 수 없으며, 포맷하면 이 볼륨의 데이터가 삭제됩니다.',
+          'This volume is inaccessible and cannot be backed up. Formatting will delete its data.')}</span>`}
+    </li>`).join('')}</ol>`;
+}
+
+const checkDiskStep = () => ({ key: 'check_target', label: t('대상 디스크 확인', 'Check target disk') });
+const verifyTargetStep = () => ({ key: 'verify_target', label: t('관리자 권한으로 대상 확인', 'Verify target as administrator') });
+const formatStep = () => ({ key: 'format_exfat', label: t('exFAT 포맷', 'Format as exFAT') });
+const backupSteps = (enabled: boolean) => enabled ? [{ key: 'backup', label: t('기존 파일 백업', 'Back up existing files') }] : [];
+
+export async function mergeDiskDialog(diskNumber: number, diskVolumes: Volume[], cfg: Config,
+  refresh: () => Promise<void>): Promise<void> {
+  const title = t('합쳐서 exFAT 포맷', 'Merge and format as exFAT');
+  const product = diskVolumes.find(v => v.product_name)?.product_name;
+  const diskName = t(`디스크 ${diskNumber}`, `Disk ${diskNumber}`);
+  const total = diskVolumes.find(v => v.disk_total_bytes > 0)?.disk_total_bytes ?? 0;
+  const used = diskVolumes.reduce((sum, v) => sum + Math.max(0, v.total_bytes - v.free_bytes), 0);
+  const diskInfo = (name: string | undefined, bytes: number) => `<div class="notice"><strong>${html(name || diskName)}</strong>
+    <div class="small muted">${name ? `${diskName} · ` : ''}${t('전체 용량', 'Total capacity')} ${size(bytes)} · ${usedCapacity(used)}</div></div>`;
+  show(t(`${title} (1/2 · 데이터 확인)`, `${title} (1/2 · Check data)`),
+    `${diskInfo(product, total)}${inspectionSummary()}
+    <p>${t('작업 전에 접근 가능한 볼륨의 기존 파일을 백업할까요?', 'Back up existing files on accessible volumes before continuing?')}</p>
+    ${backupControl(cfg, true)}`, submitButton(t('작업 내용 확인', 'Review operation')), async values => {
+    const disk = await inspection;
+    if (!disk) return;
+    const name = disk.product_name || product;
+    const firstDataVolume = disk.volumes.find(v => v.report?.has_user_data) ?? disk.volumes.find(v => v.readable);
+    const volumes = disk.volumes.map(v => ({
+      volume_guid: v.volume_guid, readable: v.readable, fingerprint: v.report?.fingerprint ?? null,
+    }));
+    showConfirm(t(`최종 삭제 확인 · ${title}`, `Final deletion check · ${title}`),
+      `<div class="notice danger-banner" role="alert">${t(
+        `${diskName}의 모든 파티션이 삭제되며, 기존 데이터는 영구적으로 삭제됩니다.`,
+        `All partitions on ${diskName} will be removed and existing data will be permanently deleted.`)}</div>
+      <p class="small muted">${name ? `${html(name)} · ` : ''}${usedCapacity(used)}</p>
+      ${exfatFields(firstDataVolume?.label ?? '')}
+      ${backupControl(cfg, values.has('backup'))}
+      <label class="choice"><input required type="checkbox" name="confirm">
+        ${t('이 디스크의 모든 파티션을 삭제하고 하나의 exFAT 볼륨으로 합치는 것을 확인했어요.',
+          'I confirm that all partitions on this disk will be deleted and replaced with one exFAT volume.')}</label>`,
+    submitButton(title, true), async final => {
+      const backup = final.has('backup');
+      showOperationProgress(title);
+      await runJob('merge_disk_to_single_exfat', job_id => ({ req: {
+        job_id, disk_number: diskNumber, label: str(final, 'label'), cluster_bytes: Number(str(final, 'cluster')),
+        backup, allow_data_loss: !backup, volumes,
+      } }), () => toast(t('디스크를 단일 exFAT 볼륨으로 포맷했어요.', 'Disk formatted as a single exFAT volume.'), 'emerald'), refresh, {
+        steps: [
+          checkDiskStep(),
+          { key: 'reinspect', label: t('볼륨 재확인', 'Recheck volumes') },
+          ...backupSteps(backup && disk.volumes.some(v => v.report?.has_user_data)),
+          verifyTargetStep(),
+          { key: 'verify_disk', label: t('디스크 및 파티션 확인', 'Verify disk and partitions') },
+          { key: 'clear_disk', label: t('기존 파티션 삭제', 'Clear existing partitions') },
+          { key: 'init_disk', label: t('디스크 초기화', 'Initialize disk') },
+          { key: 'new_partition', label: t('새 파티션 생성', 'Create partition') },
+          { key: 'wait_volume', label: t('새 볼륨 인식 대기', 'Wait for new volume') },
+          formatStep(),
+        ],
+      });
     });
+  });
+  const inspection = inspectInDialog(step => step(async jobId => {
+    const disk = await call<DiskDataReport>('inspect_disk_data', { diskNumber, jobId });
+    if (disk.has_usbpool_dir) {
+      throw new Error(t('이 디스크에 풀 저장소가 있어요. 기존 풀을 스캔해 주세요.',
+        'This disk contains pool storage. Scan for an existing pool.'));
+    }
+    return disk;
+  }), describeDiskReport, [
+    checkDiskStep(),
+    { key: 'inspect_volumes', label: t('볼륨 데이터 검사', 'Inspect volume data') },
+  ]);
+}
+
+function mergeDiskHint(volumes: Volume[]): string {
+  return volumes.some(v => v.can_merge_disk_format)
+    ? `<p class="small muted">${t('파티션이 여러 개로 나뉜 USB는 USB 볼륨 화면에서 하나로 합쳐 포맷한 뒤 선택할 수 있어요.',
+      'To select a USB device with multiple partitions, merge and format it as a single volume on the USB volumes screen.')}</p>`
+    : '';
 }
 
 export function chooseVolume(volumes: Volume[], choose: (volume: Volume) => Promise<void>): void {
   const available = volumes.filter(formattable);
-  show('추가할 USB 선택', available.length ? field('대상 USB', select('volume',
-    available.map(v => `<option value="${html(v.volume_guid)}">${html(volumeName(v))} · ${size(v.total_bytes)}</option>`).join('')))
-    : empty('풀에 추가할 수 있는 USB가 없어요.'), available.length ? submitButton('데이터 검사') : '', async values => {
-    const v = available.find(v => v.volume_guid === str(values, 'volume'));
-    if (v) await choose(v);
-  });
+  const picker = available.length ? field(t('대상 USB', 'Target USB'), select('volume',
+    available.map(v => choice(v.volume_guid, volumeName(v) + ' · ' + size(v.total_bytes), '')).join('')))
+    : empty(t('풀에 추가할 수 있는 USB가 없어요.', 'No USB volumes are available to add.'));
+  show(t('추가할 USB 선택', 'Choose a USB volume'), picker + mergeDiskHint(volumes),
+    available.length ? submitButton(t('데이터 검사', 'Inspect existing data')) : '', async values => {
+      const v = available.find(v => v.volume_guid === str(values, 'volume'));
+      if (v) await choose(v);
+    });
 }
 
-export async function scanDialog(refresh: () => Promise<void>): Promise<void> {
-  const [found, letters] = await Promise.all([call<Scan[]>('scan_pools'), call<string[]>('get_available_drive_letters')]);
-  const available = found.filter(p => !p.registered);
-  const cards = found.map(p => `<label class="option-card wizard-option">
-    <input type="radio" name="pool" value="${html(p.pool_id)}" required ${p.registered ? 'disabled' : ''}>
-    <span><strong>${html(p.name)}</strong><small class="mono path-cell">${html(p.meta_dir)}</small>
-    <small>${p.found_count}대 발견${p.missing_ids.length ? ` · 누락 ${p.missing_ids.length}대` : ''}</small></span>
-    ${p.registered ? badge('등록됨', 'cyan') : !p.metadata_available ? badge('메타데이터 미확인', 'amber') : ''}</label>`).join('');
-  show('기존 풀 스캔', cards ? `${cards}${available.length && letters.length ? `<div class="form-grid-2">
-    ${field('가상 드라이브 문자', select('letter', options([...letters].reverse())))}
-    ${toggle('Windows 시작 시 자동 마운트', 'auto', false)}</div>` : ''}` : empty('발견된 풀 매니페스트가 없어요.'),
-    available.length && letters.length ? submitButton('선택한 풀 등록') : '', async values => {
-    busy = true;
-    try {
-      const p = await call<RegisteredPool>('register_scanned_pool', {
-        poolId: str(values, 'pool'), driveLetter: str(values, 'letter'), autoMount: checked(values, 'auto'),
+export function chooseTargetPoolDialog(volume: Volume, pools: RegisteredPool[], statusFor: (id: string) => PoolStatus,
+  preview: boolean, choose: (pool: RegisteredPool) => Promise<void>): void {
+  const descriptions: Record<PoolStatus, string> = {
+    offline: t('오프라인 · 추가 가능', 'Offline · Ready to add'),
+    mounted: t('마운트됨 · 먼저 안전 언마운트 필요', 'Mounted · Safely unmount first'),
+    draining: t('안전 언마운트 중', 'Safely unmounting'),
+    faulted: t('장치 누락 또는 오류', 'Missing device or error'),
+    checking: t('풀 상태 확인 중', 'Checking pool status'),
+  };
+  const available = pools.filter(pool => statusFor(pool.pool_id) === 'offline');
+  show(t('대상 풀 선택', 'Choose a target pool'), `<p>${html(volumeName(volume))} · ${size(volume.total_bytes)}</p>
+    <fieldset class="target-pools"><legend class="sr-only">${t('등록된 USB 풀', 'Registered USB pools')}</legend>
+      ${pools.map(pool => {
+        const status = statusFor(pool.pool_id);
+        const enabled = status === 'offline';
+        return `<label class="choice target-pool">
+          <input type="radio" name="pool" value="${html(pool.pool_id)}" ${enabled ? 'required' : 'disabled'}>
+          ${driveBadge(pool, status)}
+          <span><strong>${html(pool.name)}</strong><small class="muted">${descriptions[status]}</small></span>
+        </label>`;
+      }).join('')}
+    </fieldset>
+    ${preview ? `<p class="small muted">${t('데이터 검사는 데스크톱 앱에서 실행하세요.', 'Inspect data in the desktop app.')}</p>` : ''}
+    ${!available.length ? `<p class="small muted">${t('멤버를 추가하려면 대상 풀이 오프라인 상태여야 합니다.',
+      'The target pool must be offline before adding a member.')}</p>` : ''}`,
+    `<button type="submit" class="button primary" ${preview || !available.length ? 'disabled' : ''}>
+      ${t('다음: 데이터 검사', 'Next: Inspect data')}</button>`, async values => {
+      const pool = available.find(p => p.pool_id === str(values, 'pool'));
+      if (!pool || preview) return;
+      const status = statusFor(pool.pool_id);
+      if (status !== 'offline') throw new Error(descriptions[status]);
+      await choose(pool);
+    });
+}
+
+export function poolSettingsDialog(pool: RegisteredPool, letters: string[], preview: boolean, refresh: () => Promise<void>): void {
+  if (preview) return;
+  const currentLetter = pool.mount_point.replace(/:$/, '').toUpperCase();
+  const driveOptions = [...new Set([currentLetter, ...letters].filter(Boolean))];
+  const body = `<p><strong>${html(pool.name)}</strong><br>
+    <span class="mono small muted path">${html(pool.meta_dir)}</span></p>
+    <div class="split pool-settings-fields">
+      ${field(t('드라이브 문자', 'Drive letter'), `<select name="letter">
+        ${currentLetter ? '' : choice('', t('드라이브 문자 선택', 'Choose a drive letter'), currentLetter)}
+        ${driveOptions.map(letter => choice(letter, letter + ':', currentLetter)).join('')}</select>`)}
+      ${field(t('압축', 'Compression'), select('compression', ['zstd', 'lz4', 'none'].map(codec => choice(codec, codec, pool.compression)).join('')))}
+      ${field(t('쓰기 캐시 모드', 'Write cache mode'), select('cache_mode', ['write-back', 'write-through'].map(mode => choice(mode, mode, pool.cache_mode)).join('')))}
+      ${field(t('USB 속도 제한 (%, 100은 무제한)', 'USB speed limit (%, 100 is unlimited)'),
+        textInput('usb_speed_limit_percent', String(pool.usb_speed_limit_percent ?? 100), 'type="number" required min="1" max="100" step="1"'))}
+      ${cacheSizeFields(pool.ram_cache_mb, pool.cache_mb)}
+    </div>
+    ${toggle(t('Hot/Cold 자동 티어링', 'Automatic hot/cold tiering'), 'tier', pool.auto_tier_enabled)}
+    ${toggle(t('Windows 시작 시 자동 마운트', 'Auto-mount at Windows startup'), 'auto_mount', pool.auto_mount)}
+    <p class="small muted">${t('압축·캐시·USB 속도 제한 변경은 다음 마운트 시 적용됩니다.', 'Changes to compression, cache, and the USB speed limit take effect on the next mount.')}</p>`;
+  show(t('풀 설정', 'Pool settings'), body, submitButton(t('저장', 'Save')), async values => {
+    const ramCacheMb = Number(values.get('ram_cache_mb'));
+    const cacheMb = Number(values.get('cache_mb'));
+    const autoTierEnabled = cacheMb > 0 && values.has('tier');
+    const autoMount = values.has('auto_mount');
+    const compression = str(values, 'compression');
+    const cacheMode = str(values, 'cache_mode');
+    const usbSpeedLimitPercent = Number(values.get('usb_speed_limit_percent'));
+    const driveLetter = str(values, 'letter').toUpperCase() || undefined;
+    await call<boolean>('update_pool_cache', {
+      poolId: pool.pool_id, ramCacheMb, cacheMb, autoTierEnabled, autoMount, compression, cacheMode, usbSpeedLimitPercent, driveLetter,
+    });
+    if (dialogKind !== 'updates') dialog.close();
+    await refresh();
+    toast(t('풀 설정을 저장했어요.', 'Pool settings saved.'), 'emerald');
+  });
+  const diskCache = form.elements.namedItem('cache_mb');
+  if (diskCache instanceof HTMLInputElement) {
+    syncCacheTiering(form);
+    diskCache.addEventListener('input', () => syncCacheTiering(form));
+  }
+}
+
+export function unregisterDialog(pool: PoolDetail, refresh: () => Promise<void>): void {
+  const title = t('풀 등록 해제', 'Unregister pool');
+  show(title, `<p><strong>${html(pool.pool.name)}</strong><br>
+    <span class="mono path">${html(pool.pool.meta_dir)}</span></p>
+    <p>${t('USB 드라이브의 데이터는 유지돼요.', 'Data on the USB drives stays in place.')}</p>
+    ${toggle(t('로컬 풀 저장소(메타데이터·캐시)도 함께 삭제', 'Also delete local pool storage (metadata & cache)'), 'deleteStorage', false)}
+    <p id="unregister-storage-warning" class="notice warning" role="status" hidden>
+      ${t('로컬 메타데이터와 캐시가 삭제돼요. 이후에는 풀 스캔으로 이 풀을 재연결할 수 없어요.',
+        'Deleting local metadata and cache prevents reconnecting this pool through a later scan.')}</p>`,
+    submitButton(t('등록 해제', 'Unregister'), true), async values => {
+      await call('unregister_pool', {
+        poolId: pool.pool.pool_id, deleteLocalStorage: values.has('deleteStorage'),
       });
-      dialog.close();
-      toast(`${p.name} 풀을 등록했어요.`, 'emerald');
+      if (dialogKind !== 'updates') dialog.close();
       await refresh();
-    } finally {
-      busy = false;
+    });
+  const checkbox = form.querySelector<HTMLInputElement>('input[name="deleteStorage"]');
+  const warning = element('unregister-storage-warning');
+  checkbox?.setAttribute('aria-describedby', warning.id);
+  checkbox?.addEventListener('change', () => { warning.hidden = !checkbox.checked; });
+}
+
+function scanStatus(pool: Scan): string {
+  const registered = pool.registered ? badge(t('등록됨', 'Registered')) : '';
+  if (pool.found_count === 0) {
+    return registered + (pool.metadata_available
+      ? badge(t('로컬 저장소만 남음', 'Local storage only'), 'amber')
+      : badge(t('손상된 로컬 저장소', 'Damaged local storage'), 'coral'));
+  }
+  if (!pool.metadata_available) {
+    return registered + badge(t('로컬 메타데이터 복구 필요', 'Local metadata recovery required'), 'coral');
+  }
+  if (pool.missing_ids.length > 0) {
+    return registered + badge(t('멤버 누락', 'Members missing'), 'amber');
+  }
+  return registered || badge(t('등록 가능', 'Ready to register'), 'emerald');
+}
+
+export async function scanDialog(refresh: () => Promise<void>, onRegistered?: (pool: RegisteredPool) => void): Promise<void> {
+  const title = t('기존 풀 스캔', 'Scan for existing pools');
+  show(title, `<div id="scanLoading" aria-live="polite">${t('기존 풀을 찾고 있어요…', 'Scanning for existing pools…')}</div>`);
+  const loading = element('scanLoading');
+  const found = await call<Scan[]>('scan_pools').catch(error => {
+    if (dialog.open && loading.isConnected) {
+      loading.innerHTML = `<p class="notice warning" role="alert">${html(errorText(error))}</p>`;
     }
   });
+  if (!found || !dialog.open || !loading.isConnected) return;
+  const selectable = (p: Scan) => !p.registered && p.found_count > 0;
+  let letters: string[] = [];
+  let letterError = '';
+  if (found.some(selectable)) {
+    try {
+      letters = await call<string[]>('get_available_drive_letters');
+    } catch (error) {
+      letterError = `<p class="notice warning" role="alert">${html(errorText(error))}</p>`;
+    }
+  }
+  if (!dialog.open || !loading.isConnected) return;
+  const deleteLabel = t('로컬 저장소 삭제', 'Delete local storage');
+  const cards = found.map((p, index) => {
+    const missing = p.expected_count === null ? '' : t(
+      ` · ${p.missing_ids.length}대 누락`, ` · ${p.missing_ids.length} missing`);
+    return `<div class="scan-card"><label class="choice">
+      <input type="radio" name="pool" value="${html(p.pool_id)}" ${selectable(p) ? 'required' : 'disabled'}>
+      <span><strong>${html(p.name)}</strong> ${scanStatus(p)}
+      <small class="mono path">${html(p.meta_dir)}</small>
+      <small>${t(`USB 멤버 ${p.found_count}대 발견`, `${p.found_count} USB members found`)}${missing}</small>
+      ${p.meta_dir_exists ? `<small>${t('로컬 저장소', 'Local storage')} · ${size(p.storage_bytes)}</small>` : ''}
+      </span></label>
+      ${p.deletable ? `<button type="button" class="button mini danger" data-scan-delete="${index}"
+        aria-label="${html(`${deleteLabel} · ${p.name}`)}">${deleteLabel}</button>` : ''}
+      </div>`;
+  }).join('');
+  show(title, cards ? `<div class="choices">${cards}</div>${letterError}${letters.length ? `<div class="split">
+    ${field(t('가상 드라이브 문자', 'Virtual drive letter'), select('letter', options([...letters].reverse())))}
+    ${toggle(t('Windows 시작 시 자동 마운트', 'Auto-mount at Windows startup'), 'auto', false)}</div>` : ''}` :
+    empty(t('발견된 풀이 없어요.', 'No existing pools found.')),
+    letters.length ? submitButton(t('선택한 풀 등록', 'Register selected pool')) : '', async values => {
+      const p = await call<RegisteredPool>('register_scanned_pool', {
+        poolId: str(values, 'pool'), driveLetter: str(values, 'letter'), autoMount: values.has('auto'),
+      });
+      if (dialogKind !== 'updates') dialog.close();
+      onRegistered?.(p);
+      toast(t(`${p.name} 풀을 등록했어요.`, `Registered ${p.name}.`), 'emerald');
+      await refresh();
+    });
+  form.querySelectorAll<HTMLButtonElement>('[data-scan-delete]').forEach(control => {
+    const pool = found[Number(control.dataset.scanDelete)];
+    control.addEventListener('click', () => {
+      if (busy || submitting || confirmDialog.open) return;
+      showConfirm(deleteLabel, `<p><strong>${html(pool.name)}</strong><br>
+        <span class="mono path">${html(pool.meta_dir)}</span></p>
+        <p class="notice warning">${t('로컬 메타데이터와 캐시를 영구 삭제해요. USB 드라이브의 데이터는 유지돼요.',
+          'This permanently deletes local metadata and cache. Data on the USB drives stays in place.')}</p>`,
+        submitButton(deleteLabel, true), async () => {
+          await call('delete_unregistered_pool_storage', { metaDir: pool.meta_dir });
+          confirmDialog.close();
+          toast(t('로컬 저장소를 삭제했어요.', 'Local storage deleted.'), 'emerald');
+          await scanDialog(refresh, onRegistered);
+          await refresh();
+        });
+    });
+  });
 }
 
-export function removeDialog(pool: PoolDetail, memberId: number, refresh: () => Promise<void>): void {
-  show('멤버 제거 및 데이터 대피', `<p><strong>${html(pool.pool.name)} · 멤버 ${memberId}</strong>
-    에 저장된 데이터를 다른 멤버로 옮긴 뒤 풀에서 분리해요.</p>
-    ${toggle('완료 후 원래 문자 또는 가용 드라이브 문자 자동 복원', 'restore', true)}`,
-    submitButton('대피 시작', 'next', 'coral'), async values => {
-    await runJob<Mutation>('remove_pool_member', job_id => ({ req: {
-      job_id, pool_id: pool.pool.pool_id, member_id: memberId, restore_letter: checked(values, 'restore'),
-    } }), result => toast(result.warning ?? `대피 완료 · ${size(result.moved_bytes)}${result.letter ? ` · ${result.letter}: 복원` : ''}`,
-      result.warning ? 'amber' : 'emerald'), refresh);
-  });
+export function rebuildMetadataDialog(pool: PoolDetail, refresh: () => Promise<void>): void {
+  const title = t('메타데이터 재구성', 'Rebuild metadata');
+  show(title, `<p><strong>${html(pool.pool.name)}</strong></p>
+    <p>${t('연결된 USB의 백업과 데이터로 로컬 메타데이터를 재구성합니다. 시작하기 전에 풀의 USB를 모두 연결하세요.',
+      'Rebuild local metadata from the backups and data on connected USB devices. Connect all pool members before starting.')}</p>
+    <p>${t('RAID5 풀에서 재생성 가능한 패리티는 USB에 기록할 수 있어요.',
+      'For RAID5 pools, regenerated parity may be written to the USB devices.')}</p>`,
+    submitButton(title), async () => {
+      const progress = element('dialogProgress');
+      progress.textContent = t('메타데이터를 재구성하고 있어요…', 'Rebuilding metadata…');
+      progress.hidden = false;
+      const report = await call<{
+        used_backup_gen: number | null;
+        recovered_files: number;
+        partial_files: number;
+        unrecoverable_files: number;
+        lost_bytes: number;
+        missing_members: number[];
+        skipped_corrupt: number;
+        unprotected_stripes: number;
+      }>('rebuild_pool_metadata', { poolId: pool.pool.pool_id }).finally(() => { progress.hidden = true; });
+      await refresh();
+      const issues = [
+        report.partial_files > 0 ? t(`일부만 복구된 파일 ${report.partial_files}개`, `Partially recovered files: ${report.partial_files}`) : '',
+        report.unrecoverable_files > 0 ? t(`복구 불가 파일 ${report.unrecoverable_files}개`, `Unrecoverable files: ${report.unrecoverable_files}`) : '',
+        report.lost_bytes > 0 ? t(`손실된 데이터 ${size(report.lost_bytes)}`, `Lost data: ${size(report.lost_bytes)}`) : '',
+        report.missing_members.length ? t(`누락된 USB 멤버 ${report.missing_members.map(id => id + 1).join(', ')}`,
+          `Missing USB members: ${report.missing_members.map(id => id + 1).join(', ')}`) : '',
+        report.skipped_corrupt > 0 ? t(`건너뛴 손상 항목 ${report.skipped_corrupt}개`, `Corrupt items skipped: ${report.skipped_corrupt}`) : '',
+        report.unprotected_stripes > 0 ? t(`패리티 보호가 없는 스트라이프 ${report.unprotected_stripes}개`,
+          `Stripes without parity protection: ${report.unprotected_stripes}`) : '',
+      ].filter(Boolean);
+      show(t('메타데이터 재구성 결과', 'Metadata rebuild results'),
+        `<p>${t(`복구된 파일 ${report.recovered_files}개`, `Recovered files: ${report.recovered_files}`)}</p>
+        ${report.used_backup_gen === null ? '' : `<p>${t(`사용한 백업 세대 ${report.used_backup_gen}`,
+          `Backup generation used: ${report.used_backup_gen}`)}</p>`}
+        ${issues.length ? `<ul class="notice warning">${issues.map(issue => `<li>${html(issue)}</li>`).join('')}</ul>` : ''}`,
+        '', undefined, 'info');
+    });
+}
+
+export function removeDialog(pool: PoolDetail, memberId: number, refresh: () => Promise<void>,
+  expectedVolumeGuid?: string): void {
+  const title = pool.space?.members.find(m => m.member_id === memberId)?.state === 'removing'
+    ? t('멤버 대피 계속', 'Resume member evacuation') : t('멤버 제거 및 대피', 'Remove and evacuate member');
+  show(title, `<p>${html(pool.pool.name)} · ${t('멤버', 'Member')} ${memberId}</p>
+    ${toggle(t('완료 후 드라이브 문자 복원', 'Restore drive letter afterward'), 'restore', true)}`, submitButton(title, true),
+    async values => runJob<Mutation>('remove_pool_member', job_id => ({ req: {
+      job_id, pool_id: pool.pool.pool_id, member_id: memberId, restore_letter: values.has('restore'),
+      expected_volume_guid: expectedVolumeGuid,
+    } }), result => {
+      const restored = result.letter ? ` · ${result.letter}:` : '';
+      const moved = size(result.moved_bytes);
+      toast(result.warning ?? t(`대피 완료 · ${moved}${restored}`, `Evacuation completed · ${moved}${restored}`),
+        result.warning ? 'amber' : 'emerald');
+    }, refresh));
 }
 
 export function maintenanceDialog(pool: PoolDetail, verify: boolean, refresh: () => Promise<void>, verified: (message: string) => void): void {
-  const title = verify ? '풀 무결성 검사' : '풀 리밸런스';
-  show(title, `<p><strong>${html(pool.pool.name)}</strong> · ${verify ? '풀 구조와 모든 파일을 읽어 검사해요.' :
-    '여유 용량을 기준으로 스트라이프를 재배치해요.'}</p>`, submitButton('시작'), async () => {
-    await runJob<{ files: number; bytes: number; moved_bytes: number }>(verify ? 'verify_pool' : 'rebalance_pool',
-      jobId => ({ poolId: pool.pool.pool_id, jobId }), result => {
-        const message = verify ? `읽기 검사 완료 · ${result.files}개 · ${size(result.bytes)}` : `리밸런스 완료 · ${size(result.moved_bytes)} 이동`;
-        if (verify) verified(message);
-        toast(message, 'emerald');
-      }, refresh);
-  });
+  const title = verify ? t('풀 무결성 검사', 'Verify pool integrity') : t('풀 리밸런스', 'Rebalance pool');
+  const repairToggle = verify ? toggle(
+    t('복구 가능한 손상 자동 수리 (RAID5 및 복제 팩)', 'Automatically repair recoverable damage (RAID5 and replicated packs)'),
+    'repair', false) : '';
+  show(title, `<p><strong>${html(pool.pool.name)}</strong> · ${verify ?
+    t('파일을 읽을 수 있는지 확인하고 프레임·패리티·팩 체크섬을 검사합니다.',
+      'Checks file readability and verifies frame, parity, and pack checksums.') :
+    t('여유 용량을 기준으로 데이터를 재배치합니다.', 'Redistributes data based on available space.')}</p>${repairToggle}`,
+    submitButton(t('시작', 'Start')), async values => {
+      if (verify) {
+        await runJob<{
+          files: number;
+          bytes: number;
+          stripes_repaired: number;
+          parity_repaired: number;
+          packs_repaired: number;
+          repair_requested: boolean;
+        }>('verify_pool',
+          jobId => ({ poolId: pool.pool.pool_id, jobId, repair: values.has('repair') }), result => {
+            const readability = t(`읽기 정상 · ${result.files}개 · ${size(result.bytes)}`,
+              `Read OK · ${result.files} files · ${size(result.bytes)}`);
+            const repaired = result.stripes_repaired + result.parity_repaired + result.packs_repaired;
+            const checksum = repaired > 0
+              ? t(`체크섬 손상 ${repaired}건 수리 완료`, `Checksum damage repaired · ${repaired}`)
+              : result.repair_requested ? t('체크섬 정상', 'Checksums OK')
+                : t('체크섬 정상 (검사 전용)', 'Checksums OK (check only)');
+            const message = `${readability} · ${checksum}`;
+            verified(message);
+            toast(message, 'emerald');
+          }, refresh, { failed: message => verified(t('검사 실패', 'Verification failed') + ' · ' + message) });
+        return;
+      }
+      await runJob<{ moved_bytes: number }>('rebalance_pool',
+        jobId => ({ poolId: pool.pool.pool_id, jobId }), result => {
+          toast(t(`리밸런스 완료 · ${size(result.moved_bytes)} 이동`, `Rebalanced · ${size(result.moved_bytes)} moved`), 'emerald');
+        }, refresh);
+    });
 }
 
-export async function wizard(cfg: Config, volumes: Volume[], refresh: () => Promise<void>, created: (p: RegisteredPool) => void): Promise<void> {
-  const letters = (await call<string[]>('get_available_drive_letters')).reverse();
-  const candidates = volumes.filter(formattable);
-  let step = 1;
-  let memberGuids: string[] = [];
-  let backup = true;
-  let name = '';
-  let driveLetter = letters[0];
-  let compression = 'zstd';
-  let cacheMode = 'write-back';
-  let reserve = 15;
-  let limit = 0;
-  let tier = true;
-  let auto = false;
-  let mount = true;
-  const reports = new Map<string, DataReport>();
+const unusedDraft = new FormData();
 
-  const steps = () => `<div class="wizard-steps">${['USB 선택', '풀 구성', '실행 확인'].map((title, i) =>
-    `<span class="wizard-step ${step === i + 1 ? 'is-active' : step > i + 1 ? 'is-done' : ''}">
-      <span class="step-num">${i + 1}</span>${title}</span>`).join('')}</div>`;
-  const chosen = () => candidates.filter(v => memberGuids.includes(v.volume_guid));
-  const render = () => {
-    let body: string;
-    if (step === 1) {
-      body = candidates.map(v => `<label class="option-card wizard-option">
-        <input type="checkbox" name="member" value="${html(v.volume_guid)}" ${memberGuids.includes(v.volume_guid) ? 'checked' : ''}>
-        <span><strong>${html(volumeName(v))}</strong><small class="mono">${html(v.drive_letter ? `${v.drive_letter}:` : v.mount_folders[0])}
-        · ${html(v.filesystem)} · ${size(v.total_bytes)}</small></span></label>`).join('') || empty('포맷 가능한 USB를 연결한 후 다시 열어 주세요.');
-      body += toggle('기존 데이터 자동 백업', 'backup', backup) + `<div class="mono path-cell">${html(cfg.backup_root)}</div>`;
-    } else if (step === 2) {
-      body = `<div class="form-grid-2">
-        ${field('풀 이름', textInput('name', name, 'required maxlength="70" placeholder="WorkPool"'))}
-        ${field('가상 드라이브 문자', select('letter', letters.map(l => `<option value="${l}" ${l === driveLetter ? 'selected' : ''}>${l}:</option>`).join('')))}
-        ${field('스트라이프 압축', select('compression', ['zstd', 'lz4', 'none'].map(c => `<option ${c === compression ? 'selected' : ''}>${c}</option>`).join('')))}
-        ${field('OP 예약 (%)', textInput('reserve', String(reserve), 'type="number" required min="0" max="50"'))}
-        ${field('SSD 캐시 모드', select('cache', ['write-back', 'write-through'].map(c => `<option ${c === cacheMode ? 'selected' : ''}>${c}</option>`).join('')))}
-        ${field('Destage 제한 (MiB/s, 0은 무제한)', textInput('limit', String(limit), 'type="number" required min="0" max="4294967295"'))}
+export function builder(cfg: Config, volumes: Volume[], letters: string[], preview: boolean, draft = unusedDraft): string {
+  const candidates = volumes.filter(formattable);
+  const initial = draft === unusedDraft;
+  const checked = (key: string, fallback: boolean) => initial ? fallback : draft.has(key);
+  const selected = draft.getAll('member');
+  const previousLetter = str(draft, 'letter');
+  const letter = letters.includes(previousLetter) ? previousLetter : letters[0] ?? '';
+  const picker = candidates.length ? `<div class="choices">${candidates.map(v =>
+      `<label class="choice"><input type="checkbox" name="member" value="${html(v.volume_guid)}" ${selected.includes(v.volume_guid) ? 'checked' : ''}>
+        <span>${targetDescription(v)}</span></label>`).join('')}</div>`
+    : empty(t('사용할 수 있는 USB를 연결해 주세요.', 'Connect a USB volume to get started.'));
+  const assigned = volumes.filter(v => v.pool_membership);
+  const assignedSection = assigned.length ? `<section class="assigned-volumes">
+    <h3>${t('다른 풀에 소속된 USB', 'USB volumes assigned to other pools')} (${assigned.length})</h3>
+    <div class="choices">${assigned.map(v => `<div class="choice assigned-volume">
+      <input type="checkbox" disabled aria-label="${html(volumeName(v))}">
+      <div>${targetDescription(v)}${membershipBadge(v.pool_membership!, cfg.pools)}</div>
+      </div>`).join('')}</div>
+  </section>` : '';
+  return `<form class="builder" id="builderForm">
+    ${panel(t('대상 USB 선택', 'Select USB volumes'), picker + mergeDiskHint(volumes) + assignedSection)}
+    ${panel(t('풀 구성', 'Pool configuration'), `
+      <div class="split">
+        ${field(t('풀 이름', 'Pool name'), textInput('name', str(draft, 'name'), 'required maxlength="70" placeholder="WorkPool"'))}
+        ${field(t('드라이브 문자', 'Drive letter'), select('letter', letters.map(l => choice(l, l + ':', letter)).join('')))}
       </div>
-      ${toggle('Hot/Cold 자동 티어링', 'tier', tier)}
-      ${toggle('Windows 시작 시 자동 마운트', 'auto', auto)}
-      ${toggle('풀 생성 후 즉시 마운트', 'mount', mount)}`;
-    } else {
-      const capacity = chosen().reduce((n, v) => n + v.total_bytes, 0) * (1 - reserve / 100);
-      body = `<div class="option-card">
-        <strong>${html(name)} (${driveLetter}:)</strong>
-        <span>예상 가용 ${size(capacity)} · ${chosen().length}대 · ${html(compression)} · OP ${reserve}%</span>
-        <span>${backup ? '자동 백업' : '백업 없이 포맷'} · ${tier ? '자동 티어링' : '티어링 꺼짐'}
-          · ${auto ? '시작 시 자동 마운트' : '수동 시작'} · ${mount ? '즉시 마운트' : '생성 후 대기'}</span>
-      </div>
-      <div class="wizard-targets">${chosen().map((v, i) => {
-        const report = reports.get(v.volume_guid);
-        return `<div><strong>${html(volumeName(v))}</strong> · ${report ? size(report.user_total_bytes) : '—'} 기존 데이터
-          <div class="mono path-cell">${html(cfg.mount_root)}\\${html(name)}_m${i + 1}</div></div>`;
-      }).join('')}</div>
-      <p>관리자 승인 한 번으로 exFAT 포맷, 폴더 마운트 및 보호 규칙을 적용해요.</p>
-      <label class="confirm-loss"><input required type="checkbox" name="confirm">
-        위 USB의 기존 데이터가 포맷으로 삭제되는 것을 확인했어요.</label>`;
+      <div class="builder-total"><span>${t('예상 가용 용량', 'Estimated usable capacity')}</span><output id="builderCapacity">—</output></div>
+      ${backupControl(cfg, checked('backup', true))}
+      ${toggle(t('생성 후 즉시 마운트', 'Mount after creation'), 'mount', checked('mount', true))}
+      <details class="advanced" ${draft.has('advanced-open') ? 'open' : ''}><summary>${t('고급 옵션', 'Advanced options')}</summary>
+        <div class="split">
+          ${field(t('수명 보호 예약 (%)', 'Endurance reserve (%)'), textInput('reserve', str(draft, 'reserve') || '0', 'type="number" required min="0" max="50"'))}
+          ${field(t('압축', 'Compression'), select('compression', ['zstd', 'lz4', 'none'].map(c => choice(c, c, str(draft, 'compression') || 'zstd')).join('')))}
+          ${field(t('쓰기 캐시 모드', 'Write cache mode'), select('cache', ['write-back', 'write-through'].map(c => choice(c, c, str(draft, 'cache') || 'write-back')).join('')))}
+          ${field(t('USB 속도 제한 (%, 100은 무제한)', 'USB speed limit (%, 100 is unlimited)'),
+            textInput('limit', str(draft, 'limit') || '100', 'type="number" required min="1" max="100" step="1"'))}
+          ${cacheSizeFields(initial ? 512 : str(draft, 'ram_cache_mb'), initial ? 4096 : str(draft, 'cache_mb'))}
+        </div>
+        ${toggle(t('Hot/Cold 자동 티어링', 'Automatic hot/cold tiering'), 'tier', checked('tier', true))}
+        ${toggle(t('Windows 시작 시 자동 마운트', 'Auto-mount at Windows startup'), 'auto', checked('auto', false))}
+      </details>
+      <p class="inline-feedback" id="builderError" role="alert"></p>
+      <button type="submit" class="button primary" ${preview || !candidates.length || !letters.length ? 'disabled' : ''}>${t('생성 내용 확인', 'Review pool setup')}</button>
+      ${!letters.length ? `<p class="muted small">${t('사용 가능한 드라이브 문자가 없어요.', 'No drive letters are available.')}</p>` : ''}
+    `)}
+  </form>`;
+}
+
+function chosenVolumes(values: FormData, volumes: Volume[]): Volume[] {
+  return volumes.filter(v => values.getAll('member').includes(v.volume_guid) && formattable(v));
+}
+
+function capacity(values: FormData, chosen: Volume[]): number {
+  return chosen.reduce((sum, v) => sum + v.total_bytes, 0) * (1 - Number(str(values, 'reserve')) / 100);
+}
+
+export function updateBuilder(form: HTMLFormElement, volumes: Volume[]): void {
+  syncCacheTiering(form);
+  const values = new FormData(form);
+  element('builderCapacity').textContent = size(Math.max(0, capacity(values, chosenVolumes(values, volumes))));
+}
+
+export function reviewPool(values: FormData, cfg: Config, volumes: Volume[], refresh: () => Promise<void>,
+  created: (pool: RegisteredPool) => void): void {
+  const chosen = chosenVolumes(values, volumes);
+  if (!chosen.length) throw new Error(t('USB를 한 대 이상 선택해 주세요.', 'Select at least one USB volume.'));
+  const disks = new Set<number>();
+  for (const { disk_number } of chosen) {
+    if (disk_number == null) continue;
+    if (disks.has(disk_number)) {
+      throw new Error(t(`디스크 ${disk_number}의 볼륨을 두 개 이상 선택했어요. 물리 디스크마다 볼륨을 하나만 선택해 주세요.`,
+        `You selected multiple volumes on disk ${disk_number}. Select one volume per physical disk.`));
     }
-    const back = step > 1 ? '<button class="btn" type="submit" value="back" formnovalidate>이전</button>' : '';
-    const next = (!letters.length || !candidates.length) ? '' : submitButton(step === 3 ? 'UAC 승인 및 풀 생성' : '다음 단계');
-    show('새 풀 만들기', steps() + body + (!letters.length ? empty('사용 가능한 드라이브 문자가 없어요.') : ''), back + next, async (values, intent) => {
-      if (intent === 'back') {
-        step--;
-        render();
-        return;
-      }
-      if (step === 1) {
-        memberGuids = values.getAll('member').map(String);
-        backup = checked(values, 'backup');
-        if (!memberGuids.length) {
-          toast('USB를 한 대 이상 선택해 주세요.', 'amber');
-          return;
-        }
-      } else if (step === 2) {
-        name = str(values, 'name');
-        driveLetter = str(values, 'letter');
-        compression = str(values, 'compression');
-        cacheMode = str(values, 'cache');
-        reserve = Number(str(values, 'reserve'));
-        limit = Number(str(values, 'limit'));
-        tier = checked(values, 'tier');
-        auto = checked(values, 'auto');
-        mount = checked(values, 'mount');
-        if (!name || /[\\/:"*?<>|%.]$|[\\/:"*?<>|%]/.test(name) || cfg.pools.some(p => p.name.toLowerCase() === name.toLowerCase())) {
-          toast('사용할 수 있는 새 풀 이름을 입력해 주세요.', 'amber');
-          return;
-        }
-        const nextButton = element('dialogFooter').querySelector<HTMLButtonElement>('[value=next]');
-        if (nextButton) {
-          nextButton.disabled = true;
-          nextButton.textContent = '기존 데이터 검사 중…';
-        }
-        try {
-          for (const v of chosen()) reports.set(v.volume_guid, await call<DataReport>('inspect_volume_data', { volumeGuid: v.volume_guid }));
-        } finally {
-          if (nextButton) {
-            nextButton.disabled = false;
-            nextButton.textContent = '다음 단계';
-          }
-        }
-        if (!dialog.open) return;
-      } else {
-        await runJob<Mutation>('create_pool_wizard', job_id => ({ req: {
-          job_id, name, drive_letter: driveLetter, compression, cache_mode: cacheMode, reserve_percent: reserve,
-          destage_limit_mbps: limit, auto_tier_enabled: tier, auto_mount: auto, mount_now: mount,
-          members: chosen().map(v => ({ volume_guid: v.volume_guid, backup, allow_data_loss: !backup && checked(values, 'confirm') })),
-        } }), result => {
-          if (result.pool) created(result.pool);
-          toast(result.warning ?? '풀을 생성했어요.', result.warning ? 'amber' : 'emerald');
-        }, refresh);
-        return;
-      }
-      step++;
-      render();
+    disks.add(disk_number);
+  }
+  const name = str(values, 'name');
+  const drive_letter = str(values, 'letter');
+  const ram_cache_mb = Number(str(values, 'ram_cache_mb'));
+  const cache_mb = Number(str(values, 'cache_mb'));
+  if (!name || /[\\/:"*?<>|%]|[. ]$/.test(name)) throw new Error(t('사용할 수 있는 풀 이름을 입력해 주세요.', 'Enter a valid pool name.'));
+  if (cfg.pools.some(p => p.name.toLowerCase() === name.toLowerCase())) {
+    throw new Error(t('이미 등록된 풀 이름이에요. 다른 이름을 입력해 주세요.', 'This pool name is already registered. Enter a different name.'));
+  }
+  show(t('생성 내용 확인', 'Review pool setup'), `<p><strong>${html(name)} (${html(drive_letter)}:)</strong> · ${size(capacity(values, chosen))}</p>
+    ${inspectionSummary()}
+    ${backupControl(cfg, values.has('backup'))}
+    <label class="choice"><input required type="checkbox" name="confirm">
+      ${t('위 USB가 포맷되며 기존 데이터가 삭제되는 것을 확인했어요.', 'I confirm that formatting will delete existing data on the USB volumes shown above.')}</label>`,
+    submitButton(t('풀 만들기', 'Create pool'), true), async final => {
+      const reports = await inspection;
+      if (!reports) return;
+      await runJob<Mutation>('create_pool_wizard', job_id => ({ req: {
+        job_id, name, drive_letter, compression: str(values, 'compression'), cache_mode: str(values, 'cache'),
+        reserve_percent: Number(str(values, 'reserve')), usb_speed_limit_percent: Number(str(values, 'limit')),
+        ram_cache_mb, cache_mb, auto_tier_enabled: cache_mb > 0 && values.has('tier'),
+        auto_mount: values.has('auto'), mount_now: values.has('mount'),
+        members: chosen.map((v, i) => memberInput(v, reports[i], final.has('backup'))),
+      } }), result => {
+        if (result.pool) created(result.pool);
+        toast(result.warning ?? t('풀을 만들었어요.', 'Pool created.'), result.warning ? 'amber' : 'emerald', !!result.warning);
+      }, refresh);
     });
-  };
-  render();
+  const inspection = inspectInDialog(async step => {
+    const reports: DataReport[] = [];
+    for (const [index, v] of chosen.entries()) {
+      const report = await step(jobId => inspect(v, jobId), `${index + 1}/${chosen.length} · ${volumeName(v)}`);
+      if (!report) return;
+      reports.push(report);
+    }
+    return reports;
+  }, reports => `<ol class="review-list">${chosen.map((v, index) => `<li>${targetDescription(v)}
+    <span>${t('exFAT으로 포맷', 'Format as exFAT')}</span>${describeReport(reports[index])}${backupPlan(reports[index])}</li>`).join('')}</ol>`);
 }

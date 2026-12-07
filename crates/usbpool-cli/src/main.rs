@@ -6,16 +6,16 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-#[cfg(windows)]
-use usbpool_core::PoolOpenOptions;
 use usbpool_core::{
     resolve_pool_members, scan_pools, AutoTierConfig, CacheMode, CompressionCodec, MemberState,
-    MemberTarget, PoolEngine, PoolInitOptions, PoolManifest, PoolStatsSnapshot, RaidMode,
-    TransferProgress, DEFAULT_COMPRESSION_LEVEL, DEFAULT_DESTAGE_GRACE_SECS,
-    DEFAULT_RESERVE_PERCENT,
+    MemberTarget, PoolEngine, PoolInitOptions, PoolManifest, PoolOpenOptions, PoolStatsSnapshot,
+    RaidMode, TransferProgress, DEFAULT_COMPRESSION_LEVEL, DEFAULT_DESTAGE_GRACE_SECS,
+    DEFAULT_RAM_CACHE_BYTES, DEFAULT_RESERVE_PERCENT, DEFAULT_USB_SPEED_LIMIT_PERCENT,
 };
 
 mod bench;
+#[cfg(windows)]
+mod daemon;
 #[cfg(windows)]
 mod mount;
 #[cfg(windows)]
@@ -46,6 +46,10 @@ enum Command {
         mode: Mode,
         #[arg(long, value_enum, default_value = "write-back")]
         cache_mode: CacheModeArg,
+        /// RAM L1 cache capacity in MiB.
+        #[arg(long, default_value_t = DEFAULT_RAM_CACHE_BYTES / MIB)]
+        ram_cache_mb: u64,
+        /// Local L2 cache capacity in MiB. 0 = RAM-only (disables local spillover and auto-tier).
         #[arg(long, default_value_t = 4096)]
         cache_mb: u64,
         #[command(flatten)]
@@ -54,7 +58,10 @@ enum Command {
         grace_sec: u64,
         #[arg(long, default_value_t = DEFAULT_RESERVE_PERCENT, value_parser = clap::value_parser!(u8).range(0..=50))]
         reserve_pct: u8,
-        /// Limit USB destaging in MiB/s. Zero is unlimited.
+        /// Sustained read and write speed for USB 3.x members. 100 is unlimited.
+        #[arg(long, default_value_t = DEFAULT_USB_SPEED_LIMIT_PERCENT, value_parser = clap::value_parser!(u8).range(1..=100))]
+        usb_speed_limit_percent: u8,
+        /// Legacy destage limit in MiB/s. Zero is unlimited.
         #[arg(long, default_value_t = 0)]
         destage_limit_mbps: u32,
         #[arg(long, default_value_t = 0)]
@@ -75,6 +82,18 @@ enum Command {
         no_mask: bool,
         #[arg(long)]
         force: bool,
+    },
+    /// Rebuild lost metadata from member backups and recovery frames.
+    Rebuild {
+        #[arg(long, required = true, value_delimiter = ',', value_name = "PATH")]
+        disks: Vec<PathBuf>,
+        #[arg(long, value_name = "DIR")]
+        meta: PathBuf,
+        #[arg(long)]
+        force: bool,
+        /// Return success even if some data could not be recovered.
+        #[arg(long)]
+        allow_partial: bool,
     },
     /// Show pool metadata and capacity.
     Info {
@@ -116,6 +135,11 @@ enum Command {
         #[command(flatten)]
         pool: MaintenancePool,
     },
+    /// Verify stored data and repair damage when a redundant copy is available.
+    Scrub {
+        #[command(flatten)]
+        pool: MaintenancePool,
+    },
     /// Inspect and manage Windows volumes.
     #[cfg(windows)]
     Volume {
@@ -150,10 +174,17 @@ enum Command {
         label: Option<String>,
         #[arg(long, value_enum)]
         cache_mode: Option<CacheModeArg>,
+        /// Override the RAM L1 cache capacity in MiB.
+        #[arg(long)]
+        ram_cache_mb: Option<u64>,
+        /// Override the local L2 cache capacity in MiB. 0 = RAM-only (disables local spillover and auto-tier).
         #[arg(long)]
         cache_mb: Option<u64>,
         #[arg(long)]
         grace_sec: Option<u64>,
+        /// Override the USB 3.x speed limit in percent. 100 is unlimited.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
+        usb_speed_limit_percent: Option<u8>,
         #[arg(long)]
         destage_limit_mbps: Option<u32>,
         #[arg(long)]
@@ -164,6 +195,9 @@ enum Command {
         no_auto_tier: bool,
         #[arg(long)]
         fast_unmount: bool,
+        /// Allow read-only access when active members are missing.
+        #[arg(long)]
+        degraded: bool,
         /// Drain Hot files to USB as part of a normal unmount.
         #[arg(long)]
         drain_hot_on_unmount: bool,
@@ -172,10 +206,49 @@ enum Command {
         #[arg(long)]
         debug: bool,
     },
-    /// Compare individual drives and RAID 0 write-through and write-back pools.
+    /// Serve mount requests and own the mounted pools.
+    #[cfg(windows)]
+    Daemon {
+        #[arg(long, default_value = usbpool_win::ipc::DEFAULT_PIPE_NAME)]
+        pipe: String,
+    },
+    /// Check whether the daemon responds.
+    #[cfg(windows)]
+    DaemonPing {
+        #[arg(long, default_value = usbpool_win::ipc::DEFAULT_PIPE_NAME)]
+        pipe: String,
+    },
+    /// List pools mounted by the daemon.
+    #[cfg(windows)]
+    DaemonList {
+        #[arg(long, default_value = usbpool_win::ipc::DEFAULT_PIPE_NAME)]
+        pipe: String,
+    },
+    /// Unmount the daemon's pools and stop it.
+    #[cfg(windows)]
+    DaemonStop {
+        #[arg(long, default_value = usbpool_win::ipc::DEFAULT_PIPE_NAME)]
+        pipe: String,
+        /// Sync pending data to SSD without draining it to USB first.
+        #[arg(long)]
+        fast: bool,
+    },
+    /// Compare pool modes or run workloads on a mounted drive.
     Bench {
-        #[arg(long, required = true, value_delimiter = ',', value_name = "PATH")]
+        #[arg(
+            long,
+            required_unless_present = "dir",
+            conflicts_with = "dir",
+            value_delimiter = ',',
+            value_name = "PATH"
+        )]
         disks: Vec<PathBuf>,
+        #[arg(long, value_name = "DIR", conflicts_with = "meta")]
+        dir: Option<PathBuf>,
+        #[arg(long, value_enum, default_value = "all", requires = "dir")]
+        suite: bench::Suite,
+        #[arg(long, default_value_t = 2000, requires = "dir")]
+        small_files: usize,
         #[arg(long, value_name = "DIR")]
         meta: Option<PathBuf>,
         #[arg(long, default_value_t = 64)]
@@ -184,6 +257,10 @@ enum Command {
         stripe_kb: usize,
         #[arg(long, default_value_t = 1024)]
         block_kb: usize,
+        /// RAM L1 cache capacity in MiB for the pool benchmark.
+        #[arg(long)]
+        ram_cache_mb: Option<u64>,
+        /// Local L2 capacity in MiB for the pool benchmark. 0 = RAM-only (disables local spillover and auto-tier).
         #[arg(long, default_value_t = 4096)]
         cache_mb: u64,
         #[command(flatten)]
@@ -211,12 +288,14 @@ impl MaintenancePool {
 #[derive(Clone, Copy, ValueEnum)]
 enum Mode {
     Raid0,
+    Raid5,
 }
 
 impl From<Mode> for RaidMode {
     fn from(mode: Mode) -> Self {
         match mode {
             Mode::Raid0 => Self::Raid0,
+            Mode::Raid5 => Self::Raid5,
         }
     }
 }
@@ -280,10 +359,12 @@ fn run(cli: Cli) -> Result<()> {
             stripe_kb,
             mode,
             cache_mode,
+            ram_cache_mb,
             cache_mb,
             compression,
             grace_sec,
             reserve_pct,
+            usb_speed_limit_percent,
             destage_limit_mbps,
             destage_cooldown_ms,
             hot_tier_mb,
@@ -294,8 +375,9 @@ fn run(cli: Cli) -> Result<()> {
             no_mask,
             force,
         } => {
+            let max_cache_bytes = mib_allow_zero(cache_mb)?;
             let mut auto_tier = AutoTierConfig {
-                enabled: !no_auto_tier,
+                enabled: !no_auto_tier && max_cache_bytes != 0,
                 max_hot_tier_bytes: checked_units(hot_tier_mb, MIB, "--hot-tier-mb")?,
                 max_hot_file_bytes: checked_units(hot_max_file_mb, MIB, "--hot-max-file-mb")?,
                 cold_after_secs: checked_units(cold_after_min, 60, "--cold-after-min")?,
@@ -307,6 +389,8 @@ fn run(cli: Cli) -> Result<()> {
                     .map(|ext| ext.trim().to_lowercase())
                     .collect();
             }
+            #[cfg(windows)]
+            warn_about_metadata_storage(meta.as_deref());
             let manifest = PoolEngine::init(
                 &disks,
                 PoolInitOptions {
@@ -316,21 +400,70 @@ fn run(cli: Cli) -> Result<()> {
                     force,
                     meta_dir: meta,
                     cache_mode: cache_mode.into(),
-                    max_cache_bytes: mib(cache_mb)?,
+                    ram_cache_bytes: mib(ram_cache_mb)?,
+                    max_cache_bytes,
                     compression: compression.compression.into(),
                     compression_level: compression.compression_level,
                     destage_grace_secs: grace_sec,
                     reserve_percent: reserve_pct,
+                    usb_speed_limit_percent,
                     destage_limit_mbps,
                     destage_cooldown_ms,
                     auto_tier,
                     payload_mask: !no_mask,
+                    pack_replication: 1,
                 },
             )?;
             println!("Initialized pool");
             print_manifest(&manifest);
             println!("Members: {}", disks.len());
             println!("Meta dir: {}", manifest.meta_dir.display());
+        }
+        Command::Rebuild {
+            disks,
+            meta,
+            force,
+            allow_partial,
+        } => {
+            let report = usbpool_core::rebuild_meta_from_members(&disks, &meta, force)?;
+            let backup = report
+                .used_backup_gen
+                .map_or_else(|| "none".into(), |gen| gen.to_string());
+            println!("Backup generation: {backup}");
+            println!("Recovered files: {}", report.recovered_files);
+            if report.partial_files > 0 || report.lost_bytes > 0 {
+                println!("Partial files: {}", report.partial_files);
+                println!("Lost bytes: {}", report.lost_bytes);
+            }
+            if !report.missing_members.is_empty() {
+                println!("Missing members: {:?}", report.missing_members);
+            }
+            if report.unrecoverable_files > 0 {
+                println!(
+                    "Unrecoverable SSD-only files dropped: {}",
+                    report.unrecoverable_files
+                );
+            }
+            println!("Recovered packs: {}", report.recovered_packs);
+            println!("Recovered stripes: {}", report.recovered_stripes);
+            if report.unprotected_stripes > 0 {
+                println!("Unprotected stripes: {}", report.unprotected_stripes);
+            }
+            if report.regenerated_parity_groups > 0 {
+                println!(
+                    "Regenerated parity groups: {}",
+                    report.regenerated_parity_groups
+                );
+            }
+            println!("Skipped corrupt: {}", report.skipped_corrupt);
+            if !allow_partial
+                && (report.partial_files > 0
+                    || report.lost_bytes > 0
+                    || report.unrecoverable_files > 0
+                    || report.skipped_corrupt > 0)
+            {
+                return Err("rebuild did not fully recover the pool".into());
+            }
         }
         Command::Info { disks, meta } => {
             let disks = member_paths(meta.as_deref(), &disks, &[])?;
@@ -373,6 +506,15 @@ fn run(cli: Cli) -> Result<()> {
                 human_size(info.effective_total_bytes),
                 human_size(info.effective_free_bytes)
             );
+            if info.physical_usable_total_bytes != info.effective_total_bytes
+                || info.physical_usable_free_bytes != info.effective_free_bytes
+            {
+                println!(
+                    "Physical usable capacity: {} total, {} free",
+                    human_size(info.physical_usable_total_bytes),
+                    human_size(info.physical_usable_free_bytes)
+                );
+            }
             println!(
                 "Reserved for USB longevity: {}",
                 human_size(info.reserved_usb_bytes)
@@ -440,75 +582,187 @@ fn run(cli: Cli) -> Result<()> {
             usbpool_win::admin::execute_admin_helper(&request, &response)?;
         }
         #[cfg(windows)]
+        Command::Daemon { pipe } => daemon::run(&pipe)?,
+        #[cfg(windows)]
+        Command::DaemonPing { pipe } => {
+            daemon::client(&pipe, usbpool_win::ipc::DaemonRequest::Ping)?
+        }
+        #[cfg(windows)]
+        Command::DaemonList { pipe } => {
+            daemon::client(&pipe, usbpool_win::ipc::DaemonRequest::ListMounts)?
+        }
+        #[cfg(windows)]
+        Command::DaemonStop { pipe, fast } => {
+            daemon::client(
+                &pipe,
+                usbpool_win::ipc::DaemonRequest::Shutdown { drain: !fast },
+            )?;
+        }
+        Command::Scrub { pool } => {
+            let engine = PoolEngine::open_with_options(
+                &pool.member_paths()?,
+                PoolOpenOptions {
+                    meta_dir_override: Some(pool.meta),
+                    ..PoolOpenOptions::default()
+                },
+            )?;
+            let report = engine.scrub();
+            let shutdown = engine.shutdown_with_mode(false);
+            let report = report?;
+            println!(
+                "Stripes checked: {}, corrupt: {}, repaired: {}",
+                report.stripes_checked, report.stripes_corrupt, report.stripes_repaired
+            );
+            println!(
+                "Parity checked: {}, corrupt: {}, repaired: {}",
+                report.parity_checked, report.parity_corrupt, report.parity_repaired
+            );
+            println!(
+                "Packs checked: {}, corrupt: {}, repaired: {}",
+                report.packs_checked, report.packs_corrupt, report.packs_repaired
+            );
+            for error in &report.errors {
+                println!("{error}");
+            }
+            shutdown?;
+            if !report.errors.is_empty()
+                || report.stripes_corrupt > report.stripes_repaired
+                || report.parity_corrupt > report.parity_repaired
+                || report.packs_corrupt > report.packs_repaired
+            {
+                return Err("scrub found unrecovered corruption or errors".into());
+            }
+        }
+        #[cfg(windows)]
         Command::Mount {
             disks,
             drive,
             meta,
             label,
             cache_mode,
+            ram_cache_mb,
             cache_mb,
             grace_sec,
+            usb_speed_limit_percent,
             destage_limit_mbps,
             destage_cooldown_ms,
             cold_after_min,
             no_auto_tier,
             fast_unmount,
+            degraded,
             drain_hot_on_unmount,
             stats_interval,
             debug,
-        } => mount::run(
-            &member_paths(meta.as_deref(), &disks, &[])?,
-            usbpool_fs::MountOptions {
+        } => {
+            let mount_options = usbpool_fs::MountOptions {
                 mount_point: drive,
                 volume_label: label,
                 debug,
-            },
-            PoolOpenOptions {
+            };
+            let open_options = PoolOpenOptions {
                 meta_dir_override: meta,
                 cache_mode_override: cache_mode.map(Into::into),
-                max_cache_bytes_override: cache_mb.map(mib).transpose()?,
+                ram_cache_bytes_override: ram_cache_mb.map(mib).transpose()?,
+                max_cache_bytes_override: cache_mb.map(mib_allow_zero).transpose()?,
                 destage_grace_ms: grace_sec
                     .map(|sec| checked_units(sec, 1000, "--grace-sec"))
                     .transpose()?,
                 destage_limit_mbps_override: destage_limit_mbps,
+                usb_speed_limit_percent_override: usb_speed_limit_percent,
                 destage_cooldown_ms_override: destage_cooldown_ms,
                 cold_after_secs_override: cold_after_min
                     .map(|min| checked_units(min, 60, "--cold-after-min"))
                     .transpose()?,
                 auto_tier_enabled_override: no_auto_tier.then_some(false),
-            },
-            stats_interval,
-            fast_unmount,
-            drain_hot_on_unmount,
-        )?,
+                ..PoolOpenOptions::default()
+            };
+            if degraded {
+                daemon::run_degraded(
+                    &disks,
+                    mount_options,
+                    open_options,
+                    stats_interval,
+                    fast_unmount,
+                    drain_hot_on_unmount,
+                )?;
+            } else {
+                let disks = member_paths(open_options.meta_dir_override.as_deref(), &disks, &[])?;
+                let open_options = PoolOpenOptions {
+                    usb3_member_roots: usbpool_win::volumes::usb3_member_roots(&disks),
+                    ..open_options
+                };
+                mount::run(
+                    &disks,
+                    mount_options,
+                    open_options,
+                    stats_interval,
+                    fast_unmount,
+                    drain_hot_on_unmount,
+                )?;
+            }
+        }
         Command::Bench {
             disks,
+            dir,
+            suite,
+            small_files,
             meta,
             size_mb,
             stripe_kb,
             block_kb,
+            ram_cache_mb,
             cache_mb,
             compression,
-        } => bench::run(
-            &disks,
-            meta.as_deref(),
-            size_mb,
-            kib(block_kb)?,
-            PoolInitOptions {
-                stripe_size: kib(stripe_kb)?,
-                max_cache_bytes: mib(cache_mb)?,
-                compression: compression.compression.into(),
-                compression_level: compression.compression_level,
-                reserve_percent: 0,
-                auto_tier: AutoTierConfig {
-                    enabled: false,
-                    ..AutoTierConfig::default()
-                },
-                ..PoolInitOptions::default()
-            },
-        )?,
+        } => {
+            if let Some(dir) = dir {
+                bench::run_suite(&dir, suite, size_mb, kib(block_kb)?, small_files)?;
+            } else {
+                bench::run(
+                    &disks,
+                    meta.as_deref(),
+                    size_mb,
+                    kib(block_kb)?,
+                    PoolInitOptions {
+                        stripe_size: kib(stripe_kb)?,
+                        ram_cache_bytes: ram_cache_mb
+                            .map(mib)
+                            .transpose()?
+                            .unwrap_or(DEFAULT_RAM_CACHE_BYTES),
+                        max_cache_bytes: mib_allow_zero(cache_mb)?,
+                        compression: compression.compression.into(),
+                        compression_level: compression.compression_level,
+                        reserve_percent: 0,
+                        auto_tier: AutoTierConfig {
+                            enabled: false,
+                            ..AutoTierConfig::default()
+                        },
+                        ..PoolInitOptions::default()
+                    },
+                )?;
+            }
+        }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn warn_about_metadata_storage(meta: Option<&Path>) {
+    let default_parent = usbpool_win::protection::default_meta_root();
+    let path = meta.unwrap_or(&default_parent);
+    match usbpool_win::inspect_local_storage(path) {
+        Ok(storage) => {
+            for warning in storage.warnings {
+                eprintln!(
+                    "Warning for metadata directory {}: {warning}",
+                    path.display()
+                );
+            }
+        }
+        Err(error) => eprintln!(
+            "Warning: could not inspect metadata storage at {}: {error}",
+            path.display()
+        ),
+    }
 }
 
 fn member_paths(
@@ -581,13 +835,23 @@ fn print_manifest(manifest: &PoolManifest) {
         CacheMode::WriteThrough => "write-through",
     };
     println!("Cache mode: {cache_mode}");
-    println!("Cache limit: {}", human_size(manifest.max_cache_bytes));
+    println!(
+        "RAM L1 cache limit: {}",
+        human_size(manifest.ram_cache_bytes)
+    );
+    let l2_limit = if manifest.max_cache_bytes == 0 {
+        "0 MiB (RAM-only)".into()
+    } else {
+        human_size(manifest.max_cache_bytes)
+    };
+    println!("Local disk L2 cache limit: {l2_limit}");
     println!(
         "Compression: {}",
         compression_label(manifest.compression, manifest.compression_level)
     );
     println!("Destage grace: {} s", manifest.destage_grace_secs);
     println!("USB reserve: {}%", manifest.reserve_percent);
+    println!("USB speed limit: {}%", manifest.usb_speed_limit_percent);
     let throttle = match manifest.destage_limit_mbps {
         0 => "unlimited".into(),
         limit => format!("{limit} MiB/s"),
@@ -648,9 +912,32 @@ fn print_stats(
         format!(" ({rate:.2} MiB/s)")
     });
     println!(
-        "Pending stage: {:.2} MiB ({} stripes), Destaged: {:.2} MiB{destaged_rate}, Tail W/R: {:.2}/{:.2} MiB, Stage W/R: {:.2}/{:.2} MiB",
-        to_mib(current.pending_stage_bytes),
+        "RAM L1 cache: {} limit, {} dirty stripes ({}), {} dirty tails, {} clean, {} clean hits",
+        human_size(current.ram_cache_cap_bytes),
+        current.ram_dirty_stripes,
+        human_size(current.ram_dirty_bytes),
+        human_size(current.ram_tail_bytes),
+        human_size(current.ram_clean_bytes),
+        current.ram_clean_hits,
+    );
+    let l2_limit = if current.stage_cache_cap_bytes == 0 {
+        "disabled (RAM-only)".into()
+    } else {
+        human_size(current.stage_cache_cap_bytes)
+    };
+    println!(
+        "Local disk L2 cache: {l2_limit}, {} pending stage",
+        human_size(current.pending_stage_bytes),
+    );
+    println!(
+        "Pending USB drain: {} ({} pending dirty stripes, {} pending tails), {} total clean cache hits",
+        human_size(current.pending_drain_bytes),
         current.pending_dirty_stripes,
+        human_size(current.pending_tail_bytes),
+        current.clean_cache_hits,
+    );
+    println!(
+        "Destaged: {:.2} MiB{destaged_rate}, Tail W/R: {:.2}/{:.2} MiB, Stage W/R: {:.2}/{:.2} MiB",
         to_mib(current.destaged_bytes),
         to_mib(current.tail_bytes_written),
         to_mib(current.tail_bytes_read),
@@ -701,6 +988,10 @@ fn mib(value: u64) -> io::Result<u64> {
         .checked_mul(MIB)
         .filter(|&bytes| bytes > 0)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid size in MiB"))
+}
+
+fn mib_allow_zero(value: u64) -> io::Result<u64> {
+    checked_units(value, MIB, "--cache-mb")
 }
 
 fn kib(value: usize) -> io::Result<usize> {

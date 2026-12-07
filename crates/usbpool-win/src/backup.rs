@@ -1,25 +1,52 @@
 use std::{
-    fs::{self, OpenOptions},
+    collections::{HashMap, HashSet},
+    ffi::OsStr,
+    fs::{self, File, FileTimes, OpenOptions, Permissions},
     io::{self, Read, Write},
-    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use windows_sys::Win32::{
     Foundation::SYSTEMTIME,
-    Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT},
+    Storage::FileSystem::{
+        FileBasicInfo, SetFileInformationByHandle, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN,
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    },
     System::SystemInformation::GetLocalTime,
 };
 
 use crate::{
     volumes::{canonical_guid, containing_volume_guid, disk_space, mount_point_volume_guid},
-    win::{existing_ancestor, QuietVolumes},
+    win::{existing_ancestor, ok, QuietVolumes},
     Result, WinError,
 };
 
 const MIB: u64 = 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewMode {
+    Full,
+    Quick,
+}
+
+impl ReviewMode {
+    fn for_fingerprint(fingerprint: &str) -> Self {
+        if fingerprint.starts_with("quick:") {
+            Self::Quick
+        } else {
+            Self::Full
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExistingDataReport {
@@ -30,6 +57,8 @@ pub struct ExistingDataReport {
     pub sample_entries: Vec<String>,
     pub has_usbpool_dir: bool,
     pub has_user_data: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fingerprint: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -38,6 +67,13 @@ pub struct BackupProgress {
     pub total_files: u64,
     pub copied_bytes: u64,
     pub total_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InspectProgress {
+    pub files: u64,
+    pub dirs: u64,
+    pub bytes: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -51,6 +87,25 @@ pub struct BackupManifest {
     pub file_count: u64,
     pub dir_count: u64,
     pub total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<BackupManifestEntry>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackupVerificationLevel {
+    CountsOnly,
+    ContentHashes,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupManifestEntry {
+    pub relative_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha256: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +116,10 @@ pub struct UserDataCounts {
 }
 
 impl ExistingDataReport {
+    pub fn matches_fingerprint(&self, fingerprint: &str) -> bool {
+        self.fingerprint == fingerprint.strip_prefix("full:").unwrap_or(fingerprint)
+    }
+
     pub fn user_data_counts(&self) -> UserDataCounts {
         UserDataCounts {
             files: self.user_file_count,
@@ -78,31 +137,79 @@ impl BackupManifest {
             bytes: self.total_bytes,
         }
     }
+
+    pub fn verification_level(&self) -> BackupVerificationLevel {
+        if self.source_fingerprint.is_none() {
+            return BackupVerificationLevel::CountsOnly;
+        }
+        let mut counts = UserDataCounts::default();
+        for entry in &self.entries {
+            if entry.is_dir {
+                counts.dirs += 1;
+            } else {
+                if entry.sha256.len() != 64 || !entry.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return BackupVerificationLevel::CountsOnly;
+                }
+                let Some(bytes) = counts.bytes.checked_add(entry.size) else {
+                    return BackupVerificationLevel::CountsOnly;
+                };
+                counts.bytes = bytes;
+                counts.files += 1;
+            }
+        }
+        if counts == self.user_data_counts() {
+            BackupVerificationLevel::ContentHashes
+        } else {
+            BackupVerificationLevel::CountsOnly
+        }
+    }
+
+    pub fn load_with_verification_level(path: &Path) -> Result<(Self, BackupVerificationLevel)> {
+        let manifest: Self = serde_json::from_reader(io::BufReader::new(File::open(path)?))?;
+        let level = manifest.verification_level();
+        Ok((manifest, level))
+    }
+
+    fn entries_by_path(&self) -> HashMap<&str, &BackupManifestEntry> {
+        self.entries
+            .iter()
+            .map(|entry| (entry.relative_path.as_str(), entry))
+            .collect()
+    }
+}
+
+fn is_user_entry(name: &OsStr) -> bool {
+    !["System Volume Information", "$RECYCLE.BIN", ".usbpool"]
+        .iter()
+        .any(|excluded| name.eq_ignore_ascii_case(excluded))
+}
+
+fn inspect_io(path: &Path, error: io::Error) -> WinError {
+    WinError::CommandFailed(format!("{}: {error}", path.display()))
 }
 
 fn visit(
     root: &Path,
-    skip_system_entries: bool,
+    include_root_entry: impl Fn(&OsStr) -> bool,
     cancel: &AtomicBool,
     reject_reparse_points: bool,
+    mut on_progress: impl FnMut(&InspectProgress),
     mut entry: impl FnMut(&fs::DirEntry, &fs::Metadata) -> Result<()>,
 ) -> Result<UserDataCounts> {
     let mut pending = vec![root.to_owned()];
     let mut counts = UserDataCounts::default();
     while let Some(dir) = pending.pop() {
         check_cancel(cancel)?;
-        for item in fs::read_dir(&dir)? {
+        for item in fs::read_dir(&dir).map_err(|error| inspect_io(&dir, error))? {
             check_cancel(cancel)?;
-            let item = item?;
-            if skip_system_entries
-                && dir == root
-                && ["System Volume Information", "$RECYCLE.BIN", ".usbpool"]
-                    .iter()
-                    .any(|name| item.file_name().eq_ignore_ascii_case(name))
-            {
+            let item = item.map_err(|error| inspect_io(&dir, error))?;
+            if dir == root && !include_root_entry(&item.file_name()) {
                 continue;
             }
-            let metadata = item.metadata()?;
+            let metadata = item
+                .metadata()
+                .map_err(|error| inspect_io(&item.path(), error))?;
             let reparse_point = metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
             if reparse_point && reject_reparse_points {
                 return Err(WinError::InvalidInput(format!(
@@ -123,30 +230,307 @@ fn visit(
                     .ok_or_else(|| WinError::InvalidInput("source data size overflow".into()))?;
             }
             entry(&item, &metadata)?;
+            on_progress(&InspectProgress {
+                files: counts.files,
+                dirs: counts.dirs,
+                bytes: counts.bytes,
+            });
         }
     }
     Ok(counts)
 }
 
 pub fn inspect_existing_data(volume_root: &Path) -> Result<ExistingDataReport> {
-    let _quiet = QuietVolumes::new()?;
-    inspect(volume_root, &AtomicBool::new(false))
+    inspect_existing_data_with_progress(volume_root, |_| {})
 }
 
-fn inspect(root: &Path, cancel: &AtomicBool) -> Result<ExistingDataReport> {
-    let mut samples = Vec::new();
-    let counts = visit(root, true, cancel, false, |item, _| {
-        if samples.len() < 20 {
-            samples.push(
-                item.path()
-                    .strip_prefix(root)
-                    .expect("entry under root")
-                    .to_string_lossy()
-                    .into_owned(),
-            );
+pub fn inspect_existing_data_with_progress(
+    volume_root: &Path,
+    on_progress: impl FnMut(&InspectProgress),
+) -> Result<ExistingDataReport> {
+    let _quiet = QuietVolumes::new()?;
+    inspect(volume_root, &AtomicBool::new(false), None, on_progress)
+}
+
+pub fn inspect_reviewed_data(
+    volume_root: &Path,
+    cancel: &AtomicBool,
+) -> Result<ExistingDataReport> {
+    inspect_reviewed_data_with_progress(volume_root, cancel, |_| {})
+}
+
+pub fn inspect_reviewed_data_with_progress(
+    volume_root: &Path,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(&InspectProgress),
+) -> Result<ExistingDataReport> {
+    inspect_review(volume_root, cancel, ReviewMode::Full, on_progress)
+}
+
+pub fn inspect_quick_reviewed_data(
+    volume_root: &Path,
+    cancel: &AtomicBool,
+) -> Result<ExistingDataReport> {
+    inspect_quick_reviewed_data_with_progress(volume_root, cancel, |_| {})
+}
+
+pub fn inspect_quick_reviewed_data_with_progress(
+    volume_root: &Path,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(&InspectProgress),
+) -> Result<ExistingDataReport> {
+    inspect_review(volume_root, cancel, ReviewMode::Quick, on_progress)
+}
+
+pub fn inspect_data_for_fingerprint(
+    volume_root: &Path,
+    cancel: &AtomicBool,
+    fingerprint: &str,
+) -> Result<ExistingDataReport> {
+    inspect_data_for_fingerprint_with_progress(volume_root, cancel, fingerprint, |_| {})
+}
+
+pub fn inspect_data_for_fingerprint_with_progress(
+    volume_root: &Path,
+    cancel: &AtomicBool,
+    fingerprint: &str,
+    on_progress: impl FnMut(&InspectProgress),
+) -> Result<ExistingDataReport> {
+    inspect_review(
+        volume_root,
+        cancel,
+        ReviewMode::for_fingerprint(fingerprint),
+        on_progress,
+    )
+}
+
+fn inspect_review(
+    volume_root: &Path,
+    cancel: &AtomicBool,
+    mode: ReviewMode,
+    on_progress: impl FnMut(&InspectProgress),
+) -> Result<ExistingDataReport> {
+    let _quiet = QuietVolumes::new()?;
+    inspect(
+        volume_root,
+        cancel,
+        Some(&mut Review::new(mode)),
+        on_progress,
+    )
+}
+
+/// A disk review can include volumes whose filesystem Windows cannot open.
+pub fn inspect_reviewed_disk_volume(
+    volume_root: &Path,
+    cancel: &AtomicBool,
+) -> Result<Option<ExistingDataReport>> {
+    inspect_reviewed_disk_volume_with_progress(volume_root, cancel, |_| {})
+}
+
+pub fn inspect_reviewed_disk_volume_with_progress(
+    volume_root: &Path,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(&InspectProgress),
+) -> Result<Option<ExistingDataReport>> {
+    inspect_disk_volume(volume_root, cancel, ReviewMode::Full, on_progress)
+}
+
+pub fn inspect_quick_reviewed_disk_volume(
+    volume_root: &Path,
+    cancel: &AtomicBool,
+) -> Result<Option<ExistingDataReport>> {
+    inspect_quick_reviewed_disk_volume_with_progress(volume_root, cancel, |_| {})
+}
+
+pub fn inspect_quick_reviewed_disk_volume_with_progress(
+    volume_root: &Path,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(&InspectProgress),
+) -> Result<Option<ExistingDataReport>> {
+    inspect_disk_volume(volume_root, cancel, ReviewMode::Quick, on_progress)
+}
+
+fn inspect_disk_volume(
+    volume_root: &Path,
+    cancel: &AtomicBool,
+    mode: ReviewMode,
+    on_progress: impl FnMut(&InspectProgress),
+) -> Result<Option<ExistingDataReport>> {
+    let _quiet = QuietVolumes::new()?;
+    check_cancel(cancel)?;
+    if fs::read_dir(volume_root).is_err() {
+        check_cancel(cancel)?;
+        return Ok(None);
+    }
+    // Once the root opens, an incomplete scan must block the operation.
+    inspect(
+        volume_root,
+        cancel,
+        Some(&mut Review::new(mode)),
+        on_progress,
+    )
+    .map(Some)
+}
+
+type FileDigest = sha2::digest::Output<Sha256>;
+
+struct ReviewedEntry {
+    relative: PathBuf,
+    directory: bool,
+    metadata: [u64; 4],
+    digest: Option<FileDigest>,
+}
+
+struct Review {
+    mode: ReviewMode,
+    entries: Vec<ReviewedEntry>,
+}
+
+impl Review {
+    fn new(mode: ReviewMode) -> Self {
+        Self {
+            mode,
+            entries: Vec::new(),
         }
-        Ok(())
+    }
+
+    fn fingerprint(&self, mode: ReviewMode, cancel: &AtomicBool) -> Result<String> {
+        let mut sorted: Vec<_> = self.entries.iter().collect();
+        sorted.sort_unstable_by(|a, b| a.relative.cmp(&b.relative));
+        let mut hash = Sha256::new();
+        for entry in sorted {
+            check_cancel(cancel)?;
+            let path = entry.relative.as_os_str().encode_wide();
+            hash.update((path.clone().count() as u64).to_le_bytes());
+            for unit in path {
+                hash.update(unit.to_le_bytes());
+            }
+            for field in entry.metadata {
+                hash.update(field.to_le_bytes());
+            }
+            match mode {
+                ReviewMode::Full => hash.update(entry.digest.as_ref().expect("full review digest")),
+                ReviewMode::Quick => hash.update([u8::from(entry.directory)]),
+            }
+        }
+        check_cancel(cancel)?;
+        let digest = hex_digest(&hash.finalize());
+        Ok(match mode {
+            ReviewMode::Full => digest,
+            ReviewMode::Quick => format!("quick:{digest}"),
+        })
+    }
+}
+
+fn manifest_path(relative: &Path) -> Result<String> {
+    let path = relative.to_str().ok_or_else(|| {
+        WinError::InvalidInput(format!(
+            "backup path is not valid Unicode: {}",
+            relative.display()
+        ))
     })?;
+    Ok(path.replace('\\', "/"))
+}
+
+fn hex_digest(digest: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(digest.len() * 2);
+    for &byte in digest {
+        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    encoded
+}
+
+fn metadata_key(meta: &fs::Metadata) -> [u64; 4] {
+    [
+        meta.len(),
+        meta.creation_time(),
+        meta.last_write_time(),
+        u64::from(meta.file_attributes()),
+    ]
+}
+
+fn inspect_file_hash(
+    path: &Path,
+    metadata: [u64; 4],
+    buffer: &mut [u8],
+    cancel: &AtomicBool,
+) -> Result<FileDigest> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|error| inspect_io(path, error))?;
+    let changed = || {
+        WinError::CommandFailed(format!(
+            "File changed during inspection: {}",
+            path.display()
+        ))
+    };
+    if metadata_key(&file.metadata().map_err(|error| inspect_io(path, error))?) != metadata {
+        return Err(changed());
+    }
+    let mut digest = Sha256::new();
+    loop {
+        check_cancel(cancel)?;
+        let count = file.read(buffer).map_err(|error| inspect_io(path, error))?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    if metadata_key(&file.metadata().map_err(|error| inspect_io(path, error))?) != metadata {
+        return Err(changed());
+    }
+    Ok(digest.finalize())
+}
+
+fn inspect(
+    root: &Path,
+    cancel: &AtomicBool,
+    mut reviewed: Option<&mut Review>,
+    on_progress: impl FnMut(&InspectProgress),
+) -> Result<ExistingDataReport> {
+    let mut samples = Vec::new();
+    let mut buffer = reviewed
+        .as_ref()
+        .filter(|review| review.mode == ReviewMode::Full)
+        .map(|_| vec![0; MIB as usize]);
+    let counts = visit(
+        root,
+        is_user_entry,
+        cancel,
+        reviewed.is_some(),
+        on_progress,
+        |item, meta| {
+            let path = item.path();
+            let relative = path.strip_prefix(root).expect("entry under root");
+            if samples.len() < 20 {
+                samples.push(relative.to_string_lossy().into_owned());
+            }
+            if let Some(review) = &mut reviewed {
+                let metadata = metadata_key(meta);
+                let digest = match &mut buffer {
+                    Some(_) if meta.is_dir() => Some(Sha256::digest([])),
+                    Some(buffer) => Some(inspect_file_hash(&path, metadata, buffer, cancel)?),
+                    None => None,
+                };
+                review.entries.push(ReviewedEntry {
+                    relative: relative.to_owned(),
+                    directory: meta.is_dir(),
+                    metadata,
+                    digest,
+                });
+            }
+            Ok(())
+        },
+    )?;
+    let fingerprint = match reviewed {
+        Some(review) => review.fingerprint(review.mode, cancel)?,
+        None => String::new(),
+    };
     Ok(ExistingDataReport {
         root: root.to_owned(),
         user_file_count: counts.files,
@@ -155,7 +539,53 @@ fn inspect(root: &Path, cancel: &AtomicBool) -> Result<ExistingDataReport> {
         sample_entries: samples,
         has_usbpool_dir: root.join(".usbpool").is_dir(),
         has_user_data: counts.files != 0 || counts.dirs != 0,
+        fingerprint,
     })
+}
+
+pub(crate) fn clear_user_data(volume_root: &Path, expected_fingerprint: &str) -> Result<()> {
+    let _quiet = QuietVolumes::new()?;
+    let mut review = Review::new(ReviewMode::for_fingerprint(expected_fingerprint));
+    let report = inspect(volume_root, &AtomicBool::new(false), Some(&mut review), |_| {})?;
+    if !report.matches_fingerprint(expected_fingerprint) || report.has_usbpool_dir {
+        return Err(WinError::CommandFailed(
+            "The volume data changed or contains pool storage. Inspect it again before continuing."
+                .into(),
+        ));
+    }
+    // The visitor records each parent before its descendants.
+    for entry in review.entries.into_iter().rev() {
+        let path = volume_root.join(entry.relative);
+        let result = fs::symlink_metadata(&path).and_then(|meta| {
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                || meta.is_dir() != entry.directory
+                || (!entry.directory && metadata_key(&meta) != entry.metadata)
+            {
+                return Err(io::Error::other("Entry changed after inspection"));
+            }
+            if entry.directory {
+                fs::remove_dir(&path)
+            } else {
+                let original_permissions = meta.permissions();
+                if !original_permissions.readonly() {
+                    return fs::remove_file(&path);
+                }
+                make_writable(&path, original_permissions.clone())?;
+                let result = fs::remove_file(&path);
+                if result.is_err() {
+                    let _ = fs::set_permissions(&path, original_permissions);
+                }
+                result
+            }
+        });
+        result.map_err(|error| {
+            WinError::CommandFailed(format!(
+                "Deletion stopped at {}. Earlier entries may already be deleted: {error}",
+                path.display()
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
@@ -213,17 +643,338 @@ fn backup_name(label: &str, guid: &str) -> String {
     }
 }
 
+fn make_writable(path: &Path, mut permissions: Permissions) -> io::Result<()> {
+    // On Windows this clears only FILE_ATTRIBUTE_READONLY.
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    fs::set_permissions(path, permissions)
+}
+
+fn set_basic_attributes(file: &File, source: u32) -> io::Result<()> {
+    let attributes = source
+        & (FILE_ATTRIBUTE_ARCHIVE
+            | FILE_ATTRIBUTE_HIDDEN
+            | FILE_ATTRIBUTE_READONLY
+            | FILE_ATTRIBUTE_SYSTEM);
+    let attributes = if attributes == 0 {
+        FILE_ATTRIBUTE_NORMAL
+    } else {
+        attributes
+    };
+    let info = FILE_BASIC_INFO {
+        FileAttributes: attributes,
+        ..FILE_BASIC_INFO::default()
+    };
+    // Zero time fields leave the timestamps set on the same handle intact.
+    ok(unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    })
+}
+
+fn copy_tree(
+    source: &Path,
+    destination: &Path,
+    include_root_entry: impl Fn(&OsStr) -> bool,
+    manifest: &BackupManifest,
+    cancel: &AtomicBool,
+    mut on_create: impl FnMut(&Path, bool),
+    mut on_progress: impl FnMut(BackupProgress),
+) -> Result<UserDataCounts> {
+    let mut progress = BackupProgress {
+        total_files: manifest.file_count,
+        total_bytes: manifest.total_bytes,
+        ..Default::default()
+    };
+    let entries = (manifest.verification_level() == BackupVerificationLevel::ContentHashes)
+        .then(|| manifest.entries_by_path());
+    let mut buffer = vec![0; MIB as usize];
+    on_progress(progress);
+    visit(
+        source,
+        include_root_entry,
+        cancel,
+        true,
+        |_| {},
+        |item, metadata| {
+            let source_path = item.path();
+            let relative = source_path.strip_prefix(source).expect("entry under root");
+            let target = destination.join(relative);
+            if metadata.is_dir() {
+                fs::create_dir(&target)?;
+                on_create(&target, true);
+                return Ok(());
+            }
+            let mut input = OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&source_path)?;
+            if metadata_key(&input.metadata()?) != metadata_key(metadata) {
+                return Err(WinError::CommandFailed(format!(
+                    "source file changed before copying: {}",
+                    source_path.display()
+                )));
+            }
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)?;
+            on_create(&target, false);
+            let mut digest = entries.as_ref().map(|_| Sha256::new());
+            let before = progress.copied_bytes;
+            loop {
+                check_cancel(cancel)?;
+                let count = input.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                output.write_all(&buffer[..count])?;
+                if let Some(digest) = &mut digest {
+                    digest.update(&buffer[..count]);
+                }
+                progress.copied_bytes += count as u64;
+                on_progress(progress);
+            }
+            if progress.copied_bytes - before != metadata.len()
+                || metadata_key(&input.metadata()?) != metadata_key(metadata)
+            {
+                return Err(WinError::CommandFailed(format!(
+                    "source file changed during copy: {}",
+                    source_path.display()
+                )));
+            }
+            if let (Some(entries), Some(digest)) = (&entries, digest) {
+                let relative = manifest_path(relative)?;
+                if !entries.get(relative.as_str()).is_some_and(|entry| {
+                    !entry.is_dir
+                        && entry.size == metadata.len()
+                        && entry
+                            .sha256
+                            .eq_ignore_ascii_case(&hex_digest(&digest.finalize()))
+                }) {
+                    return Err(WinError::CommandFailed(format!(
+                        "copied file does not match the manifest: {}",
+                        source_path.display()
+                    )));
+                }
+            }
+            output.set_times(FileTimes::new().set_modified(metadata.modified()?))?;
+            set_basic_attributes(&output, metadata.file_attributes())?;
+            output.sync_all()?;
+            progress.copied_files += 1;
+            on_progress(progress);
+            Ok(())
+        },
+    )
+}
+
+#[derive(Default)]
+struct CopyCleanup(Vec<(PathBuf, bool)>);
+
+impl CopyCleanup {
+    fn created(&mut self, path: &Path, directory: bool) {
+        self.0.push((path.to_owned(), directory));
+    }
+
+    fn commit(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for CopyCleanup {
+    fn drop(&mut self) {
+        for (path, directory) in self.0.drain(..).rev() {
+            if directory {
+                let _ = fs::remove_dir(path);
+            } else {
+                if let Ok(meta) = fs::symlink_metadata(&path) {
+                    if meta.permissions().readonly()
+                        && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                    {
+                        let _ = make_writable(&path, meta.permissions());
+                    }
+                }
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+fn verify_manifest_entries(
+    root: &Path,
+    manifest: &BackupManifest,
+    include_root_entry: impl Fn(&OsStr) -> bool,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let mut remaining = manifest.entries_by_path();
+    let mut buffer = vec![0; MIB as usize];
+    let mismatch = || WinError::CommandFailed("data does not match the manifest".into());
+    let counts = visit(root, include_root_entry, cancel, true, |_| {}, |item, meta| {
+        let path = item.path();
+        let relative = manifest_path(path.strip_prefix(root).expect("entry under root"))?;
+        let entry = remaining.remove(relative.as_str()).ok_or_else(mismatch)?;
+        let size = if meta.is_dir() { 0 } else { meta.len() };
+        if entry.is_dir != meta.is_dir() || entry.size != size {
+            return Err(mismatch());
+        }
+        if !meta.is_dir() {
+            let digest = inspect_file_hash(&path, metadata_key(meta), &mut buffer, cancel)?;
+            if !entry.sha256.eq_ignore_ascii_case(&hex_digest(&digest)) {
+                return Err(WinError::CommandFailed(format!(
+                    "file content does not match the manifest: {}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    })?;
+    if !remaining.is_empty() || counts != manifest.user_data_counts() {
+        return Err(mismatch());
+    }
+    check_cancel(cancel)
+}
+
+fn verify_backup_at(
+    source: &Path,
+    backup: &BackupManifest,
+    cancel: &AtomicBool,
+) -> Result<BackupVerificationLevel> {
+    let level = backup.verification_level();
+    match level {
+        BackupVerificationLevel::ContentHashes => {
+            verify_manifest_entries(source, backup, |_| true, cancel)?;
+        }
+        BackupVerificationLevel::CountsOnly => {
+            if visit(source, |_| true, cancel, true, |_| {}, |_, _| Ok(()))? != backup.user_data_counts() {
+                return Err(WinError::CommandFailed(
+                    "backup data does not match the manifest".into(),
+                ));
+            }
+        }
+    }
+    Ok(level)
+}
+
+pub fn verify_backup_contents(
+    backup: &BackupManifest,
+    cancel: &AtomicBool,
+) -> Result<BackupVerificationLevel> {
+    let _quiet = QuietVolumes::new()?;
+    verify_backup_at(&backup.data_dir, backup, cancel)
+}
+
+/// Restore a backup into an existing directory. Each restored entry must be new.
+pub fn restore_volume_data(
+    backup: &BackupManifest,
+    destination: &Path,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(BackupProgress),
+) -> Result<()> {
+    let _quiet = QuietVolumes::new()?;
+    check_cancel(cancel)?;
+    let source = fs::canonicalize(&backup.data_dir)?;
+    let destination = fs::canonicalize(destination)?;
+    if !destination.is_dir() || destination.starts_with(&source) || source.starts_with(&destination)
+    {
+        return Err(WinError::InvalidInput(
+            "restore destination must be a directory separate from the backup".into(),
+        ));
+    }
+    let expected = backup.user_data_counts();
+    let level = verify_backup_at(&source, backup, cancel)?;
+    check_space(expected.bytes, disk_space(&destination)?.1)?;
+    let mut existing_entries = HashSet::new();
+    if level == BackupVerificationLevel::ContentHashes {
+        // Existing root entries are outside the restore. New subtrees must match in full.
+        for entry in fs::read_dir(&destination)? {
+            check_cancel(cancel)?;
+            existing_entries.insert(entry?.file_name());
+        }
+    }
+    let mut cleanup = CopyCleanup::default();
+    let copied = copy_tree(
+        &source,
+        &destination,
+        |_| true,
+        backup,
+        cancel,
+        |path, directory| cleanup.created(path, directory),
+        on_progress,
+    )?;
+    if copied != expected {
+        return Err(WinError::CommandFailed(
+            "restored data does not match the manifest".into(),
+        ));
+    }
+    if level == BackupVerificationLevel::ContentHashes {
+        verify_manifest_entries(
+            &destination,
+            backup,
+            |name| !existing_entries.contains(name),
+            cancel,
+        )?;
+    }
+    check_cancel(cancel)?;
+    cleanup.commit();
+    Ok(())
+}
+
 pub fn backup_volume_data<F>(
     source_root: &Path,
     volume_guid: &str,
     label: &str,
     backup_root: &Path,
     cancel: &AtomicBool,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<BackupManifest>
 where
     F: FnMut(BackupProgress),
 {
+    backup_volume_data_inner(
+        source_root,
+        volume_guid,
+        label,
+        backup_root,
+        cancel,
+        None,
+        on_progress,
+    )
+}
+
+/// Match the approved review against the source snapshot used to build the backup manifest.
+pub fn backup_reviewed_volume_data(
+    source_root: &Path,
+    volume_guid: &str,
+    label: &str,
+    backup_root: &Path,
+    cancel: &AtomicBool,
+    fingerprint: &str,
+    on_progress: impl FnMut(BackupProgress),
+) -> Result<BackupManifest> {
+    backup_volume_data_inner(
+        source_root,
+        volume_guid,
+        label,
+        backup_root,
+        cancel,
+        Some(fingerprint),
+        on_progress,
+    )
+}
+
+fn backup_volume_data_inner(
+    source_root: &Path,
+    volume_guid: &str,
+    label: &str,
+    backup_root: &Path,
+    cancel: &AtomicBool,
+    fingerprint: Option<&str>,
+    on_progress: impl FnMut(BackupProgress),
+) -> Result<BackupManifest> {
     let _quiet = QuietVolumes::new()?;
     check_cancel(cancel)?;
     let source = fs::canonicalize(source_root)?;
@@ -232,10 +983,14 @@ where
     let source_volume = source_root
         .to_str()
         .and_then(canonical_guid)
-        .or_else(|| mount_point_volume_guid(source_root).ok());
+        .or_else(|| mount_point_volume_guid(source_root).ok())
+        .or_else(|| containing_volume_guid(&source).ok());
     if canonical_ancestor.starts_with(&source)
         || match source_volume {
-            Some(guid) => containing_volume_guid(&ancestor)?.eq_ignore_ascii_case(&guid),
+            Some(guid) => {
+                containing_volume_guid(&canonical_ancestor)?.eq_ignore_ascii_case(&guid)
+                    || containing_volume_guid(&ancestor)?.eq_ignore_ascii_case(&guid)
+            }
             None => false,
         }
     {
@@ -243,8 +998,41 @@ where
             "backup destination is on the source volume or inside the source folder".into(),
         ));
     }
-    let expected = inspect(&source, cancel)?;
-    check_space(expected.user_total_bytes, disk_space(&ancestor)?.1)?;
+    let mut reviewed = Review::new(ReviewMode::Full);
+    let source_report = inspect(&source, cancel, Some(&mut reviewed), |_| {})?;
+    if let Some(fingerprint) = fingerprint {
+        let matches = if ReviewMode::for_fingerprint(fingerprint) == ReviewMode::Quick {
+            reviewed.fingerprint(ReviewMode::Quick, cancel)? == fingerprint
+        } else {
+            source_report.matches_fingerprint(fingerprint)
+        };
+        if !matches || source_report.has_usbpool_dir {
+            return Err(WinError::CommandFailed(
+                "source files changed after inspection or contain pool storage".into(),
+            ));
+        }
+    }
+    let expected = source_report.user_data_counts();
+    check_space(expected.bytes, disk_space(&canonical_ancestor)?.1)?;
+    let mut entries = Vec::with_capacity(reviewed.entries.len());
+    for entry in reviewed.entries {
+        check_cancel(cancel)?;
+        let (size, sha256) = if entry.directory {
+            (0, String::new())
+        } else {
+            (
+                entry.metadata[0],
+                hex_digest(&entry.digest.expect("backup requires a full review")),
+            )
+        };
+        entries.push(BackupManifestEntry {
+            relative_path: manifest_path(&entry.relative)?,
+            is_dir: entry.directory,
+            size,
+            sha256,
+        });
+    }
+    entries.sort_unstable_by(|a, b| a.relative_path.cmp(&b.relative_path));
     let backup_root = std::path::absolute(backup_root)?;
     let created_at = timestamp();
     let basename = format!("{created_at}_{}", backup_name(label, volume_guid));
@@ -261,92 +1049,57 @@ where
     }
 
     let data_dir = backup_dir.join("data");
+    let mut cleanup = CopyCleanup::default();
+    cleanup.created(&backup_dir, true);
     let result = (|| {
         fs::create_dir(&data_dir)?;
-        let mut progress = BackupProgress {
-            total_files: expected.user_file_count,
-            total_bytes: expected.user_total_bytes,
-            ..Default::default()
-        };
-        let mut buffer = vec![0; MIB as usize];
-        on_progress(progress);
-        let copied = visit(&source, true, cancel, true, |item, metadata| {
-            let item_path = item.path();
-            let destination =
-                data_dir.join(item_path.strip_prefix(&source).expect("entry under root"));
-            if metadata.is_dir() {
-                fs::create_dir(destination)?;
-                return Ok(());
-            }
-            let mut input = OpenOptions::new()
-                .read(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(&item_path)?;
-            if input.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err(WinError::InvalidInput(format!(
-                    "source became a reparse point: {}",
-                    item_path.display()
-                )));
-            }
-            let mut output = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(destination)?;
-            let before = progress.copied_bytes;
-            loop {
-                check_cancel(cancel)?;
-                let count = input.read(&mut buffer)?;
-                if count == 0 {
-                    break;
-                }
-                output.write_all(&buffer[..count])?;
-                progress.copied_bytes += count as u64;
-                on_progress(progress);
-            }
-            output.sync_all()?;
-            if progress.copied_bytes - before != metadata.len()
-                || input.metadata()?.last_write_time() != metadata.last_write_time()
-            {
-                return Err(WinError::CommandFailed(format!(
-                    "source file changed during backup: {}",
-                    item_path.display()
-                )));
-            }
-            progress.copied_files += 1;
-            on_progress(progress);
-            Ok(())
-        })?;
-        let expected = expected.user_data_counts();
-        if copied != expected
-            || visit(&data_dir, false, cancel, true, |_, _| Ok(()))? != expected
-            || visit(&source, true, cancel, true, |_, _| Ok(()))? != expected
-        {
-            return Err(WinError::CommandFailed(
-                "backup file count or byte count did not match the source".into(),
-            ));
-        }
-        check_cancel(cancel)?;
+        cleanup.created(&data_dir, true);
         let manifest = BackupManifest {
-            source_root: source,
+            source_root: source.clone(),
             volume_guid: volume_guid.into(),
             label: label.into(),
             backup_dir: backup_dir.clone(),
             data_dir,
             created_at,
-            file_count: copied.files,
-            dir_count: copied.dirs,
-            total_bytes: copied.bytes,
+            file_count: expected.files,
+            dir_count: expected.dirs,
+            total_bytes: expected.bytes,
+            source_fingerprint: Some(source_report.fingerprint.clone()),
+            entries,
         };
+        let copied = copy_tree(
+            &source,
+            &manifest.data_dir,
+            is_user_entry,
+            &manifest,
+            cancel,
+            |path, directory| cleanup.created(path, directory),
+            on_progress,
+        )?;
+        if copied != expected {
+            return Err(WinError::CommandFailed(
+                "backup file count or byte count did not match the source".into(),
+            ));
+        }
+        verify_manifest_entries(&manifest.data_dir, &manifest, |_| true, cancel)?;
+        if inspect_reviewed_data(&source, cancel)?.fingerprint != source_report.fingerprint {
+            return Err(WinError::CommandFailed(
+                "source files changed during backup".into(),
+            ));
+        }
+        check_cancel(cancel)?;
+        let manifest_path = backup_dir.join("backup_manifest.json");
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(backup_dir.join("backup_manifest.json"))?;
+            .open(&manifest_path)?;
+        cleanup.created(&manifest_path, false);
         serde_json::to_writer_pretty(&mut file, &manifest)?;
         file.sync_all()?;
         Ok(manifest)
     })();
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&backup_dir);
+    if result.is_ok() {
+        cleanup.commit();
     }
     result
 }
@@ -354,6 +1107,59 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_requires_reviewed_content_and_only_removes_user_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let folder = root.join("documents");
+        let system_folder = root.join("System Volume Information");
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir(&system_folder).unwrap();
+        let file = folder.join("note.txt");
+        fs::write(&file, b"before").unwrap();
+        let initial = inspect_reviewed_data(root, &AtomicBool::new(false)).unwrap();
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        fs::write(&file, b"edited").unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+
+        assert!(clear_user_data(root, &initial.fingerprint).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"edited");
+        let reviewed = inspect_reviewed_data(root, &AtomicBool::new(false)).unwrap();
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions).unwrap();
+        assert!(clear_user_data(root, &reviewed.fingerprint).is_err());
+        let reviewed = inspect_reviewed_data(root, &AtomicBool::new(false)).unwrap();
+        clear_user_data(root, &reviewed.fingerprint).unwrap();
+        assert!(!folder.exists());
+        assert!(system_folder.is_dir());
+    }
+
+    #[test]
+    fn storage_path_guard_rejects_a_target_on_the_host_disk() {
+        use crate::volumes::{ensure_storage_paths_outside, resolve_volume};
+
+        let temp = tempfile::tempdir().unwrap();
+        let absent_path = temp.path().join("future-backup");
+        let guid = containing_volume_guid(temp.path()).unwrap();
+        let mut volume = resolve_volume(&guid).unwrap();
+        ensure_storage_paths_outside(&[], std::slice::from_ref(&absent_path)).unwrap();
+        assert!(ensure_storage_paths_outside(
+            std::slice::from_ref(&volume),
+            std::slice::from_ref(&absent_path)
+        )
+        .is_err());
+        if volume.disk_number.is_some() {
+            volume.volume_guid = "different-partition".into();
+            assert!(ensure_storage_paths_outside(&[volume], &[absent_path]).is_err());
+        }
+    }
 
     #[test]
     fn reserve_includes_five_percent_and_sixteen_mib() {
@@ -368,5 +1174,42 @@ mod tests {
             check_space(u64::MAX, u64::MAX),
             Err(WinError::InsufficientSpace { .. })
         ));
+    }
+
+    #[test]
+    fn quick_review_tracks_large_file_metadata_without_opening_contents() {
+        // Quick review must stay usable when another handle denies read sharing, proving it
+        // relies on directory metadata instead of opening the file for content hashing.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let file = root.join("large.bin");
+        let large_contents = vec![0x5a; 8 * MIB as usize];
+        fs::write(&file, &large_contents).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let reviewed = inspect_quick_reviewed_data(root, &cancel).unwrap();
+        assert!(reviewed.fingerprint.starts_with("quick:"));
+        assert_eq!(reviewed.user_total_bytes, large_contents.len() as u64);
+
+        let exclusive = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        let while_exclusive = inspect_quick_reviewed_data(root, &cancel).unwrap();
+        assert_eq!(while_exclusive.fingerprint, reviewed.fingerprint);
+        assert!(inspect_reviewed_data(root, &cancel).is_err());
+        drop(exclusive);
+
+        OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(b"x")
+            .unwrap();
+        let changed = inspect_quick_reviewed_data(root, &cancel).unwrap();
+        assert_ne!(changed.fingerprint, reviewed.fingerprint);
+        assert_eq!(changed.user_total_bytes, large_contents.len() as u64 + 1);
     }
 }

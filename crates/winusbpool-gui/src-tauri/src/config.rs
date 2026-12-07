@@ -1,15 +1,31 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
-use usbpool_core::{CacheMode, CompressionCodec};
+use usbpool_core::{config::APP_DATA_DIR, CacheMode, CompressionCodec};
+use usbpool_win::protection::default_meta_root;
 use usbpool_win::volumes::{default_backup_root, default_mount_root};
 
 use crate::{fallible, Result};
+
+const CONFIG_FILE: &str = "gui-config.json";
+pub(crate) const MIB: u64 = 1024 * 1024;
+
+pub fn default_ram_cache_mb() -> u64 {
+    usbpool_core::DEFAULT_RAM_CACHE_BYTES / MIB
+}
+
+pub fn default_cache_mb() -> u64 {
+    usbpool_core::DEFAULT_MAX_CACHE_BYTES / MIB
+}
+
+pub fn default_usb_speed_limit_percent() -> u8 {
+    usbpool_core::DEFAULT_USB_SPEED_LIMIT_PERCENT
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RegisteredPool {
@@ -19,8 +35,13 @@ pub struct RegisteredPool {
     pub mount_point: String,
     pub auto_mount: bool,
     pub cache_mode: CacheMode,
+    #[serde(default = "default_ram_cache_mb")]
+    pub ram_cache_mb: u64,
+    #[serde(default = "default_cache_mb")]
+    pub cache_mb: u64,
     pub compression: CompressionCodec,
-    pub destage_limit_mbps: u32,
+    #[serde(default = "default_usb_speed_limit_percent")]
+    pub usb_speed_limit_percent: u8,
     pub auto_tier_enabled: bool,
 }
 
@@ -36,25 +57,35 @@ pub struct ManagedVolumeRecord {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuiConfig {
+    pub pool_root: PathBuf,
     pub mount_root: PathBuf,
     pub backup_root: PathBuf,
     pub theme: String,
-    pub minimize_to_tray: bool,
+    pub language: String,
+    pub close_action: String,
+    #[serde(default, skip_serializing)]
+    minimize_to_tray: Option<bool>,
     pub launch_on_startup: bool,
     pub pools: Vec<RegisteredPool>,
     pub volume_registry: BTreeMap<String, ManagedVolumeRecord>,
+    #[serde(default)]
+    pub verified_defender_paths: BTreeSet<String>,
 }
 
 impl Default for GuiConfig {
     fn default() -> Self {
         Self {
+            pool_root: default_meta_root(),
             mount_root: default_mount_root(),
             backup_root: default_backup_root(),
-            theme: "dark".into(),
-            minimize_to_tray: true,
+            theme: "system".into(),
+            language: "auto".into(),
+            close_action: "ask".into(),
+            minimize_to_tray: None,
             launch_on_startup: false,
             pools: Vec::new(),
             volume_registry: BTreeMap::new(),
+            verified_defender_paths: BTreeSet::new(),
         }
     }
 }
@@ -63,14 +94,34 @@ impl GuiConfig {
     pub fn path() -> Result<PathBuf> {
         env::var_os("LOCALAPPDATA")
             .filter(|path| !path.is_empty())
-            .map(|path| PathBuf::from(path).join("usbpool").join("gui-config.json"))
+            .map(|path| PathBuf::from(path).join(APP_DATA_DIR).join(CONFIG_FILE))
             .ok_or_else(|| "LOCALAPPDATA is unavailable".into())
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        match fs::read(path) {
-            Ok(bytes) => fallible(serde_json::from_slice(&bytes)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+        let contents = fs::read(path).or_else(|error| {
+            if error.kind() == io::ErrorKind::NotFound
+                && path.ends_with(Path::new(APP_DATA_DIR).join(CONFIG_FILE))
+            {
+                if let Some(parent) = path.parent() {
+                    return fs::read(parent.with_file_name("usbpool").join(CONFIG_FILE));
+                }
+            }
+            Err(error)
+        });
+        match contents {
+            Ok(bytes) => {
+                let raw: serde_json::Value = fallible(serde_json::from_slice(&bytes))?;
+                let has_close_action = raw.get("close_action").is_some();
+                let mut config: Self = fallible(serde_json::from_value(raw))?;
+                if let Some(minimize) = config.minimize_to_tray.take() {
+                    if !has_close_action {
+                        config.close_action = if minimize { "tray" } else { "exit" }.into();
+                    }
+                }
+                Ok(config)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error.to_string()),
         }
     }
@@ -110,16 +161,178 @@ impl GuiConfig {
 mod tests {
     use super::*;
 
+    fn config_with_saved_paths(root: &Path, label: &str) -> GuiConfig {
+        let mut config = GuiConfig::default();
+        config.pool_root = root.join(format!("{label}-pools"));
+        config.mount_root = root.join(format!("{label}-mounts"));
+        config.backup_root = root.join(format!("{label}-backups"));
+        config.theme = label.to_owned();
+        config.pools.push(RegisteredPool {
+            pool_id: format!("{label}-pool"),
+            name: format!("{label} pool"),
+            meta_dir: root.join(format!("{label}-metadata")),
+            mount_point: "M:".into(),
+            auto_mount: true,
+            cache_mode: CacheMode::WriteBack,
+            ram_cache_mb: default_ram_cache_mb(),
+            cache_mb: default_cache_mb(),
+            compression: CompressionCodec::Zstd,
+            usb_speed_limit_percent: 24,
+            auto_tier_enabled: true,
+        });
+        let volume = config.record("volume-guid", Some('R'), "Archive");
+        volume.managed_mount_path = Some(root.join(format!("{label}-managed-mount")));
+        volume.last_pool_id = Some(format!("{label}-pool"));
+        volume.last_member_id = Some(3);
+        config
+    }
+
     #[test]
     fn config_round_trip_replaces_existing_file() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("gui-config.json");
         let mut config = GuiConfig::load(&path).unwrap();
-        assert_eq!(config.theme, "dark");
+        assert_eq!(config.theme, "system");
+        assert_eq!(config.language, "auto");
+        assert_eq!(config.close_action, "ask");
         config.save(&path).unwrap();
         config.theme = "light".into();
+        config.language = "en".into();
+        config.close_action = "tray".into();
         config.save(&path).unwrap();
-        assert_eq!(GuiConfig::load(&path).unwrap().theme, "light");
+        let restored = GuiConfig::load(&path).unwrap();
+        assert_eq!(restored.theme, "light");
+        assert_eq!(restored.language, "en");
+        assert_eq!(restored.close_action, "tray");
+    }
+
+    #[test]
+    fn legacy_pool_config_defaults_cache_sizes_to_512_and_4096_mib() {
+        // Older gui-config.json files predate the cache controls; loading them must preserve
+        // the established 512 MiB RAM and 4096 MiB local cache defaults for each pool.
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("gui-config.json");
+        let mut legacy = serde_json::to_value(config_with_saved_paths(temp.path(), "legacy"))
+            .unwrap();
+        let pool = legacy["pools"][0].as_object_mut().unwrap();
+        assert!(pool.remove("ram_cache_mb").is_some());
+        assert!(pool.remove("cache_mb").is_some());
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let restored = GuiConfig::load(&path).unwrap();
+
+        assert_eq!(restored.pools[0].ram_cache_mb, 512);
+        assert_eq!(restored.pools[0].cache_mb, 4096);
+    }
+
+    #[test]
+    fn legacy_destage_limit_config_defaults_usb_speed_limit_to_one_hundred_percent() {
+        // Legacy gui-config.json pools may contain destage_limit_mbps without the newer USB
+        // speed field; loading one must apply the unrestricted 100% default for compatibility.
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("gui-config.json");
+        let mut legacy = serde_json::to_value(config_with_saved_paths(temp.path(), "legacy"))
+            .unwrap();
+        let pool = legacy["pools"][0].as_object_mut().unwrap();
+        assert!(pool.remove("usb_speed_limit_percent").is_some());
+        pool.insert("destage_limit_mbps".into(), serde_json::json!(480));
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let restored = GuiConfig::load(&path).unwrap();
+
+        assert_eq!(restored.pools[0].usb_speed_limit_percent, 100);
+    }
+
+    #[test]
+    fn loads_legacy_config_from_usbpool_when_winusbpool_config_is_missing() {
+        // The requested directory rename must retain registered pools and saved paths from
+        // existing installations when their new winusbpool config file does not exist.
+        let temp = tempfile::tempdir().unwrap();
+        let legacy_path = temp.path().join("usbpool").join(CONFIG_FILE);
+        let new_path = temp.path().join("winusbpool").join(CONFIG_FILE);
+        let legacy = config_with_saved_paths(temp.path(), "legacy");
+        legacy.save(&legacy_path).unwrap();
+
+        assert!(!new_path.exists());
+        let restored = GuiConfig::load(&new_path).unwrap();
+
+        assert_eq!(restored.pool_root, legacy.pool_root);
+        assert_eq!(restored.mount_root, legacy.mount_root);
+        assert_eq!(restored.backup_root, legacy.backup_root);
+        assert_eq!(restored.pools.len(), 1);
+        assert_eq!(restored.pools[0].pool_id, "legacy-pool");
+        assert_eq!(restored.pools[0].meta_dir, legacy.pools[0].meta_dir);
+        let volume = restored.volume_record("VOLUME-GUID").unwrap();
+        assert_eq!(
+            volume.managed_mount_path,
+            Some(temp.path().join("legacy-managed-mount"))
+        );
+        assert_eq!(volume.last_pool_id.as_deref(), Some("legacy-pool"));
+        assert_eq!(volume.last_member_id, Some(3));
+
+        // Saving through the new path after loading keeps the migrated settings usable there.
+        restored.save(&new_path).unwrap();
+        assert!(new_path.exists());
+        let saved_at_new_path = GuiConfig::load(&new_path).unwrap();
+        assert_eq!(saved_at_new_path.pools[0].pool_id, "legacy-pool");
+        assert_eq!(
+            saved_at_new_path
+                .volume_record("volume-guid")
+                .unwrap()
+                .managed_mount_path,
+            Some(temp.path().join("legacy-managed-mount"))
+        );
+    }
+
+    #[test]
+    fn existing_winusbpool_config_takes_precedence_over_legacy_config() {
+        // When both locations contain settings, the renamed location is authoritative so a
+        // stale legacy file cannot override changes saved after the directory move.
+        let temp = tempfile::tempdir().unwrap();
+        let legacy_path = temp.path().join("usbpool").join(CONFIG_FILE);
+        let new_path = temp.path().join("winusbpool").join(CONFIG_FILE);
+        config_with_saved_paths(temp.path(), "legacy")
+            .save(&legacy_path)
+            .unwrap();
+        let current = config_with_saved_paths(temp.path(), "current");
+        current.save(&new_path).unwrap();
+
+        let restored = GuiConfig::load(&new_path).unwrap();
+
+        assert_eq!(restored.theme, "current");
+        assert_eq!(restored.pool_root, current.pool_root);
+        assert_eq!(restored.pools[0].pool_id, "current-pool");
+        assert_eq!(
+            restored
+                .volume_record("volume-guid")
+                .unwrap()
+                .managed_mount_path,
+            Some(temp.path().join("current-managed-mount"))
+        );
+    }
+
+    #[test]
+    fn migrates_legacy_close_action() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("gui-config.json");
+        for (raw, expected) in [
+            (r#"{"minimize_to_tray":false,"theme":"dark"}"#, "exit"),
+            (r#"{"minimize_to_tray":true,"theme":"dark"}"#, "tray"),
+            (
+                r#"{"minimize_to_tray":false,"close_action":"tray","theme":"dark"}"#,
+                "tray",
+            ),
+        ] {
+            fs::write(&path, raw).unwrap();
+            let config = GuiConfig::load(&path).unwrap();
+            assert_eq!(config.close_action, expected);
+            assert_eq!(config.theme, "dark");
+            config.save(&path).unwrap();
+            let serialized: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(serialized["close_action"], expected);
+            assert!(serialized.get("minimize_to_tray").is_none());
+        }
     }
 
     #[test]

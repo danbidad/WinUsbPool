@@ -45,7 +45,11 @@ pub enum PoolError {
 pub type Result<T> = std::result::Result<T, PoolError>;
 
 pub fn is_device_disconnect(error: &std::io::Error) -> bool {
-    cfg!(windows) && matches!(error.raw_os_error(), Some(21 | 20 | 31 | 15 | 433 | 1167))
+    cfg!(windows)
+        && matches!(
+            error.raw_os_error(),
+            Some(15 | 20 | 21 | 31 | 55 | 433 | 1005 | 1006 | 1167)
+        )
 }
 
 pub(crate) fn member_io(member_index: usize, source: std::io::Error) -> PoolError {
@@ -65,7 +69,7 @@ mod tests {
 
     #[test]
     fn maps_win32_disconnect_errors_with_member_index() {
-        for code in [21, 20, 31, 15, 433, 1167] {
+        for code in [15, 20, 21, 31, 55, 433, 1005, 1006, 1167] {
             let raw = std::io::Error::from_raw_os_error(code);
             assert!(
                 matches!(member_io(2, raw), PoolError::MemberDisconnected { member_index: 2, source } if source.raw_os_error() == Some(code))

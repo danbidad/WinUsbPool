@@ -12,10 +12,17 @@ use crate::io::{read_positioned, write_positioned};
 use crate::mask::{PayloadMask, DOMAIN_STAGE};
 use crate::meta::remove_if_present;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DirtyLocation {
+    Ram,
+    Stage,
+}
+
 pub(crate) type StripeKey = (u64, u64);
 
 #[derive(Clone, Copy)]
 pub(crate) struct DirtyEntry {
+    pub location: DirtyLocation,
     pub write_gen: u64,
     pub dirty_since: Instant,
 }
@@ -31,6 +38,7 @@ pub(crate) struct StageStore {
     mask: Option<PayloadMask>,
     files: LruCache<u64, File>,
     dirty: BTreeSet<u64>,
+    read_only: bool,
 }
 
 impl StageStore {
@@ -40,14 +48,19 @@ impl StageStore {
             mask,
             files: LruCache::new(NonZeroUsize::new(64).unwrap()),
             dirty: BTreeSet::new(),
+            read_only: false,
         }
+    }
+
+    pub(crate) fn read_only(root: PathBuf, mask: Option<PayloadMask>) -> Self {
+        Self { read_only: true, ..Self::new(root, mask) }
     }
 
     fn file(&mut self, id: u64, create: bool) -> io::Result<&File> {
         if !self.files.contains(&id) {
             let path = path(&self.root, id);
             let mut options = OpenOptions::new();
-            options.read(true).write(true);
+            options.read(true).write(!self.read_only);
             let file = match options.open(&path) {
                 Err(err) if create && err.kind() == io::ErrorKind::NotFound => {
                     fs::create_dir_all(path.parent().unwrap())?;
@@ -62,7 +75,7 @@ impl StageStore {
         Ok(self.files.get(&id).unwrap())
     }
 
-    // The caller must select a range within a written stripe using the dirty index.
+    // The caller must select a range within a written stripe using the dirty or clean cache index.
     pub(crate) fn read(&mut self, id: u64, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         let mask = self.mask;
         let file = self.file(id, false)?;
@@ -106,6 +119,11 @@ impl StageStore {
     pub(crate) fn sync(&mut self, id: u64) -> io::Result<()> {
         if self.dirty.contains(&id) {
             self.file(id, false)?.sync_all()?;
+            let path = path(&self.root, id);
+            crate::io::sync_parent(&path)?;
+            let bucket = path.parent().unwrap();
+            crate::io::sync_parent(bucket)?;
+            crate::io::sync_parent(bucket.parent().unwrap())?;
             self.dirty.remove(&id);
         }
         Ok(())

@@ -1,21 +1,29 @@
 //! Per-member blocking I/O workers and shard storage.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc, Arc, Mutex,
+    mpsc, Arc, Condvar, Mutex,
 };
 use std::thread::{self, JoinHandle};
 
+use std::time::{Duration, Instant};
+
 use lru::LruCache;
+
+use crate::config::{
+    default_retry_delays, DEFAULT_USB_SPEED_COOL_DELAY_MS, DEFAULT_USB_SPEED_FULL_GRACE_MS,
+    DEFAULT_USB_SPEED_LIMIT_PERCENT, DEFAULT_USB_SPEED_RAMP_MS,
+};
 
 use crate::error::member_io;
 use crate::layout::{DiskReadOp, DiskWriteOp};
 use crate::meta::remove_if_present;
+use crate::pack::pack_path;
 use crate::stats::{DiskStats, PoolStats, PoolStatsSnapshot};
 use crate::{MemberState, PoolError, Result};
 
@@ -31,23 +39,243 @@ pub trait DiskBackend: Send + Sync {
 
 const HANDLE_CACHE_SIZE: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 
+#[cfg(test)]
+type MemberReadHook = Arc<dyn Fn(usize, u64) + Send + Sync>;
+
+#[cfg(test)]
+type MemberWriteHook = Arc<dyn Fn(u32, u64) + Send + Sync>;
+
+#[cfg(test)]
+pub(crate) type PackWriteTestHook = Arc<dyn Fn(usize, u64) -> Option<io::ErrorKind> + Send + Sync>;
+
+#[cfg(test)]
+pub(crate) type SpeedLimitTestHook = Arc<dyn Fn(usize, SpeedLimitTestEvent) + Send + Sync>;
+
+#[cfg(test)]
+pub(crate) enum SpeedLimitTestEvent {
+    Read,
+    Write,
+    Throttle(Duration),
+}
+
 pub struct FsDiskBackend {
     workers: Mutex<Option<Vec<WorkerHandle>>>,
     member_ids: Vec<usize>,
     worker_indices: BTreeMap<usize, usize>,
     writable: Vec<bool>,
+    missing_members: BTreeSet<u32>,
     stats: Arc<PoolStats>,
     faulted: Arc<AtomicBool>,
+    retry_delays: Arc<Vec<Duration>>,
+    retry_control: Arc<RetryControl>,
+    #[cfg(test)]
+    pub(crate) read_test_hook: Arc<Mutex<Option<MemberReadHook>>>,
+    #[cfg(test)]
+    pub(crate) write_test_hook: Mutex<Option<MemberWriteHook>>,
+    #[cfg(test)]
+    pack_write_test_hook: Mutex<Option<PackWriteTestHook>>,
+    #[cfg(test)]
+    pub(crate) speed_limit_test_hook: Arc<Mutex<Option<SpeedLimitTestHook>>>,
+}
+
+enum JobPriority {
+    Realtime,
+    Background,
+}
+
+type MemberQueue = Arc<(Mutex<WorkerQueue>, Condvar)>;
+
+#[derive(Default)]
+struct WorkerQueue {
+    realtime: VecDeque<Job>,
+    background: VecDeque<Job>,
+    closed: bool,
+}
+
+impl WorkerQueue {
+    fn push(&mut self, job: Job) {
+        match job.command.priority() {
+            JobPriority::Realtime => self.realtime.push_back(job),
+            JobPriority::Background => self.background.push_back(job),
+        }
+    }
+
+    fn pop(&mut self) -> Option<Job> {
+        self.realtime
+            .pop_front()
+            .or_else(|| self.background.pop_front())
+    }
+}
+
+struct QueueReceiver(MemberQueue);
+
+impl QueueReceiver {
+    fn next(&self) -> Option<Job> {
+        let (queue, ready) = &*self.0;
+        let mut queue = queue.lock().unwrap();
+        loop {
+            if let Some(job) = queue.pop() {
+                return Some(job);
+            }
+            if queue.closed {
+                return None;
+            }
+            queue = ready.wait(queue).unwrap();
+        }
+    }
+}
+
+impl Drop for QueueReceiver {
+    fn drop(&mut self) {
+        let (queue, _) = &*self.0;
+        let mut queue = queue.lock().unwrap();
+        queue.closed = true;
+        queue.realtime.clear();
+        queue.background.clear();
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UsbSpeedLimitConfig {
+    pub target_percent: u8,
+    pub full_speed_grace: Duration,
+    pub ramp_down_duration: Duration,
+    pub idle_cool_delay: Duration,
+}
+
+impl Default for UsbSpeedLimitConfig {
+    fn default() -> Self {
+        Self {
+            target_percent: DEFAULT_USB_SPEED_LIMIT_PERCENT,
+            full_speed_grace: Duration::from_millis(DEFAULT_USB_SPEED_FULL_GRACE_MS),
+            ramp_down_duration: Duration::from_millis(DEFAULT_USB_SPEED_RAMP_MS),
+            idle_cool_delay: Duration::from_millis(DEFAULT_USB_SPEED_COOL_DELAY_MS),
+        }
+    }
+}
+
+struct UsbSpeedLimiter {
+    config: UsbSpeedLimitConfig,
+    enabled: bool,
+    heat: Duration,
+    pending_pause: Duration,
+}
+
+impl UsbSpeedLimiter {
+    fn new(config: UsbSpeedLimitConfig, enabled: bool) -> Self {
+        Self {
+            config,
+            enabled,
+            heat: Duration::ZERO,
+            pending_pause: Duration::ZERO,
+        }
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled && self.config.target_percent < 100
+    }
+
+    fn cool_for_idle(&mut self, idle: Duration) {
+        self.heat = self
+            .heat
+            .saturating_sub(idle.saturating_sub(self.config.idle_cool_delay));
+        if self.heat.is_zero() {
+            self.pending_pause = Duration::ZERO;
+        }
+    }
+
+    fn current_fraction(&self) -> f64 {
+        if !self.is_enabled() || self.heat <= self.config.full_speed_grace {
+            return 1.0;
+        }
+        let target = (f64::from(self.config.target_percent) / 100.0).clamp(0.01, 1.0);
+        let past_grace = self.heat - self.config.full_speed_grace;
+        if past_grace >= self.config.ramp_down_duration {
+            return target;
+        }
+        let progress = past_grace.as_secs_f64() / self.config.ramp_down_duration.as_secs_f64();
+        1.0 - progress * (1.0 - target)
+    }
+
+    fn record_io(&mut self, io_elapsed: Duration) -> Duration {
+        if !self.is_enabled() {
+            return Duration::ZERO;
+        }
+        self.heat = self.heat.saturating_add(io_elapsed);
+        let fraction = self.current_fraction();
+        if fraction < 1.0 && !io_elapsed.is_zero() {
+            let extra = io_elapsed.mul_f64((1.0 - fraction) / fraction);
+            self.pending_pause = self.pending_pause.saturating_add(extra);
+        }
+        if self.pending_pause >= Duration::from_millis(5) {
+            std::mem::take(&mut self.pending_pause)
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    fn record_sleep(&mut self, actual_sleep: Duration) {
+        self.heat = self.heat.saturating_add(actual_sleep);
+    }
+}
+
+#[derive(Default)]
+struct RetryControl {
+    closing: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl RetryControl {
+    fn cancel(&self) {
+        *self.closing.lock().unwrap() = true;
+        self.changed.notify_all();
+    }
+
+    fn mark_faulted(&self, faulted: &AtomicBool) {
+        let _closing = self.closing.lock().unwrap();
+        faulted.store(true, Ordering::Release);
+        self.changed.notify_all();
+    }
+
+    fn wait(&self, delay: Duration, faulted: &AtomicBool) -> bool {
+        let closing = self.closing.lock().unwrap();
+        let (_closing, elapsed) = self
+            .changed
+            .wait_timeout_while(closing, delay, |closing| {
+                !*closing && !faulted.load(Ordering::Acquire)
+            })
+            .unwrap();
+        elapsed.timed_out()
+    }
+
+    fn wait_throttle(&self, delay: Duration, faulted: &AtomicBool) -> Duration {
+        let closing = self.closing.lock().unwrap();
+        let started = Instant::now();
+        let (_closing, _) = self
+            .changed
+            .wait_timeout_while(closing, delay, |closing| {
+                !*closing && !faulted.load(Ordering::Acquire)
+            })
+            .unwrap();
+        started.elapsed()
+    }
 }
 
 struct WorkerHandle {
-    send: mpsc::Sender<Job>,
+    queue: MemberQueue,
     thread: JoinHandle<()>,
 }
 
 struct Job {
     command: Command,
     reply: mpsc::Sender<Result<Vec<ReadChunk>>>,
+}
+
+pub(crate) struct CompactRange {
+    pub offset: u64,
+    pub len: u64,
+    pub payload_crc: Option<u32>,
+    pub write_gen: Option<u64>,
 }
 
 enum Command {
@@ -57,9 +285,63 @@ enum Command {
     Delete(u64),
     Flush(u64),
     FlushAll,
-    PrepareCompact(u64, Vec<(u64, u64)>, Arc<AtomicBool>),
+    PrepareCompact(u64, Vec<CompactRange>, Arc<AtomicBool>),
     InstallCompact(u64, u64),
     DiscardCompact(u64),
+    PackRead(u64),
+    PackWrite(u64, Arc<Vec<u8>>, bool),
+    ParityAppend(Vec<u8>, mpsc::Sender<u64>),
+    ParityRead(u64, usize),
+    ParityLen(mpsc::Sender<u64>),
+    ParityDelete,
+    ParityWriteCompact(Vec<u8>),
+    ParityInstallCompact,
+    ParityDiscardCompact,
+    ParityUseCompact,
+    UsePendingCompaction(u64, u64),
+    PackDelete(u64),
+    PackScan(mpsc::Sender<PackScan>),
+}
+
+impl Command {
+    fn is_data_io(&self) -> bool {
+        matches!(
+            self,
+            Self::Read(..)
+                | Self::Write(..)
+                | Self::PackRead(..)
+                | Self::PackWrite(..)
+                | Self::ParityAppend(..)
+                | Self::ParityRead(..)
+                | Self::ParityWriteCompact(..)
+                | Self::PrepareCompact(..)
+                | Self::Flush(..)
+                | Self::FlushAll
+        )
+    }
+
+    fn priority(&self) -> JobPriority {
+        match self {
+            Self::Read(..) | Self::PackRead(..) | Self::ParityRead(..) => JobPriority::Realtime,
+            _ => JobPriority::Background,
+        }
+    }
+
+    fn retryable(&self) -> bool {
+        !matches!(
+            self,
+            Self::PrepareCompact(..)
+                | Self::InstallCompact(..)
+                | Self::DiscardCompact(..)
+                | Self::ParityAppend(..)
+                | Self::ParityWriteCompact(..)
+        )
+    }
+}
+
+pub(crate) struct PackScan {
+    pub ids: Vec<u64>,
+    pub temporary: Vec<PathBuf>,
 }
 
 struct ReadChunk {
@@ -98,12 +380,20 @@ impl PendingIo {
 
 impl FsDiskBackend {
     pub fn new(member_roots: &[PathBuf]) -> Result<Self> {
+        Self::new_with_retry_delays(member_roots, default_retry_delays())
+    }
+
+    /// Open workers with a custom disconnect retry schedule.
+    pub fn new_with_retry_delays(
+        member_roots: &[PathBuf],
+        retry_delays: Vec<Duration>,
+    ) -> Result<Self> {
         let members: Vec<_> = member_roots
             .iter()
             .enumerate()
             .map(|(id, root)| (id as u32, root.clone(), MemberState::Active))
             .collect();
-        Self::with_members(&members, Arc::new(AtomicBool::new(false)))
+        Self::with_members_and_retries(&members, Arc::new(AtomicBool::new(false)), retry_delays, BTreeSet::new())
     }
 
     /// Shard operation indices are member IDs. Shard size slices follow input order.
@@ -119,8 +409,40 @@ impl FsDiskBackend {
         members: &[(u32, PathBuf, MemberState)],
         faulted: Arc<AtomicBool>,
     ) -> Result<Self> {
+        Self::with_members_and_retries(members, faulted, default_retry_delays(), BTreeSet::new())
+    }
+
+    pub(crate) fn with_members_and_retries(
+        members: &[(u32, PathBuf, MemberState)],
+        faulted: Arc<AtomicBool>,
+        retry_delays: Vec<Duration>,
+        missing_members: BTreeSet<u32>,
+    ) -> Result<Self> {
+        Self::with_members_and_speed_limit(
+            members,
+            faulted,
+            retry_delays,
+            missing_members,
+            vec![false; members.len()],
+            UsbSpeedLimitConfig::default(),
+        )
+    }
+
+    pub(crate) fn with_members_and_speed_limit(
+        members: &[(u32, PathBuf, MemberState)],
+        faulted: Arc<AtomicBool>,
+        retry_delays: Vec<Duration>,
+        missing_members: BTreeSet<u32>,
+        usb3_members: Vec<bool>,
+        speed_limit: UsbSpeedLimitConfig,
+    ) -> Result<Self> {
         if members.is_empty() {
             return Err(PoolError::InvalidConfig("no members".into()));
+        }
+        if usb3_members.len() != members.len() {
+            return Err(PoolError::InvalidConfig(
+                "USB 3 member flags must match the member count".into(),
+            ));
         }
         let member_ids: Vec<_> = members.iter().map(|(id, _, _)| *id as usize).collect();
         let worker_indices: BTreeMap<_, _> = member_ids
@@ -135,6 +457,7 @@ impl FsDiskBackend {
         let backend = Self {
             member_ids,
             worker_indices,
+            missing_members,
             writable: members
                 .iter()
                 .map(|(_, _, state)| *state == MemberState::Active)
@@ -142,31 +465,112 @@ impl FsDiskBackend {
             workers: Mutex::new(Some(Vec::new())),
             stats: Arc::new(PoolStats::new(members.len())),
             faulted,
+            retry_delays: Arc::new(retry_delays),
+            retry_control: Arc::new(RetryControl::default()),
+            #[cfg(test)]
+            read_test_hook: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
+            write_test_hook: Mutex::new(None),
+            #[cfg(test)]
+            pack_write_test_hook: Mutex::new(None),
+            #[cfg(test)]
+            speed_limit_test_hook: Arc::new(Mutex::new(None)),
         };
         for (idx, (id, root, _)) in members.iter().enumerate() {
             let id = *id as usize;
-            let (send, receive) = mpsc::channel();
+            let queue = Arc::new((Mutex::new(WorkerQueue::default()), Condvar::new()));
+            let receive = QueueReceiver(Arc::clone(&queue));
+            let retry_delays = Arc::clone(&backend.retry_delays);
+            let retry_control = Arc::clone(&backend.retry_control);
             let stats = Arc::clone(&backend.stats);
             let faulted = Arc::clone(&backend.faulted);
+            let degraded = !backend.missing_members.is_empty();
+            let mut limiter = UsbSpeedLimiter::new(speed_limit, usb3_members[idx]);
+            #[cfg(test)]
+            let read_test_hook = Arc::clone(&backend.read_test_hook);
+            #[cfg(test)]
+            let speed_limit_test_hook = Arc::clone(&backend.speed_limit_test_hook);
             let mut worker = Worker {
+                root: root.clone(),
                 data_root: root.join("data"),
                 files: LruCache::new(HANDLE_CACHE_SIZE),
                 dirty: HashSet::new(),
+                degraded,
+                compact_reads: HashSet::new(),
+            compact_parity: false,
             };
             let thread = thread::Builder::new()
                 .name(format!("usbpool-member-{id}"))
                 .spawn(move || {
-                    while let Ok(Job { command, reply }) = receive.recv() {
-                        let result = worker.run(command, &stats.disks[idx]).map_err(|err| {
-                            if err.kind() == ErrorKind::InvalidData {
-                                PoolError::InvalidPoolState(err.to_string())
-                            } else {
-                                member_io(id, err)
+                    let mut last_active_end = None;
+                    while let Some(Job { command, reply }) = receive.next() {
+                        let disk = &stats.disks[idx];
+                        let latency = match command {
+                            Command::Read(..) | Command::PackRead(..) => {
+                                Some(&disk.read_latency_ewma_us)
                             }
-                        });
-                        if matches!(result, Err(PoolError::MemberDisconnected { .. })) {
-                            faulted.store(true, Ordering::Release);
+                            Command::Write(..) | Command::PackWrite(..) => {
+                                Some(&disk.write_latency_ewma_us)
+                            }
+                            _ => None,
+                        };
+                        let throttled = limiter.is_enabled() && command.is_data_io();
+                        if throttled {
+                            if let Some(end) = last_active_end {
+                                limiter.cool_for_idle(Instant::now().saturating_duration_since(end));
+                            }
                         }
+                        let started = latency.map(|_| Instant::now());
+                        #[cfg(test)]
+                        if let Command::Read(file, ..) = &command {
+                            let hook = read_test_hook.lock().unwrap().clone();
+                            if let Some(hook) = hook {
+                                hook(id, *file);
+                            }
+                        }
+                        let io_started = throttled.then(Instant::now);
+                        #[cfg(test)]
+                        let speed_hook = speed_limit_test_hook.lock().unwrap().clone();
+                        #[cfg(test)]
+                        if let Some(hook) = &speed_hook {
+                            match &command {
+                                Command::Read(..) => hook(id, SpeedLimitTestEvent::Read),
+                                Command::Write(..) => hook(id, SpeedLimitTestEvent::Write),
+                                _ => {}
+                            }
+                        }
+                        let result = worker.run_with_retry(
+                            id,
+                            &command,
+                            disk,
+                            &faulted,
+                            &retry_control,
+                            if degraded { &[] } else { &retry_delays },
+                        );
+                        let io_elapsed = io_started.map(|start| start.elapsed());
+                        if let Some((latency, started)) = latency.zip(started) {
+                            let sample = started.elapsed().as_micros().clamp(1, u64::MAX.into());
+                            let old = latency.load(Ordering::Relaxed);
+                            let ewma = if old == 0 {
+                                sample
+                            } else {
+                                (u128::from(old) * 7 + sample) / 8
+                            };
+                            latency.store(ewma as u64, Ordering::Relaxed);
+                        }
+                        if let Some(io_elapsed) = io_elapsed {
+                            let pause = limiter.record_io(io_elapsed);
+                            if !pause.is_zero() {
+                                #[cfg(test)]
+                                if let Some(hook) = &speed_hook {
+                                    hook(id, SpeedLimitTestEvent::Throttle(pause));
+                                }
+                                let slept = retry_control.wait_throttle(pause, &faulted);
+                                limiter.record_sleep(slept);
+                            }
+                            last_active_end = Some(Instant::now());
+                        }
+                        disk.pending_ops.fetch_sub(1, Ordering::Relaxed);
                         let _ = reply.send(result);
                     }
                 })?;
@@ -176,7 +580,7 @@ impl FsDiskBackend {
                 .unwrap()
                 .as_mut()
                 .unwrap()
-                .push(WorkerHandle { send, thread });
+                .push(WorkerHandle { queue, thread });
         }
         Ok(backend)
     }
@@ -186,6 +590,9 @@ impl FsDiskBackend {
     }
 
     fn worker_index(&self, id: usize) -> Result<usize> {
+        if u32::try_from(id).is_ok_and(|id| self.missing_members.contains(&id)) {
+            return Err(member_io(id, ErrorKind::NotConnected.into()));
+        }
         self.worker_indices
             .get(&id)
             .copied()
@@ -208,6 +615,14 @@ impl FsDiskBackend {
         Ok(index)
     }
 
+    pub(crate) fn cancel_retries(&self) {
+        self.retry_control.cancel();
+    }
+
+    pub(crate) fn mark_faulted(&self) {
+        self.retry_control.mark_faulted(&self.faulted);
+    }
+
     pub fn stats(&self) -> PoolStatsSnapshot {
         self.stats.snapshot()
     }
@@ -221,10 +636,15 @@ impl FsDiskBackend {
         };
         for (idx, command) in commands {
             let (reply, receive) = mpsc::channel();
-            if workers[idx].send.send(Job { command, reply }).is_ok() {
-                pending.replies.push(receive);
-            } else {
+            let (queue, ready) = &*workers[idx].queue;
+            let mut queue = queue.lock().unwrap();
+            if queue.closed {
                 pending.dispatch_error = Some(worker_stopped());
+            } else {
+                self.stats.disks[idx].pending_ops.fetch_add(1, Ordering::Relaxed);
+                queue.push(Job { command, reply });
+                pending.replies.push(receive);
+                ready.notify_one();
             }
         }
         Ok(pending)
@@ -291,6 +711,13 @@ impl FsDiskBackend {
         for (file_id, ops) in writes {
             for op in ops {
                 validate_op(op.buf_offset, op.len, data.len(), op.shard_offset)?;
+                #[cfg(test)]
+                {
+                    let hook = self.write_test_hook.lock().unwrap().clone();
+                    if let Some(hook) = hook {
+                        hook(op.disk_idx as u32, file_id);
+                    }
+                }
                 let jobs: &mut Vec<(u64, Vec<DiskWriteOp>)> =
                     &mut by_disk[self.writable_index(op.disk_idx)?];
                 if let Some((_, ops)) = jobs.last_mut().filter(|(id, _)| *id == file_id) {
@@ -325,7 +752,7 @@ impl FsDiskBackend {
         &self,
         id: u64,
         disk: usize,
-        ranges: Vec<(u64, u64)>,
+        ranges: Vec<CompactRange>,
         cancel: Arc<AtomicBool>,
     ) -> Result<()> {
         self.dispatch([(
@@ -343,9 +770,114 @@ impl FsDiskBackend {
         .finish(|_| {})
     }
 
+    pub(crate) fn use_pending_compaction(&self, id: u64, disk: usize, expected: u64) -> Result<()> {
+        self.dispatch([(self.worker_index(disk)?, Command::UsePendingCompaction(id, expected))])?
+            .finish(|_| {})
+    }
+
     pub(crate) fn discard_compact(&self, id: u64, disk: usize) -> Result<()> {
         self.dispatch([(self.writable_index(disk)?, Command::DiscardCompact(id))])?
             .finish(|_| {})
+    }
+
+    pub(crate) fn read_pack(&self, disk: u32, id: u64) -> Result<Vec<u8>> {
+        let mut data = Vec::new();
+        self.dispatch([(self.worker_index(disk as usize)?, Command::PackRead(id))])?
+            .finish(|chunk| data = chunk.data)?;
+        Ok(data)
+    }
+
+    pub(crate) fn append_parity(&self, disk: u32, bytes: Vec<u8>) -> Result<u64> {
+        let (send, receive) = mpsc::channel();
+        self.dispatch([(self.writable_index(disk as usize)?, Command::ParityAppend(bytes, send))])?
+            .finish(|_| {})?;
+        receive.recv().map_err(|_| worker_stopped())
+    }
+
+    pub(crate) fn read_parity(&self, disk: u32, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let mut data = Vec::new();
+        self.dispatch_parity_read(disk, offset, len)?
+            .finish(|chunk| data = chunk.data)?;
+        Ok(data)
+    }
+
+    pub(crate) fn dispatch_parity_read(&self, disk: u32, offset: u64, len: usize) -> Result<PendingIo> {
+        self.dispatch([(self.worker_index(disk as usize)?, Command::ParityRead(offset, len))])
+    }
+
+    pub(crate) fn parity_len(&self, disk: u32) -> Result<u64> {
+        let (send, recv) = mpsc::channel();
+        self.parity_command(disk, Command::ParityLen(send))?;
+        recv.recv().map_err(|_| worker_stopped())
+    }
+
+    pub(crate) fn delete_parity(&self, disk: u32) -> Result<()> {
+        self.parity_command(disk, Command::ParityDelete)
+    }
+
+    pub(crate) fn write_parity_compact(&self, disk: u32, bytes: Vec<u8>) -> Result<()> {
+        self.parity_command(disk, Command::ParityWriteCompact(bytes))
+    }
+
+    pub(crate) fn install_parity_compact(&self, disk: u32) -> Result<()> {
+        self.parity_command(disk, Command::ParityInstallCompact)
+    }
+
+    pub(crate) fn discard_parity_compact(&self, disk: u32) -> Result<()> {
+        self.parity_command(disk, Command::ParityDiscardCompact)
+    }
+
+    pub(crate) fn use_pending_parity_compaction(&self, disk: u32) -> Result<()> {
+        self.dispatch([(self.worker_index(disk as usize)?, Command::ParityUseCompact)])?
+            .finish(|_| {})
+    }
+
+    fn parity_command(&self, disk: u32, command: Command) -> Result<()> {
+        self.dispatch([(self.writable_index(disk as usize)?, command)])?
+            .finish(|_| {})
+    }
+
+    pub(crate) fn write_pack(&self, disk: u32, id: u64, data: Arc<Vec<u8>>) -> Result<()> {
+        #[cfg(test)]
+        if let Some(kind) = self
+            .pack_write_test_hook
+            .lock()
+            .unwrap()
+            .clone()
+            .and_then(|hook| hook(disk as usize, id))
+        {
+            return Err(PoolError::Io(io::Error::new(kind, "injected pack write failure")));
+        }
+        self.store_pack(disk, id, data, false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pack_write_test_hook(&self, hook: Option<PackWriteTestHook>) {
+        *self.pack_write_test_hook.lock().unwrap() = hook;
+    }
+
+    pub(crate) fn repair_pack(&self, disk: u32, id: u64, data: Vec<u8>) -> Result<()> {
+        self.store_pack(disk, id, Arc::new(data), true)
+    }
+
+    fn store_pack(&self, disk: u32, id: u64, data: Arc<Vec<u8>>, replace: bool) -> Result<()> {
+        self.dispatch([(
+            self.writable_index(disk as usize)?,
+            Command::PackWrite(id, data, replace),
+        )])?
+        .finish(|_| {})
+    }
+
+    pub(crate) fn delete_pack(&self, disk: u32, id: u64) -> Result<()> {
+        self.dispatch([(self.worker_index(disk as usize)?, Command::PackDelete(id))])?
+            .finish(|_| {})
+    }
+
+    pub(crate) fn scan_packs(&self, disk: u32) -> Result<PackScan> {
+        let (send, receive) = mpsc::channel();
+        self.dispatch([(self.worker_index(disk as usize)?, Command::PackScan(send))])?
+            .finish(|_| {})?;
+        receive.recv().map_err(|_| worker_stopped())
     }
 
     fn all(&self, command: impl Fn(usize) -> Command) -> Result<()> {
@@ -395,10 +927,16 @@ impl DiskBackend for FsDiskBackend {
     }
 
     fn shutdown(&self) -> Result<()> {
+        self.cancel_retries();
         let mut workers = self.workers.lock().unwrap();
+        let handles = workers.take().unwrap_or_default();
+        for WorkerHandle { queue, .. } in &handles {
+            let (queue, ready) = &**queue;
+            queue.lock().unwrap().closed = true;
+            ready.notify_one();
+        }
         let mut result = Ok(());
-        for WorkerHandle { send, thread } in workers.take().into_iter().flatten() {
-            drop(send);
+        for WorkerHandle { thread, .. } in handles {
             if thread.join().is_err() {
                 result = Err(worker_stopped());
             }
@@ -442,9 +980,13 @@ struct CachedShard {
 }
 
 struct Worker {
+    root: PathBuf,
     data_root: PathBuf,
     files: LruCache<u64, CachedShard>,
     dirty: HashSet<u64>,
+    degraded: bool,
+    compact_reads: HashSet<u64>,
+    compact_parity: bool,
 }
 
 impl Worker {
@@ -454,7 +996,10 @@ impl Worker {
             .peek(&id)
             .is_some_and(|cached| !writable || cached.writable);
         if !reusable {
-            let path = path_in_data(&self.data_root, id);
+            let mut path = path_in_data(&self.data_root, id);
+            if !writable && self.compact_reads.contains(&id) {
+                path.set_extension("shd.compact");
+            }
             if create {
                 // The existing data root is required even when creating the fan-out directory.
                 match fs::create_dir(path.parent().unwrap()) {
@@ -483,22 +1028,207 @@ impl Worker {
         Ok(&self.files.get(&id).unwrap().file)
     }
 
-    fn run(&mut self, command: Command, stats: &DiskStats) -> io::Result<Vec<ReadChunk>> {
-        match command {
-            Command::Read(id, ops, end) => return self.read(id, ops, stats, end),
-            Command::PrepareCompact(id, ranges, cancel) => {
-                self.prepare_compact(id, &ranges, stats, &cancel)?
+    fn run_with_retry(
+        &mut self,
+        id: usize,
+        command: &Command,
+        stats: &DiskStats,
+        faulted: &AtomicBool,
+        control: &RetryControl,
+        delays: &[Duration],
+    ) -> Result<Vec<ReadChunk>> {
+        let mut result = self
+            .run(command, stats, false)
+            .map_err(|error| self.map_error(id, error));
+        let mut delays = delays.iter();
+        while matches!(result, Err(PoolError::MemberDisconnected { .. })) {
+            self.files.clear();
+            // Reopen handles on recovery and preserve the IDs awaiting sync.
+            let dirty = std::mem::take(&mut self.dirty);
+            let retry = command.retryable()
+                && delays
+                    .next()
+                    .is_some_and(|&delay| control.wait(delay, faulted));
+            self.dirty = dirty;
+            if !retry {
+                if !self.degraded {
+                    control.mark_faulted(faulted);
+                }
+                break;
             }
-            Command::InstallCompact(id, expected) => self.install_compact(id, expected)?,
-            Command::DiscardCompact(id) => {
+            if fs::metadata(&self.data_root).is_ok_and(|meta| meta.is_dir()) {
+                result = self
+                    .run(command, stats, true)
+                    .map_err(|error| self.map_error(id, error));
+            }
+        }
+        result
+    }
+
+    fn map_error(&self, id: usize, error: io::Error) -> PoolError {
+        if error.kind() == ErrorKind::InvalidData {
+            PoolError::InvalidPoolState(error.to_string())
+        } else if error.kind() == ErrorKind::NotFound && self.check_data_root().is_err() {
+            member_io(id, io::Error::new(ErrorKind::NotConnected, error))
+        } else {
+            member_io(id, error)
+        }
+    }
+
+    fn run(
+        &mut self,
+        command: &Command,
+        stats: &DiskStats,
+        retrying: bool,
+    ) -> io::Result<Vec<ReadChunk>> {
+        match command {
+            Command::Read(id, ops, end) => return self.read(*id, ops, stats, *end),
+            Command::UsePendingCompaction(id, expected) => {
                 self.check_data_root()?;
+                let path = path_in_data(&self.data_root, *id);
+                let temp = path.with_extension("shd.compact");
+                if temp.try_exists()? {
+                    if fs::metadata(&temp)?.len() != *expected {
+                        return Err(invalid_extent());
+                    }
+                    self.compact_reads.insert(*id);
+                    self.files.pop(id);
+                }
+            }
+            Command::PackRead(id) => {
+                let id = *id;
+                self.check_data_root()?;
+                let data = fs::read(pack_path(&self.root, id))?;
+                stats
+                    .bytes_read
+                    .fetch_add(data.len() as u64, Ordering::Relaxed);
+                stats.read_ops.fetch_add(1, Ordering::Relaxed);
+                return Ok(vec![ReadChunk {
+                    buf_offset: 0,
+                    data,
+                }]);
+            }
+            Command::ParityAppend(data, reply) => {
+                self.check_data_root()?;
+                let offset = append_parity_frame(&self.data_root.join("parity.par"), data)?;
+                let _ = reply.send(offset);
+            }
+            Command::ParityRead(offset, len) => {
+                self.check_data_root()?;
+                let name = if self.compact_parity {
+                    "parity.par.compact"
+                } else {
+                    "parity.par"
+                };
+                let mut file = File::open(self.data_root.join(name))?;
+                file.seek(SeekFrom::Start(*offset))?;
+                let mut data = vec![0; *len];
+                file.read_exact(&mut data)?;
+                return Ok(vec![ReadChunk {
+                    buf_offset: 0,
+                    data,
+                }]);
+            }
+            Command::ParityLen(reply) => {
+                self.check_data_root()?;
+                let len = match self.data_root.join("parity.par").metadata() {
+                    Ok(meta) => meta.len(),
+                    Err(err) if err.kind() == ErrorKind::NotFound => 0,
+                    Err(err) => return Err(err),
+                };
+                let _ = reply.send(len);
+            }
+            Command::ParityDelete | Command::ParityDiscardCompact => {
+                self.check_data_root()?;
+                let name = if matches!(command, Command::ParityDelete) {
+                    "parity.par"
+                } else {
+                    "parity.par.compact"
+                };
+                let path = self.data_root.join(name);
+                if path.try_exists()? || retrying {
+                    remove_if_present(&path)?;
+                    sync_parent(&path)?;
+                }
+                self.compact_parity = false;
+            }
+            Command::ParityWriteCompact(data) => {
+                self.check_data_root()?;
+                let path = self.data_root.join("parity.par.compact");
+                let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+                file.write_all(data)?;
+                file.sync_all()?;
+                sync_parent(&path)?;
+            }
+            Command::ParityInstallCompact => {
+                self.check_data_root()?;
+                let path = self.data_root.join("parity.par");
+                let compact = self.data_root.join("parity.par.compact");
+                if compact.try_exists()? {
+                    rename_durable(&compact, &path, true)?;
+                }
+                sync_parent(&path)?;
+                self.compact_parity = false;
+            }
+            Command::ParityUseCompact => {
+                self.check_data_root()?;
+                self.compact_parity = self.data_root.join("parity.par.compact").try_exists()?;
+            }
+            Command::PackWrite(id, data, replace) => {
+                let id = *id;
+                self.check_data_root()?;
+                let path = pack_path(&self.root, id);
+                match write_atomic(&path, data, *replace) {
+                    Err(err) if retrying && err.kind() == ErrorKind::AlreadyExists => {
+                        // The replacement may have reached its final path before
+                        // the disconnect interrupted the directory sync.
+                        if fs::read(&path)?.as_slice() != data.as_slice() {
+                            return Err(err);
+                        }
+                        sync_atomic_parents(&path)?;
+                    }
+                    result => result?,
+                }
+                stats
+                    .bytes_written
+                    .fetch_add(data.len() as u64, Ordering::Relaxed);
+                stats.write_ops.fetch_add(1, Ordering::Relaxed);
+            }
+            Command::PackDelete(id) => {
+                let id = *id;
+                self.check_data_root()?;
+                let path = pack_path(&self.root, id);
+                if path.try_exists()? {
+                    remove_if_present(&path)?;
+                    sync_parent(&path)?;
+                } else if retrying && path.parent().unwrap().try_exists()? {
+                    sync_parent(&path)?;
+                }
+            }
+            Command::PackScan(send) => {
+                self.check_data_root()?;
+                let _ = send.send(scan_pack_files(&self.root)?);
+            }
+            Command::PrepareCompact(id, ranges, cancel) => {
+                let id = *id;
+                self.prepare_compact(id, ranges, stats, cancel)?
+            }
+            Command::InstallCompact(id, expected) => self.install_compact(*id, *expected)?,
+            Command::DiscardCompact(id) => {
+                let id = *id;
+                self.check_data_root()?;
+                if self.compact_reads.contains(&id) {
+                    self.files.pop(&id);
+                }
                 let temp = path_in_data(&self.data_root, id).with_extension("shd.compact");
                 if temp.try_exists()? {
                     remove_if_present(&temp)?;
                     sync_parent(&temp)?;
                 }
+                self.compact_reads.remove(&id);
             }
             Command::Write(id, ops, data) => {
+                let id = *id;
                 self.check_data_root()?;
                 self.dirty.insert(id);
                 let file = self.file(id, true, true)?;
@@ -519,12 +1249,15 @@ impl Worker {
                 }
             }
             Command::Truncate(id, size) => {
+                let id = *id;
+                self.check_data_root()?;
                 match self.file(id, true, false) {
                     Ok(file) => {
                         // Never extend a sparse backing shard during logical shrink.
-                        if file.metadata()?.len() > size {
-                            file.set_len(size)?;
+                        if file.metadata()?.len() > *size {
+                            let truncated = file.set_len(*size);
                             self.dirty.insert(id);
+                            truncated?;
                         }
                     }
                     Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -532,17 +1265,24 @@ impl Worker {
                 }
             }
             Command::Delete(id) => {
+                let id = *id;
                 self.files.pop(&id);
                 self.check_data_root()?;
                 let path = path_in_data(&self.data_root, id);
                 if path.try_exists()? {
                     remove_if_present(&path)?;
                     sync_parent(&path)?;
+                } else if retrying && path.parent().unwrap().try_exists()? {
+                    sync_parent(&path)?;
                 }
                 self.dirty.remove(&id);
             }
-            Command::Flush(id) => self.flush(id)?,
+            Command::Flush(id) => {
+                self.check_data_root()?;
+                self.flush(*id)?;
+            }
             Command::FlushAll => {
+                self.check_data_root()?;
                 let ids: Vec<_> = self.dirty.iter().copied().collect();
                 for id in ids {
                     self.flush(id)?;
@@ -574,7 +1314,7 @@ impl Worker {
     fn read(
         &mut self,
         id: u64,
-        ops: Vec<DiskReadOp>,
+        ops: &[DiskReadOp],
         stats: &DiskStats,
         required_end: u64,
     ) -> io::Result<Vec<ReadChunk>> {
@@ -628,27 +1368,54 @@ impl Worker {
     fn prepare_compact(
         &mut self,
         id: u64,
-        ranges: &[(u64, u64)],
+        ranges: &[CompactRange],
         stats: &DiskStats,
         cancel: &AtomicBool,
     ) -> io::Result<()> {
+        let header_len = crate::shard_frame::STRIPE_HEADER_LEN;
+        if ranges.iter().any(|range| {
+            let framed = range.payload_crc.is_some() || range.write_gen.is_some();
+            (framed && range.len < header_len as u64)
+                || (range.write_gen.is_some() && range.payload_crc.is_none())
+        }) {
+            return Err(invalid_extent());
+        }
         self.check_data_root()?;
         let path = path_in_data(&self.data_root, id);
         let temp = path.with_extension("shd.compact");
         let mut source = File::open(&path)?;
         let mut target = File::create(&temp)?;
         let mut buffer = vec![0; 256 * 1024];
-        // Only physical offsets change, so the stored stripe bytes can be copied as-is.
-        for &(offset, len) in ranges {
-            source.seek(SeekFrom::Start(offset))?;
-            let mut remaining = len;
+        // The CRC covers the stored payload, so changing the generation leaves it valid.
+        for range in ranges {
+            let mut prefix = if range.payload_crc.is_some() {
+                header_len
+            } else {
+                0
+            };
+            source.seek(SeekFrom::Start(range.offset))?;
+            let mut remaining = range.len;
+            let mut crc = !0;
             while remaining != 0 {
                 if cancel.load(Ordering::Acquire) {
                     return Err(ErrorKind::Interrupted.into());
                 }
                 let count = remaining.min(buffer.len() as u64) as usize;
-                source.read_exact(&mut buffer[..count])?;
-                target.write_all(&buffer[..count])?;
+                if count < prefix {
+                    return Err(invalid_extent());
+                }
+                let chunk = &mut buffer[..count];
+                source.read_exact(chunk)?;
+                if prefix != 0 {
+                    if let Some(gen) = range.write_gen {
+                        crate::shard_frame::set_header_write_gen(&mut chunk[..prefix], gen);
+                    }
+                }
+                target.write_all(chunk)?;
+                if range.payload_crc.is_some() {
+                    crc = crate::pack::crc32_update(crc, &chunk[prefix..]);
+                }
+                prefix = 0;
                 stats.bytes_read.fetch_add(count as u64, Ordering::Relaxed);
                 stats
                     .bytes_written
@@ -656,6 +1423,9 @@ impl Worker {
                 stats.read_ops.fetch_add(1, Ordering::Relaxed);
                 stats.write_ops.fetch_add(1, Ordering::Relaxed);
                 remaining -= count as u64;
+            }
+            if range.payload_crc.is_some_and(|expected| expected != !crc) {
+                return Err(io::Error::new(ErrorKind::InvalidData, "stripe CRC32 mismatch"));
             }
         }
         target.sync_all()?;
@@ -677,7 +1447,9 @@ impl Worker {
             return Err(invalid_extent());
         }
         OpenOptions::new().write(true).open(&path)?.sync_all()?;
-        sync_parent(&path)
+        sync_parent(&path)?;
+        self.compact_reads.remove(&id);
+        Ok(())
     }
 }
 
@@ -685,13 +1457,95 @@ fn invalid_extent() -> io::Error {
     io::Error::new(ErrorKind::InvalidData, "missing or truncated USB extent")
 }
 
+fn scan_pack_files(root: &Path) -> io::Result<PackScan> {
+    let mut scan = PackScan {
+        ids: Vec::new(),
+        temporary: Vec::new(),
+    };
+    let buckets = match fs::read_dir(root.join("packs")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(scan),
+        Err(error) => return Err(error),
+    };
+    for bucket in buckets {
+        let bucket = bucket?;
+        if !bucket.file_type()?.is_dir() {
+            continue;
+        }
+        for file in fs::read_dir(bucket.path())? {
+            let file = file?;
+            if !file.file_type()?.is_file() {
+                continue;
+            }
+            let name = file.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.ends_with(".pak.tmp") {
+                scan.temporary.push(file.path());
+            } else if let Some(id) = name
+                .strip_suffix(".pak")
+                .and_then(|stem| u64::from_str_radix(stem, 16).ok())
+                .filter(|&id| file.path() == pack_path(root, id))
+            {
+                scan.ids.push(id);
+            }
+        }
+    }
+    Ok(scan)
+}
+
+pub(crate) fn append_parity_frame(path: &Path, data: &[u8]) -> io::Result<u64> {
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let offset = file.metadata()?.len();
+    file.write_all(data)?;
+    file.sync_all()?;
+    sync_parent(path)?;
+    Ok(offset)
+}
+
+pub(crate) fn write_atomic(path: &Path, data: &[u8], replace: bool) -> io::Result<()> {
+    let parent = path.parent().unwrap();
+    fs::create_dir_all(parent)?;
+    if !replace && path.try_exists()? {
+        return Err(ErrorKind::AlreadyExists.into());
+    }
+    let mut temp = path.as_os_str().to_os_string();
+    temp.push(".tmp");
+    let temp = PathBuf::from(temp);
+    remove_if_present(&temp)?;
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        rename_durable(&temp, path, replace)?;
+        sync_atomic_parents(path)
+    })();
+    if result.is_err() {
+        let _ = remove_if_present(&temp);
+    }
+    result
+}
+
+fn sync_atomic_parents(path: &Path) -> io::Result<()> {
+    let parent = path.parent().unwrap();
+    sync_parent(path)?;
+    sync_parent(parent)?;
+    if let Some(grandparent) = parent.parent().filter(|p| p.parent().is_some()) {
+        sync_parent(grandparent)?;
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
-fn sync_parent(path: &Path) -> io::Result<()> {
+pub(crate) fn sync_parent(path: &Path) -> io::Result<()> {
     File::open(path.parent().unwrap())?.sync_all()
 }
 
 #[cfg(windows)]
-fn sync_parent(_path: &Path) -> io::Result<()> {
+pub(crate) fn sync_parent(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
@@ -743,4 +1597,224 @@ pub(crate) fn read_positioned(file: &File, data: &mut [u8], offset: u64) -> io::
 pub(crate) fn write_positioned(file: &File, data: &[u8], offset: u64) -> io::Result<usize> {
     use std::os::unix::fs::FileExt;
     file.write_at(data, offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A surviving mount folder can still return NotFound from pack I/O after its data root disappears.
+    #[test]
+    fn pack_commands_distinguish_a_missing_pack_from_a_missing_data_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut worker = Worker {
+            root: dir.path().to_path_buf(),
+            data_root: dir.path().join("data"),
+            files: LruCache::unbounded(),
+            dirty: HashSet::new(),
+            degraded: false,
+            compact_reads: HashSet::new(),
+            compact_parity: false,
+        };
+        fs::create_dir(&worker.data_root).unwrap();
+        let stats = DiskStats::default();
+        let faulted = AtomicBool::new(false);
+        let control = RetryControl::default();
+        let read = Command::PackRead(1);
+        let write = Command::PackWrite(1, Arc::new(vec![7]), false);
+        assert!(matches!(
+            worker.run_with_retry(2, &read, &stats, &faulted, &control, &[]),
+            Err(PoolError::Io(error)) if error.kind() == ErrorKind::NotFound
+        ));
+        assert!(!faulted.load(Ordering::Acquire));
+
+        // Hold the pack read's raw error until the data root vanishes, as in a mid-command detach.
+        let Err(pack_error) = worker.run(&read, &stats, false) else {
+            panic!("reading an absent pack must fail");
+        };
+        fs::remove_dir(&worker.data_root).unwrap();
+        assert!(matches!(
+            worker.map_error(2, pack_error),
+            PoolError::MemberDisconnected { member_index: 2, source }
+                if source.kind() == ErrorKind::NotConnected
+        ));
+        for command in [read, write] {
+            assert!(matches!(
+                worker.run_with_retry(2, &command, &stats, &faulted, &control, &[]),
+                Err(PoolError::MemberDisconnected {
+                    member_index: 2,
+                    ..
+                })
+            ));
+        }
+        assert!(faulted.load(Ordering::Acquire));
+        assert!(worker.root.is_dir());
+    }
+
+    #[test]
+    fn queued_reads_and_pack_reads_run_before_background_jobs() {
+        let queue = Arc::new((Mutex::new(WorkerQueue::default()), Condvar::new()));
+        let receive = QueueReceiver(Arc::clone(&queue));
+        {
+            let mut queue = queue.0.lock().unwrap();
+            let mut enqueue = |command| {
+                let (reply, _) = mpsc::channel();
+                queue.push(Job { command, reply });
+            };
+            for id in 0..10 {
+                enqueue(Command::Delete(id));
+            }
+            enqueue(Command::Read(1, Vec::new(), 0));
+            enqueue(Command::PackRead(2));
+            enqueue(Command::Read(3, Vec::new(), 0));
+            queue.closed = true;
+        }
+
+        assert!(matches!(receive.next().unwrap().command, Command::Read(1, ..)));
+        assert!(matches!(receive.next().unwrap().command, Command::PackRead(2)));
+        assert!(matches!(receive.next().unwrap().command, Command::Read(3, ..)));
+        for id in 0..10 {
+            assert!(matches!(receive.next().unwrap().command, Command::Delete(file) if file == id));
+        }
+        assert!(receive.next().is_none());
+    }
+
+    fn speed_limit_config(
+        target_percent: u8,
+        full_speed_grace: Duration,
+        ramp_down_duration: Duration,
+        idle_cool_delay: Duration,
+    ) -> UsbSpeedLimitConfig {
+        UsbSpeedLimitConfig {
+            target_percent,
+            full_speed_grace,
+            ramp_down_duration,
+            idle_cool_delay,
+        }
+    }
+
+    fn assert_fraction(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 0.000_001,
+            "expected fraction {expected}, got {actual}"
+        );
+    }
+
+    // Contract: the default 100% setting and unflagged members are unlimited, so enabling this
+    // feature cannot slow ordinary roots.
+    #[test]
+    fn usb_speed_limiter_default_and_unflagged_member_are_unlimited() {
+        let mut default = UsbSpeedLimiter::new(UsbSpeedLimitConfig::default(), true);
+        assert_eq!(default.config.target_percent, DEFAULT_USB_SPEED_LIMIT_PERCENT);
+        assert!(!default.is_enabled());
+        assert_eq!(default.current_fraction(), 1.0);
+        assert_eq!(default.record_io(Duration::from_secs(1)), Duration::ZERO);
+        assert_eq!(default.heat, Duration::ZERO);
+
+        let mut unflagged = UsbSpeedLimiter::new(
+            speed_limit_config(
+                25,
+                Duration::from_millis(20),
+                Duration::from_millis(30),
+                Duration::ZERO,
+            ),
+            false,
+        );
+        assert!(!unflagged.is_enabled());
+        assert_eq!(unflagged.current_fraction(), 1.0);
+        assert_eq!(unflagged.record_io(Duration::from_secs(1)), Duration::ZERO);
+        assert_eq!(unflagged.heat, Duration::ZERO);
+    }
+
+    // Contract: full speed lasts through the configured grace interval, then the limiter begins
+    // reducing the fraction smoothly.
+    #[test]
+    fn usb_speed_limiter_keeps_full_speed_during_grace() {
+        let mut limiter = UsbSpeedLimiter::new(
+            speed_limit_config(
+                25,
+                Duration::from_millis(20),
+                Duration::from_millis(30),
+                Duration::ZERO,
+            ),
+            true,
+        );
+
+        let grace_pause = limiter.record_io(Duration::from_millis(20));
+        assert_eq!(grace_pause, Duration::ZERO);
+        assert_fraction(limiter.current_fraction(), 1.0);
+        let ramp_pause = limiter.record_io(Duration::from_millis(5));
+        assert_eq!(ramp_pause, Duration::ZERO);
+        assert_fraction(limiter.current_fraction(), 0.875);
+    }
+
+    // Contract: after grace, each equal interval must advance a linear ramp until the configured
+    // target fraction is reached.
+    #[test]
+    fn usb_speed_limiter_ramps_smoothly_to_target() {
+        let mut limiter = UsbSpeedLimiter::new(
+            speed_limit_config(
+                25,
+                Duration::from_millis(20),
+                Duration::from_millis(30),
+                Duration::ZERO,
+            ),
+            true,
+        );
+        limiter.record_io(Duration::from_millis(20));
+
+        for expected in [0.875, 0.75, 0.625, 0.5, 0.375, 0.25] {
+            limiter.record_io(Duration::from_millis(5));
+            assert_fraction(limiter.current_fraction(), expected);
+        }
+    }
+
+    // Contract: after the ramp interval, more activity stays at the target instead of continuing
+    // to slow without a bound.
+    #[test]
+    fn usb_speed_limiter_holds_steady_target_after_ramp() {
+        let mut limiter = UsbSpeedLimiter::new(
+            speed_limit_config(
+                25,
+                Duration::from_millis(20),
+                Duration::from_millis(30),
+                Duration::ZERO,
+            ),
+            true,
+        );
+
+        limiter.record_io(Duration::from_millis(50));
+        assert_fraction(limiter.current_fraction(), 0.25);
+        limiter.record_io(Duration::from_millis(10));
+        assert_fraction(limiter.current_fraction(), 0.25);
+    }
+
+    // Contract: idle time cools accumulated heat only after its delay, and a fully cooled limiter
+    // discards stale pending pause time.
+    #[test]
+    fn usb_speed_limiter_cools_only_after_idle_delay() {
+        let mut limiter = UsbSpeedLimiter::new(
+            speed_limit_config(
+                25,
+                Duration::from_millis(20),
+                Duration::from_millis(30),
+                Duration::from_millis(10),
+            ),
+            true,
+        );
+        limiter.record_io(Duration::from_millis(41));
+        limiter.record_io(Duration::from_millis(1));
+        assert_eq!(limiter.heat, Duration::from_millis(42));
+        let pending_pause = limiter.pending_pause;
+        assert!(!pending_pause.is_zero());
+
+        limiter.cool_for_idle(Duration::from_millis(9));
+        assert_eq!(limiter.heat, Duration::from_millis(42));
+        limiter.cool_for_idle(Duration::from_millis(20));
+        assert_eq!(limiter.heat, Duration::from_millis(32));
+        assert_eq!(limiter.pending_pause, pending_pause);
+        limiter.cool_for_idle(Duration::from_millis(100));
+        assert_eq!(limiter.heat, Duration::ZERO);
+        assert_eq!(limiter.pending_pause, Duration::ZERO);
+    }
 }

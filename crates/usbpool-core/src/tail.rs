@@ -1,6 +1,6 @@
 use std::borrow::Cow;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use lru::LruCache;
@@ -8,49 +8,109 @@ use lru::LruCache;
 use crate::mask::{PayloadMask, DOMAIN_TAIL};
 use crate::meta::remove_if_present;
 
-const MAX_DIRTY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_DIRTY_FILES: usize = 256;
+pub(crate) struct TailEntry {
+    pub data: Vec<u8>,
+    pub dirty: bool,
+}
 
-// Every cached tail is dirty. Clean tails are read from SSD on demand.
 pub(crate) struct TailCache {
-    buffers: LruCache<u64, Vec<u8>>,
-    bytes: usize,
+    buffers: LruCache<u64, TailEntry>,
+    dirty_bytes: u64,
+    clean_bytes: u64,
+    dirty_count: usize,
 }
 
 impl TailCache {
     pub(crate) fn new() -> Self {
         Self {
             buffers: LruCache::unbounded(),
-            bytes: 0,
+            dirty_bytes: 0,
+            clean_bytes: 0,
+            dirty_count: 0,
         }
     }
 
-    pub(crate) fn get(&mut self, id: u64) -> Option<&[u8]> {
-        self.buffers.get(&id).map(Vec::as_slice)
+    pub(crate) fn get(&mut self, id: u64) -> Option<&TailEntry> {
+        self.buffers.get(&id)
     }
 
-    pub(crate) fn peek(&self, id: u64) -> Option<&[u8]> {
-        self.buffers.peek(&id).map(Vec::as_slice)
+    pub(crate) fn peek(&self, id: u64) -> Option<&TailEntry> {
+        self.buffers.peek(&id)
     }
 
-    pub(crate) fn take(&mut self, id: u64) -> Option<Vec<u8>> {
-        let data = self.buffers.pop(&id)?;
-        self.bytes -= data.capacity();
-        Some(data)
+    pub(crate) fn remove(&mut self, id: u64) -> Option<TailEntry> {
+        let entry = self.buffers.pop(&id)?;
+        let bytes = if entry.dirty {
+            self.dirty_count -= 1;
+            &mut self.dirty_bytes
+        } else {
+            &mut self.clean_bytes
+        };
+        *bytes -= entry.data.capacity() as u64;
+        Some(entry)
     }
 
-    pub(crate) fn insert(&mut self, id: u64, data: Vec<u8>) {
-        let capacity = data.capacity();
-        let previous = self.buffers.put(id, data);
-        self.bytes += capacity;
-        self.bytes -= previous.map_or(0, |buffer| buffer.capacity());
+    pub(crate) fn insert_dirty(&mut self, id: u64, data: Vec<u8>) {
+        self.remove(id);
+        self.dirty_bytes += data.capacity() as u64;
+        self.dirty_count += 1;
+        self.buffers.put(id, TailEntry { data, dirty: true });
     }
 
-    pub(crate) fn over_limit(&self) -> Option<u64> {
-        if self.bytes > MAX_DIRTY_BYTES || self.buffers.len() > MAX_DIRTY_FILES {
-            return self.buffers.peek_lru().map(|(&id, _)| id);
+    pub(crate) fn insert_clean(&mut self, id: u64, data: Vec<u8>) {
+        self.remove(id);
+        self.clean_bytes += data.capacity() as u64;
+        self.buffers.put(id, TailEntry { data, dirty: false });
+    }
+
+    pub(crate) fn mark_clean(&mut self, id: u64) {
+        if self.peek(id).is_some_and(|entry| entry.dirty) {
+            let entry = self.remove(id).unwrap();
+            self.insert_clean(id, entry.data);
         }
-        None
+    }
+
+    pub(crate) fn pop_lru_clean_except(&mut self, keep: Option<u64>) -> bool {
+        if self.clean_bytes == 0 {
+            return false;
+        }
+        let id = self
+            .buffers
+            .iter()
+            .rev()
+            .find(|(id, entry)| Some(**id) != keep && !entry.dirty)
+            .map(|(&id, _)| id);
+        id.is_some_and(|id| self.remove(id).is_some())
+    }
+
+    pub(crate) fn dirty_bytes(&self) -> u64 {
+        self.dirty_bytes
+    }
+
+    pub(crate) fn clean_bytes(&self) -> u64 {
+        self.clean_bytes
+    }
+
+    pub(crate) fn total_bytes(&self) -> u64 {
+        self.dirty_bytes + self.clean_bytes
+    }
+
+    pub(crate) fn dirty_count(&self) -> usize {
+        self.dirty_count
+    }
+
+    pub(crate) fn oldest_dirty_matching(
+        &self,
+        mut include: impl FnMut(u64) -> bool,
+    ) -> Option<u64> {
+        self.dirty_ids().rev().find(|&id| include(id))
+    }
+
+    pub(crate) fn dirty_ids(&self) -> impl DoubleEndedIterator<Item = u64> + '_ {
+        self.buffers
+            .iter()
+            .filter(|(_, entry)| entry.dirty)
+            .map(|(&id, _)| id)
     }
 }
 
@@ -86,18 +146,37 @@ pub(crate) fn replace(
     if data.is_empty() {
         return remove_if_present(&path);
     }
-    fs::create_dir_all(path.parent().unwrap())?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?;
     let mut bytes = Cow::Borrowed(data);
     if let Some(mask) = mask {
         mask.apply(DOMAIN_TAIL, id, 0, 0, bytes.to_mut());
     }
-    file.write_all(&bytes)?;
-    file.sync_all()
+    crate::io::write_atomic(&path, &bytes, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s01_tail_replace_preserves_the_previous_file_when_temp_creation_fails() {
+        // S-01. If the temporary file cannot be written, the old durable
+        // payload must survive. A retry must replace it and consume the temp.
+        let root = tempfile::tempdir().unwrap();
+        let id = 7;
+        let path = path(root.path(), id);
+        let temp = path.with_extension("tail.tmp");
+        let old = b"committed tail";
+        let new = b"replacement";
+        replace(root.path(), None, id, old).unwrap();
+        fs::create_dir(&temp).unwrap();
+        assert!(replace(root.path(), None, id, new).is_err());
+        assert_eq!(fs::read(&path).unwrap(), old);
+
+        fs::remove_dir(&temp).unwrap();
+        replace(root.path(), None, id, new).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), new);
+        assert!(!temp.exists());
+    }
 }
 
 pub(crate) fn files(

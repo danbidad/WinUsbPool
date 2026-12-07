@@ -16,8 +16,10 @@ enum Event {
 
 pub(crate) fn drive_letter(value: &str) -> std::result::Result<String, String> {
     match value.as_bytes() {
-        [letter, b':'] if letter.is_ascii_alphabetic() => Ok(value.to_ascii_uppercase()),
-        _ => Err("expected a Windows drive letter such as Z:".into()),
+        [letter, b':'] if matches!(letter.to_ascii_uppercase(), b'C'..=b'Z') => {
+            Ok(value.to_ascii_uppercase())
+        }
+        _ => Err("expected a Windows drive letter from C: to Z: (such as Z:)".into()),
     }
 }
 
@@ -88,8 +90,8 @@ fn drain_and_shutdown(
         "Normal"
     };
     println!(
-        "Draining {files} files to USB ({} pending stage). Press Ctrl+C again for fast unmount.",
-        human_size(stats.pending_stage_bytes)
+        "Draining {files} files to USB ({} pending drain). Press Ctrl+C again for fast unmount.",
+        human_size(stats.pending_drain_bytes)
     );
     thread::scope(|scope| {
         let drain = scope.spawn(move || {
@@ -108,7 +110,7 @@ fn drain_and_shutdown(
                     return Ok(shutdown?);
                 }
                 Ok(Event::Interrupt) => {
-                    println!("Fast unmount requested. Preserving pending stripes on SSD.");
+                    println!("Fast unmount requested. Persisting pending writes before shutdown.");
                     // Fast shutdown wakes the drain before waiting for its mutation lock.
                     let shutdown = pool.shutdown_with_mode(false);
                     drain
@@ -128,9 +130,10 @@ fn drain_and_shutdown(
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let current = pool.stats();
                     println!(
-                        "Pending stage: {} ({} stripes), destaged since unmount: {}, Hot tier: {} files ({})",
-                        human_size(current.pending_stage_bytes),
+                        "Pending USB drain: {} ({} pending dirty stripes, {} pending tails), destaged since unmount: {}, Hot tier: {} files ({})",
+                        human_size(current.pending_drain_bytes),
                         current.pending_dirty_stripes,
+                        human_size(current.pending_tail_bytes),
                         human_size(current.destaged_bytes.saturating_sub(stats.destaged_bytes)),
                         current.hot_files_count,
                         human_size(current.hot_tier_bytes)

@@ -6,18 +6,20 @@ use std::sync::{
     Arc,
 };
 
-use crate::io::{DiskBackend, FsDiskBackend};
+use crate::error::member_io;
+use crate::io::{rename_durable, shard_path, DiskBackend, FsDiskBackend};
 use crate::layout::{DiskReadOp, DiskWriteOp};
-use crate::meta::{remove_if_present, MetaStore, StripeExtent};
+use crate::meta::{remove_if_present, MetaStore, SmallPackRecord, StripeExtent};
 use crate::placement::CapacityPlacement;
 use crate::pool::{
     active_free, canonicalize, compaction_plan, hold_manifest, lock_pool, preflight_init,
     prepare_root, read_manifest, recover_usb, resolve_roots, shard_len, space, validate_extents,
-    write_manifest, CompactionPlan, LockedPool, MemberRoot, MemberSpace, VolumeSpace,
+    write_manifest, LockedPool, MemberRoot, MemberSpace, VolumeSpace,
     MANIFEST_NAME, MANIFEST_TEMP,
 };
+use crate::shard_frame::{self, STRIPE_HEADER_LEN};
 use crate::stage::StripeKey;
-use crate::{MemberState, PoolEngine, PoolError, Result};
+use crate::{MemberState, PoolEngine, PoolError, RaidMode, Result};
 
 const BATCH_SIZE: usize = 16;
 
@@ -91,6 +93,11 @@ struct Move {
     destination: usize,
 }
 
+struct PackMove {
+    source: SmallPackRecord,
+    destination: u32,
+}
+
 impl PoolEngine {
     /// Register a member without moving existing extents. The pool must be offline.
     pub fn add_member(
@@ -116,8 +123,8 @@ impl PoolEngine {
         // A durable add intent prevents a different path from publishing the same ID
         // if power is lost between writing the manifest and committing registration.
         let intent = pool.meta.pending_add()?;
-        if let Some((pending_id, path)) = intent {
-            if pending_id != id || path != root {
+        if let Some((pending_id, path)) = &intent {
+            if *pending_id != id || path != &root {
                 return Err(PoolError::InvalidConfig(format!(
                     "resume adding member {pending_id} at {}",
                     path.display()
@@ -136,8 +143,36 @@ impl PoolEngine {
                 ));
             }
         } else {
-            remove_if_present(&root.join(MANIFEST_TEMP))?;
-            write_manifest(&root, &manifest)?;
+            let temporary = root.join(MANIFEST_TEMP);
+            match fs::symlink_metadata(&temporary) {
+                Ok(info) => {
+                    // A resumed registration may have written its manifest before
+                    // the rename. Preserve any artifact that cannot be verified.
+                    let conflict = || {
+                        PoolError::InvalidPoolState(format!(
+                            "unverified pending member manifest at {}",
+                            temporary.display()
+                        ))
+                    };
+                    if intent.is_none() || !info.is_file() {
+                        return Err(conflict());
+                    }
+                    let lock = hold_manifest(&temporary)?;
+                    if read_manifest(&lock).map_err(|_| conflict())? != manifest {
+                        return Err(conflict());
+                    }
+                    lock.sync_all()?;
+                    drop(lock);
+                    rename_durable(&temporary, &manifest_path, false)?;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if intent.is_some() {
+                        preflight_init(&root, force)?;
+                    }
+                    write_manifest(&root, &manifest)?;
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
         let new_lock = hold_manifest(&root.join(MANIFEST_NAME))?;
         if read_manifest(&new_lock)? != manifest {
@@ -194,7 +229,7 @@ impl PoolEngine {
         target: MemberTarget,
         cancel: &AtomicBool,
         mut on_progress: impl FnMut(TransferProgress),
-        measure: impl FnOnce(&[MemberRoot], u8) -> Result<VolumeSpace>,
+        measure: impl FnOnce(&[MemberRoot], u8, RaidMode, u64) -> Result<VolumeSpace>,
     ) -> Result<RemoveSummary> {
         check_cancel(cancel)?;
         let target = match target {
@@ -245,39 +280,52 @@ impl PoolEngine {
             ));
         }
         let backend = maintenance_backend(&mut pool)?;
-        let volume = measure(&remaining, pool.manifest.reserve_percent)?;
+        let volume = measure(
+            &remaining,
+            pool.manifest.reserve_percent,
+            pool.manifest.raid_mode,
+            pool.manifest.stripe_size as u64,
+        )?;
         let mut placement =
             CapacityPlacement::new(pool.manifest.stripe_size, &active_free(&volume));
-        let mut progress = TransferProgress::default();
-        for (_, extent) in pool
-            .meta
-            .all_extents()
+        let extents: Vec<_> = pool.meta.all_extents()
             .filter(|(_, e)| e.disk_idx == target_id as usize)
-        {
-            progress.total_bytes += extent.stored_len as u64;
-            progress.total_stripes += 1;
-        }
-        let insufficient = || {
-            PoolError::OutOfSpace(format!(
-                "need {} bytes to evacuate member {target_id}, {} usable bytes available",
-                progress.total_bytes, volume.effective_free_bytes
-            ))
+            .collect();
+        let packs = pool.meta.packs_on_member(target_id)?;
+        let progress_bytes = extents.iter().map(|(_, extent)| extent.stored_len as u64)
+            .chain(packs.iter().map(|pack| pack.physical_len())).sum();
+        let mut progress = TransferProgress {
+            total_stripes: extents.len() as u64,
+            total_bytes: progress_bytes,
+            ..Default::default()
         };
-        if progress.total_bytes > volume.effective_free_bytes {
-            return Err(insufficient());
+        let required_bytes = extents.iter().map(|(_, extent)| move_frame_len(*extent))
+            .chain(packs.iter().map(|pack| pack.physical_len())).sum::<u64>();
+        if required_bytes > volume.physical_usable_free_bytes {
+            return Err(PoolError::OutOfSpace(format!(
+                "need at least {required_bytes} bytes to evacuate member {target_id}, {} usable bytes available",
+                volume.physical_usable_free_bytes
+            )));
         }
-        // Plan before changing state so a stripe that cannot fit any single member
-        // fails the same way as insufficient aggregate capacity.
-        let plan = pool
-            .meta
-            .all_extents()
-            .filter(|(_, e)| e.disk_idx == target_id as usize)
-            .map(|(key, source)| {
-                let destination = placement
-                    .place(source.stored_len as u64)
-                    .map_err(|_| insufficient())? as usize;
-                Ok(Move {
-                    key,
+        // Plan all moves before changing membership or writing to a destination.
+        let mut plan = Vec::new();
+        let mut overhead = MoveOverhead::default();
+        for (key, source) in extents {
+            let frame_len = move_frame_len(source);
+            let extras = overhead.for_stripe(
+                &pool, key.0, source, remaining.iter().map(|(id, _, _)| *id as usize),
+            )?;
+            let destination = placement.place_excluding_with_overhead(
+                frame_len, None, &[], |disk| extras.get(&(disk as usize)).copied().unwrap_or(0),
+            )? as usize;
+            overhead.assigned(key.0, source, destination);
+            plan.push(Move { key, source, destination });
+        }
+        let pack_plan = packs
+            .into_iter()
+            .map(|source| {
+                let destination = placement.place(source.physical_len())?;
+                Ok(PackMove {
                     source,
                     destination,
                 })
@@ -290,6 +338,14 @@ impl PoolEngine {
             &backend,
             &plan,
             false,
+            &mut progress,
+            &mut on_progress,
+            cancel,
+        )?;
+        execute_pack_moves(
+            &mut pool.meta,
+            &backend,
+            &pack_plan,
             &mut progress,
             &mut on_progress,
             cancel,
@@ -348,7 +404,12 @@ impl PoolEngine {
         check_cancel(cancel)?;
         let backend = maintenance_backend(&mut pool)?;
         let recovered = reclaim_sources(&mut pool, &backend, cancel)?;
-        let volume = space(&pool.members, pool.manifest.reserve_percent)?;
+        let volume = space(
+            &pool.members,
+            pool.manifest.reserve_percent,
+            pool.manifest.raid_mode,
+            pool.manifest.stripe_size as u64,
+        )?;
         let mut summary =
             rebalance_with_space(&mut pool, &backend, &volume.members, cancel, on_progress)?;
         summary.compacted_shards += recovered;
@@ -375,10 +436,12 @@ fn cleanup_retired(pool: &LockedPool, id: u32, root: &Path) -> Result<()> {
                     "retired member {id} manifest changed"
                 )));
             }
-            match fs::remove_dir_all(root.join("data")) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+            for directory in ["data", "packs", "meta_backups"] {
+                match fs::remove_dir_all(root.join(directory)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
             drop(lock);
             remove_if_present(&path)?;
@@ -400,6 +463,13 @@ fn check_new_root(pool: &LockedPool, path: &Path) -> Result<()> {
 }
 
 fn maintenance_backend(pool: &mut LockedPool) -> Result<FsDiskBackend> {
+    if pool.manifest.raid_mode == crate::RaidMode::Raid5
+        || pool.meta.all_small_packs()?.iter().any(|pack| pack.replica_disk_idx.is_some())
+    {
+        return Err(PoolError::InvalidPoolState(
+            "member relocation requires a pool without parity or replicated packs".into(),
+        ));
+    }
     pool.meta.durable_maintenance()?;
     let backend = FsDiskBackend::with_members(&pool.members, Arc::default())?;
     validate_extents(&pool.meta, pool.manifest.stripe_size, backend.member_ids())?;
@@ -444,22 +514,26 @@ fn rebalance_with_space(
         }
     }
     let mut plan = Vec::new();
+    let mut overhead = MoveOverhead::default();
     for (key, source) in pool.meta.all_extents() {
-        let len = source.stored_len as u64;
+        let len = move_frame_len(source);
         let Some(budget) = sources
             .get_mut(&source.disk_idx)
             .filter(|budget| len <= **budget && len != 0)
         else {
             continue;
         };
+        let extras = overhead.for_stripe(pool, key.0, source, receivers.keys().copied())?;
+        let cost = |id| len + extras.get(&id).copied().unwrap_or(0);
         let destination = receivers
             .iter_mut()
-            .filter(|(_, (free, deficit))| len <= *free && len <= *deficit)
+            .filter(|(id, (free, deficit))| cost(**id) <= *free && len <= *deficit)
             .max_by_key(|(id, (free, _))| (*free, std::cmp::Reverse(**id)));
         if let Some((&destination, (free, deficit))) = destination {
             *budget -= len;
-            *free -= len;
-            *deficit -= len;
+            *free -= cost(destination);
+            *deficit = deficit.saturating_sub(cost(destination));
+            overhead.assigned(key.0, source, destination);
             plan.push(Move {
                 key,
                 source,
@@ -467,9 +541,36 @@ fn rebalance_with_space(
             });
         }
     }
+    let mut pack_plan = Vec::new();
+    for source in pool.meta.all_small_packs()? {
+        let len = source.physical_len();
+        let Some(budget) = sources
+            .get_mut(&(source.disk_idx as usize))
+            .filter(|budget| len <= **budget)
+        else {
+            continue;
+        };
+        if let Some((&destination, (free, deficit))) = receivers
+            .iter_mut()
+            .filter(|(_, (free, deficit))| len <= *free && len <= *deficit)
+            .max_by_key(|(id, (free, _))| (*free, std::cmp::Reverse(**id)))
+        {
+            *budget -= len;
+            *free -= len;
+            *deficit -= len;
+            pack_plan.push(PackMove {
+                source,
+                destination: destination as u32,
+            });
+        }
+    }
     let mut progress = TransferProgress {
         total_stripes: plan.len() as u64,
-        total_bytes: plan.iter().map(|m| m.source.stored_len as u64).sum(),
+        total_bytes: plan
+            .iter()
+            .map(|m| m.source.stored_len as u64)
+            .chain(pack_plan.iter().map(|m| m.source.physical_len()))
+            .sum(),
         ..Default::default()
     };
     execute_moves(
@@ -477,6 +578,14 @@ fn rebalance_with_space(
         backend,
         &plan,
         true,
+        &mut progress,
+        &mut on_progress,
+        cancel,
+    )?;
+    execute_pack_moves(
+        &mut pool.meta,
+        backend,
+        &pack_plan,
         &mut progress,
         &mut on_progress,
         cancel,
@@ -491,6 +600,59 @@ fn rebalance_with_space(
 
 fn used_bytes(m: &MemberSpace) -> u64 {
     m.usable_total_bytes.saturating_sub(m.usable_free_bytes)
+}
+
+fn move_frame_len(source: StripeExtent) -> u64 {
+    if source.stored_len == 0 { 0 } else { (source.stored_len + STRIPE_HEADER_LEN) as u64 }
+}
+
+#[derive(Default)]
+struct MoveOverhead {
+    hints: BTreeMap<(u64, usize), u64>,
+    has_shard: BTreeMap<(u64, usize), bool>,
+}
+
+impl MoveOverhead {
+    fn for_stripe(
+        &mut self,
+        pool: &LockedPool,
+        file: u64,
+        source: StripeExtent,
+        destinations: impl Iterator<Item = usize>,
+    ) -> Result<BTreeMap<usize, u64>> {
+        let mut extras = BTreeMap::new();
+        if source.stored_len == 0 {
+            return Ok(extras);
+        }
+        let root = |disk| &pool.members.iter().find(|(id, _, _)| *id as usize == disk).unwrap().1;
+        let hint = match self.hints.entry((file, source.disk_idx)) {
+            std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::btree_map::Entry::Vacant(entry) => *entry.insert(
+                fs::File::open(shard_path(root(source.disk_idx), file))
+                    .and_then(|mut shard| shard_frame::read_hint(&mut shard, file))
+                    .map_err(|err| member_io(source.disk_idx, err))?.len() as u64,
+            ),
+        };
+        if hint != 0 {
+            for disk in destinations {
+                let present = match self.has_shard.entry((file, disk)) {
+                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::btree_map::Entry::Vacant(entry) =>
+                        *entry.insert(shard_len(root(disk), file, disk)? != 0),
+                };
+                if !present {
+                    extras.insert(disk, hint);
+                }
+            }
+        }
+        Ok(extras)
+    }
+
+    fn assigned(&mut self, file: u64, source: StripeExtent, disk: usize) {
+        if source.stored_len != 0 {
+            self.has_shard.insert((file, disk), true);
+        }
+    }
 }
 
 fn execute_moves(
@@ -509,6 +671,7 @@ fn execute_moves(
         let mut writes = BTreeMap::<u64, Vec<DiskWriteOp>>::new();
         let mut data = Vec::new();
         let mut stale = BTreeSet::new();
+        let mut framed = Vec::new();
         for &Move {
             key: (file, stripe),
             source,
@@ -527,18 +690,30 @@ fn execute_moves(
                         entry.insert(shard_len(&pool.members[index].1, file, destination)?)
                     }
                 };
-                extent.disk_offset = *offset;
-                *offset += source.stored_len as u64;
+                let index = backend.member_ids().binary_search(&source.disk_idx).unwrap();
+                let (header_len, hint) = (|| -> std::io::Result<_> {
+                    let mut shard = fs::File::open(shard_path(&pool.members[index].1, file))?;
+                    let header_len = shard_frame::read_extent_header(&mut shard, file, stripe, source)?
+                        .map_or(0, |header| header.len());
+                    let hint = if *offset == 0 && header_len != 0 {
+                        shard_frame::read_hint(&mut shard, file)?
+                    } else {
+                        Vec::new()
+                    };
+                    Ok((header_len, hint))
+                })().map_err(|error| member_io(source.disk_idx, error))?;
                 let start = data.len();
-                data.resize(start + source.stored_len, 0);
+                data.extend_from_slice(&hint);
+                let frame_start = data.len();
+                let frame_len = header_len + source.stored_len;
+                data.resize(frame_start + frame_len, 0);
                 let read = DiskReadOp {
                     disk_idx: source.disk_idx,
-                    shard_offset: source.disk_offset,
-                    buf_offset: start,
-                    len: source.stored_len,
+                    shard_offset: source.disk_offset - header_len as u64,
+                    buf_offset: frame_start,
+                    len: frame_len,
                 };
                 let required = source.disk_offset + source.stored_len as u64;
-                // Relocation preserves the file ID and stripe index of these stored bytes.
                 backend
                     .dispatch_extent_reads(
                         file,
@@ -547,19 +722,34 @@ fn execute_moves(
                         &BTreeMap::from([(source.disk_idx, required)]),
                     )?
                     .read_into(&mut data)?;
+                if header_len != 0 {
+                    let payload_start = frame_start + header_len;
+                    shard_frame::verify_payload(&data[frame_start..payload_start], &data[payload_start..])
+                        .map_err(|error| member_io(source.disk_idx, error))?;
+                    framed.push(frame_start..payload_start);
+                }
+                extent.disk_offset = *offset + (hint.len() + header_len) as u64;
+                let len = hint.len() + frame_len;
                 writes.entry(file).or_default().push(DiskWriteOp {
                     disk_idx: destination,
-                    shard_offset: extent.disk_offset,
+                    shard_offset: *offset,
                     buf_offset: start,
-                    len: source.stored_len,
+                    len,
                 });
+                *offset += len as u64;
                 if reclaim {
                     stale.insert((file, source.disk_idx));
                 }
             }
             extents.push(((file, stripe), extent));
         }
-        let bytes = data.len() as u64;
+        let bytes = batch.iter().map(|movement| movement.source.stored_len as u64).sum::<u64>();
+        if !framed.is_empty() {
+            let first = pool.meta.allocate_write_gens(framed.len())?;
+            for (index, header) in framed.into_iter().enumerate() {
+                shard_frame::set_header_write_gen(&mut data[header], first + index as u64);
+            }
+        }
         if !ends.is_empty() {
             pool.meta
                 .begin_relocation(&ends.into_keys().collect::<Vec<_>>())?;
@@ -577,6 +767,35 @@ fn execute_moves(
         check_cancel(cancel)?;
     }
     Ok(())
+}
+
+fn execute_pack_moves(
+    meta: &mut MetaStore,
+    backend: &FsDiskBackend,
+    plan: &[PackMove],
+    progress: &mut TransferProgress,
+    on_progress: &mut impl FnMut(TransferProgress),
+    cancel: &AtomicBool,
+) -> Result<()> {
+    for movement in plan {
+        check_cancel(cancel)?;
+        let pack = movement.source;
+        let data = backend.read_pack(pack.disk_idx, pack.pack_id)?;
+        if data.len() as u64 != pack.physical_len() {
+            return Err(PoolError::InvalidPoolState(format!(
+                "truncated pack {}",
+                pack.pack_id
+            )));
+        }
+        backend.write_pack(movement.destination, pack.pack_id, Arc::new(data))?;
+        // The durable index update journals the old location for recovery.
+        meta.update_pack_disk(pack.pack_id, movement.destination)?;
+        backend.delete_pack(pack.disk_idx, pack.pack_id)?;
+        meta.finish_pack_cleanup(pack.pack_id)?;
+        progress.moved_bytes += pack.physical_len();
+        on_progress(*progress);
+    }
+    check_cancel(cancel)
 }
 
 fn reclaim_sources(
@@ -597,16 +816,17 @@ fn reclaim_sources(
             if live == 0 {
                 backend.delete_shard(file, disk)?;
             } else {
-                let before = pool
+                let before: Vec<_> = pool
                     .meta
                     .extents(file)
                     .filter(|(_, e)| e.disk_idx == disk && e.stored_len != 0)
                     .collect();
-                let CompactionPlan { extents, ranges } = compaction_plan(before);
+                let mut gens = pool.meta.allocate_write_gens(before.len())?..;
+                let plan = compaction_plan(&pool.members[index].1, file, disk, before, |_, _| gens.next())?;
                 pool.meta.begin_compaction(file, disk)?;
-                backend.prepare_compact(file, disk, ranges, Arc::new(AtomicBool::new(false)))?;
-                pool.meta.prepare_compaction(file, disk, &extents)?;
-                backend.install_compact(file, disk, live)?;
+                backend.prepare_compact(file, disk, plan.ranges, Arc::new(AtomicBool::new(false)))?;
+                pool.meta.prepare_compaction(file, disk, &plan.extents, &[])?;
+                backend.install_compact(file, disk, plan.len)?;
                 pool.meta.clear_compaction(file, disk)?;
             }
             count += 1;
@@ -620,7 +840,6 @@ fn reclaim_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::io::shard_path;
     use crate::pool::volume_from_members;
     use crate::{PoolInitOptions, PoolOpenOptions};
 
@@ -642,6 +861,36 @@ mod tests {
         )
         .unwrap();
         (meta, roots)
+    }
+
+    #[test]
+    fn add_member_preserves_an_unverified_pending_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (meta, roots) = init(dir.path(), 1);
+        let root = dir.path().join("new");
+        fs::create_dir_all(root.join("data")).unwrap();
+        let root = canonicalize(&root).unwrap();
+        let pool = lock_pool(&roots, Some(&meta)).unwrap();
+        let id = pool.meta.next_member_id().unwrap();
+        pool.meta.begin_add(id, &root).unwrap();
+        let mut manifest = pool.manifest.clone();
+        manifest.member_id = id;
+        drop(pool);
+
+        let temporary = root.join(MANIFEST_TEMP);
+        let contents = b"unowned data";
+        fs::write(&temporary, contents).unwrap();
+        assert!(matches!(
+            PoolEngine::add_member(&meta, &roots, &root, true),
+            Err(PoolError::InvalidPoolState(message))
+                if message.contains(&*temporary.to_string_lossy())
+        ));
+        assert_eq!(fs::read(&temporary).unwrap(), contents);
+
+        fs::write(&temporary, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert_eq!(PoolEngine::add_member(&meta, &roots, &root, true).unwrap(), id);
+        assert!(!temporary.exists());
+        assert!(root.join(MANIFEST_NAME).is_file());
     }
 
     fn capacity(id: u32, root: &Path, total: u64, used: u64) -> MemberSpace {
@@ -667,6 +916,83 @@ mod tests {
         let mut result = vec![0; expected.len()];
         assert_eq!(pool.read_at(id, 0, &mut result).unwrap(), result.len());
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn rebalance_moves_packs_and_reclaims_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let (meta_dir, roots) = init(dir.path(), 2);
+        let pool = PoolEngine::open_with_options(
+            &roots,
+            PoolOpenOptions {
+                destage_grace_ms: Some(10),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let bytes = vec![0x55; STRIPE / 2];
+        let id = write(&pool, "small", &bytes);
+        let db = rusqlite::Connection::open(meta_dir.join("meta.db")).unwrap();
+        db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let start = std::time::Instant::now();
+        let (pack_id, source, len) = loop {
+            match db.query_row(
+                "SELECT pack_id, disk_idx, stored_len FROM small_packs",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, u64>(0)?,
+                        row.get::<_, u32>(1)?,
+                        row.get::<_, u64>(2)?,
+                    ))
+                },
+            ) {
+                Ok(pack) => break pack,
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(err) => panic!("{err}"),
+            }
+        };
+        drop(db);
+        pool.shutdown_with_mode(false).unwrap();
+        let mut locked = lock_pool(&roots, Some(&meta_dir)).unwrap();
+        let backend = maintenance_backend(&mut locked).unwrap();
+        let destination = 1 - source;
+        let space = [
+            capacity(
+                source,
+                &roots[source as usize],
+                100 * STRIPE as u64,
+                90 * STRIPE as u64,
+            ),
+            capacity(
+                destination,
+                &roots[destination as usize],
+                100 * STRIPE as u64,
+                0,
+            ),
+        ];
+        let report = rebalance_with_space(
+            &mut locked,
+            &backend,
+            &space,
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(report.moved_bytes, len + crate::pack::HEADER_LEN as u64);
+        assert_eq!(
+            locked.meta.small_pack(pack_id).unwrap().disk_idx,
+            destination
+        );
+        assert!(!crate::pack::pack_path(&roots[source as usize], pack_id).exists());
+        backend.shutdown().unwrap();
+        drop(locked);
+        let pool = PoolEngine::open(&roots).unwrap();
+        read(&pool, id, &bytes);
+        pool.shutdown_with_mode(false).unwrap();
     }
 
     #[test]
@@ -711,6 +1037,7 @@ mod tests {
             bytes_per_member(&offline.meta, 0),
             bytes_per_member(&offline.meta, 1),
         ];
+        let initial_extents: BTreeMap<_, _> = offline.meta.all_extents().collect();
         let volume = volume_from_members(vec![
             capacity(0, &roots[0], 180_000, original[0]),
             capacity(1, &roots[1], 160_000, original[1]),
@@ -730,7 +1057,17 @@ mod tests {
         assert!(matches!(result, Err(PoolError::Cancelled)));
         assert_eq!(completed.moved_stripes, BATCH_SIZE as u64);
         assert!(completed.total_stripes > completed.moved_stripes);
-        assert_eq!(bytes_per_member(&offline.meta, 2), completed.moved_bytes);
+        let after_cancel: BTreeMap<_, _> = offline.meta.all_extents().collect();
+        let cancel_delta = initial_extents
+            .iter()
+            .filter_map(|(key, before)| {
+                after_cancel
+                    .get(key)
+                    .filter(|after| after.disk_idx != before.disk_idx)
+                    .map(|_| before.stored_len as u64)
+            })
+            .sum::<u64>();
+        assert_eq!(cancel_delta, completed.moved_bytes);
         drop(backend);
         drop(offline);
 
@@ -738,6 +1075,7 @@ mod tests {
         let mut offline = lock_pool(&roots, Some(&meta)).unwrap();
         let backend = maintenance_backend(&mut offline).unwrap();
         let reclaimed = reclaim_sources(&mut offline, &backend, &cancel).unwrap();
+        let before_retry: BTreeMap<_, _> = offline.meta.all_extents().collect();
         let members: Vec<_> = [180_000, 160_000, 600_000]
             .into_iter()
             .enumerate()
@@ -759,6 +1097,17 @@ mod tests {
         assert_eq!(progress.moved_stripes, progress.total_stripes);
         assert_eq!(progress.moved_bytes, progress.total_bytes);
         assert_eq!(summary.moved_bytes, progress.moved_bytes);
+        let after_retry: BTreeMap<_, _> = offline.meta.all_extents().collect();
+        let retry_delta = before_retry
+            .iter()
+            .filter_map(|(key, before)| {
+                after_retry
+                    .get(key)
+                    .filter(|after| after.disk_idx != before.disk_idx)
+                    .map(|_| before.stored_len as u64)
+            })
+            .sum::<u64>();
+        assert_eq!(retry_delta, summary.moved_bytes);
         let moved_bytes = completed.moved_bytes + summary.moved_bytes;
         let moved: Vec<_> = offline
             .meta
@@ -768,24 +1117,94 @@ mod tests {
         assert!(moved.iter().any(|((file, _), _)| *file == files[0].0));
         assert!(moved.iter().any(|((file, _), _)| *file == files[1].0));
         assert!(moved.iter().all(|(_, e)| e.stored_len > 0));
-        let physical = |paths: &[PathBuf]| {
-            paths
-                .iter()
-                .flat_map(|root| files.iter().map(move |(id, _)| shard_path(root, *id)))
-                .map(|p| fs::metadata(p).map_or(0, |m| m.len()))
-                .sum::<u64>()
-        };
-        assert_eq!(
-            physical(&roots[..2]) + moved_bytes,
-            original.iter().sum::<u64>()
-        );
-        assert_eq!(physical(&roots[2..]), moved_bytes);
+        for (disk, root) in roots.iter().enumerate() {
+            for (file, _) in &files {
+                let path = shard_path(root, *file);
+                let physical = fs::metadata(&path).map_or(0, |m| m.len());
+                assert_eq!(physical, offline.meta.shard_end(*file, disk));
+                if physical != 0 {
+                    let scan = shard_frame::scan_shard_file(&path, *file).unwrap();
+                    assert_eq!(scan.skipped_corrupt, 0);
+                    assert!(scan.hint.is_some());
+                    assert_eq!(
+                        scan.stripes.iter().map(|stripe| u64::from(stripe.stored_len)).sum::<u64>(),
+                        offline.meta.live_disk_bytes(*file, disk),
+                    );
+                }
+            }
+        }
+        assert!(moved_bytes > 0);
+        assert_eq!(roots.iter().enumerate().map(|(disk, _)| bytes_per_member(&offline.meta, disk)).sum::<u64>(),
+            original.iter().sum::<u64>());
         drop(backend);
         drop(offline);
         let pool = PoolEngine::open(&roots).unwrap();
         for (id, data) in files {
             read(&pool, id, &data);
         }
+        pool.shutdown().unwrap();
+    }
+
+    #[test]
+    fn m03_rebalance_skips_members_that_cannot_fit_a_new_file_hint() {
+        // Regression M-03: rebalance's destination budget must include the frame
+        // header and the FileHint needed to create a shard on a new member. A
+        // candidate that can fit only the stored payload must remain untouched.
+        let dir = tempfile::tempdir().unwrap();
+        let (meta, roots) = init(dir.path(), 9);
+        let pool = PoolEngine::open(&roots).unwrap();
+        let name = "n".repeat(30_000);
+        let bytes = vec![0x31; STRIPE];
+        let id = write(&pool, &name, &bytes);
+        pool.shutdown().unwrap();
+
+        let mut offline = lock_pool(&roots, Some(&meta)).unwrap();
+        let extents: Vec<_> = offline.meta.all_extents().collect();
+        assert_eq!(extents.len(), 1);
+        let extent = extents[0].1;
+        let source = extent.disk_idx as usize;
+        let hint_len = shard_frame::read_hint(
+            &mut fs::File::open(shard_path(&roots[source], id)).unwrap(),
+            id,
+        )
+        .unwrap()
+        .len() as u64;
+        let frame_len = move_frame_len(extent);
+        assert!(frame_len + hint_len > 20_000);
+        assert!(hint_len > 20_000, "the long logical path makes hint cost explicit");
+
+        let backend = maintenance_backend(&mut offline).unwrap();
+        let members: Vec<_> = roots
+            .iter()
+            .enumerate()
+            .map(|(id, root)| {
+                if id == source {
+                    capacity(id as u32, root, 160_000, 160_000)
+                } else {
+                    capacity(id as u32, root, 20_000, 0)
+                }
+            })
+            .collect();
+        let summary = rebalance_with_space(
+            &mut offline,
+            &backend,
+            &members,
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(summary.moved_stripes, 0);
+        assert_eq!(summary.moved_bytes, 0);
+        assert_eq!(offline.meta.extent((id, 0)).unwrap().disk_idx, source);
+        assert!(roots
+            .iter()
+            .enumerate()
+            .all(|(member, root)| member == source || !shard_path(root, id).exists()));
+        backend.shutdown().unwrap();
+        drop(offline);
+        let pool = PoolEngine::open(&roots).unwrap();
+        read(&pool, id, &bytes);
         pool.shutdown().unwrap();
     }
 
@@ -853,7 +1272,7 @@ mod tests {
             |_| {
                 panic!("insufficient space must fail before transfer");
             },
-            |remaining, _| {
+            |remaining, _, _, _| {
                 Ok(volume_from_members(vec![capacity(
                     0,
                     &remaining[0].1,
@@ -870,6 +1289,71 @@ mod tests {
             pool.volume_space().unwrap().members[1].state,
             MemberState::Active
         );
+        read(&pool, id, &bytes);
+        pool.shutdown().unwrap();
+    }
+
+    #[test]
+    fn m03_remove_rejects_missing_file_hint_space_before_moving_any_shard() {
+        // Regression M-03: member removal must preflight the destination's first
+        // shard as frame plus FileHint, before membership changes or any data moves.
+        // This prevents a relocation from failing only after it has started.
+        let dir = tempfile::tempdir().unwrap();
+        let (meta, mut roots) = init(dir.path(), 1);
+        let pool = PoolEngine::open(&roots).unwrap();
+        let bytes = vec![0x31; 16 * STRIPE];
+        let id = write(&pool, "single-shard", &bytes);
+        pool.shutdown().unwrap();
+        let receiver = dir.path().join("receiver");
+        assert_eq!(PoolEngine::add_member(&meta, &roots, &receiver, false).unwrap(), 1);
+        roots.push(receiver);
+
+        let (payload_bytes, frame_bytes) = {
+            let locked = lock_pool(&roots, Some(&meta)).unwrap();
+            let extents: Vec<_> = locked.meta.all_extents().collect();
+            assert_eq!(extents.len(), 16);
+            assert!(extents.iter().all(|(_, extent)| {
+                extent.disk_idx == 0 && (1..STRIPE).contains(&extent.stored_len)
+            }));
+            (
+                extents.iter().map(|(_, extent)| extent.stored_len as u64).sum::<u64>(),
+                extents.iter().map(|(_, extent)| move_frame_len(*extent)).sum::<u64>(),
+            )
+        };
+        let hint_len = shard_frame::read_hint(
+            &mut fs::File::open(shard_path(&roots[0], id)).unwrap(),
+            id,
+        )
+        .unwrap()
+        .len() as u64;
+        assert!(frame_bytes - 1 >= payload_bytes);
+        assert!(hint_len > 0);
+        for available in [frame_bytes - 1, frame_bytes + hint_len - 1] {
+            let result = PoolEngine::remove_with_space(
+                &meta,
+                &roots,
+                MemberTarget::Id(0),
+                &AtomicBool::new(false),
+                |_| panic!("the exact-overhead capacity failure must happen before transfer"),
+                |remaining, _, _, _| {
+                    assert_eq!(remaining.len(), 1);
+                    Ok(volume_from_members(vec![capacity(
+                        1,
+                        &remaining[0].1,
+                        available,
+                        0,
+                    )]))
+                },
+            );
+            assert!(matches!(result, Err(PoolError::OutOfSpace(_))));
+            assert!(!shard_path(&roots[1], id).exists());
+        }
+
+        let locked = lock_pool(&roots, Some(&meta)).unwrap();
+        assert!(locked.meta.extents(id).all(|(_, extent)| extent.disk_idx == 0));
+        assert!(MetaStore::inspect_retirements(&meta).unwrap().is_empty());
+        drop(locked);
+        let pool = PoolEngine::open(&roots).unwrap();
         read(&pool, id, &bytes);
         pool.shutdown().unwrap();
     }

@@ -266,7 +266,7 @@ fn masked_data_survives_partial_writes_compaction_and_membership_changes() {
     data[31..270 * STRIPE + 31].fill(0x29);
     pool.write_at(id, 31, &data[31..270 * STRIPE + 31]).unwrap();
     pool.drain_cache().unwrap();
-    let appended = (271 * STRIPE) as u64;
+    let appended = 271 * (STRIPE as u64 + 44);
     assert!(fs::metadata(&path).unwrap().len() <= initial + appended - 1024 * 1024);
     assert_read(&pool, id, 0, &data);
 
@@ -308,12 +308,13 @@ fn legacy_v4_manifest_without_key_reads_and_writes_unmasked_data() {
     .unwrap();
     let mut payload = SIGNATURE.repeat(STRIPE.div_ceil(SIGNATURE.len()) + 2);
     let id = write(&pool, "legacy", &payload);
+    pool.flush_file(id).unwrap();
+    assert!(contains_signature(
+        &fs::read(ssd_path(&fixture.meta, id, "tails", "tail")).unwrap()
+    ));
     pool.shutdown().unwrap();
     assert!(contains_signature(
         &fs::read(shard_path(&fixture.roots[0], id)).unwrap()
-    ));
-    assert!(contains_signature(
-        &fs::read(ssd_path(&fixture.meta, id, "tails", "tail")).unwrap()
     ));
 
     let pool = fixture.open();

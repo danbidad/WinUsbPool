@@ -1,141 +1,62 @@
-<!DOCTYPE html>
+﻿<!doctype html>
 <html lang="ko" data-theme="dark">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>WinUsbPool — Windows 11 Storage Workbench</title>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>WinUsbPool</title>
+  <link rel="icon" type="image/png" href="../src-tauri/icons/32x32.png">
 </head>
 <body>
-  <div class="app-shell">
-    <header class="titlebar">
-      <div class="titlebar-left" data-tauri-drag-region>
-        <div class="app-mark" aria-hidden="true">
-          <svg width="12" height="12" viewBox="0 0 16 16" fill="none">
-            <rect x="2" y="2" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.6"/>
-            <rect x="9" y="2" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.6"/>
-            <rect x="2" y="9" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.6"/>
-            <path d="M9.5 11.5H14M11.75 9.25V13.75" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
-          </svg>
-        </div>
-        <span class="titlebar-title">WinUsbPool</span>
-        <span class="titlebar-env">v0.1.0 · WinFsp + SSD Hybrid</span>
-      </div>
-      <div class="titlebar-right">
-        <button class="theme-toggle-btn" id="themeToggleBtn" type="button" title="다크/라이트 테마 전환">
-          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" id="themeIcon">
-            <path d="M13.5 9.8A5.8 5.8 0 0 1 6.2 2.5a5.8 5.8 0 1 0 7.3 7.3Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
-          </svg>
-          <span id="themeToggleLabel">라이트 모드</span>
-        </button>
-        <div class="win-controls" aria-label="창 제어">
-          <button class="win-btn" type="button" title="최소화" aria-label="최소화" data-window="minimize">
-            <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 5h8" stroke="currentColor" stroke-width="1.2"/></svg>
-          </button>
-          <button class="win-btn" type="button" title="최대화" aria-label="최대화" data-window="maximize">
-            <svg width="10" height="10" viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>
-          </button>
-          <button class="win-btn win-btn--close" type="button" title="시스템 트레이로 최소화" aria-label="시스템 트레이로 최소화" data-window="close">
-            <svg width="10" height="10" viewBox="0 0 10 10"><path d="M2 2l6 6M8 2L2 8" stroke="currentColor" stroke-width="1.2"/></svg>
-          </button>
-        </div>
-      </div>
-    </header>
-    <div class="workspace-body">
-      <aside class="sidebar">
-        <div>
-          <div class="sidebar-brand-card">
-            <div class="sidebar-drive-row">
-              <div>
-                <div class="sidebar-pool-name" id="sbPoolName">—</div>
-                <div style="font-size:11px; color:var(--text-tertiary);" id="sbPoolStateText">—</div>
-              </div>
-              <div class="drive-letter-plate" id="sbDrivePlate">—</div>
-            </div>
-            <div class="mini-bar" title="사용량 / 여유 / OP 예약">
-              <div class="mini-bar-used" id="sbBarUsed" style="width:0%"></div>
-              <div style="flex:1"></div>
-              <div class="mini-bar-op" id="sbBarOp" style="width:0%"></div>
-            </div>
-            <div class="sidebar-pool-meta mono">
-              <span id="sbCapUsed">—</span>
-              <span id="sbCapTotal">—</span>
-            </div>
-          </div>
-          <nav class="nav-list" aria-label="주 탐색">
-            <button class="nav-item is-active" data-view="dashboard" type="button">
-              <span class="nav-item-left">
-                <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M2 12.5V8.5M6 12.5V3.5M10 12.5V6.5M14 12.5V4.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-                <span class="nav-label">대시보드</span>
-              </span>
-              <span class="nav-badge nav-badge--ok" id="navDashBadge">—</span>
-            </button>
-            <button class="nav-item" data-view="volumes" type="button">
-              <span class="nav-item-left">
-                <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><rect x="4" y="5" width="8" height="9" rx="1.2" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 5V2.2h5V5" stroke="currentColor" stroke-width="1.4"/></svg>
-                <span class="nav-label">USB 볼륨 관리</span>
-              </span>
-              <span class="nav-badge" id="navVolBadge">—</span>
-            </button>
-            <button class="nav-item" data-view="pools" type="button">
-              <span class="nav-item-left">
-                <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><rect x="2" y="2.5" width="12" height="4" rx="1" stroke="currentColor" stroke-width="1.4"/><rect x="2" y="9.5" width="12" height="4" rx="1" stroke="currentColor" stroke-width="1.4"/><circle cx="11.5" cy="4.5" r="0.8" fill="currentColor"/><circle cx="11.5" cy="11.5" r="0.8" fill="currentColor"/></svg>
-                <span class="nav-label">풀 관리</span>
-              </span>
-              <span class="nav-badge" id="navPoolBadge">—</span>
-            </button>
-            <button class="nav-item" data-view="protection" type="button">
-              <span class="nav-item-left">
-                <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M8 1.8L13 4v4.1c0 3-2.1 5.2-5 6.1-2.9-.9-5-3.1-5-6.1V4l5-2.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M5.8 8.2L7.3 9.7L10.4 6.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                <span class="nav-label">보호 및 진단</span>
-              </span>
-              <span class="nav-badge nav-badge--ok">3중</span>
-            </button>
-            <button class="nav-item" data-view="settings" type="button">
-              <span class="nav-item-left">
-                <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="2.2" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.8v1.7M8 12.5v1.7M1.8 8h1.7M12.5 8h1.7M3.6 3.6l1.2 1.2M11.2 11.2l1.2 1.2M12.4 3.6l-1.2 1.2M4.8 11.2l-1.2 1.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-                <span class="nav-label">설정</span>
-              </span>
-            </button>
-          </nav>
-        </div>
-        <div class="sidebar-footer">
-          <div class="sidebar-health-row">
-            <span>ChaCha8 마스킹</span>
-            <span class="mono" id="sbMask">—</span>
-          </div>
-          <div class="sidebar-health-row">
-            <span>SSD 스테이지</span>
-            <span class="mono" id="sbStageVal">—</span>
-          </div>
-          <div class="sidebar-health-row">
-            <span>연결된 USB</span>
-            <span class="mono" id="sbUsbCount">—</span>
-          </div>
-        </div>
-      </aside>
-      <main class="main-stage" id="stage"></main>
+  <header class="topbar">
+    <div class="brand" data-tauri-drag-region>
+      <span class="mark" aria-hidden="true">⊞</span>
+      <div class="brand-name"><strong>WinUsbPool</strong><span id="version" class="version mono"></span></div>
     </div>
-    <footer class="statusbar">
-      <div class="statusbar-group">
-        <span class="statusbar-item"><span class="status-dot status-dot--emerald"></span><span id="connection"></span></span>
-        <span class="statusbar-divider"></span>
-        <span class="statusbar-item" id="hotplugStatus"></span>
+    <div class="top-actions">
+      <select id="theme" class="language"></select>
+      <select id="language" class="language"></select>
+      <button class="button quit-app" type="button" id="quitApp" data-action="exit-app" hidden></button>
+      <div class="win-controls" hidden>
+        <button type="button" data-window="minimize">−</button>
+        <button type="button" data-window="maximize">□</button>
+        <button type="button" data-window="close">×</button>
       </div>
-      <div class="statusbar-group"><span id="jobStatus" role="status"></span></div>
-    </footer>
+    </div>
+  </header>
+  <div id="expiredBanner" class="expired-banner" role="alert" hidden></div>
+  <div class="frame">
+    <aside class="rail">
+      <nav class="nav" id="navigation"></nav>
+      <div class="release-info">
+        <div class="validity"><span class="validity-label" id="validityLabel"></span><strong id="validity" class="mono"></strong></div>
+        <button class="update-control" type="button" data-action="updates" id="updateLabel"></button>
+      </div>
+      <div class="rail-foot" id="previewNote" hidden></div>
+    </aside>
+    <main id="stage" tabindex="-1"></main>
   </div>
-  <dialog id="dialog" class="modal-dialog" aria-labelledby="dialogTitle">
+  <dialog class="diagnostics" id="diagnostics" aria-labelledby="diagnosticsTitle">
+    <header class="dialog-head"><h2 id="diagnosticsTitle"></h2></header>
+    <div class="dialog-body" id="diagnosticsBody"></div>
+    <footer class="dialog-actions"><button class="button" type="button" id="diagnosticsClose"></button></footer>
+  </dialog>
+  <dialog id="dialog" aria-labelledby="dialogTitle">
     <form id="dialogForm">
-      <header class="modal-header">
-        <h2 class="modal-title" id="dialogTitle"></h2>
-        <button class="modal-close" type="button" data-dialog-close aria-label="닫기">×</button>
-      </header>
-      <div class="modal-body" id="dialogBody"></div>
-      <div class="job-progress" id="dialogProgress" hidden></div>
-      <footer class="modal-footer" id="dialogFooter"></footer>
+      <header class="dialog-head"><h2 id="dialogTitle"></h2></header>
+      <div class="dialog-body" id="dialogBody"></div>
+      <div class="job-progress" id="dialogProgress" role="status" hidden></div>
+      <footer class="dialog-actions" id="dialogFooter"></footer>
+    </form>
+  </dialog>
+  <dialog id="confirmDialog" class="confirm-dialog" aria-labelledby="confirmTitle">
+    <form id="confirmForm">
+      <header class="dialog-head"><h2 id="confirmTitle"></h2></header>
+      <div class="dialog-body" id="confirmBody"></div>
+      <footer class="dialog-actions" id="confirmFooter"></footer>
     </form>
   </dialog>
   <div class="toast-stack" id="toasts" role="status" aria-live="polite"></div>
+  <span id="jobStatus" class="sr-only" role="status"></span>
   <script type="module" src="/src/main.ts"></script>
 </body>
 </html>
