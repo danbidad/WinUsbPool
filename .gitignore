@@ -5,3 +5,6 @@ node_modules/
 /crates/winusbpool-gui/ui/dist/
 HANDOFF.md
 /installer/resources/*.msi
+/.agent_scratch/
+/.design/
+/.vscode/
