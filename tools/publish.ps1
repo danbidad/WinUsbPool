@@ -26,12 +26,18 @@
 
 [CmdletBinding()]
 param(
-    [string]$LocalRepo = (Split-Path -Parent $PSScriptRoot),
+    [string]$LocalRepo = '',
     [string]$Remote = 'https://github.com/danbidad/WinUsbPool.git',
     [switch]$DryRun
 )
 
 $ErrorActionPreference = 'Stop'
+
+# $PSScriptRoot is not populated while parameter defaults are evaluated, so the
+# repository root is resolved here instead.
+if (-not $LocalRepo) {
+    $LocalRepo = Split-Path -Parent $PSScriptRoot
+}
 
 $Branch = 'main'
 
@@ -49,8 +55,15 @@ function Invoke-Git {
         [Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments
     )
 
+    # PowerShell promotes native stderr to an error record, so relax the
+    # preference here and decide success from the exit code.
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     $output = & git -C $Repo @Arguments 2>&1
-    if ($LASTEXITCODE -ne 0) {
+    $exitCode = $LASTEXITCODE
+    $ErrorActionPreference = $previousPreference
+
+    if ($exitCode -ne 0) {
         throw "git $($Arguments -join ' ') failed:`n$($output -join "`n")"
     }
     return $output
@@ -76,24 +89,38 @@ try {
         Remove-Item -Recurse -Force $WorkDir
     }
     Write-Host "==> Cloning $Branch" -ForegroundColor Cyan
+    # git writes progress to stderr; PowerShell promotes native stderr to an
+    # error record, so relax the preference around the call and rely on the
+    # exit code instead.
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     & git clone --no-hardlinks --single-branch --branch $Branch $LocalRepo $PublishRepo 2>&1 |
         ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
-    if ($LASTEXITCODE -ne 0) {
+    $cloneExitCode = $LASTEXITCODE
+    $ErrorActionPreference = $previousPreference
+    if ($cloneExitCode -ne 0) {
         throw 'git clone failed'
     }
 
     # 2. Rewrite history so root-level Markdown never appears.
     Write-Host '==> Rewriting history (dropping root Markdown)' -ForegroundColor Cyan
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     & git -C $PublishRepo filter-repo --force --path-regex $RootMarkdownRegex `
         --invert-paths --prune-empty never 2>&1 |
         ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
-    if ($LASTEXITCODE -ne 0) {
+    $filterExitCode = $LASTEXITCODE
+    $ErrorActionPreference = $previousPreference
+    if ($filterExitCode -ne 0) {
         throw 'git filter-repo failed'
     }
 
     # 3. filter-repo drops the remotes; point the clone back at GitHub.
     Write-Host '==> Restoring remote' -ForegroundColor Cyan
-    Invoke-Git -Repo $PublishRepo remote remove origin | Out-Null
+    $existingRemotes = @(Invoke-Git -Repo $PublishRepo remote)
+    if ($existingRemotes -contains 'origin') {
+        Invoke-Git -Repo $PublishRepo remote remove origin | Out-Null
+    }
     Invoke-Git -Repo $PublishRepo remote add origin $Remote | Out-Null
 
     # 4. Verify the rewrite before anything is pushed.
