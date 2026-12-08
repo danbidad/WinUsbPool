@@ -45,6 +45,12 @@ $Branch = 'main'
 # relative paths without a leading slash.
 $RootMarkdownRegex = '^(?!README\.md$)[^/]+\.md$'
 
+# Additional paths that must not be published. The purge request lists the
+# residual commit and blob SHAs, so publishing it would advertise them.
+$ExcludedPaths = @(
+    'tools/GITHUB-PURGE-REQUEST.md'
+)
+
 # Where the throwaway clone is built.
 $WorkDir = Join-Path ([System.IO.Path]::GetTempPath()) "winusbpool-publish-$PID"
 $PublishRepo = Join-Path $WorkDir 'repo'
@@ -106,8 +112,16 @@ try {
     Write-Host '==> Rewriting history (dropping root Markdown)' -ForegroundColor Cyan
     $previousPreference = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    & git -C $PublishRepo filter-repo --force --path-regex $RootMarkdownRegex `
-        --invert-paths --prune-empty never 2>&1 |
+    $filterArgs = @(
+        '-C', $PublishRepo, 'filter-repo', '--force',
+        '--path-regex', $RootMarkdownRegex
+    )
+    foreach ($excluded in $ExcludedPaths) {
+        $filterArgs += @('--path', $excluded)
+    }
+    $filterArgs += @('--invert-paths', '--prune-empty', 'never')
+
+    & git @filterArgs 2>&1 |
         ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
     $filterExitCode = $LASTEXITCODE
     $ErrorActionPreference = $previousPreference
@@ -140,6 +154,14 @@ try {
     $historyUnexpected = $historyMd | Where-Object { $_ -ne 'README.md' }
     if ($historyUnexpected) {
         throw "Root Markdown still present in the history: $($historyUnexpected -join ', ')"
+    }
+
+    foreach ($excluded in $ExcludedPaths) {
+        $stillPresent = @(Invoke-Git -Repo $PublishRepo log --all --pretty=format: --name-only --diff-filter=A) |
+            Where-Object { $_ -eq $excluded }
+        if ($stillPresent) {
+            throw "Excluded path still present in the history: $excluded"
+        }
     }
     Write-Host '==> Verified: only README.md remains as root Markdown' -ForegroundColor Green
 
