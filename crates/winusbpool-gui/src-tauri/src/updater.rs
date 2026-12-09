@@ -75,8 +75,8 @@ fn update_error(error: Error, fallback: &str) -> String {
     match error {
         // The plugin groups all unsuccessful manifest HTTP responses into this variant.
         Error::ReleaseNotFound => t(
-            "게시된 업데이트 정보를 찾을 수 없어요. GitHub에 릴리스가 게시된 뒤 다시 확인해 주세요.",
-            "Update information is unavailable. Check again after a release is published on GitHub.",
+            "업데이트 파일을 찾을 수 없어요. 잠시 후 다시 시도해 주세요.",
+            "The update file could not be found. Please try again later.",
         ),
         Error::Reqwest(ref error) if error.is_decode() => t(
             "GitHub의 업데이트 정보 형식이 올바르지 않아요.",
@@ -107,19 +107,39 @@ fn update_error(error: Error, fallback: &str) -> String {
     .into_owned()
 }
 
-async fn find_update(app: &AppHandle) -> Result<Option<Update>> {
-    let message = t(
-        "업데이트를 확인하지 못했어요.",
-        "Could not check for updates.",
-    );
+fn resolve_check_outcome<T>(outcome: std::result::Result<Option<T>, Error>) -> Result<Option<T>> {
+    match outcome {
+        Ok(update) => Ok(update),
+        // When no release manifest is published yet (e.g. 404 on latest.json),
+        // treat the current build as up-to-date rather than surfacing a setup error.
+        Err(Error::ReleaseNotFound) => Ok(None),
+        Err(error) => Err(update_error(
+            error,
+            &t(
+                "업데이트를 확인하지 못했어요.",
+                "Could not check for updates.",
+            ),
+        )),
+    }
+}
+
+async fn find_update_raw(app: &AppHandle) -> std::result::Result<Option<Update>, Error> {
     app.updater_builder()
         .timeout(Duration::from_secs(120))
         // The default hook hides the window and clears its resources before ShellExecuteW
         // reports whether the installer could be launched.
         .on_before_exit(|| {})
-        .build()
-        .map_err(|error| update_error(error, &message))?
+        .build()?
         .check()
+        .await
+}
+
+async fn find_update(app: &AppHandle) -> Result<Option<Update>> {
+    let message = t(
+        "업데이트를 확인하지 못했어요.",
+        "Could not check for updates.",
+    );
+    find_update_raw(app)
         .await
         .map_err(|error| update_error(error, &message))
 }
@@ -141,7 +161,7 @@ pub async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResult> {
         *pending = None;
         updater.check_generation.fetch_add(1, Ordering::Relaxed) + 1
     };
-    let update = find_update(&app).await?;
+    let update = resolve_check_outcome(find_update_raw(&app).await)?;
     let result = UpdateCheckResult {
         available: update.is_some(),
         current_version: app.package_info().version.to_string(),
@@ -288,7 +308,7 @@ fn install_downloaded(
 
 #[cfg(test)]
 mod tests {
-    use super::{busy_message, update_error, InstallGuard};
+    use super::{busy_message, resolve_check_outcome, update_error, InstallGuard};
     use std::sync::atomic::{AtomicBool, Ordering};
     use tauri_plugin_updater::Error;
 
@@ -334,14 +354,22 @@ mod tests {
     }
 
     #[test]
-    fn release_not_found_error_is_classified_as_unpublished_update() {
-        // Contract: the updater plugin's release-not-found response tells users that no published
-        // release metadata is available yet, rather than reporting a generic network failure.
+    fn release_not_found_error_is_classified_as_missing_update_file() {
+        // Contract: when ReleaseNotFound surfaces outside update checks (such as during install),
+        // tell the user the update file was not found rather than exposing repository details.
         assert_localized(
             &update_error(Error::ReleaseNotFound, "fallback"),
-            "게시된 업데이트 정보를 찾을 수 없어요. GitHub에 릴리스가 게시된 뒤 다시 확인해 주세요.",
-            "Update information is unavailable. Check again after a release is published on GitHub.",
+            "업데이트 파일을 찾을 수 없어요. 잠시 후 다시 시도해 주세요.",
+            "The update file could not be found. Please try again later.",
         );
+    }
+
+    #[test]
+    fn release_not_found_during_check_is_treated_as_up_to_date() {
+        // Contract: if no update manifest is published yet, checking for updates reports no
+        // available update instead of displaying a failure alert.
+        let outcome: std::result::Result<Option<()>, Error> = Err(Error::ReleaseNotFound);
+        assert!(matches!(resolve_check_outcome(outcome), Ok(None)));
     }
 
     #[test]
