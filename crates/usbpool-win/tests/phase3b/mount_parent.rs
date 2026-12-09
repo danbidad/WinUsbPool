@@ -1,4 +1,5 @@
 use super::*;
+use std::io;
 use tempfile::tempdir;
 
 #[path = "windows_test_support.rs"]
@@ -194,6 +195,204 @@ fn folder_mount_propagates_stale_lookup_and_delete_errors() {
         delete_error,
         Err(WinError::CommandFailed(message)) if message == "mount deletion failed"
     ));
+}
+
+#[test]
+fn mount_path_key_canonicalizes_only_the_parent_and_normalizes_the_mount_path() {
+    // User-requested path identity contract: resolve parent aliases and case/separator variants,
+    // but retain the final mount-point name because resolving it can enter the mounted volume.
+    let temporary = tempdir().unwrap();
+    let root = temporary.path();
+    let parent = root.join("mount-parent");
+    let parent_alias = root.join("mount-parent-alias");
+    let mounted_volume = root.join("mounted-volume");
+    std::fs::create_dir(&parent).unwrap();
+    std::fs::create_dir(&mounted_volume).unwrap();
+    windows_test_support::create_junction(&parent_alias, &parent);
+
+    let mount_folder = parent.join("CurrentMount");
+    windows_test_support::create_junction(&mount_folder, &mounted_volume);
+    let alias_with_forward_slash_and_different_case = PathBuf::from(format!(
+        "{}/",
+        parent_alias
+            .join("CURRENTMOUNT")
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_uppercase()
+    ));
+
+    let key = mount_path_key(&mount_folder).unwrap();
+    assert_eq!(
+        key,
+        mount_path_key(&alias_with_forward_slash_and_different_case).unwrap()
+    );
+    assert_ne!(key, mount_path_key(&mounted_volume).unwrap());
+}
+
+#[test]
+fn previous_folder_cleanup_preserves_target_variants_and_orders_other_mount_removal() {
+    // User-requested cleanup contract: preserve the target even when old inventory spells it
+    // with a trailing slash or different case; delete each other mount before removing its folder.
+    let temporary = tempdir().unwrap();
+    let parent = temporary.path().join("managed-mounts");
+    std::fs::create_dir(&parent).unwrap();
+    let target = parent.join("CurrentMount");
+    std::fs::create_dir(&target).unwrap();
+    let target_with_backslash = PathBuf::from(format!("{}\\", target.display()));
+    let target_with_forward_slash_and_different_case = PathBuf::from(format!(
+        "{}/",
+        target
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_uppercase()
+    ));
+    let old_a = parent.join("OldA");
+    let old_b = parent.join("OldB");
+    let mount_folders = vec![
+        target_with_backslash,
+        old_a.clone(),
+        target_with_forward_slash_and_different_case,
+        old_b.clone(),
+    ];
+    let calls = std::cell::RefCell::new(Vec::new());
+
+    cleanup_previous_folder_mounts(
+        &mount_folders,
+        &target,
+        |path| {
+            calls.borrow_mut().push(("delete_mount", path.to_path_buf()));
+            Ok(())
+        },
+        |path| {
+            calls.borrow_mut().push(("remove_dir", path.to_path_buf()));
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        calls.into_inner(),
+        vec![
+            ("delete_mount", old_a.clone()),
+            ("remove_dir", old_a),
+            ("delete_mount", old_b.clone()),
+            ("remove_dir", old_b),
+        ]
+    );
+}
+
+#[test]
+fn previous_folder_cleanup_ignores_missing_or_nonempty_directories_and_continues() {
+    // User-requested cleanup contract: a missing or nonempty old directory is harmless, and later
+    // old mounts still receive delete_mount followed by remove_dir.
+    let temporary = tempdir().unwrap();
+    let parent = temporary.path().join("managed-mounts");
+    std::fs::create_dir(&parent).unwrap();
+    let target = parent.join("CurrentMount");
+
+    for ignored_kind in [io::ErrorKind::NotFound, io::ErrorKind::DirectoryNotEmpty] {
+        let old_a = parent.join("OldA");
+        let old_b = parent.join("OldB");
+        let calls = std::cell::RefCell::new(Vec::new());
+        let mut remove_count = 0;
+
+        cleanup_previous_folder_mounts(
+            &[old_a.clone(), old_b.clone()],
+            &target,
+            |path| {
+                calls.borrow_mut().push(("delete_mount", path.to_path_buf()));
+                Ok(())
+            },
+            |path| {
+                calls.borrow_mut().push(("remove_dir", path.to_path_buf()));
+                remove_count += 1;
+                if remove_count == 1 {
+                    Err(io::Error::from(ignored_kind))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            calls.into_inner(),
+            vec![
+                ("delete_mount", old_a.clone()),
+                ("remove_dir", old_a),
+                ("delete_mount", old_b.clone()),
+                ("remove_dir", old_b),
+            ],
+            "cleanup should continue after {ignored_kind:?}"
+        );
+    }
+}
+
+#[test]
+fn previous_folder_cleanup_propagates_delete_and_other_io_errors() {
+    // User-requested failure contract: stop and return mount deletion or non-ignorable filesystem
+    // errors so callers do not report cleanup as complete when an old mount remains.
+    let temporary = tempdir().unwrap();
+    let parent = temporary.path().join("managed-mounts");
+    std::fs::create_dir(&parent).unwrap();
+    let target = parent.join("CurrentMount");
+    let old_a = parent.join("OldA");
+    let old_b = parent.join("OldB");
+
+    let delete_calls = std::cell::RefCell::new(Vec::new());
+    let delete_error = cleanup_previous_folder_mounts(
+        &[old_a.clone(), old_b.clone()],
+        &target,
+        |path| {
+            delete_calls
+                .borrow_mut()
+                .push(("delete_mount", path.to_path_buf()));
+            Err(WinError::CommandFailed("mount deletion failed".into()))
+        },
+        |path| {
+            delete_calls
+                .borrow_mut()
+                .push(("remove_dir", path.to_path_buf()));
+            Ok(())
+        },
+    );
+    assert!(matches!(
+        delete_error,
+        Err(WinError::CommandFailed(message)) if message == "mount deletion failed"
+    ));
+    assert_eq!(
+        delete_calls.into_inner(),
+        vec![("delete_mount", old_a.clone())]
+    );
+
+    let remove_calls = std::cell::RefCell::new(Vec::new());
+    let remove_error = cleanup_previous_folder_mounts(
+        &[old_a.clone(), old_b],
+        &target,
+        |path| {
+            remove_calls
+                .borrow_mut()
+                .push(("delete_mount", path.to_path_buf()));
+            Ok(())
+        },
+        |path| {
+            remove_calls
+                .borrow_mut()
+                .push(("remove_dir", path.to_path_buf()));
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "directory removal failed",
+            ))
+        },
+    );
+    assert!(matches!(
+        remove_error,
+        Err(WinError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied
+    ));
+    assert_eq!(
+        remove_calls.into_inner(),
+        vec![("delete_mount", old_a.clone()), ("remove_dir", old_a)]
+    );
 }
 
 #[test]

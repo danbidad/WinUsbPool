@@ -1,7 +1,7 @@
-import { badge, button, driveBadge, effectiveDefenderExcluded, empty, field, header, html, ntfsCompressionBadge, panel, protectionCoverage, toggle } from '../components';
+import { badge, button, effectiveDefenderExcluded, empty, field, header, html, ntfsCompressionBadge, panel, protectionCoverage, toggle } from '../components';
 import { languageOptions, t, themeOptions } from '../i18n';
 import { isExfat } from './catalog';
-import type { Config, PoolDetail, PoolStatus, Protection, RegisteredPool, Volume } from '../types';
+import type { Config, PoolDetail, Protection, RegisteredPool, Volume } from '../types';
 
 function mark(value: boolean | null | undefined): string {
   return value == null ? badge(t('확인 불가', 'Unknown')) : value
@@ -18,7 +18,7 @@ function check(label: string, status: string): string {
 }
 
 export function protectionView(protection: Protection | undefined, detail: PoolDetail | undefined, preview: boolean,
-  verification: string | undefined, pool: RegisteredPool | undefined, status: PoolStatus, volumes: Volume[] = []): string {
+  pool: RegisteredPool | undefined, volumes: Volume[] = []): string {
   const paths = protection?.backend_paths ?? [];
   const searchInactive = protection?.search_enabled === false;
   const defenderInactive = protection?.defender_realtime_enabled === false;
@@ -40,26 +40,19 @@ export function protectionView(protection: Protection | undefined, detail: PoolD
     defenderInactive ? undefined : protection?.defender_error,
     searchInactive ? undefined : protection?.search_error,
   ].filter(Boolean);
-  const ready = status === 'offline';
   return `<div class="stack">
-    ${pool ? `<div class="diagnostics-scope">
-      <span class="small muted">${t('선택된 풀', 'Selected pool')} ·</span>${driveBadge(pool, status)}<strong>${html(pool.name)}</strong>
-    </div>` : ''}
     <div class="actions">
       ${button(t('새로고침', 'Refresh'), 'refresh-protection', '', 'mini', preview)}
-      ${button(t('무결성 검사', 'Verify integrity'), 'verify', detail?.pool.pool_id, 'mini', preview || !ready)}
       ${button(t('보호 규칙 일괄 적용', 'Apply protection rules'), 'apply-protection', '', 'primary', preview)}
     </div>
-    ${!preview && !ready ? `<p class="small muted">${t('무결성 검사는 작업 가능한 오프라인 풀이 필요합니다.', 'Integrity checks require an available offline pool.')}</p>` : ''}
     <div class="split">
-      ${panel(t('안티바이러스 및 무결성', 'Antivirus and integrity'), `
+      ${panel(t('안티바이러스 및 보호', 'Antivirus and protection'), `
         ${check('ChaCha8', mark(detail?.masking))}
         ${check(t('Defender 경로 제외', 'Defender path exclusions'), defenderInactive
           ? badge(t('실시간 꺼짐', 'Off')) : exclusionMark(protectionCoverage(protection, 'defender_excluded')))}
         ${check(t('서드파티 AV', 'Third-party antivirus'), protection?.third_party_antivirus_active == null
           ? badge(t('확인 불가', 'Unknown')) : badge(protection.third_party_antivirus_active ? t('활성', 'Active') : t('활성 제품 없음', 'None active')))}
         ${products?.map(p => check(html(p.display_name), badge(p.active ? t('활성', 'Active') : t('비활성', 'Inactive')))).join('') ?? ''}
-        ${check(t('무결성 검사 결과', 'Integrity check result'), verification ? `<span>${html(verification)}</span>` : badge(t('검사 기록 없음', 'No result')))}
       `)}
       ${panel(t('Windows Search 색인', 'Windows Search indexing'), `
         ${check(t('크롤링 범위 제외', 'Crawl scope exclusions'), searchInactive
@@ -75,9 +68,8 @@ export function protectionView(protection: Protection | undefined, detail: PoolD
         <span>Defender ${defenderInactive ? badge(t('실시간 꺼짐', 'Off')) : exclusionMark(effectiveDefenderExcluded(protection, p))}</span>
         <span>Search ${searchInactive ? badge(t('서비스 꺼짐', 'Off')) : exclusionMark(p.search_excluded)}</span>
         <span>${t('NTFS 압축', 'NTFS compression')} ${ntfsCompressionBadge(p.ntfs_compressed == null ? null : !p.ntfs_compressed)}</span>
-        ${button(t('복사', 'Copy'), 'copy-path', p.path, 'mini')}</div>
-    </div>`).join('')}</div>` : empty(t('표시할 제외 경로가 없어요.', 'No exclusion paths to display.')),
-      button(t('전체 경로 복사', 'Copy all paths'), 'copy-all', '', 'mini', !paths.length))}
+      </div>
+    </div>`).join('')}</div>` : empty(t('표시할 제외 경로가 없어요.', 'No exclusion paths to display.')))}
     ${diagnostics.map(message => `<p class="notice warning">${html(message)}</p>`).join('')}
   </div>`;
 }

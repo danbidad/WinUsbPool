@@ -6,7 +6,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use usbpool_core::{config::APP_DATA_DIR, CacheMode, CompressionCodec};
+use usbpool_core::{config::APP_DATA_DIR, CacheMode, CompressionCodec, RaidMode};
 use usbpool_win::protection::default_meta_root;
 use usbpool_win::volumes::{default_backup_root, default_mount_root};
 
@@ -34,6 +34,8 @@ pub struct RegisteredPool {
     pub meta_dir: PathBuf,
     pub mount_point: String,
     pub auto_mount: bool,
+    #[serde(default)]
+    pub raid_mode: Option<RaidMode>,
     pub cache_mode: CacheMode,
     #[serde(default = "default_ram_cache_mb")]
     pub ram_cache_mb: u64,
@@ -173,6 +175,7 @@ mod tests {
             meta_dir: root.join(format!("{label}-metadata")),
             mount_point: "M:".into(),
             auto_mount: true,
+            raid_mode: None,
             cache_mode: CacheMode::WriteBack,
             ram_cache_mb: default_ram_cache_mb(),
             cache_mb: default_cache_mb(),
@@ -223,6 +226,26 @@ mod tests {
 
         assert_eq!(restored.pools[0].ram_cache_mb, 512);
         assert_eq!(restored.pools[0].cache_mb, 4096);
+    }
+
+    #[test]
+    fn legacy_registered_pool_without_raid_mode_loads_with_unknown_mode() {
+        // GUI configs created before RAID selection have no raid_mode key; they must remain
+        // loadable and represent that unknown saved mode without assuming a manifest value.
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("gui-config.json");
+        let mut legacy = serde_json::to_value(config_with_saved_paths(temp.path(), "legacy"))
+            .unwrap();
+        assert!(legacy["pools"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("raid_mode")
+            .is_some());
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let restored = GuiConfig::load(&path).unwrap();
+
+        assert_eq!(restored.pools[0].raid_mode, None);
     }
 
     #[test]

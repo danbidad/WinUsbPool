@@ -2,17 +2,20 @@ import './styles.css';
 import { call, desktop, on, windowAction } from './api';
 import { badge, element, errorText, html, poolStatus, protectionIssues, size, toast } from './components';
 import { activityMarkup, builder, chooseTargetPoolDialog, chooseVolume, closeChoice, confirm, formatDialog, info, maintenanceDialog, mergeDiskDialog,
-  poolSettingsDialog, rebuildMetadataDialog, removeDialog, reviewPool, scanDialog, showJob, switchDialog, unregisterDialog, updateBuilder } from './dialogs';
+  poolSettingsDialog, rebuildMetadataDialog, removeDialog, reviewPool, scanDialog, showJob, showUpdateProgress, switchDialog, unregisterDialog,
+  updateBuilder, updateDialogInfo, updatesDialog } from './dialogs';
 import { languageOptions, setLocale, t, themeOptions } from './i18n';
 import { previewConfig, previewDetails, previewHistory, previewProtection, previewVolumes } from './preview';
 import { volumeName, volumesView } from './views/catalog';
 import { renderCreatePoolDashboard, renderDashboard, renderProtectionBanner, updateDashboard, type Dashboard } from './views/dashboard';
 import { protectionView, settingsView } from './views/preferences';
-import type { Config, Drain, Job, Language, LogEntry, PoolDetail, PoolSnapshot, Protection, RegisteredPool, Settings, Telemetry, Theme, View, Volume } from './types';
+import type { Config, Drain, Job, Language, LogEntry, PoolDetail, PoolSnapshot, Protection, RegisteredPool, Settings, Telemetry, Theme,
+  UpdateProgressEvent, View, Volume } from './types';
 
 const previewParams = new URLSearchParams(location.search);
 const emptyPreview = !desktop && previewParams.has('empty');
 const forcedPreviewExpiry = !desktop && previewParams.has('expired');
+let currentVersion = '—';
 let validUntil = desktop ? '—' : __VALID_UNTIL__;
 let reportedExpired = false;
 let expired = forcedPreviewExpiry || (!desktop && localTodayYmd() > validUntil);
@@ -76,8 +79,12 @@ function refreshExpiry(): void {
   const next = forcedPreviewExpiry || reportedExpired || (validUntil !== '—' && localTodayYmd() > validUntil);
   if (next === expired) return;
   expired = next;
+  const updatesOpen = updateDialogInfo({ currentVersion, validUntil, expired });
   if (expired) {
+    const menu = document.getElementById('poolActionMenu');
+    if (menu) setPoolMenuOpen(menu, false);
     for (const id of ['confirmDialog', 'dialog', 'diagnostics']) {
+      if (id === 'dialog' && updatesOpen) continue;
       const dialog = element<HTMLDialogElement>(id);
       if (dialog.open) dialog.close();
     }
@@ -182,11 +189,33 @@ function selectRegisteredPool(pool: RegisteredPool): void {
   creatingPool = false;
 }
 
+function positionPoolMenu(menu: HTMLElement): void {
+  const anchor = menu.parentElement?.getBoundingClientRect();
+  const frame = menu.closest('.frame')?.getBoundingClientRect();
+  if (!anchor || !frame) return;
+  const above = anchor.top - frame.top;
+  const below = frame.bottom - anchor.bottom;
+  const gap = 5;
+  const opensUp = menu.scrollHeight + gap + 2 > below && above > below;
+  menu.classList.toggle('opens-up', opensUp);
+  menu.style.maxHeight = `${Math.max(0, (opensUp ? above : below) - gap)}px`;
+}
+
+function setPoolMenuOpen(menu: HTMLElement, open: boolean, restoreFocus = false): void {
+  menu.hidden = !open;
+  if (open) positionPoolMenu(menu);
+  const trigger = menu.parentElement?.querySelector<HTMLButtonElement>('.pool-menu-trigger');
+  trigger?.setAttribute('aria-expanded', String(open));
+  if (restoreFocus) trigger?.focus({ preventScroll: true });
+}
+
 function render(focusHeading = false, preserveDraft = true): void {
   shell();
   const oldBuilder = draftForm('builderForm');
   const draft = preserveDraft && oldBuilder ? new FormData(oldBuilder) : undefined;
   if (draft && oldBuilder?.querySelector('details[open]')) draft.set('advanced-open', '');
+  const focusedMenu = stage.querySelector<HTMLElement>('#poolActionMenu:focus-within');
+  if (focusedMenu) setPoolMenuOpen(focusedMenu, false, !expired && !focusHeading);
   const current = document.activeElement;
   const focus = !focusHeading && current instanceof HTMLElement && stage.contains(current)
     ? { id: current.id, name: current.getAttribute('name'), value: current instanceof HTMLInputElement ? current.value : null,
@@ -200,7 +229,7 @@ function render(focusHeading = false, preserveDraft = true): void {
     const creation = draftForm('builderForm');
     if (creation) updateBuilder(creation, volumes);
   } else if (view === 'volumes') {
-    stage.innerHTML = volumesView(volumes, showEmpty, !desktop, config.pools);
+    stage.innerHTML = volumesView(volumes, showEmpty, !desktop, config.pools, snapshot);
   } else {
     const old = draftForm('settingsForm');
     const values = preserveDraft && settingsDirty && old ? new FormData(old) : null;
@@ -228,10 +257,11 @@ function render(focusHeading = false, preserveDraft = true): void {
     heading.focus();
     stage.closest('.frame')?.scrollTo(0, 0);
   } else if (focus) {
+    const matchValue = focus.type === 'checkbox' || focus.type === 'radio';
     const next = [...stage.querySelectorAll<HTMLElement>('button, input, select, summary')].find(item =>
       (focus.id && item.id === focus.id) ||
       (focus.name && item.getAttribute('name') === focus.name &&
-        (focus.type !== 'checkbox' || focus.value === (item as HTMLInputElement).value)) ||
+        (!matchValue || focus.value === (item as HTMLInputElement).value)) ||
       (focus.action && item.dataset.action === focus.action && item.dataset.key === focus.key) ||
       (current?.tagName === 'SUMMARY' && item.tagName === 'SUMMARY'));
     next?.focus({ preventScroll: true });
@@ -259,7 +289,9 @@ function validatePath(badgeId: 'ntfsBadge' | 'poolRootBadge', path: string): voi
 
 function renderDiagnostics(): void {
   const current = details.get(selected);
-  element('diagnosticsBody').innerHTML = protectionView(protection, current, !desktop, verification.get(selected), config.pools.find(p => p.pool_id === selected), poolStatus(snapshot(selected)), volumes);
+  element('diagnosticsBody').innerHTML = protectionView(
+    protection, current, !desktop, config.pools.find(p => p.pool_id === selected), volumes,
+  );
 }
 
 async function refreshDetails(): Promise<void> {
@@ -412,9 +444,7 @@ async function action(name: string, key: string): Promise<void> {
       render();
       break;
     case 'updates':
-      info(t('업데이트', 'Updates'),
-        `${expired ? `<p class="notice warning">${html(expiryMessage())}</p>` : ''}
-          <p>${t('업데이트 확인 주소가 설정되어 있지 않습니다.', 'An update source has yet to be configured.')}</p>`, 'updates');
+      updatesDialog({ currentVersion, validUntil, expired, desktop });
       break;
     case 'activity':
       info(t('작업 기록', 'Activity'), `<div id="activityEntries">${activityMarkup(logs)}</div>`);
@@ -450,7 +480,6 @@ async function action(name: string, key: string): Promise<void> {
         await refreshDetails().catch(report);
       }
       break;
-    case 'explore': await call('open_in_explorer', { poolId: key }); break;
     case 'pool-settings': {
       const target = config.pools.find(p => p.pool_id === (key || selected));
       const detail = target ? details.get(target.pool_id) : undefined;
@@ -461,9 +490,16 @@ async function action(name: string, key: string): Promise<void> {
     case 'scan': if (desktop) await scanDialog(refresh, selectRegisteredPool); else info(t('기존 풀 스캔', 'Scan for existing pools'),
       `<p>${t('데스크톱 앱에서 연결된 USB를 스캔할 수 있어요.', 'Use the desktop app to scan connected USB devices.')}</p>`); break;
     case 'folder':
-    case 'restore':
+    case 'restore': {
+      const membership = volume?.pool_membership;
+      if (membership && config.pools.some(p => p.pool_id === membership.pool_id) &&
+        (drains.has(membership.pool_id) || details.get(membership.pool_id)?.status !== 'offline')) {
+        toast(t('소속 풀을 먼저 안전 언마운트해 주세요.', 'Safely unmount the owning pool first.'), 'amber');
+        return;
+      }
       if (volume) switchDialog(volume, name === 'folder', refresh);
       break;
+    }
     case 'format':
       if (volume) await formatDialog(volume, config, [], undefined, refresh);
       break;
@@ -473,7 +509,7 @@ async function action(name: string, key: string): Promise<void> {
       const title = t('할당 해제', 'Release assignment');
       if (config.pools.some(p => p.pool_id === membership.pool_id)) {
         const owner = details.get(membership.pool_id);
-        if (owner?.status === 'offline') {
+        if (!drains.has(membership.pool_id) && owner?.status === 'offline') {
           const members = owner.space?.members;
           if (members?.length === 1 && members[0].member_id === membership.member_id) {
             info(title, `<p>${t('풀의 마지막 멤버예요. 대시보드에서 풀을 등록 해제한 뒤 다시 시도해 주세요.',
@@ -511,6 +547,7 @@ async function action(name: string, key: string): Promise<void> {
       break;
     }
     case 'add':
+      if (!config.pools.some(p => poolStatus(snapshot(p.pool_id)) === 'offline')) return;
       if (volume) chooseTargetPoolDialog(volume, config.pools, id => poolStatus(snapshot(id)), !desktop,
         target => formatDialog(volume, config, [target], target.pool_id, refresh));
       break;
@@ -544,15 +581,6 @@ async function action(name: string, key: string): Promise<void> {
         t('저장소에 Defender 및 Windows Search 제외 규칙을 적용하고 NTFS 압축을 해제합니다. 관리자 승인이 필요해요.',
           'Applies Defender and Windows Search exclusions and disables NTFS compression in storage folders. Administrator approval is required.'), t('적용', 'Apply'), applyProtection);
       break;
-    case 'copy-path':
-    case 'copy-all': {
-      const contents = name === 'copy-path' ? key : protection?.backend_paths.map(p => p.path).join('\r\n');
-      if (contents) {
-        await navigator.clipboard.writeText(contents);
-        toast(t('제외 경로를 복사했어요.', 'Exclusion paths copied.'));
-      }
-      break;
-    }
   }
 }
 
@@ -571,6 +599,16 @@ for (const type of ['click', 'change', 'input', 'submit']) {
 document.addEventListener('click', event => {
   if (!(event.target instanceof Element)) return;
   const control = event.target.closest<HTMLButtonElement>('button');
+  const menu = document.getElementById('poolActionMenu');
+  if (menu && control?.dataset.action === 'toggle-pool-menu' && !control.disabled) {
+    setPoolMenuOpen(menu, menu.hidden);
+    if (!menu.hidden) menu.querySelector<HTMLButtonElement>('.pool-menu-item:enabled')?.focus();
+    return;
+  }
+  if (menu && !menu.hidden) {
+    const menuItem = !!control && !control.disabled && menu.contains(control);
+    if (menuItem || !event.target.closest('.pool-menu-wrap')) setPoolMenuOpen(menu, false, menuItem);
+  }
   if (!control || control.disabled) return;
   const { view: nav, action: name, key = '', window: command } = control.dataset;
   if (nav) {
@@ -608,9 +646,48 @@ document.addEventListener('click', event => {
   });
 });
 
+document.addEventListener('keydown', event => {
+  const { key, target } = event;
+  if (key !== 'Escape' && key !== 'ArrowDown' && key !== 'ArrowUp') return;
+  refreshExpiry();
+  const menu = document.getElementById('poolActionMenu');
+  if (expired || !menu) return;
+  if (key === 'Escape') {
+    if (menu.hidden) return;
+    event.preventDefault();
+    setPoolMenuOpen(menu, false, true);
+    return;
+  }
+  if (!(target instanceof Element) || !target.closest('.pool-menu-wrap')) return;
+  const items = [...menu.querySelectorAll<HTMLButtonElement>('.pool-menu-item:enabled')];
+  if (!items.length) return;
+  event.preventDefault();
+  if (menu.hidden) setPoolMenuOpen(menu, true);
+  const current = items.findIndex(item => item === target);
+  const next = key === 'ArrowDown' ? (current + 1) % items.length : (current <= 0 ? items.length - 1 : current - 1);
+  items[next].focus();
+});
+
+document.addEventListener('focusout', event => {
+  if (!(event.target instanceof Element)) return;
+  const wrap = event.target.closest('.pool-menu-wrap');
+  if (!wrap || (event.relatedTarget instanceof Node && wrap.contains(event.relatedTarget))) return;
+  const menu = wrap.querySelector<HTMLElement>('#poolActionMenu:not([hidden])');
+  if (menu) setPoolMenuOpen(menu, false);
+});
+
+window.addEventListener('resize', () => {
+  const menu = document.querySelector<HTMLElement>('#poolActionMenu:not([hidden])');
+  if (menu) positionPoolMenu(menu);
+});
+
 element('diagnosticsClose').addEventListener('click', () => diagnosticsDialog.close());
 document.addEventListener('change', event => {
   const control = event.target;
+  if ((control instanceof HTMLInputElement || control instanceof HTMLSelectElement) && control.form?.id === 'builderForm') {
+    updateBuilder(control.form, volumes);
+    element('builderError').textContent = '';
+  }
   if (!(control instanceof HTMLSelectElement)) return;
   const theme = control.id === 'theme' || control.id === 'settingsTheme';
   if (theme || control.id === 'language' || control.id === 'settingsLanguage') {
@@ -682,9 +759,12 @@ async function connect(): Promise<void> {
       points.push(sample);
       if (points.length > 60) points.shift();
       histories.set(sample.pool_id, points);
-      if (view === 'dashboard' && !creatingPool) {
-        if (config.pools.some(p => p.pool_id === sample.pool_id) && previous !== poolStatus(snapshot(sample.pool_id))) render();
-        else updateDashboard(dashboard(), sample.pool_id);
+      const showPoolDashboard = view === 'dashboard' && !creatingPool;
+      if ((showPoolDashboard || view === 'volumes') && config.pools.some(p => p.pool_id === sample.pool_id) &&
+        previous !== poolStatus(snapshot(sample.pool_id))) {
+        render();
+      } else if (showPoolDashboard) {
+        updateDashboard(dashboard(), sample.pool_id);
       }
     }),
     on<Drain>('pool://drain-progress', drain => {
@@ -704,12 +784,12 @@ async function connect(): Promise<void> {
         drains.set(id, drain);
         element('jobStatus').textContent = `${drain.phase} · ${size(drain.remaining_bytes)}`;
       }
-      if (view === 'dashboard' && !creatingPool) {
-        if (first || drain.done) render();
-        else {
-          updateDashboard(dashboard(), id);
-          if (expired) disableControls(stage);
-        }
+      const showPoolDashboard = view === 'dashboard' && !creatingPool;
+      if ((showPoolDashboard || view === 'volumes') && (first || drain.done)) {
+        render();
+      } else if (showPoolDashboard) {
+        updateDashboard(dashboard(), id);
+        if (expired) disableControls(stage);
       }
       if ((first || drain.done) && diagnosticsDialog.open) renderDiagnostics();
     }),
@@ -722,6 +802,7 @@ async function connect(): Promise<void> {
     on<string>('pool://fault', id => report(t(`${config.pools.find(p => p.pool_id === id)?.name ?? id} · USB 연결 또는 I/O 오류`,
       `${config.pools.find(p => p.pool_id === id)?.name ?? id} · USB connection or I/O error`))),
     on<string>('app://error', report),
+    on<UpdateProgressEvent>('app://update-progress', showUpdateProgress),
     on('app://close-requested', closeChoice),
     on<LogEntry>('app://log', log => {
       logs.push(log);
@@ -732,6 +813,7 @@ async function connect(): Promise<void> {
   ]);
   const startup = await Promise.allSettled([
     call<{ version: string; build_time: string; valid_until: string; expired: boolean; system_language: string; winfsp_error: string | null }>('get_app_info').then(app => {
+      currentVersion = app.version;
       element('version').textContent = app.build_time;
       element('version').title = 'v' + app.version;
       systemLanguage = app.system_language;
@@ -739,6 +821,7 @@ async function connect(): Promise<void> {
       validUntil = app.valid_until;
       reportedExpired = app.expired;
       refreshExpiry();
+      updateDialogInfo({ currentVersion, validUntil, expired });
       shell();
     }),
     call<LogEntry[]>('get_logs').then(current => { logs = current; }),
@@ -755,6 +838,8 @@ render();
 window.setInterval(refreshExpiry, 1000);
 if (desktop) void connect().catch(report);
 else void import('../../src-tauri/tauri.conf.json').then(({ default: metadata }) => {
+  currentVersion = metadata.version;
   element('version').textContent = __BUILD_TIME__;
   element('version').title = 'v' + metadata.version;
+  updateDialogInfo({ currentVersion, validUntil, expired });
 });

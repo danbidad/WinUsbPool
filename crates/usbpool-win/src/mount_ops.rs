@@ -104,11 +104,39 @@ pub(crate) fn mount_volume_to_folder_with_inventory(
         )));
     }
 
+    // The target remains reachable if removing a previous mount fails.
+    cleanup_previous_folder_mounts(
+        &volume.mount_folders,
+        &folder,
+        |old| delete_verified(old, guid),
+        |old| fs::remove_dir(old),
+    )?;
+
     Ok(MountSwitchResult {
         volume_guid: volume.volume_guid,
         previous_drive_letter: volume.drive_letter,
         mount_folder: folder,
     })
+}
+
+fn cleanup_previous_folder_mounts(
+    mount_folders: &[PathBuf],
+    folder: &Path,
+    mut delete_mount: impl FnMut(&Path) -> Result<()>,
+    mut remove_dir: impl FnMut(&Path) -> io::Result<()>,
+) -> Result<()> {
+    if mount_folders.is_empty() {
+        return Ok(());
+    }
+
+    let target = mount_path_key(folder)?;
+    for old in mount_folders {
+        if mount_path_key(old)? != target {
+            delete_mount(old)?;
+            remove_empty_mount_dir(old, &mut remove_dir)?;
+        }
+    }
+    Ok(())
 }
 
 fn prepare_folder_mount_with(
@@ -216,17 +244,27 @@ pub(crate) fn restore_volume_drive_letter_with_inventory(
     // The volume remains reachable through the assigned drive if a folder removal fails.
     for folder in managed {
         delete_verified(folder, guid)?;
-        match fs::remove_dir(folder) {
-            Ok(()) => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
-                ) => {}
-            Err(error) => return Err(error.into()),
-        }
+        remove_empty_mount_dir(folder, |path| fs::remove_dir(path))?;
     }
     Ok(letter)
+}
+
+fn remove_empty_mount_dir(
+    path: &Path,
+    remove_dir: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<()> {
+    match remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn switch_drive_letter_with(
@@ -246,6 +284,15 @@ fn switch_drive_letter_with(
         return Err(error);
     }
     Ok(())
+}
+
+fn mount_path_key(path: &Path) -> Result<PathBuf> {
+    let path: PathBuf = path.components().collect();
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(path_key(&path));
+    };
+    // Resolving the mount point itself would identify the mounted volume instead of the folder.
+    Ok(path_key(&fs::canonicalize(parent)?.join(name)))
 }
 
 fn path_key(path: &Path) -> PathBuf {

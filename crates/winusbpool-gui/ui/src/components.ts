@@ -91,9 +91,9 @@ export function driveBadge(pool: RegisteredPool, status: PoolStatus = 'offline')
   return `<span class="drive-badge ${status}">${html(pool.mount_point)}</span>`;
 }
 
-export function button(label: string, action: string, key = '', tone = '', disabled = false): string {
+export function button(label: string, action: string, key = '', tone = '', disabled = false, title = ''): string {
   return `<button type="button" class="button ${tone === 'coral' ? 'danger' : tone}" data-action="${action}"
-    data-key="${html(key)}" ${disabled ? 'disabled' : ''}>${html(label)}</button>`;
+    data-key="${html(key)}"${disabled ? ' disabled' : ''}${title ? ` title="${html(title)}"` : ''}>${html(label)}</button>`;
 }
 
 export function header(title: string, hint: string, actions: string): string {

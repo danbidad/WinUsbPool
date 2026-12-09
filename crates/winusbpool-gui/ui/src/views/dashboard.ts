@@ -22,6 +22,11 @@ const scan = () => button(t('기존 풀 스캔', 'Scan for existing pools'), 'sc
 const autoMount = (pool: RegisteredPool) => pool.auto_mount
   ? `<span class="auto-pill">${t('자동 마운트', 'Auto-mount')}</span>` : '';
 
+function poolMenuItem(label: string, action: string, key: string, disabled = false, danger = false): string {
+  return `<button type="button" role="menuitem" class="pool-menu-item${danger ? ' danger' : ''}"
+    data-action="${action}" data-key="${html(key)}" tabindex="-1" ${disabled ? 'disabled' : ''}>${html(label)}</button>`;
+}
+
 export function renderProtectionBanner(protection: Protection | undefined, preview: boolean, applying: boolean): string {
   const { unregistered, defenderUnverified, defenderUnverifiedPaths } = protectionIssues(protection);
   const thirdParty = protection?.antivirus_products.filter(p => !p.is_defender) ?? [];
@@ -77,12 +82,9 @@ export function renderProtectionBanner(protection: Protection | undefined, previ
       </div>
     </div>
     ${thirdParty.length ? `<div class="protection-warning">
-      <div class="protection-warning-head">
-        <p>${t(
-          `서드파티 안티바이러스(${html(avNames)})가 감지되었습니다. 해당 백신 설정에서 아래 경로를 검사 예외로 직접 등록해 주세요.`,
-          `Third-party antivirus detected (${html(avNames)}). Add the following paths to your antivirus exclusions manually.`)}</p>
-        ${paths.length ? button(t('전체 경로 복사', 'Copy all paths'), 'copy-all', '', 'mini') : ''}
-      </div>
+      <p>${t(
+        `서드파티 안티바이러스(${html(avNames)})가 감지되었습니다. 해당 백신 설정에서 아래 경로를 검사 예외로 직접 등록해 주세요.`,
+        `Third-party antivirus detected (${html(avNames)}). Add the following paths to your antivirus exclusions manually.`)}</p>
       ${paths.length ? `<ul class="protection-missing-list">${paths.map(path =>
         `<li><span class="path">${html(path.path)}</span></li>`).join('')}</ul>` : ''}
     </div>` : ''}
@@ -147,7 +149,6 @@ function renderPoolStrip(data: Dashboard): string {
       const isSelected = id === data.selected;
       const canUnmount = snapshot.detail?.status === 'mounted' && status !== 'draining';
       const quick = [
-        status === 'mounted' ? button(t('탐색기', 'Explorer'), 'explore', id, 'mini', data.preview) : '',
         canUnmount ? button(t('안전 언마운트', 'Safely unmount'), 'unmount', id, 'mini', data.preview) : '',
         status === 'offline' ? button(t('마운트', 'Mount'), 'mount', id, 'mini primary', data.preview || !!data.winfspError) : '',
         status === 'draining' ? '<span class="pool-card-progress mono" data-drain-progress></span>' : '',
@@ -178,6 +179,8 @@ function renderPoolStrip(data: Dashboard): string {
 export function renderDashboard(data: Dashboard, verification?: string): string {
   const { detail, volumes, selected, pools, preview, winfspError } = data;
   const pool = pools.find(entry => entry.pool_id === selected)!;
+  const raidMode = detail?.raid_mode ?? pool.raid_mode;
+  const raidLabel = raidMode ? (raidMode === 'raid5' ? 'RAID 5' : 'RAID 0') : '';
   const status = poolStatus(data);
   const mounted = status === 'mounted';
   const draining = status === 'draining';
@@ -186,6 +189,7 @@ export function renderDashboard(data: Dashboard, verification?: string): string 
   const unmounted = !draining && detail?.status === 'offline';
   const canUnmount = !draining && detail?.status === 'mounted';
   const canMaintain = !preview && offline;
+  const menuLabel = t('풀 작업 메뉴', 'Pool actions');
   const members = poolSpace(data)?.members ?? [];
   const detectedVolumes = !members.length
     ? volumes.filter(volume => volume.pool_membership?.pool_id === pool.pool_id)
@@ -230,37 +234,44 @@ export function renderDashboard(data: Dashboard, verification?: string): string 
           ${driveBadge(pool, status)}
           <div class="pool-context-title">
             <div class="pool-context-title-row"><h2 id="poolTitle">${html(pool.name)}</h2>${poolBadge(status)}${autoMount(pool)}</div>
-            <span class="pool-context-sub mono path">${html(pool.mount_point)}\\ · ${html(pool.compression)} · ${html(pool.cache_mode)}</span>
+            <span class="pool-context-sub mono path">${html(pool.mount_point)}\\ · ${raidLabel ? raidLabel + ' · ' : ''}${html(pool.compression)} · ${html(pool.cache_mode)}</span>
           </div>
         </div>
         <div class="actions pool-context-actions">
           ${button(canUnmount ? t('안전 언마운트', 'Safely unmount') : t('마운트', 'Mount'),
             canUnmount ? 'unmount' : 'mount', selected, canUnmount ? '' : 'primary', preview || (!canUnmount && (!offline || !!winfspError)))}
-          ${button(t('탐색기 열기', 'Open in Explorer'), 'explore', selected, mounted ? 'primary' : '', preview || !mounted)}
-          ${button(t('풀 설정', 'Pool settings'), 'pool-settings', selected, '', preview || !unmounted)}
+          <div class="pool-menu-wrap">
+            <button type="button" class="button pool-menu-trigger" data-action="toggle-pool-menu"
+              aria-haspopup="menu" aria-expanded="false" aria-controls="poolActionMenu"
+              aria-label="${menuLabel}" title="${menuLabel}">⋯</button>
+            <div class="pool-menu" id="poolActionMenu" role="menu" aria-label="${menuLabel}" hidden>
+              ${poolMenuItem(t('풀 설정', 'Pool settings'), 'pool-settings', selected, preview || !unmounted)}
+              ${poolMenuItem(t('멤버 추가', 'Add member'), 'add-to-pool', selected, !canMaintain)}
+              ${poolMenuItem(t('작업 기록', 'Activity'), 'activity', '')}
+              ${poolMenuItem(t('무결성 검사', 'Verify integrity'), 'verify', selected, !canMaintain)}
+              ${poolMenuItem(t('리밸런스', 'Rebalance'), 'rebalance', selected, !canMaintain)}
+              <hr class="pool-menu-sep" role="separator">
+              ${poolMenuItem(t('등록 해제', 'Unregister'), 'unregister', selected, preview || draining || detail?.status !== 'offline', true)}
+            </div>
+          </div>
         </div>
       </header>
       <div id="drainRegion"></div>
       ${winfspError ? `<p class="pool-banner notice warning" role="alert">${t('WinFsp를 초기화할 수 없어요.', 'WinFsp could not initialize.')} ${html(winfspError)}</p>` : ''}
       ${faulted ? `<p class="pool-banner pool-error" role="alert">${html(detail?.error || t('USB 연결 또는 I/O 오류를 확인해 주세요.', 'Check the USB connection and I/O status.'))}</p>` : ''}
-      <div class="section-bar"><h3>${t('멤버 USB', 'Member USB devices')}</h3><div class="actions">${activity()}</div></div>
+      <dl class="summary kpi-6" id="capacitySummary"></dl>
+      <div class="section-bar"><h3>${t('멤버 USB', 'Member USB devices')}</h3></div>
       <div class="panel-body">
         ${branches || detectedBranches ? `<ul class="tree-branches">${branches || detectedBranches}</ul>`
           : empty(t('표시할 멤버 정보가 없어요.', 'Member details are unavailable.'))}
       </div>
-      <dl class="summary kpi-5" id="capacitySummary"></dl>
-      <section class="maintenance"><div><h3>${t('풀 유지보수', 'Pool maintenance')}</h3>
+      ${reason || verification || (detail?.metadata_missing && detail.status === 'offline') ? `<section class="maintenance"><div><h3>${t('풀 유지보수', 'Pool maintenance')}</h3>
         ${reason ? `<p class="small muted">${reason}</p>` : ''}
         ${verification ? `<p class="small">${html(verification)}</p>` : ''}</div>
-        <div class="actions">
-          ${detail?.metadata_missing && detail.status === 'offline' ? button(t('메타데이터 재구성', 'Rebuild metadata'),
-            'rebuild-metadata', selected, 'mini primary', preview) : ''}
-          ${button(t('멤버 추가', 'Add member'), 'add-to-pool', selected, 'mini', !canMaintain)}
-          ${button(t('무결성 검사', 'Verify integrity'), 'verify', selected, 'mini', !canMaintain)}
-          ${button(t('리밸런스', 'Rebalance'), 'rebalance', selected, 'mini', !canMaintain)}
-          ${button(t('등록 해제', 'Unregister'), 'unregister', selected, 'mini danger', preview || draining || detail?.status !== 'offline')}
-        </div>
-      </section>
+        ${detail?.metadata_missing && detail.status === 'offline' ? `<div class="actions">
+          ${button(t('메타데이터 재구성', 'Rebuild metadata'), 'rebuild-metadata', selected, 'mini primary', preview)}
+        </div>` : ''}
+      </section>` : ''}
     </section>
       <section class="panel chart-panel">
         <header class="panel-head"><div><h2>${t('읽기 및 쓰기 처리량', 'Read and write throughput')}</h2>
@@ -309,8 +320,9 @@ function drawScope(scope: Element, history: Telemetry[]): void {
   scope.innerHTML = `<g class="scope-gridlines">${gridY}${gridX}</g>${traces}`;
 }
 
-function summary(values: string[][]): string {
-  return values.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join('');
+function summary(values: Array<[string, string, string?]>): string {
+  return values.map(([label, value, wide]) =>
+    `<div${wide ? ` class="${wide}"` : ''}><dt>${label}</dt><dd>${value}</dd></div>`).join('');
 }
 
 function updatePoolStrip(data: Dashboard, changedPool?: string): void {
@@ -378,22 +390,22 @@ export function updateDashboard(data: Dashboard, changedPool?: string): void {
       `${size(missing ? null : member.total_bytes)} · ${t('여유', 'Free')} ${size(missing ? null : member.usable_free_bytes)}`;
   }
   const reserved = detail?.reserve_percent;
-  const capacityRows = [
+  const capacityRows: Array<[string, string, string?]> = [
     [t('풀 총용량', 'Pool capacity'), size(space?.total_bytes)],
     [t('사용 중', 'Used'), size(space ? usedBytes(space) : undefined)],
     [t('가용 여유', 'Free'), size(space?.free_bytes)],
     [t('수명 보호 예약', 'Endurance reserve'), `${size(space?.reserved_bytes)}${reserved == null ? '' : ` <small>${reserved}%</small>`}`],
+    [t('압축 절감량', 'Compression savings'), size(sample?.compression_saved_bytes)],
     [t('USB 쓰기 대기', 'Pending USB writes'), size(drain?.remaining_bytes ?? sample?.pending_drain_bytes)],
   ];
   if (space && (space.physical_total_bytes !== space.total_bytes || space.physical_free_bytes !== space.free_bytes)) {
     capacityRows.push([t('물리 가용 용량', 'Usable physical capacity'),
-      `${size(space.physical_total_bytes)} · ${t('여유', 'Free')} ${size(space.physical_free_bytes)}`]);
+      `${size(space.physical_total_bytes)} · ${t('여유', 'Free')} ${size(space.physical_free_bytes)}`, 'is-wide']);
   }
   capacity.innerHTML = summary(capacityRows);
   throughput.innerHTML = summary([
     [t('RAM 캐시 (L1)', 'RAM cache (L1)'), ramCache],
     [t('로컬 디스크 캐시 (L2)', 'Local disk cache (L2)'), diskCache],
-    [t('압축 절감량', 'Compression savings'), size(sample?.compression_saved_bytes)],
     [t('SSD 핫 티어', 'SSD hot tier'), size(ramOnly ? 0 : sample?.hot_tier_bytes)],
     [t('대기 중인 스트라이프', 'Pending stripes'), String(sample?.pending_dirty_stripes ?? '—')],
     [t('미패킹 꼬리 조각', 'Pending tails'), size(sample?.pending_tail_bytes)],

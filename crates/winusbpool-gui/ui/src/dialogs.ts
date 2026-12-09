@@ -3,7 +3,8 @@ import { badge, button, cacheSizeFields, driveBadge, element, empty, errorText, 
   syncCacheTiering, toast, toggle } from './components';
 import { t } from './i18n';
 import { formattable, isExfat, membershipBadge, volumeName, volumePaths } from './views/catalog';
-import type { Config, DataReport, DiskDataReport, Job, LogEntry, PoolDetail, PoolStatus, RegisteredPool, Scan, Volume } from './types';
+import type { Config, DataReport, DiskDataReport, Job, LogEntry, PoolDetail, PoolStatus, RaidMode, RegisteredPool, Scan,
+  UpdateCheckResult, UpdateProgressEvent, Volume } from './types';
 
 const dialog = element<HTMLDialogElement>('dialog');
 const form = element<HTMLFormElement>('dialogForm');
@@ -15,6 +16,8 @@ let dialogKind: DialogKind = 'none';
 let submit: SubmitHandler;
 let submitConfirmation: SubmitHandler;
 let busy = false;
+let updateInstalling = false;
+let updateRequest = 0;
 type JobStep = { key: string; label: string };
 let activeJob: {
   id: string; target?: string; current?: () => boolean; steps?: JobStep[]; stepIndex: number;
@@ -34,6 +37,7 @@ const backupLabel = () => t('기존 파일 백업', 'Back up existing files');
 
 function show(title: string, body: string, footer = '', handler: SubmitHandler = () => {},
   kind: Exclude<DialogKind, 'none'> = 'interactive'): void {
+  if (updateInstalling) return;
   if (document.documentElement.dataset.expired === 'true' && kind !== 'updates') return;
   if (!dialog.open) returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   dialogKind = kind;
@@ -104,7 +108,7 @@ async function handleSubmit(event: SubmitEvent, source: HTMLFormElement, handler
   try {
     await handler(new FormData(source));
   } catch (error) {
-    if (document.documentElement.dataset.expired === 'true') return;
+    if (document.documentElement.dataset.expired === 'true' && dialogKind !== 'updates') return;
     const alert = document.createElement('p');
     alert.className = 'notice warning';
     alert.setAttribute('role', 'alert');
@@ -132,24 +136,159 @@ confirmDialog.addEventListener('close', () => {
   if (!confirmDialog.open && dialog.open) dialog.querySelector<HTMLButtonElement>('button[type=submit]')?.focus();
 });
 dialog.addEventListener('cancel', event => {
-  if (dialogKind !== 'updates' && (busy || submitting)) event.preventDefault();
+  if (updateInstalling || (dialogKind !== 'updates' && (busy || submitting))) event.preventDefault();
 });
 dialog.addEventListener('click', event => {
   if (event.target instanceof Element && event.target.closest('[data-dialog-close]') &&
-    (dialogKind === 'updates' || (!busy && !submitting))) dialog.close();
+    !updateInstalling && (dialogKind === 'updates' || (!busy && !submitting))) dialog.close();
 });
 dialog.addEventListener('close', () => {
   // A queued close event may arrive after the dialog has already reopened.
   if (dialog.open) return;
+  if (dialogKind === 'updates') updateRequest++;
   dialogKind = 'none';
   if (returnFocus?.isConnected && !returnFocus.matches(':disabled')) returnFocus.focus();
   else if (document.querySelector<HTMLDialogElement>('#diagnostics')?.open) element('diagnosticsClose').focus();
   else element('stage').focus({ preventScroll: true });
 });
 
-export function info(title: string, body: string, kind: 'info' | 'updates' = 'info'): void {
-  if ((!busy && !submitting) || (kind === 'updates' && document.documentElement.dataset.expired === 'true')) {
-    show(title, body, '', undefined, kind);
+export function info(title: string, body: string): void {
+  if (!busy && !submitting) {
+    show(title, body, '', undefined, 'info');
+  }
+}
+
+type UpdateDialogInfo = { currentVersion: string; validUntil: string; expired: boolean };
+
+export function updateDialogInfo({ currentVersion, validUntil, expired }: UpdateDialogInfo): boolean {
+  if (!dialog.open || dialogKind !== 'updates') return false;
+  element('updateCurrentVersion').textContent = currentVersion;
+  element('updateValidUntil').textContent = validUntil;
+  element('updateExpired').hidden = !expired;
+  return true;
+}
+
+export function updatesDialog(options: UpdateDialogInfo & { desktop: boolean }): void {
+  if (confirmDialog.open || (dialog.open && dialogKind === 'updates') ||
+    (!options.expired && (busy || submitting))) return;
+  show(t('업데이트', 'Updates'), `
+    <dl class="update-metadata">
+      <div><dt>${t('현재 버전', 'Current version')}</dt><dd id="updateCurrentVersion"></dd></div>
+      <div><dt>${t('사용 기한', 'Valid until')}</dt><dd id="updateValidUntil"></dd></div>
+    </dl>
+    <p id="updateExpired" class="notice warning" role="alert" hidden>${t(
+      '사용 기한이 종료됐어요. 새 버전이 있으면 설치해 주세요.',
+      'The usage period has expired. Install a newer version when available.',
+    )}</p>
+    <div id="updateStatus" class="update-status"></div>`, '', undefined, 'updates');
+  updateDialogInfo(options);
+  const status = element('updateStatus');
+  const footer = element('dialogFooter');
+  const close = footer.querySelector<HTMLButtonElement>('[data-dialog-close]')!;
+
+  function renderStatus(markup: string, action?: { label: string; run: () => void; primary?: boolean }): void {
+    status.innerHTML = markup;
+    const previous = footer.querySelector('[data-update-action]');
+    const restoreFocus = previous === document.activeElement;
+    previous?.remove();
+    if (action) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = action.primary ? 'button primary' : 'button';
+      button.dataset.updateAction = '';
+      button.textContent = action.label;
+      button.addEventListener('click', action.run);
+      footer.append(button);
+      if (restoreFocus) button.focus();
+    } else if (restoreFocus && !close.disabled) {
+      close.focus();
+    }
+  }
+
+  function showError(error: unknown): void {
+    renderStatus(`<p class="notice warning" role="alert">${html(errorText(error))}</p>`, {
+      label: t('다시 시도', 'Retry'), run: () => { void check(); },
+    });
+  }
+
+  async function install(): Promise<void> {
+    if (updateInstalling) return;
+    updateInstalling = true;
+    close.disabled = true;
+    renderStatus(`<div class="job-progress">
+      <div class="detail-line">
+        <span id="updatePhase" role="status" tabindex="-1"></span>
+        <span id="updateBytes" class="mono"></span>
+      </div>
+      <progress id="updateProgress" aria-labelledby="updatePhase"></progress>
+    </div>`);
+    showUpdateProgress({ phase: 'downloading', downloaded_bytes: 0, total_bytes: null });
+    element('updatePhase').focus();
+    try {
+      await call('install_update');
+    } catch (error) {
+      updateInstalling = false;
+      close.disabled = false;
+      showError(error);
+      footer.querySelector<HTMLButtonElement>('[data-update-action]')?.focus();
+    }
+  }
+
+  async function check(): Promise<void> {
+    const request = ++updateRequest;
+    const current = () => dialog.open && dialogKind === 'updates' && request === updateRequest;
+    renderStatus(`<p role="status">${t('업데이트를 확인하고 있어요…', 'Checking for updates…')}</p>`);
+    try {
+      const result = await call<UpdateCheckResult>('check_for_updates');
+      if (!current()) return;
+      element('updateCurrentVersion').textContent = result.current_version;
+      if (!result.available) {
+        renderStatus(`<p role="status">${t('최신 버전을 사용하고 있어요.', 'You’re using the latest version.')}</p>`, {
+          label: t('다시 확인', 'Check again'), run: () => { void check(); },
+        });
+        return;
+      }
+      const date = result.date ? new Date(result.date).toLocaleDateString(document.documentElement.lang) : '';
+      renderStatus(`
+        <p role="status"><strong>${t('새 버전', 'New version')} ${html(result.version)}</strong>
+          ${date ? `<time datetime="${html(result.date)}">${html(date)}</time>` : ''}</p>
+        ${result.notes ? `<div class="update-notes">${html(result.notes)}</div>` : ''}
+        ${result.mounted_pool_count > 0 ? `<p class="notice warning">${t(
+          `설치 전에 마운트된 풀 ${result.mounted_pool_count}개를 안전하게 언마운트해요. 풀에서 사용 중인 파일을 닫아 주세요.`,
+          `The installer will safely unmount ${result.mounted_pool_count} mounted pool(s). Close any files open on those pools.`,
+        )}</p>` : ''}`, {
+        label: t('업데이트 설치', 'Install update'), primary: true, run: () => { void install(); },
+      });
+    } catch (error) {
+      if (current()) showError(error);
+    }
+  }
+
+  if (options.desktop) void check();
+  else renderStatus(`<p>${t('업데이트는 데스크톱 앱에서 확인하고 설치할 수 있어요.',
+    'Open the desktop app to check for and install updates.')}</p>`);
+}
+
+export function showUpdateProgress(progress: UpdateProgressEvent): void {
+  if (!dialog.open || dialogKind !== 'updates' || !updateInstalling) return;
+  const phase = element('updatePhase');
+  const labels = {
+    downloading: t('업데이트 다운로드 중…', 'Downloading update…'),
+    verifying: t('업데이트 서명 확인 중…', 'Verifying update signature…'),
+    unmounting: t('풀을 안전하게 언마운트하는 중…', 'Safely unmounting pools…'),
+    installing: t('설치 프로그램을 시작하는 중…', 'Launching installer…'),
+  };
+  if (phase.textContent !== labels[progress.phase]) phase.textContent = labels[progress.phase];
+  const bytes = element('updateBytes');
+  const bar = element<HTMLProgressElement>('updateProgress');
+  const total = progress.total_bytes ?? 0;
+  const downloading = progress.phase === 'downloading';
+  bytes.textContent = downloading ? size(progress.downloaded_bytes) + (total > 0 ? ` / ${size(total)}` : '') : '';
+  if (downloading && total > 0) {
+    bar.max = total;
+    bar.value = progress.downloaded_bytes;
+  } else {
+    bar.removeAttribute('value');
   }
 }
 
@@ -166,7 +305,7 @@ export function confirm(title: string, description: string, action: string, exec
 }
 
 export function closeChoice(): void {
-  if (busy) {
+  if (busy || updateInstalling) {
     toast(t('진행 중인 작업이 끝난 뒤 닫을 수 있어요.', 'Wait for the active operation to finish before closing.'), 'amber');
     return;
   }
@@ -804,11 +943,14 @@ export function maintenanceDialog(pool: PoolDetail, verify: boolean, refresh: ()
 
 const unusedDraft = new FormData();
 
+const selectedRaidMode = (values: FormData): RaidMode => str(values, 'raid_mode') === 'raid5' ? 'raid5' : 'raid0';
+
 export function builder(cfg: Config, volumes: Volume[], letters: string[], preview: boolean, draft = unusedDraft): string {
   const candidates = volumes.filter(formattable);
   const initial = draft === unusedDraft;
   const checked = (key: string, fallback: boolean) => initial ? fallback : draft.has(key);
   const selected = draft.getAll('member');
+  const raidMode = selectedRaidMode(draft);
   const previousLetter = str(draft, 'letter');
   const letter = letters.includes(previousLetter) ? previousLetter : letters[0] ?? '';
   const picker = candidates.length ? `<div class="choices">${candidates.map(v =>
@@ -830,7 +972,26 @@ export function builder(cfg: Config, volumes: Volume[], letters: string[], previ
         ${field(t('풀 이름', 'Pool name'), textInput('name', str(draft, 'name'), 'required maxlength="70" placeholder="WorkPool"'))}
         ${field(t('드라이브 문자', 'Drive letter'), select('letter', letters.map(l => choice(l, l + ':', letter)).join('')))}
       </div>
-      <div class="builder-total"><span>${t('예상 가용 용량', 'Estimated usable capacity')}</span><output id="builderCapacity">—</output></div>
+      <fieldset class="raid-fieldset">
+        <legend>${t('RAID 모드', 'RAID mode')}</legend>
+        <div class="choices">
+          <label class="choice">
+            <input type="radio" name="raid_mode" value="raid0" ${raidMode === 'raid0' ? 'checked' : ''}>
+            <span><strong>RAID 0</strong> · ${t('스트라이핑 · 최대 용량', 'Striping · Max capacity')}
+              <small class="muted">${t('USB 1대 이상 · 멤버 손실 시 데이터 복구 불가', '1+ USBs · No redundancy if a member fails')}</small></span>
+          </label>
+          <label class="choice">
+            <input type="radio" name="raid_mode" value="raid5" ${raidMode === 'raid5' ? 'checked' : ''}>
+            <span><strong>RAID 5</strong> · ${t('패리티 보호 · 단일 장애 복구', 'Parity · Single-drive fault tolerance')}
+              <small class="muted">${t('USB 2대 이상(권장 3대+) · 멤버 1대 손상 시 복구 가능', '2+ USBs (3+ recommended) · Recovers from 1 failed member')}</small></span>
+          </label>
+        </div>
+      </fieldset>
+      <div class="builder-total">
+        <span>${t('예상 가용 용량', 'Estimated usable capacity')}</span>
+        <output id="builderCapacity">—</output>
+        <p class="small muted" id="builderCapacityHint"></p>
+      </div>
       ${backupControl(cfg, checked('backup', true))}
       ${toggle(t('생성 후 즉시 마운트', 'Mount after creation'), 'mount', checked('mount', true))}
       <details class="advanced" ${draft.has('advanced-open') ? 'open' : ''}><summary>${t('고급 옵션', 'Advanced options')}</summary>
@@ -856,19 +1017,45 @@ function chosenVolumes(values: FormData, volumes: Volume[]): Volume[] {
   return volumes.filter(v => values.getAll('member').includes(v.volume_guid) && formattable(v));
 }
 
-function capacity(values: FormData, chosen: Volume[]): number {
-  return chosen.reduce((sum, v) => sum + v.total_bytes, 0) * (1 - Number(str(values, 'reserve')) / 100);
+function capacity(values: FormData, chosen: Volume[], raidMode: RaidMode): { logicalTotal: number | null; physicalTotal: number } {
+  const usableFraction = Math.max(0, 1 - Number(str(values, 'reserve')) / 100);
+  const physicalTotal = chosen.reduce((sum, v) => sum + v.total_bytes, 0) * usableFraction;
+  if (raidMode === 'raid0') return { logicalTotal: physicalTotal, physicalTotal };
+  if (chosen.length < 2) return { logicalTotal: null, physicalTotal };
+
+  let remaining = chosen.map(v => v.total_bytes * usableFraction).sort((a, b) => b - a);
+  let logicalTotal = 0;
+  while (remaining.length >= 2) {
+    const smallest = remaining[remaining.length - 1];
+    logicalTotal += smallest * (remaining.length - 1);
+    remaining = remaining.map(bytes => bytes - smallest).filter(bytes => bytes > 0);
+  }
+  return { logicalTotal, physicalTotal };
 }
 
 export function updateBuilder(form: HTMLFormElement, volumes: Volume[]): void {
   syncCacheTiering(form);
   const values = new FormData(form);
-  element('builderCapacity').textContent = size(Math.max(0, capacity(values, chosenVolumes(values, volumes))));
+  const raidMode = selectedRaidMode(values);
+  const { logicalTotal, physicalTotal } = capacity(values, chosenVolumes(values, volumes), raidMode);
+  element('builderCapacity').textContent = size(logicalTotal);
+  const hint = element('builderCapacityHint');
+  hint.textContent = '';
+  if (raidMode === 'raid5') {
+    hint.textContent = logicalTotal === null
+      ? t('RAID 5는 서로 다른 디스크의 USB를 2대 이상 선택해야 해요.', 'RAID 5 requires at least 2 USBs on different disks.')
+      : t(`패리티 보호 적용 · 물리 가용 ${size(physicalTotal)}`, `After parity overhead · ${size(physicalTotal)} physical`);
+  }
 }
 
 export function reviewPool(values: FormData, cfg: Config, volumes: Volume[], refresh: () => Promise<void>,
   created: (pool: RegisteredPool) => void): void {
   const chosen = chosenVolumes(values, volumes);
+  const raidMode = selectedRaidMode(values);
+  if (raidMode === 'raid5' && chosen.length < 2) {
+    throw new Error(t('RAID 5 풀은 물리 디스크가 서로 다른 USB를 2대 이상 선택해야 만들 수 있어요.',
+      'Select at least 2 USB volumes on different disks for RAID 5.'));
+  }
   if (!chosen.length) throw new Error(t('USB를 한 대 이상 선택해 주세요.', 'Select at least one USB volume.'));
   const disks = new Set<number>();
   for (const { disk_number } of chosen) {
@@ -887,7 +1074,9 @@ export function reviewPool(values: FormData, cfg: Config, volumes: Volume[], ref
   if (cfg.pools.some(p => p.name.toLowerCase() === name.toLowerCase())) {
     throw new Error(t('이미 등록된 풀 이름이에요. 다른 이름을 입력해 주세요.', 'This pool name is already registered. Enter a different name.'));
   }
-  show(t('생성 내용 확인', 'Review pool setup'), `<p><strong>${html(name)} (${html(drive_letter)}:)</strong> · ${size(capacity(values, chosen))}</p>
+  const raidLabel = raidMode === 'raid5' ? 'RAID 5' : 'RAID 0';
+  const { logicalTotal } = capacity(values, chosen, raidMode);
+  show(t('생성 내용 확인', 'Review pool setup'), `<p><strong>${html(name)} (${html(drive_letter)}:)</strong> · ${raidLabel} · ${size(logicalTotal)}</p>
     ${inspectionSummary()}
     ${backupControl(cfg, values.has('backup'))}
     <label class="choice"><input required type="checkbox" name="confirm">
@@ -897,6 +1086,7 @@ export function reviewPool(values: FormData, cfg: Config, volumes: Volume[], ref
       if (!reports) return;
       await runJob<Mutation>('create_pool_wizard', job_id => ({ req: {
         job_id, name, drive_letter, compression: str(values, 'compression'), cache_mode: str(values, 'cache'),
+        raid_mode: raidMode,
         reserve_percent: Number(str(values, 'reserve')), usb_speed_limit_percent: Number(str(values, 'limit')),
         ram_cache_mb, cache_mb, auto_tier_enabled: cache_mb > 0 && values.has('tier'),
         auto_mount: values.has('auto'), mount_now: values.has('mount'),

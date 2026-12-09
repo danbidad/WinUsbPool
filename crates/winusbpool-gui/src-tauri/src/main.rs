@@ -12,6 +12,7 @@ mod log;
 mod mount_stderr;
 mod state;
 mod tray;
+mod updater;
 
 use std::{
     ffi::OsString,
@@ -84,10 +85,12 @@ fn main() -> std::process::ExitCode {
                 tray::show_window(app);
             }
         }))
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             let state = state::AppState::load().map_err(std::io::Error::other)?;
             set_language(resolved_language(&state.config().language));
             app.manage(state);
+            app.manage(updater::UpdaterState::default());
             log(
                 app.handle(),
                 Level::Info,
@@ -110,6 +113,9 @@ fn main() -> std::process::ExitCode {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let app = window.app_handle();
+                if updater::is_installing(app) {
+                    return;
+                }
                 if commands::is_usage_expired() {
                     tray::request_exit(app);
                     return;
@@ -140,6 +146,8 @@ fn main() -> std::process::ExitCode {
         .invoke_handler(tauri::generate_handler![
             commands::get_config,
             commands::get_app_info,
+            updater::check_for_updates,
+            updater::install_update,
             commands::save_config,
             commands::update_pool_cache,
             commands::validate_mount_root,

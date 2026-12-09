@@ -335,6 +335,7 @@ mod tests {
             meta_dir: id.into(),
             mount_point: point.into(),
             auto_mount: false,
+            raid_mode: None,
             cache_mode: CacheMode::WriteBack,
             ram_cache_mb: default_ram_cache_mb(),
             cache_mb: default_cache_mb(),

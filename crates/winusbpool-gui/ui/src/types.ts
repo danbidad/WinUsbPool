@@ -1,5 +1,6 @@
 export type Theme = 'system' | 'dark' | 'light';
 export type Language = 'auto' | 'ko' | 'en';
+export type RaidMode = 'raid0' | 'raid5';
 export type View = 'dashboard' | 'volumes' | 'settings';
 export type Settings = {
   pool_root: string;
@@ -16,6 +17,7 @@ export type RegisteredPool = {
   meta_dir: string;
   mount_point: string;
   auto_mount: boolean;
+  raid_mode?: RaidMode | null;
   cache_mode: 'write-back' | 'write-through';
   ram_cache_mb: number;
   cache_mb: number;
@@ -103,6 +105,7 @@ export type Space = {
 };
 export type PoolDetail = {
   pool: RegisteredPool;
+  raid_mode?: RaidMode | null;
   status?: 'mounted' | 'offline' | 'draining';
   masking: boolean | null;
   space: Space | null;
@@ -147,6 +150,19 @@ export type Drain = {
 };
 export type Job = {
   job_id: string; phase: string; completed: number; total: number; cancellable: boolean; step?: string | null;
+};
+export type UpdateCheckResult = {
+  available: boolean;
+  current_version: string;
+  version: string | null;
+  date: string | null;
+  notes: string | null;
+  mounted_pool_count: number;
+};
+export type UpdateProgressEvent = {
+  phase: 'downloading' | 'verifying' | 'unmounting' | 'installing';
+  downloaded_bytes: number;
+  total_bytes: number | null;
 };
 export type Scan = {
   pool_id: string;

@@ -10,8 +10,14 @@
 
 ```powershell
 cd crates\winusbpool-gui\ui
-npm run tauri build
-# 결과: target\release\bundle\msi\WinUsbPool_0.1.0_x64_en-US.msi
+$env:TAURI_SIGNING_PRIVATE_KEY = 'C:\secure\winusbpool-updater.key'
+try {
+    npm run tauri build
+    # 결과: target\release\bundle\msi\WinUsbPool_0.1.0_x64_en-US.msi
+    # 서명: target\release\bundle\msi\WinUsbPool_0.1.0_x64_en-US.msi.sig
+} finally {
+    Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY, Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
+}
 ```
 
 사전 조건:
@@ -23,6 +29,38 @@ npm run tauri build
 - CLI 바이너리: `cargo build --release -p usbpool-cli` 결과가 `target\release\usbpool.exe`로
   있어야 한다(`externalBin` 패턴이 `usbpool-<triple>.exe`를 찾지만,
   `usbpool.exe`가 있으면 번들러가 이를 사용한다).
+- 업데이터 서명 키는 `tauri.conf.json`의 `plugins.updater.pubkey`와 짝이 맞아야 한다.
+  `TAURI_SIGNING_PRIVATE_KEY`에 저장소 밖 키 파일의 경로나 CI 비밀값에 보관한 키 내용을
+  지정한다. 키에 암호가 있으면 빌드 전에 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`도 지정한다.
+  키는 번들에 서명할 때 필요하다. `cargo test`와 `npm run build`에는 필요하지 않다.
+
+## GitHub Releases 배포
+
+`bundle.createUpdaterArtifacts: true` 설정으로 Tauri가 MSI와 minisign 서명
+(`.msi.sig`)을 함께 생성한다. 새 버전을 빌드한 뒤 같은 GitHub 릴리스에
+`.msi`, `.msi.sig`, `latest.json`을 올리고 최신 릴리스로 게시한다.
+앱은 [GitHub의 최신 릴리스에서 latest.json](https://github.com/danbidad/WinUsbPool/releases/latest/download/latest.json)을
+받는다. 새 버전이 있으면 MSI를 다운로드하고 공개 키로 서명을 검증한 뒤,
+마운트된 풀을 안전하게 언마운트하고 설치 프로그램을 실행한다.
+
+```json
+{
+  "version": "0.2.0",
+  "notes": "업데이트 릴리스 노트",
+  "pub_date": "2026-12-09T00:00:00Z",
+  "platforms": {
+    "windows-x86_64": {
+      "url": "https://github.com/danbidad/WinUsbPool/releases/download/v0.2.0/WinUsbPool_0.2.0_x64_en-US.msi",
+      "signature": "<WinUsbPool_0.2.0_x64_en-US.msi.sig 파일 내용 전체>"
+    }
+  }
+}
+```
+
+`version`에는 빌드한 앱의 버전을, `pub_date`에는 RFC 3339 형식의 게시 시각을 적는다.
+`url`에는 실제 MSI 릴리스 자산의 HTTPS 주소를, `signature`에는 같은 MSI의
+`.msi.sig` 파일 내용 전체를 JSON 문자열로 넣는다.
+설정과 게시 형식은 [Tauri Updater 문서](https://v2.tauri.app/plugin/updater/)를 참고한다.
 
 ## 설치 동작
 

@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
 use usbpool_core::{
     AutoTierConfig, CacheMode, CompressionCodec, MemberTarget, NodeKind, PoolEngine,
-    PoolInitOptions, PoolManifest, PoolOpenOptions, ScannedPool, TransferProgress,
+    PoolInitOptions, PoolManifest, PoolOpenOptions, RaidMode, ScannedPool, TransferProgress,
 };
 use usbpool_fs::{MountOptions, MountedPool};
 use usbpool_win::{
@@ -1688,6 +1688,7 @@ fn registration(m: &PoolManifest, mount_point: String, auto_mount: bool) -> Regi
         meta_dir: m.meta_dir.clone(),
         mount_point,
         auto_mount,
+        raid_mode: Some(m.raid_mode),
         cache_mode: m.cache_mode,
         ram_cache_mb,
         cache_mb,
@@ -2364,6 +2365,8 @@ pub struct CreatePool {
     members: Vec<MemberInput>,
     name: String,
     drive_letter: char,
+    #[serde(default = "default_raid_mode")]
+    raid_mode: RaidMode,
     compression: CompressionCodec,
     cache_mode: CacheMode,
     #[serde(default = "crate::config::default_ram_cache_mb")]
@@ -2376,6 +2379,32 @@ pub struct CreatePool {
     auto_tier_enabled: bool,
     auto_mount: bool,
     mount_now: bool,
+}
+
+fn default_raid_mode() -> RaidMode {
+    RaidMode::Raid0
+}
+
+fn validate_create_pool_request(
+    members_len: usize,
+    reserve_percent: u8,
+    raid_mode: RaidMode,
+) -> Result<()> {
+    if raid_mode == RaidMode::Raid5 && members_len < 2 {
+        return Err(t(
+            "RAID 5 풀은 USB를 2대 이상 선택해야 만들 수 있어요.",
+            "RAID 5 pools require at least 2 USB volumes.",
+        )
+        .into_owned());
+    }
+    if members_len == 0 || reserve_percent > 50 {
+        return Err(t(
+            "멤버 선택, 풀 이름과 OP 비율(0–50%)을 확인해 주세요.",
+            "Check the selected members, pool name, and OP percentage (0–50%).",
+        )
+        .into_owned());
+    }
+    Ok(())
 }
 
 fn cache_mb_to_bytes(cache_mb: u64) -> Result<u64> {
@@ -2537,6 +2566,7 @@ fn ensure_unassigned_members(selected: &[VolumeInfo]) -> Result<()> {
 #[tauri::command]
 pub async fn create_pool_wizard(app: AppHandle, req: CreatePool) -> Result<Value> {
     require_unexpired()?;
+    validate_create_pool_request(req.members.len(), req.reserve_percent, req.raid_mode)?;
     validate_usb_speed_limit_percent(req.usb_speed_limit_percent)?;
     background_logged(
         app.clone(),
@@ -2553,13 +2583,6 @@ pub async fn create_pool_wizard(app: AppHandle, req: CreatePool) -> Result<Value
             let name = new_pool_name(&cfg, &req.name)?;
             let (ram_cache_bytes, max_cache_bytes) = pool_cache_bytes(req.ram_cache_mb, req.cache_mb)?;
             let job = state.job(req.job_id)?;
-            if req.members.is_empty() || req.reserve_percent > 50 {
-                return Err(t(
-                    "멤버 선택, 풀 이름과 OP 비율(0–50%)을 확인해 주세요.",
-                    "Check the selected members, pool name, and OP percentage (0–50%).",
-                )
-                .into_owned());
-            }
             let mount_point = drive_point(&cfg, req.drive_letter)?;
             let root = mount_root(&cfg.mount_root)?;
             let meta = mount_root(&cfg.pool_root)?;
@@ -2612,6 +2635,7 @@ pub async fn create_pool_wizard(app: AppHandle, req: CreatePool) -> Result<Value
                 PoolInitOptions {
                     pool_name: name.to_owned(),
                     meta_dir: Some(meta.join(Uuid::new_v4().to_string())),
+                    raid_mode: req.raid_mode,
                     cache_mode: req.cache_mode,
                     ram_cache_bytes,
                     max_cache_bytes,
@@ -3072,7 +3096,11 @@ fn pool_detail_for_state(state: &AppState, pool_id: &str) -> Result<Value> {
         "offline"
     };
     let mut detail = json!({ "pool": pool, "status": status, "space": null, "masking": null });
+    if let Some(mode) = pool.raid_mode {
+        detail["raid_mode"] = json!(mode);
+    }
     if let Some(engine) = engine {
+        detail["raid_mode"] = json!(engine.manifest().raid_mode);
         detail["reserve_percent"] = json!(engine.manifest().reserve_percent);
         detail["faulted"] = json!(engine.is_faulted());
         detail["masking"] = json!(engine.manifest().payload_mask_key.is_some());
@@ -3109,6 +3137,7 @@ fn pool_detail_for_state(state: &AppState, pool_id: &str) -> Result<Value> {
         };
         match inspection {
             Ok(info) => {
+                detail["raid_mode"] = json!(info.manifest.raid_mode);
                 detail["reserve_percent"] = json!(info.manifest.reserve_percent);
                 detail["masking"] = json!(info.manifest.payload_mask_key.is_some());
                 detail["space"] = json!(SpaceSnapshot::from(usbpool_core::VolumeSpace {
@@ -3699,7 +3728,64 @@ mod tests {
         assert!(!is_expired_on("2027-06-06", valid_until));
         assert!(is_expired_on("2027-06-07", valid_until));
     }
-    use usbpool_core::{io::shard_path, RaidMode};
+
+    fn create_pool_request_json() -> Value {
+        json!({
+            "job_id": "test-job",
+            "members": [{
+                "volume_guid": "test-volume",
+                "backup": false,
+                "allow_data_loss": false,
+                "fingerprint": "test-fingerprint"
+            }],
+            "name": "Test pool",
+            "drive_letter": "M",
+            "compression": "none",
+            "cache_mode": "write-through",
+            "reserve_percent": 0,
+            "auto_tier_enabled": false,
+            "auto_mount": false,
+            "mount_now": false
+        })
+    }
+
+    #[test]
+    fn create_pool_raid_mode_defaults_to_raid0_and_deserializes_explicit_raid5() {
+        // The GUI must keep old clients compatible by defaulting an omitted RAID choice to RAID 0.
+        let defaulted = serde_json::from_value::<CreatePool>(create_pool_request_json()).unwrap();
+        assert_eq!(defaulted.raid_mode, RaidMode::Raid0);
+
+        // The wizard's explicit RAID 5 selection must survive the IPC JSON boundary unchanged.
+        let mut request = create_pool_request_json();
+        request
+            .as_object_mut()
+            .unwrap()
+            .insert("raid_mode".into(), json!("raid5"));
+        let explicit = serde_json::from_value::<CreatePool>(request).unwrap();
+        assert_eq!(explicit.raid_mode, RaidMode::Raid5);
+    }
+
+    #[test]
+    fn create_pool_validation_enforces_raid5_minimum_and_existing_limits() {
+        // RAID 5 with fewer than two members must be rejected by request validation, before the
+        // wizard reaches its pool initialization and formatting path.
+        assert!(validate_create_pool_request(0, 10, RaidMode::Raid5).is_err());
+        assert!(validate_create_pool_request(1, 10, RaidMode::Raid5).is_err());
+        assert!(validate_create_pool_request(2, 10, RaidMode::Raid5).is_ok());
+
+        // Preserve the existing rule that every mode needs a member, while RAID 0 still permits one.
+        assert!(validate_create_pool_request(0, 10, RaidMode::Raid0).is_err());
+        assert!(validate_create_pool_request(1, 10, RaidMode::Raid0).is_ok());
+
+        // The existing reserve range remains inclusive at 0 and 50 percent for both RAID modes.
+        assert!(validate_create_pool_request(1, 0, RaidMode::Raid0).is_ok());
+        assert!(validate_create_pool_request(1, 50, RaidMode::Raid0).is_ok());
+        assert!(validate_create_pool_request(1, 51, RaidMode::Raid0).is_err());
+        assert!(validate_create_pool_request(2, 50, RaidMode::Raid5).is_ok());
+        assert!(validate_create_pool_request(2, 51, RaidMode::Raid5).is_err());
+    }
+
+    use usbpool_core::io::shard_path;
 
     const VERIFICATION_FILE_SIZE: usize = 1024 * 1024;
 
@@ -3826,6 +3912,7 @@ mod tests {
             meta_dir: PathBuf::from(format!("unused-{pool_id}")),
             mount_point: "Z:".into(),
             auto_mount,
+            raid_mode: None,
             cache_mode: CacheMode::WriteBack,
             compression: CompressionCodec::Zstd,
             usb_speed_limit_percent: crate::config::default_usb_speed_limit_percent(),
@@ -3839,6 +3926,23 @@ mod tests {
         let mut config = GuiConfig::default();
         config.pools = pools;
         AppState::new(config, temp.join("gui-config.json"))
+    }
+
+    fn init_test_raid5_pool(temp: &Path) -> PoolManifest {
+        let roots = (0..2)
+            .map(|index| temp.join(format!("raid5-member-{index}/.usbpool")))
+            .collect::<Vec<_>>();
+        let manifest = PoolEngine::init(
+            &roots,
+            PoolInitOptions {
+                pool_name: "RAID 5 GUI test".into(),
+                meta_dir: Some(temp.join("raid5-metadata")),
+                raid_mode: RaidMode::Raid5,
+                ..PoolInitOptions::default()
+            },
+        )
+        .unwrap();
+        manifest
     }
 
     #[test]
@@ -3888,6 +3992,18 @@ mod tests {
                 "이미 등록된 풀이에요." | "This pool is already registered."
             ));
         }
+    }
+
+    #[test]
+    fn registration_captures_raid_mode_from_manifest() {
+        // Registration persists the inspected manifest's RAID mode so offline pools keep a
+        // useful mode fallback after GUI restart.
+        let temp = tempfile::tempdir().unwrap();
+        let manifest = init_test_raid5_pool(temp.path());
+
+        let registered = registration(&manifest, "M:".into(), false);
+
+        assert_eq!(registered.raid_mode, Some(RaidMode::Raid5));
     }
 
     #[test]
@@ -4034,7 +4150,32 @@ mod tests {
         assert_eq!(detail["metadata_missing"], true);
         assert!(detail["space"].is_null());
         assert!(detail["masking"].is_null());
+        // A legacy registration with no saved mode stays unknown while inspection is blocked.
+        assert!(detail.get("raid_mode").is_none());
         assert!(detail.get("error").is_none(), "{detail}");
+    }
+
+    #[test]
+    fn pool_detail_uses_registered_raid_mode_for_offline_and_draining_pools() {
+        // An older registration may have no readable manifest yet; offline and draining details
+        // must still report the saved RAID mode instead of dropping that useful fallback.
+        let temp = tempfile::tempdir().unwrap();
+        let mut pool = auto_mount_pool("offline", false);
+        pool.meta_dir = temp.path().join("missing-metadata");
+        pool.raid_mode = Some(RaidMode::Raid5);
+
+        let offline_state = auto_mount_state(temp.path(), vec![pool.clone()]);
+        let offline = pool_detail_for_state(&offline_state, "offline").unwrap();
+        assert_eq!(offline["status"], "offline");
+        assert_eq!(offline["metadata_missing"], true);
+        assert_eq!(offline["raid_mode"], "raid5");
+
+        let draining_state = auto_mount_state(temp.path(), vec![pool]);
+        draining_state.draining.lock_recover().insert("offline".into());
+        let draining = pool_detail_for_state(&draining_state, "offline").unwrap();
+        assert_eq!(draining["status"], "draining");
+        assert_eq!(draining["raid_mode"], "raid5");
+        assert!(draining.get("error").is_none(), "{draining}");
     }
 
     #[test]

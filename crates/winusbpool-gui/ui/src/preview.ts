@@ -10,6 +10,7 @@ const pool = {
   meta_dir: '%LOCALAPPDATA%\\winusbpool\\pools\\preview',
   mount_point: 'Z:',
   auto_mount: true,
+  raid_mode: 'raid5',
   cache_mode: 'write-back',
   ram_cache_mb: 512,
   cache_mb: 4096,
@@ -44,12 +45,12 @@ const space = {
 const archive = {
   ...pool, pool_id: 'preview-archive', name: 'ArchivePool', mount_point: 'Y:',
   meta_dir: '%LOCALAPPDATA%\\winusbpool\\pools\\ArchivePool', auto_mount: false,
-  ram_cache_mb: 256, cache_mb: 1024, compression: 'lz4',
+  raid_mode: 'raid0', ram_cache_mb: 256, cache_mb: 1024, compression: 'lz4',
 } as const;
 const media = {
   ...pool, pool_id: 'preview-media', name: 'MediaScratch', mount_point: 'X:',
   meta_dir: '%LOCALAPPDATA%\\winusbpool\\pools\\MediaScratch', auto_mount: false,
-  ram_cache_mb: 256, cache_mb: 0, compression: 'none', auto_tier_enabled: false,
+  raid_mode: 'raid0', ram_cache_mb: 256, cache_mb: 0, compression: 'none', auto_tier_enabled: false,
 } as const;
 const archiveMembers = makeMembers(archive.name, [128, 64]);
 const mediaMembers = makeMembers(media.name, [64, 0]);
@@ -102,9 +103,9 @@ export const previewProtection: Protection = {
 };
 
 export const previewDetails: PoolDetail[] = [
-  { pool, space, status: 'mounted', masking: true, reserve_percent: 15 },
-  { pool: archive, space: archiveSpace, status: 'offline', masking: true, reserve_percent: 15 },
-  { pool: media, space: mediaSpace, status: 'offline', faulted: true, masking: null, reserve_percent: 15 },
+  { pool, raid_mode: pool.raid_mode, space, status: 'mounted', masking: true, reserve_percent: 15 },
+  { pool: archive, raid_mode: archive.raid_mode, space: archiveSpace, status: 'offline', masking: true, reserve_percent: 15 },
+  { pool: media, raid_mode: media.raid_mode, space: mediaSpace, status: 'offline', faulted: true, masking: null, reserve_percent: 15 },
 ];
 export const previewHistory: Telemetry[] = Array.from({ length: 60 }, (_, i) => ({
   pool_id: pool.pool_id,

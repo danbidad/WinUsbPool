@@ -453,7 +453,7 @@ fn sample(app: &AppHandle) {
     }
 }
 
-pub fn start_monitoring(app: &AppHandle) -> Result<()> {
+pub fn start_hotplug_watcher(app: &AppHandle) -> Result<()> {
     let hotplug = app.clone();
     let watcher = fallible(HotplugWatcher::start(move |event| {
         let message = match event {
@@ -477,6 +477,11 @@ pub fn start_monitoring(app: &AppHandle) -> Result<()> {
         }
     }))?;
     *app.state::<AppState>().watcher.lock_recover() = Some(watcher);
+    Ok(())
+}
+
+pub fn start_monitoring(app: &AppHandle) -> Result<()> {
+    start_hotplug_watcher(app)?;
     let telemetry = app.clone();
     fallible(
         thread::Builder::new()
@@ -515,6 +520,7 @@ mod tests {
             meta_dir: temp.path().join("meta"),
             mount_point: "Z:".into(),
             auto_mount: false,
+            raid_mode: None,
             cache_mode: usbpool_core::CacheMode::WriteBack,
             ram_cache_mb: crate::config::default_ram_cache_mb(),
             cache_mb: crate::config::default_cache_mb(),

@@ -1,6 +1,6 @@
-import { badge, button, empty, header, html, size } from '../components';
+import { badge, button, empty, header, html, poolStatus, size } from '../components';
 import { t } from '../i18n';
-import type { RegisteredPool, Volume } from '../types';
+import type { PoolSnapshot, RegisteredPool, Volume } from '../types';
 
 export function formattable(volume: Volume): boolean {
   return volume.has_media && !volume.is_system_protected && !volume.pool_membership
@@ -44,16 +44,30 @@ function mergeBlockText(reason: string): string {
   }
 }
 
+function isPoolUnmounted(snap: PoolSnapshot): boolean {
+  return !snap.drain && snap.detail?.status === 'offline';
+}
+
 function volumeRow(v: Volume, partitionCount: number, preview: boolean, pools: RegisteredPool[],
-  columns: string[]): string {
+  snapshot: (poolId: string) => PoolSnapshot, hasOfflinePool: boolean, columns: string[]): string {
   const editable = formattable(v);
   const switchable = v.has_media && !v.is_system_protected;
+  const membership = v.pool_membership;
+  const owner = membership && pools.some(p => p.pool_id === membership.pool_id) ? snapshot(membership.pool_id) : undefined;
+  const ownerLocked = owner !== undefined && !isPoolUnmounted(owner);
+  const ownerHint = ownerLocked
+    ? owner.detail
+      ? t('소속 풀을 먼저 안전 언마운트해 주세요.', 'Safely unmount the owning pool first.')
+      : t('소속 풀 상태를 확인하고 있어요.', 'Checking the owning pool status.')
+    : '';
+  const addHint = hasOfflinePool ? '' : t('멤버를 추가하려면 오프라인 상태인 풀이 있어야 해요.',
+    'At least one pool must be offline to add a member.');
   const diskInfo = v.disk_number != null && partitionCount >= 2
     ? t(`디스크 ${v.disk_number} · 파티션 ${partitionCount}개 · 전체 ${size(v.disk_total_bytes)}`,
         `Disk ${v.disk_number} · ${partitionCount} partitions · ${size(v.disk_total_bytes)} total`)
     : '';
-  const status = v.pool_membership
-    ? membershipBadge(v.pool_membership, pools)
+  const status = membership
+    ? membershipBadge(membership, pools)
     : v.is_system_protected ? badge(t('보호됨', 'Protected'), 'amber')
       : v.has_media ? badge(t('미할당', 'Unassigned'), 'emerald') : badge(t('미디어 없음', 'No media'));
   return `<tr class="volume-row" role="row">
@@ -61,7 +75,7 @@ function volumeRow(v: Volume, partitionCount: number, preview: boolean, pools: R
       ${diskInfo ? `<div class="small muted">${html(diskInfo)}</div>` : ''}</td>
     <td role="cell" data-label="${columns[1]}"><div class="path">${volumePaths(v).map(path => `<div>${html(path)}</div>`).join('') || '—'}</div>
       ${switchable ? button(v.drive_letter ? t('폴더 마운트', 'Mount in folder') : t('문자 복원', 'Restore letter'),
-        v.drive_letter ? 'folder' : 'restore', v.volume_guid, 'mini', preview) : ''}</td>
+        v.drive_letter ? 'folder' : 'restore', v.volume_guid, 'mini', preview || ownerLocked, ownerHint) : ''}</td>
     <td role="cell" data-label="${columns[2]}"><div>${html(v.filesystem || '—')}</div>
       ${editable ? button(isExfat(v) ? t('데이터 지우기', 'Clear data') : t('exFAT 포맷', 'Format as exFAT'),
         'format', v.volume_guid, 'mini danger', preview) : ''}
@@ -72,13 +86,17 @@ function volumeRow(v: Volume, partitionCount: number, preview: boolean, pools: R
       ? `<div class="small muted">${t('여유', 'Free')} ${size(v.free_bytes)}</div>` : ''}</td>
     <td role="cell" data-label="${columns[4]}">${status}
       ${v.protection_reason ? `<div class="small muted">${html(v.protection_reason)}</div>` : ''}
-      ${switchable && v.pool_membership ? `<div>${button(t('할당 해제', 'Release assignment'),
-        'reset-assignment', v.volume_guid, 'mini', preview)}</div>` : ''}
-      ${editable && pools.length ? `<div>${button(t('풀에 추가', 'Add to pool'), 'add', v.volume_guid, 'mini')}</div>` : ''}</td>
+      ${ownerHint ? `<div class="small muted">${html(ownerHint)}</div>` : ''}
+      ${switchable && membership ? `<div>${button(t('할당 해제', 'Release assignment'),
+        'reset-assignment', v.volume_guid, 'mini', preview || ownerLocked, ownerHint)}</div>` : ''}
+      ${editable && pools.length ? `<div>${button(t('풀에 추가', 'Add to pool'),
+        'add', v.volume_guid, 'mini', !hasOfflinePool, addHint)}</div>` : ''}</td>
   </tr>`;
 }
 
-export function volumesView(volumes: Volume[], showEmpty: boolean, preview: boolean, pools: RegisteredPool[]): string {
+export function volumesView(volumes: Volume[], showEmpty: boolean, preview: boolean, pools: RegisteredPool[],
+  snapshot: (poolId: string) => PoolSnapshot): string {
+  const hasOfflinePool = pools.some(p => poolStatus(snapshot(p.pool_id)) === 'offline');
   const connected = volumes.filter(v => v.has_media).length;
   const connectedByDisk = new Map<number, number>();
   for (const v of volumes) {
@@ -97,7 +115,7 @@ export function volumesView(volumes: Volume[], showEmpty: boolean, preview: bool
     ${volumes.length ? `<div class="table-wrap"><table class="volume-table" role="table"><thead role="rowgroup"><tr role="row">${columns.map(c => `<th scope="col" role="columnheader">${c}</th>`).join('')}</tr></thead>
       <tbody role="rowgroup">${volumes.map(v => {
         const count = v.disk_number == null ? 0 : Math.max(v.disk_partition_count, connectedByDisk.get(v.disk_number) ?? 0);
-        return volumeRow(v, count, preview, pools, columns);
+        return volumeRow(v, count, preview, pools, snapshot, hasOfflinePool, columns);
       }).join('')}</tbody></table></div>`
       : `<div class="panel-body">${empty(t('표시할 USB 볼륨이 없어요.', 'No USB volumes to display.'))}</div>`}
     </section>`;
