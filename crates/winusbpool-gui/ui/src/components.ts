@@ -127,7 +127,7 @@ export function toggle(label: string, name: string, checked: boolean): string {
 export function cacheSizeFields(ram: string | number, disk: string | number, minRam = 16): string {
   return field(t('RAM 캐시 (MiB)', 'RAM cache (MiB)'),
     `<input class="input" name="ram_cache_mb" value="${html(ram)}" type="number" required min="${minRam}" max="65536">`) +
-    field(t('로컬 디스크 캐시 한도 (MiB, 0은 RAM 전용)', 'Local disk cache limit (MiB, 0 is RAM-only)'),
+    field(t('로컬 디스크 캐시 한도 (MiB)', 'Disk cache limit (MiB)'),
       `<input class="input" name="cache_mb" value="${html(disk)}" type="number" required min="0" max="1048576">`);
 }
 

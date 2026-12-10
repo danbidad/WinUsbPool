@@ -813,9 +813,7 @@ async function connect(): Promise<void> {
   ]);
   const startup = await Promise.allSettled([
     call<{ version: string; build_time: string; valid_until: string; expired: boolean; system_language: string; winfsp_error: string | null }>('get_app_info').then(app => {
-      currentVersion = app.version;
-      element('version').textContent = app.build_time;
-      element('version').title = 'v' + app.version;
+      setBrandMeta(app.version, app.build_time);
       systemLanguage = app.system_language;
       winfspError = app.winfsp_error;
       validUntil = app.valid_until;
@@ -830,6 +828,13 @@ async function connect(): Promise<void> {
   await refresh();
 }
 
+function setBrandMeta(version: string, buildTime: string) {
+  currentVersion = version;
+  const versionText = 'v' + version;
+  element('version').textContent = versionText;
+  element('buildTime').textContent = buildTime;
+}
+
 document.querySelector<HTMLElement>('.win-controls')!.hidden = !desktop;
 element('quitApp').hidden = !desktop;
 setLocale(config.language, systemLanguage);
@@ -838,8 +843,6 @@ render();
 window.setInterval(refreshExpiry, 1000);
 if (desktop) void connect().catch(report);
 else void import('../../src-tauri/tauri.conf.json').then(({ default: metadata }) => {
-  currentVersion = metadata.version;
-  element('version').textContent = __BUILD_TIME__;
-  element('version').title = 'v' + metadata.version;
+  setBrandMeta(metadata.version, __BUILD_TIME__);
   updateDialogInfo({ currentVersion, validUntil, expired });
 });

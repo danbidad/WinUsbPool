@@ -102,8 +102,9 @@ h1, h2, h3, p, dl, dd { margin: 0; }
   border-bottom: 1px solid var(--line);
 }
 .brand { display: flex; flex: 1; align-items: center; gap: 10px; min-width: max-content; }
-.brand-name { display: flex; align-items: baseline; gap: 8px; line-height: 1.2; }
+.brand-name { display: flex; align-items: center; gap: 8px; line-height: 1.2; }
 .brand-name strong { font-size: 16px; font-weight: 650; letter-spacing: -.02em; }
+.brand-meta { display: flex; flex-direction: column; gap: 1px; line-height: 1.15; color: var(--muted); }
 .brand-mark {
   display: grid;
   place-items: center;
@@ -116,7 +117,8 @@ h1, h2, h3, p, dl, dd { margin: 0; }
 }
 .brand-mark svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.5; }
 .mark { font-size: 21px; }
-.version { color: var(--muted); font-size: 11px; }
+.version { font-size: 11px; font-weight: 500; }
+.build-time { font-size: 9.5px; }
 .top-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; }
 .language { min-height: 32px; max-width: 122px; padding: 3px 26px 3px 9px; font-size: 12px; }
 .quit-app { min-height: 38px; color: var(--bad); }
@@ -457,6 +459,8 @@ h3 { font-size: 13.5px; line-height: 1.45; font-weight: 650; }
 /* Forms and builders */
 .stack { display: grid; gap: 14px; align-content: start; }
 .split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: start; }
+.split:has(> .field) { align-items: end; }
+.split > .field { margin-bottom: 0; }
 .settings-grid .panel, .builder .panel { min-width: 0; }
 .settings-grid select, .builder select, .dialog-body select { min-width: 0; width: 100%; }
 .settings-grid .field-hint { margin: -6px 0 13px; }
@@ -464,12 +468,14 @@ h3 { font-size: 13.5px; line-height: 1.45; font-weight: 650; }
 .control-row:last-child { margin-bottom: 0; }
 .control-row input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); }
 .field { display: grid; gap: 5px; margin-bottom: 13px; font-weight: 550; }
+.field > span { word-break: keep-all; }
+.field select { font-weight: 400; }
 .field:last-child { margin-bottom: 0; }
 .input { min-width: 0; width: 100%; font-weight: 400; }
 .field .hint { font-weight: 400; }
 .builder { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(245px, 1fr); gap: 14px; align-items: start; }
 .builder .panel-head { justify-content: flex-start; gap: 8px; }
-.builder .split { grid-template-columns: repeat(auto-fit, minmax(min(100%, 133px), 1fr)); gap: 11px; }
+.builder .split { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 11px; }
 .builder .split .field { margin-bottom: 0; }
 .raid-fieldset { border: 0; min-width: 0; padding: 0; margin: 13px 0 0; }
 .raid-fieldset legend { padding: 0; margin-bottom: 5px; font-weight: 550; }
@@ -499,6 +505,7 @@ h3 { font-size: 13.5px; line-height: 1.45; font-weight: 650; }
 .advanced { margin: 12px 0; }
 .advanced summary { color: var(--accent); font-weight: 550; }
 .advanced > div { margin-top: 10px; }
+.advanced > .split { margin-bottom: 13px; }
 .dialog-body fieldset { border: 0; padding: 0; margin: 8px 0 0; min-width: 0; }
 .dialog-body .pool-settings-fields { align-items: end; margin-bottom: 12px; }
 .pool-settings-fields .field { margin-bottom: 0; }
@@ -627,6 +634,7 @@ dialog::backdrop { background: #07111688; }
   .settings-grid, .builder { grid-template-columns: minmax(0, 1fr); }
 }
 @container workspace (width < 365px) {
+  .builder .split { grid-template-columns: minmax(0, 1fr); }
   .tree-branches .device { grid-template-columns: auto minmax(0, 1fr); }
   .tree-branches .device > .tag { grid-column: 2; grid-row: 3; white-space: normal; }
 }

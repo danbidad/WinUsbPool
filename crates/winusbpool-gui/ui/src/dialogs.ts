@@ -707,13 +707,13 @@ export function poolSettingsDialog(pool: RegisteredPool, letters: string[], prev
         ${driveOptions.map(letter => choice(letter, letter + ':', currentLetter)).join('')}</select>`)}
       ${field(t('압축', 'Compression'), select('compression', ['zstd', 'lz4', 'none'].map(codec => choice(codec, codec, pool.compression)).join('')))}
       ${field(t('쓰기 캐시 모드', 'Write cache mode'), select('cache_mode', ['write-back', 'write-through'].map(mode => choice(mode, mode, pool.cache_mode)).join('')))}
-      ${field(t('USB 속도 제한 (%, 100은 무제한)', 'USB speed limit (%, 100 is unlimited)'),
+      ${field(t('USB 속도 제한 (%)', 'USB speed limit (%)'),
         textInput('usb_speed_limit_percent', String(pool.usb_speed_limit_percent ?? 100), 'type="number" required min="1" max="100" step="1"'))}
       ${cacheSizeFields(pool.ram_cache_mb, pool.cache_mb)}
     </div>
     ${toggle(t('Hot/Cold 자동 티어링', 'Automatic hot/cold tiering'), 'tier', pool.auto_tier_enabled)}
     ${toggle(t('Windows 시작 시 자동 마운트', 'Auto-mount at Windows startup'), 'auto_mount', pool.auto_mount)}
-    <p class="small muted">${t('압축·캐시·USB 속도 제한 변경은 다음 마운트 시 적용됩니다.', 'Changes to compression, cache, and the USB speed limit take effect on the next mount.')}</p>`;
+    <p class="small muted">${t('USB 속도 제한 100%는 무제한, 로컬 디스크 캐시 한도 0 MiB는 RAM 전용입니다. 압축·캐시·USB 속도 제한 변경은 다음 마운트 시 적용됩니다.', 'A 100% USB speed limit means unlimited; a 0 MiB disk cache limit means RAM-only. Changes to compression, cache, and the USB speed limit take effect on the next mount.')}</p>`;
   show(t('풀 설정', 'Pool settings'), body, submitButton(t('저장', 'Save')), async values => {
     const ramCacheMb = Number(values.get('ram_cache_mb'));
     const cacheMb = Number(values.get('cache_mb'));
@@ -999,12 +999,13 @@ export function builder(cfg: Config, volumes: Volume[], letters: string[], previ
           ${field(t('수명 보호 예약 (%)', 'Endurance reserve (%)'), textInput('reserve', str(draft, 'reserve') || '0', 'type="number" required min="0" max="50"'))}
           ${field(t('압축', 'Compression'), select('compression', ['zstd', 'lz4', 'none'].map(c => choice(c, c, str(draft, 'compression') || 'zstd')).join('')))}
           ${field(t('쓰기 캐시 모드', 'Write cache mode'), select('cache', ['write-back', 'write-through'].map(c => choice(c, c, str(draft, 'cache') || 'write-back')).join('')))}
-          ${field(t('USB 속도 제한 (%, 100은 무제한)', 'USB speed limit (%, 100 is unlimited)'),
+          ${field(t('USB 속도 제한 (%)', 'USB speed limit (%)'),
             textInput('limit', str(draft, 'limit') || '100', 'type="number" required min="1" max="100" step="1"'))}
           ${cacheSizeFields(initial ? 512 : str(draft, 'ram_cache_mb'), initial ? 4096 : str(draft, 'cache_mb'))}
         </div>
         ${toggle(t('Hot/Cold 자동 티어링', 'Automatic hot/cold tiering'), 'tier', checked('tier', true))}
         ${toggle(t('Windows 시작 시 자동 마운트', 'Auto-mount at Windows startup'), 'auto', checked('auto', false))}
+        <p class="small muted">${t('USB 속도 제한 100%는 무제한, 로컬 디스크 캐시 한도 0 MiB는 RAM 전용입니다.', 'A 100% USB speed limit means unlimited; a 0 MiB disk cache limit means RAM-only.')}</p>
       </details>
       <p class="inline-feedback" id="builderError" role="alert"></p>
       <button type="submit" class="button primary" ${preview || !candidates.length || !letters.length ? 'disabled' : ''}>${t('생성 내용 확인', 'Review pool setup')}</button>
