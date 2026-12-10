@@ -5,7 +5,7 @@
 WinUsbPool은 용량과 속도가 서로 다른 USB 메모리·USB SSD를 하나의 풀로 구성하고, 로컬 SSD 캐시와 압축·패킹·자동 티어링을 결합해 실제 사용 성능을 끌어올리는 Windows용 가상 파일시스템입니다. 32 GB, 64 GB, 128 GB처럼 크기가 다른 장치도 함께 사용할 수 있으며, USB 한 개만으로도 풀을 만들 수 있습니다.
 
 > [!WARNING]
-> **이 소프트웨어는 아직 초기 버전(0.2.0)입니다. 풀은 백업이 아닙니다.**
+> **이 소프트웨어는 아직 초기 버전(0.2.1)입니다. 풀은 백업이 아닙니다.**
 > RAID 0 구성에서는 멤버 하나만 분리되거나 손상돼도 풀 전체 데이터를 잃을 수 있습니다. 중요한 데이터는 반드시 별도의 물리 디스크나 클라우드에 백업하세요. GUI의 풀 생성·멤버 추가·포맷 기능은 선택한 USB의 기존 데이터를 삭제할 수 있습니다.
 
 ## 주요 특징
@@ -205,7 +205,7 @@ usbpool.exe mount --meta D:\WinUsbPool\WorkPool --drive Z: --degraded
 
 - 기본 **payload masking은 암호화가 아닙니다.** 현재 매니페스트에 마스킹 키가 함께 기록되므로 USB를 분실했을 때의 기밀성을 보장하지 않습니다. 민감한 데이터는 별도의 검증된 암호화 수단으로 보호하세요.
 - `protect apply`는 백엔드 폴더를 Defender와 Windows Search 검사/색인에서 제외하고 NTFS 압축을 해제합니다. 제외 경로는 보안 검사 범위에서 빠지므로 필요한 경로에만 적용하세요.
-- MSI의 WinFsp 자동 설치를 건너뛰려면 `msiexec /i WinUsbPool_0.2.0_x64_en-US.msi MSIINSTALLWINFSP=0`을 사용할 수 있습니다. 이 경우 WinFsp를 직접 설치해야 합니다.
+- MSI의 WinFsp 자동 설치를 건너뛰려면 `msiexec /i WinUsbPool_0.2.1_x64_en-US.msi MSIINSTALLWINFSP=0`을 사용할 수 있습니다. 이 경우 WinFsp를 직접 설치해야 합니다.
 
 ### GUI 사용 기한
 
