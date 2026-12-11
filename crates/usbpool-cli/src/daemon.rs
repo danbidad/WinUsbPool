@@ -154,6 +154,7 @@ fn handle_request(
             members,
             meta_dir,
             degraded,
+            network_mode,
         } => response((|| {
             if mounts.contains_key(&pool_id) {
                 return Err(io::Error::new(
@@ -208,6 +209,7 @@ fn handle_request(
                     mount_point,
                     volume_label: None,
                     debug: false,
+                    network_mode,
                 },
             )
             .inspect_err(|_| {
@@ -482,6 +484,7 @@ mod tests {
                 mount_point,
                 volume_label: Some("USBPOOL ORDER TEST".into()),
                 debug: false,
+                network_mode: false,
             },
         )
         .unwrap();
@@ -499,6 +502,7 @@ mod tests {
                 members: vec![temp.path().join("missing-member")],
                 meta_dir: temp.path().join("missing-meta"),
                 degraded: false,
+                network_mode: false,
             },
         );
         match duplicate {

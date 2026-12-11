@@ -13,8 +13,8 @@ cd crates\winusbpool-gui\ui
 $env:TAURI_SIGNING_PRIVATE_KEY = 'C:\secure\winusbpool-updater.key'
 try {
     npm run tauri build
-    # 결과: target\release\bundle\msi\WinUsbPool_0.2.1_x64_en-US.msi
-    # 서명: target\release\bundle\msi\WinUsbPool_0.2.1_x64_en-US.msi.sig
+    # 결과: target\release\bundle\msi\WinUsbPool_0.3.0_x64_en-US.msi
+    # 서명: target\release\bundle\msi\WinUsbPool_0.3.0_x64_en-US.msi.sig
 } finally {
     Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY, Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
 }
@@ -45,13 +45,13 @@ try {
 
 ```json
 {
-  "version": "0.2.1",
+  "version": "0.3.0",
   "notes": "업데이트 릴리스 노트",
   "pub_date": "2026-12-09T00:00:00Z",
   "platforms": {
     "windows-x86_64": {
-      "url": "https://github.com/danbidad/WinUsbPool/releases/download/v0.2.1/WinUsbPool_0.2.1_x64_en-US.msi",
-      "signature": "<WinUsbPool_0.2.1_x64_en-US.msi.sig 파일 내용 전체>"
+      "url": "https://github.com/danbidad/WinUsbPool/releases/download/v0.3.0/WinUsbPool_0.3.0_x64_en-US.msi",
+      "signature": "<WinUsbPool_0.3.0_x64_en-US.msi.sig 파일 내용 전체>"
     }
   }
 }
@@ -68,7 +68,7 @@ try {
 - 시퀀스 6599(`InstallFinalize` 직전)에서 내장 WinFsp MSI를 `msiexec /qn /norestart`로
   사일런트 설치한다. 이미 설치돼 있어도 WinFsp는 인플레이스 업그레이드를 지원하므로
   안전하게 재실행된다(드라이버가 winfsp Rust crate의 winfsp-2.1 ABI와 맞게 유지됨).
-- 설치를 건너뛰려면: `msiexec /i WinUsbPool_0.2.1_x64_en-US.msi MSIINSTALLWINFSP=0`
+- 설치를 건너뛰려면: `msiexec /i WinUsbPool_0.3.0_x64_en-US.msi MSIINSTALLWINFSP=0`
 - MajorUpgrade: 같은 UpgradeCode로 업그레이드, 다운그레이드는 거부.
 - GUI의 WinFsp 미설치 감지는 런타임 `check_winfsp()`가 담당한다.
 

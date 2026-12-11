@@ -323,7 +323,7 @@ pub fn finish_fast_shutdown(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::{tray_menu_entries, TrayMenuEntry};
-    use crate::config::{default_cache_mb, default_ram_cache_mb, RegisteredPool};
+    use crate::config::{default_cache_mb, default_ram_cache_mb, MountMode, RegisteredPool};
     use std::collections::BTreeSet;
     use usbpool_core::{CacheMode, CompressionCodec};
     use TrayMenuEntry::Separator;
@@ -334,6 +334,7 @@ mod tests {
             name: name.into(),
             meta_dir: id.into(),
             mount_point: point.into(),
+            mount_mode: MountMode::Disk,
             auto_mount: false,
             raid_mode: None,
             cache_mode: CacheMode::WriteBack,

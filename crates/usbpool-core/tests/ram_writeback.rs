@@ -102,14 +102,19 @@ impl Fixture {
             .unwrap()
     }
 
-    fn committed_metadata(&self, id: u64) -> (u64, u32, i64, i64, i64) {
+    fn committed_metadata_opt(&self, id: u64) -> Option<(u64, u32, i64, i64, i64)> {
         self.db()
             .query_row(
                 "SELECT size, attributes, created_ns, modified_ns, accessed_ns FROM nodes WHERE id = ?1",
                 [id],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )
+            .optional()
             .unwrap()
+    }
+
+    fn committed_metadata(&self, id: u64) -> (u64, u32, i64, i64, i64) {
+        self.committed_metadata_opt(id).unwrap()
     }
 
     fn pack_entry(&self, id: u64) -> Option<PackEntry> {
@@ -251,6 +256,7 @@ fn assert_small_copy_persists(drain: bool) {
     let expected = bytes(0x5a01, 137);
     let id = pool.create_file("copied.bin", 0).unwrap().id;
     pool.note_file_opened(id);
+    wait_until(|| fixture.committed_metadata_opt(id).is_some());
     let before = fixture.committed_metadata(id);
 
     pool.set_file_size(id, expected.len() as u64).unwrap();
@@ -381,6 +387,7 @@ fn basic_info_commits_immediately_for_empty_and_flushed_files() {
     for (id, size) in [(empty, 0), (flushed, data.len() as u64)] {
         pool.set_file_times_and_attrs(id, Some(0x21), Some(101), Some(202), Some(303))
             .unwrap();
+        wait_until(|| fixture.committed_metadata_opt(id) == Some((size, 0x21, 101, 202, 303)));
         assert_eq!(fixture.committed_metadata(id), (size, 0x21, 101, 202, 303));
     }
     pool.note_file_closed(flushed);

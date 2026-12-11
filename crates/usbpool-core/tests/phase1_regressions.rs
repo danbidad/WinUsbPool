@@ -131,7 +131,9 @@ fn clean_file_flush_leaves_wal_and_flush_all_and_shutdown_checkpoint_it() {
     let f = Fixture::new();
     let pool = f.open(None);
 
+    let generation_before_create = f.live_generation();
     let clean = pool.create_file("clean", 0).unwrap();
+    wait_until(|| f.live_generation() > generation_before_create && f.wal_len() > 0);
     let live_after_create = f.live_generation();
     let main_before_flush = f.main_generation("before-clean-flush");
     assert!(live_after_create > main_before_flush);
@@ -153,6 +155,7 @@ fn clean_file_flush_leaves_wal_and_flush_all_and_shutdown_checkpoint_it() {
     assert_eq!(f.main_generation("after-flush-all"), live_after_flush);
 
     let after_flush_all = pool.create_file("after-flush-all", 0).unwrap();
+    wait_until(|| f.live_generation() > live_after_flush && f.wal_len() > 0);
     let live_before_shutdown = f.live_generation();
     assert!(live_before_shutdown > live_after_flush);
     assert!(f.wal_len() > 0);
@@ -181,7 +184,9 @@ fn idle_worker_passively_checkpoints_metadata_after_the_interval() {
     let f = Fixture::new();
     let pool = f.open(None);
 
+    let generation_before_create = f.live_generation();
     pool.create_file("periodic-checkpoint", 0).unwrap();
+    wait_until(|| f.live_generation() > generation_before_create && f.wal_len() > 0);
     let expected_generation = f.live_generation();
     let initial_main_generation = f.main_generation("before-periodic-checkpoint");
     assert!(expected_generation > initial_main_generation);

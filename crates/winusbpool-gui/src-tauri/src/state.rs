@@ -519,6 +519,7 @@ mod tests {
             name: "Test pool".into(),
             meta_dir: temp.path().join("meta"),
             mount_point: "Z:".into(),
+            mount_mode: crate::config::MountMode::Disk,
             auto_mount: false,
             raid_mode: None,
             cache_mode: usbpool_core::CacheMode::WriteBack,

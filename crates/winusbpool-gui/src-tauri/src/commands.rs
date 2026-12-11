@@ -48,7 +48,7 @@ use usbpool_win::backup::{inspect_quick_reviewed_disk_volume, inspect_reviewed_d
 
 use crate::{
     clock::{format_ymd, local_datetime},
-    config::{default_ram_cache_mb, GuiConfig, RegisteredPool, MIB},
+    config::{default_ram_cache_mb, GuiConfig, MountMode, RegisteredPool, MIB},
     diagnostics, fallible,
     i18n::{is_ko, resolved_language, set_language, t},
     log::{log, Level, LogEntry},
@@ -1675,7 +1675,12 @@ fn directory_bytes(dir: &Path) -> io::Result<u64> {
     Ok(bytes)
 }
 
-fn registration(m: &PoolManifest, mount_point: String, auto_mount: bool) -> RegisteredPool {
+fn registration(
+    m: &PoolManifest,
+    mount_point: String,
+    auto_mount: bool,
+    mount_mode: MountMode,
+) -> RegisteredPool {
     let ram_cache_mb = if m.ram_cache_bytes == 0 {
         default_ram_cache_mb()
     } else {
@@ -1687,6 +1692,7 @@ fn registration(m: &PoolManifest, mount_point: String, auto_mount: bool) -> Regi
         name: m.pool_name.clone(),
         meta_dir: m.meta_dir.clone(),
         mount_point,
+        mount_mode,
         auto_mount,
         raid_mode: Some(m.raid_mode),
         cache_mode: m.cache_mode,
@@ -1744,7 +1750,7 @@ pub async fn register_scanned_pool(
             }
             ensure_new_registration(&config, &manifest.pool_id, Some(&manifest.meta_dir))?;
             let mount_point = drive_point(&config, drive_letter)?;
-            let pool = registration(&manifest, mount_point, auto_mount);
+            let pool = registration(&manifest, mount_point, auto_mount, MountMode::Disk);
             state.update_config(|cfg| {
                 for member in scanned.found_members {
                     if let Some(guid) = member.volume_name {
@@ -2365,6 +2371,8 @@ pub struct CreatePool {
     members: Vec<MemberInput>,
     name: String,
     drive_letter: char,
+    #[serde(default)]
+    mount_mode: MountMode,
     #[serde(default = "default_raid_mode")]
     raid_mode: RaidMode,
     compression: CompressionCodec,
@@ -2446,6 +2454,7 @@ fn save_pool_cache(
     cache_mode: Option<CacheMode>,
     usb_speed_limit_percent: Option<u8>,
     drive_letter: Option<char>,
+    mount_mode: Option<MountMode>,
 ) -> Result<()> {
     pool_cache_bytes(ram_cache_mb, cache_mb)?;
     if let Some(pct) = usb_speed_limit_percent {
@@ -2474,6 +2483,7 @@ fn save_pool_cache(
         pool.cache_mb = cache_mb;
         pool.auto_tier_enabled = auto_tier_enabled && cache_mb > 0;
         pool.auto_mount = auto_mount.unwrap_or(pool.auto_mount);
+        pool.mount_mode = mount_mode.unwrap_or(pool.mount_mode);
         pool.compression = compression.unwrap_or(pool.compression);
         pool.cache_mode = cache_mode.unwrap_or(pool.cache_mode);
         pool.usb_speed_limit_percent =
@@ -2495,6 +2505,7 @@ pub async fn update_pool_cache(
     cache_mode: Option<CacheMode>,
     usb_speed_limit_percent: Option<u8>,
     drive_letter: Option<char>,
+    mount_mode: Option<MountMode>,
 ) -> Result<bool> {
     require_unexpired()?;
     background("update_pool_cache", move || {
@@ -2511,6 +2522,7 @@ pub async fn update_pool_cache(
             cache_mode,
             usb_speed_limit_percent,
             drive_letter,
+            mount_mode,
         )?;
         let mounted = state.mounts.lock_recover().contains_key(&pool_id);
         changed(&app);
@@ -2649,7 +2661,7 @@ pub async fn create_pool_wizard(app: AppHandle, req: CreatePool) -> Result<Value
                     ..PoolInitOptions::default()
                 },
             ))?;
-            let pool = registration(&manifest, mount_point, req.auto_mount);
+            let pool = registration(&manifest, mount_point, req.auto_mount, req.mount_mode);
             state.update_config(|cfg| {
                 for (index, m) in members.iter().enumerate() {
                     let record = cfg.record(&m.volume.volume_guid, m.volume.drive_letter, &m.label);
@@ -2721,6 +2733,7 @@ fn start_mount(
                 mount_point: pool.mount_point.clone(),
                 volume_label: Some(pool.name),
                 debug: false,
+                network_mode: pool.mount_mode == MountMode::Network,
             },
         )?;
         Ok(ActiveMount {
@@ -3766,6 +3779,17 @@ mod tests {
     }
 
     #[test]
+    fn create_pool_mount_mode_defaults_to_disk_and_accepts_network() {
+        let mut request = create_pool_request_json();
+        let defaulted: CreatePool = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(defaulted.mount_mode, MountMode::Disk);
+
+        request["mount_mode"] = json!("network");
+        let explicit: CreatePool = serde_json::from_value(request).unwrap();
+        assert_eq!(explicit.mount_mode, MountMode::Network);
+    }
+
+    #[test]
     fn create_pool_validation_enforces_raid5_minimum_and_existing_limits() {
         // RAID 5 with fewer than two members must be rejected by request validation, before the
         // wizard reaches its pool initialization and formatting path.
@@ -3911,6 +3935,7 @@ mod tests {
             name: format!("Pool {pool_id}"),
             meta_dir: PathBuf::from(format!("unused-{pool_id}")),
             mount_point: "Z:".into(),
+            mount_mode: MountMode::Disk,
             auto_mount,
             raid_mode: None,
             cache_mode: CacheMode::WriteBack,
@@ -4001,9 +4026,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let manifest = init_test_raid5_pool(temp.path());
 
-        let registered = registration(&manifest, "M:".into(), false);
-
+        let registered = registration(&manifest, "M:".into(), false, MountMode::Network);
         assert_eq!(registered.raid_mode, Some(RaidMode::Raid5));
+        assert_eq!(registered.mount_mode, MountMode::Network);
     }
 
     #[test]
@@ -4190,7 +4215,10 @@ mod tests {
         pool.auto_tier_enabled = true;
         let state = auto_mount_state(temp.path(), vec![pool]);
 
-        save_pool_cache(&state, &pool_id, 256, 0, true, None, None, None, None, None).unwrap();
+        save_pool_cache(
+            &state, &pool_id, 256, 0, true, None, None, None, None, None, None,
+        )
+        .unwrap();
 
         let in_memory = state.pool(&pool_id).unwrap();
         assert_eq!(in_memory.ram_cache_mb, 256);
@@ -4218,7 +4246,10 @@ mod tests {
         );
 
         for (requested, expected) in [(Some(true), true), (None, true), (Some(false), false)] {
-            save_pool_cache(&state, "media", 256, 512, true, requested, None, None, None, None).unwrap();
+            save_pool_cache(
+                &state, "media", 256, 512, true, requested, None, None, None, None, None,
+            )
+            .unwrap();
             assert_eq!(state.pool("media").unwrap().auto_mount, expected);
             let reloaded = GuiConfig::load(&temp.path().join("gui-config.json")).unwrap();
             assert_eq!(reloaded.pools[1].auto_mount, expected);
@@ -4227,7 +4258,7 @@ mod tests {
     }
 
     #[test]
-    fn saving_pool_options_persists_codec_cache_mode_and_usb_speed_limit() {
+    fn saving_pool_options_persists_codec_cache_mode_usb_speed_limit_and_mount_mode() {
         // Optional settings supplied by the Settings form must survive reopening the config.
         let temp = tempfile::tempdir().unwrap();
         let state = auto_mount_state(temp.path(), vec![auto_mount_pool("media", false)]);
@@ -4242,15 +4273,20 @@ mod tests {
             Some(CacheMode::WriteThrough),
             Some(64),
             None,
+            Some(MountMode::Network),
         )
         .unwrap();
-        save_pool_cache(&state, "media", 256, 512, true, None, None, None, None, None).unwrap();
+        save_pool_cache(
+            &state, "media", 256, 512, true, None, None, None, None, None, None,
+        )
+        .unwrap();
 
         let saved = GuiConfig::load(&temp.path().join("gui-config.json")).unwrap();
         let pool = &saved.pools[0];
         assert_eq!(pool.compression, CompressionCodec::Lz4);
         assert_eq!(pool.cache_mode, CacheMode::WriteThrough);
         assert_eq!(pool.usb_speed_limit_percent, 64);
+        assert_eq!(pool.mount_mode, MountMode::Network);
     }
 
     #[test]
@@ -4273,6 +4309,7 @@ mod tests {
                 Some(CompressionCodec::Lz4),
                 Some(CacheMode::WriteThrough),
                 Some(invalid),
+                None,
                 None,
             )
             .unwrap_err();
@@ -4299,7 +4336,8 @@ mod tests {
             .expect("test needs a free drive letter");
         let expected = format!("{letter}:");
         save_pool_cache(
-            &state, "media", 256, 512, true, None, None, None, None, Some(letter.to_ascii_lowercase()),
+            &state, "media", 256, 512, true, None, None, None, None,
+            Some(letter.to_ascii_lowercase()), None,
         )
         .unwrap();
 
@@ -4319,7 +4357,8 @@ mod tests {
         for letter in ['Z', 'A'] {
             let before = state.pool("media").unwrap();
             let error = save_pool_cache(
-                &state, "media", 256, 512, true, None, Some(CompressionCodec::Lz4), None, None, Some(letter),
+                &state, "media", 256, 512, true, None, Some(CompressionCodec::Lz4), None, None,
+                Some(letter), None,
             )
             .unwrap_err();
             assert!(matches!(error.as_str(),
@@ -4336,14 +4375,17 @@ mod tests {
         let state = auto_mount_state(temp.path(), vec![auto_mount_pool("media", false)]);
         state.draining.lock_recover().insert("media".into());
         let error = save_pool_cache(
-            &state, "media", 256, 512, true, None, None, None, None, Some('M'),
+            &state, "media", 256, 512, true, None, None, None, None, Some('M'), None,
         )
         .unwrap_err();
         assert!(matches!(error.as_str(),
             "드라이브 문자를 바꾸려면 먼저 풀을 안전 언마운트해 주세요."
                 | "Safely unmount the pool before changing its drive letter."));
         assert_eq!(state.pool("media").unwrap().mount_point, "Z:");
-        save_pool_cache(&state, "media", 256, 512, true, None, None, None, None, Some('z')).unwrap();
+        save_pool_cache(
+            &state, "media", 256, 512, true, None, None, None, None, Some('z'), None,
+        )
+        .unwrap();
     }
 
     fn temp_pool(temp: &Path) -> (RegisteredPool, Vec<PathBuf>) {
@@ -4362,7 +4404,12 @@ mod tests {
         )
         .unwrap();
         (
-            registration(&manifest, temp.join("mount").to_str().unwrap().into(), true),
+            registration(
+                &manifest,
+                temp.join("mount").to_str().unwrap().into(),
+                true,
+                MountMode::Disk,
+            ),
             roots,
         )
     }
@@ -4376,15 +4423,21 @@ mod tests {
     fn failed_or_panicking_mount_closes_metadata_and_allows_reopen() {
         let temp = tempfile::tempdir().unwrap();
         let (pool, roots) = temp_pool(temp.path());
-        let mount_failure = start_mount(pool.clone(), &roots, |_, _| {
+        let mount_failure = start_mount(pool.clone(), &roots, |_, opts| {
             assert!(pool.meta_dir.join("meta.db-wal").exists());
+            assert!(!opts.network_mode);
             Err("injected mount error".into())
         });
         assert_eq!(mount_failure.err().unwrap(), "injected mount error");
         assert_metadata_closed(&pool);
 
-        let mount_panic = start_mount(pool.clone(), &roots, |_, _| {
+        let network_pool = RegisteredPool {
+            mount_mode: MountMode::Network,
+            ..pool.clone()
+        };
+        let mount_panic = start_mount(network_pool, &roots, |_, opts| {
             assert!(pool.meta_dir.join("meta.db-wal").exists());
+            assert!(opts.network_mode);
             panic!("injected mount panic");
         });
         assert!(mount_panic.err().unwrap().contains("injected mount panic"));
@@ -4621,7 +4674,7 @@ mod tests {
         let _guard = state.begin_operation().unwrap();
         mount_locked(&state, &pool.pool_id, &roots).unwrap();
         let error = save_pool_cache(
-            &state, &pool.pool_id, 256, 512, true, None, None, None, None, Some('M'),
+            &state, &pool.pool_id, 256, 512, true, None, None, None, None, Some('M'), None,
         )
         .unwrap_err();
         assert!(matches!(error.as_str(),

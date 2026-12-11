@@ -1,6 +1,7 @@
 export type Theme = 'system' | 'dark' | 'light';
 export type Language = 'auto' | 'ko' | 'en';
 export type RaidMode = 'raid0' | 'raid5';
+export type MountMode = 'disk' | 'network';
 export type View = 'dashboard' | 'volumes' | 'settings';
 export type Settings = {
   pool_root: string;
@@ -16,6 +17,7 @@ export type RegisteredPool = {
   name: string;
   meta_dir: string;
   mount_point: string;
+  mount_mode?: MountMode;
   auto_mount: boolean;
   raid_mode?: RaidMode | null;
   cache_mode: 'write-back' | 'write-through';

@@ -186,7 +186,7 @@ export function renderDashboard(data: Dashboard, verification?: string): string 
   const draining = status === 'draining';
   const faulted = status === 'faulted';
   const offline = status === 'offline';
-  const unmounted = !draining && detail?.status === 'offline';
+  const canEditSettings = !preview && !draining && (detail?.status === 'offline' || detail?.status === 'mounted');
   const canUnmount = !draining && detail?.status === 'mounted';
   const canMaintain = !preview && offline;
   const menuLabel = t('풀 작업 메뉴', 'Pool actions');
@@ -233,7 +233,8 @@ export function renderDashboard(data: Dashboard, verification?: string): string 
         <div class="pool-context-identity">
           ${driveBadge(pool, status)}
           <div class="pool-context-title">
-            <div class="pool-context-title-row"><h2 id="poolTitle">${html(pool.name)}</h2>${poolBadge(status)}${autoMount(pool)}</div>
+            <div class="pool-context-title-row"><h2 id="poolTitle">${html(pool.name)}</h2>${poolBadge(status)}${autoMount(pool)}
+              ${pool.mount_mode === 'network' ? badge(t('네트워크 드라이브', 'Network drive')) : ''}</div>
             <span class="pool-context-sub mono path">${html(pool.mount_point)}\\ · ${raidLabel ? raidLabel + ' · ' : ''}${html(pool.compression)} · ${html(pool.cache_mode)}</span>
           </div>
         </div>
@@ -245,7 +246,7 @@ export function renderDashboard(data: Dashboard, verification?: string): string 
               aria-haspopup="menu" aria-expanded="false" aria-controls="poolActionMenu"
               aria-label="${menuLabel}" title="${menuLabel}">⋯</button>
             <div class="pool-menu" id="poolActionMenu" role="menu" aria-label="${menuLabel}" hidden>
-              ${poolMenuItem(t('풀 설정', 'Pool settings'), 'pool-settings', selected, preview || !unmounted)}
+              ${poolMenuItem(t('풀 설정', 'Pool settings'), 'pool-settings', selected, !canEditSettings)}
               ${poolMenuItem(t('멤버 추가', 'Add member'), 'add-to-pool', selected, !canMaintain)}
               ${poolMenuItem(t('작업 기록', 'Activity'), 'activity', '')}
               ${poolMenuItem(t('무결성 검사', 'Verify integrity'), 'verify', selected, !canMaintain)}

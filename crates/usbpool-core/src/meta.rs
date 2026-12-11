@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 
@@ -16,6 +16,7 @@ mod packs;
 pub(crate) use packs::{SmallPackEntry, SmallPackRecord};
 
 const ROOT_ID: u64 = 1;
+const META_BATCH_MAX_OPS: usize = 256;
 pub(crate) const DB_NAME: &str = "meta.db";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -88,6 +89,17 @@ pub struct FileEntry {
     pub(crate) incompressible: bool,
 }
 
+enum DeferredMetaOp {
+    Create(FileEntry),
+    SetTimesAndAttrs {
+        id: u64,
+        attrs: Option<u32>,
+        created: Option<i64>,
+        modified: Option<i64>,
+        accessed: Option<i64>,
+    },
+}
+
 pub struct MetaStore {
     pub(crate) conn: Connection,
     nodes: HashMap<u64, FileEntry>,
@@ -100,6 +112,11 @@ pub struct MetaStore {
     stripe_size: u64,
     next_file_id: u64,
     generation: i64,
+    defer_meta_commits: bool,
+    deferred_ops: Vec<DeferredMetaOp>,
+    deferred_since: Option<Instant>,
+    deferred_creates: HashMap<u64, usize>,
+    deferred_attrs: HashMap<u64, usize>,
 }
 
 impl MetaStore {
@@ -560,6 +577,11 @@ impl MetaStore {
             stripe_size,
             next_file_id,
             generation,
+            defer_meta_commits: false,
+            deferred_ops: Vec::new(),
+            deferred_since: None,
+            deferred_creates: HashMap::new(),
+            deferred_attrs: HashMap::new(),
         };
         {
             let mut stmt = store.conn.prepare(
@@ -675,7 +697,7 @@ impl MetaStore {
         self.generation
     }
 
-    pub(crate) fn start_delta_journal(&self) -> Result<()> {
+    pub(crate) fn start_delta_journal(&mut self) -> Result<()> {
         // Temporary triggers journal only live-engine mutations. Rebuild and
         // maintenance connections can update the same v4 schema without them.
         self.conn.execute_batch(
@@ -710,6 +732,7 @@ impl MetaStore {
                  END;"
             ))?;
         }
+        self.flush_deferred()?;
         Ok(())
     }
 
@@ -799,9 +822,20 @@ impl MetaStore {
             random_writes: 0,
             incompressible: false,
         };
-        self.commit(next, |tx| insert(tx, &entry))?;
+        if self.defer_meta_commits {
+            self.next_file_id = next;
+            self.deferred_creates
+                .insert(entry.id, self.deferred_ops.len());
+            self.deferred_ops
+                .push(DeferredMetaOp::Create(entry.clone()));
+        } else {
+            self.commit(next, |tx| insert(tx, &entry))?;
+        }
         self.add_child(&entry);
         self.update_live(entry.clone());
+        if self.defer_meta_commits {
+            self.schedule_deferred_flush()?;
+        }
         Ok(entry)
     }
 
@@ -958,21 +992,62 @@ impl MetaStore {
         modified: Option<i64>,
         accessed: Option<i64>,
     ) -> Result<FileEntry> {
-        let mut entry = self.stat_id(id)?;
+        let current = self.entry(id)?;
+        let attrs = attrs.filter(|&value| value != current.attributes);
+        let created = created.filter(|&value| value != current.created_ns);
+        let modified = modified.filter(|&value| value != current.modified_ns);
+        let accessed = accessed.filter(|&value| value != current.accessed_ns);
+        let mut entry = current.clone();
+        if attrs.is_none() && created.is_none() && modified.is_none() && accessed.is_none() {
+            return Ok(entry);
+        }
         entry.attributes = attrs.unwrap_or(entry.attributes);
         entry.created_ns = created.unwrap_or(entry.created_ns);
         entry.modified_ns = modified.unwrap_or(entry.modified_ns);
         entry.accessed_ns = accessed.unwrap_or(entry.accessed_ns);
-        self.commit(self.next_file_id, |tx| {
-            tx.execute(
-                "UPDATE nodes SET attributes = COALESCE(?2, attributes),
-                 created_ns = COALESCE(?3, created_ns), modified_ns = COALESCE(?4, modified_ns),
-                 accessed_ns = COALESCE(?5, accessed_ns) WHERE id = ?1",
-                params![id, attrs, created, modified, accessed],
-            )?;
-            Ok(())
-        })?;
+        if self.defer_meta_commits {
+            if let Some(&index) = self.deferred_creates.get(&id) {
+                let DeferredMetaOp::Create(create) = &mut self.deferred_ops[index] else {
+                    unreachable!("deferred create index points to an attribute update");
+                };
+                create.attributes = entry.attributes;
+                create.created_ns = entry.created_ns;
+                create.modified_ns = entry.modified_ns;
+                create.accessed_ns = entry.accessed_ns;
+            } else if let Some(&index) = self.deferred_attrs.get(&id) {
+                let DeferredMetaOp::SetTimesAndAttrs {
+                    attrs: pending_attrs,
+                    created: pending_created,
+                    modified: pending_modified,
+                    accessed: pending_accessed,
+                    ..
+                } = &mut self.deferred_ops[index]
+                else {
+                    unreachable!("deferred attribute index points to a create");
+                };
+                *pending_attrs = attrs.or(*pending_attrs);
+                *pending_created = created.or(*pending_created);
+                *pending_modified = modified.or(*pending_modified);
+                *pending_accessed = accessed.or(*pending_accessed);
+            } else {
+                self.deferred_attrs.insert(id, self.deferred_ops.len());
+                self.deferred_ops.push(DeferredMetaOp::SetTimesAndAttrs {
+                    id,
+                    attrs,
+                    created,
+                    modified,
+                    accessed,
+                });
+            }
+        } else {
+            self.commit(self.next_file_id, |tx| {
+                update_times_and_attrs(tx, id, attrs, created, modified, accessed)
+            })?;
+        }
         self.update_live(entry.clone());
+        if self.defer_meta_commits {
+            self.schedule_deferred_flush()?;
+        }
         Ok(entry)
     }
 
@@ -1445,11 +1520,15 @@ impl MetaStore {
         next: u64,
         action: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
+        let next = next.max(self.next_file_id);
         let generation = self
             .generation
             .checked_add(1)
             .ok_or_else(|| PoolError::InvalidPoolState("metadata generation exhausted".into()))?;
         let tx = self.conn.transaction()?;
+        // The caller may refer to a deferred node. Publish the queue and
+        // the dependent mutation in the same transaction.
+        apply_deferred_ops(&tx, &self.deferred_ops)?;
         let value = action(&tx)?;
         tx.execute(
             "UPDATE meta_state SET next_file_id = ?1, generation = ?2 WHERE id = 1",
@@ -1458,10 +1537,47 @@ impl MetaStore {
         tx.commit()?;
         self.next_file_id = next;
         self.generation = generation;
+        self.deferred_ops.clear();
+        self.deferred_since = None;
+        self.deferred_creates.clear();
+        self.deferred_attrs.clear();
         Ok(value)
     }
 
-    pub(crate) fn checkpoint_passive(&self) -> Result<bool> {
+    pub(crate) fn set_defer_meta_commits(&mut self, enabled: bool) -> Result<()> {
+        if !enabled {
+            self.flush_deferred()?;
+        }
+        self.defer_meta_commits = enabled;
+        Ok(())
+    }
+
+    fn schedule_deferred_flush(&mut self) -> Result<()> {
+        self.deferred_since.get_or_insert_with(Instant::now);
+        if self.deferred_ops.len() >= META_BATCH_MAX_OPS {
+            self.flush_deferred()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush_deferred(&mut self) -> Result<bool> {
+        if !self.has_deferred() {
+            return Ok(false);
+        }
+        self.commit(self.next_file_id, |_| Ok(()))?;
+        Ok(true)
+    }
+
+    pub(crate) fn deferred_since(&self) -> Option<Instant> {
+        self.deferred_since
+    }
+
+    pub(crate) fn has_deferred(&self) -> bool {
+        !self.deferred_ops.is_empty()
+    }
+
+    pub(crate) fn checkpoint_passive(&mut self) -> Result<bool> {
+        self.flush_deferred()?;
         let (busy, frames, checkpointed) =
             self.conn
                 .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
@@ -1471,6 +1587,7 @@ impl MetaStore {
     }
 
     pub fn sync(&mut self) -> Result<()> {
+        self.flush_deferred()?;
         let busy: i64 = self
             .conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
@@ -1596,6 +1713,41 @@ pub(crate) fn insert(tx: &Transaction<'_>, entry: &FileEntry) -> Result<()> {
             entry.incompressible,
         ],
     )?;
+    Ok(())
+}
+
+fn apply_deferred_ops(tx: &Transaction<'_>, ops: &[DeferredMetaOp]) -> Result<()> {
+    for op in ops {
+        match op {
+            DeferredMetaOp::Create(entry) => insert(tx, entry)?,
+            DeferredMetaOp::SetTimesAndAttrs {
+                id,
+                attrs,
+                created,
+                modified,
+                accessed,
+            } => {
+                update_times_and_attrs(tx, *id, *attrs, *created, *modified, *accessed)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn update_times_and_attrs(
+    tx: &Transaction<'_>,
+    id: u64,
+    attrs: Option<u32>,
+    created: Option<i64>,
+    modified: Option<i64>,
+    accessed: Option<i64>,
+) -> Result<()> {
+    tx.prepare_cached(
+        "UPDATE nodes SET attributes = COALESCE(?2, attributes),
+         created_ns = COALESCE(?3, created_ns), modified_ns = COALESCE(?4, modified_ns),
+         accessed_ns = COALESCE(?5, accessed_ns) WHERE id = ?1",
+    )?
+    .execute(params![id, attrs, created, modified, accessed])?;
     Ok(())
 }
 

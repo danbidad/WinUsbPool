@@ -77,6 +77,7 @@ impl Shared {
 
 const SMALL_PACK_MIN_IDLE_SECS: u64 = 30;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
+const META_BATCH_FLUSH_INTERVAL: Duration = Duration::from_millis(150);
 const META_BACKUP_INTERVAL: Duration = Duration::from_secs(300);
 const META_DELTA_INTERVAL: Duration = Duration::from_secs(15);
 pub(crate) const MANIFEST_NAME: &str = "pool.json";
@@ -1075,6 +1076,7 @@ impl PoolEngine {
                 meta.demote(&hot_ids)?;
             }
         }
+        meta.set_defer_meta_commits(!degraded && mode == CacheMode::WriteBack)?;
         let mut auto_tier = manifest.auto_tier.clone();
         auto_tier.enabled = stage_cap > 0 && opts.auto_tier_enabled_override.unwrap_or(auto_tier.enabled);
         auto_tier.cold_after_secs = opts
@@ -1406,9 +1408,14 @@ impl PoolEngine {
                 return Ok(entry);
             }
         }
-        state
+        let was_deferred = state.meta().has_deferred();
+        let result = state
             .meta_mut()
-            .set_times_and_attrs(file_id, attrs, created_ns, modified_ns, accessed_ns)
+            .set_times_and_attrs(file_id, attrs, created_ns, modified_ns, accessed_ns);
+        if !was_deferred && state.meta().has_deferred() {
+            self.shared.changed.notify_all();
+        }
+        result
     }
 
     pub fn rename(&self, old_path: &str, new_path: &str, replace_if_exists: bool) -> Result<()> {
@@ -1627,10 +1634,11 @@ impl PoolEngine {
             self.shared.state.lock().unwrap().closing = true;
             self.shared.pack_loads.wait_until_empty();
             let mut state = self.shared.state.lock().unwrap();
+            let flushed = state.meta_mut().flush_deferred().map(|_| ());
             state.stage.close();
             state.meta.take();
             drop(state);
-            let result = self.shared.backend.shutdown();
+            let result = flushed.and(self.shared.backend.shutdown());
             lifecycle.member_locks.clear();
             lifecycle.shutdown_error = result.as_ref().err().map(ToString::to_string);
             return result;
@@ -1728,11 +1736,16 @@ impl PoolEngine {
             Ok(())
         };
         let cleared = self.shared.clear_clean_cache(&mut state);
-        let synced = flushed
-            .and(deleted)
-            .and(reclaimed)
-            .and(cleared)
-            .and_then(|()| self.shared.sync_metadata(&mut state));
+        let synced = match flushed.and(deleted).and(reclaimed).and(cleared) {
+            Ok(()) => self.shared.sync_metadata(&mut state),
+            Err(error) => {
+                // Metadata accepted before the failure can still be published.
+                if let Err(flush_error) = state.meta_mut().flush_deferred() {
+                    eprintln!("usbpool: deferred metadata during shutdown: {flush_error}");
+                }
+                Err(error)
+            }
+        };
         state.stats = self.shared.stats_snapshot(&state);
         state.stage.close();
         state.reads.clear();
@@ -4800,6 +4813,7 @@ impl Shared {
                 let generation = state.meta().generation();
                 self.flush_pending(&mut state, file, true)?;
                 if durable && state.meta().generation() == generation {
+                    // This FULL commit also publishes any deferred metadata.
                     let result = state.meta_mut().flush_wal();
                     self.commit_result(&mut state, result)?;
                 }
@@ -5012,21 +5026,23 @@ impl Shared {
         self: &Arc<Self>,
         state: &mut State,
         worker: &mut Option<JoinHandle<()>>,
-    ) {
+    ) -> Result<()> {
         if worker.as_ref().is_some_and(JoinHandle::is_finished)
             && worker.take().unwrap().join().is_err()
         {
             eprintln!("usbpool: metadata backup worker stopped unexpectedly");
         }
         if worker.is_some() {
-            return;
+            return Ok(());
         }
-        let schedule = &mut state.metadata_backup;
+        let schedule = &state.metadata_backup;
         let snapshot = schedule.snapshot_tick.elapsed() >= schedule.snapshot_interval;
         let delta = schedule.delta_tick.elapsed() >= schedule.delta_interval;
         if !snapshot && !delta {
-            return;
+            return Ok(());
         }
+        state.meta_mut().flush_deferred()?;
+        let schedule = &mut state.metadata_backup;
         let after = schedule.last_delta_gen;
         let now = Instant::now();
         if snapshot {
@@ -5044,7 +5060,7 @@ impl Shared {
                 }
             };
         if !snapshot && !delta {
-            return;
+            return Ok(());
         }
         let shared = Arc::clone(self);
         match thread::Builder::new()
@@ -5054,6 +5070,7 @@ impl Shared {
             Ok(thread) => *worker = Some(thread),
             Err(error) => eprintln!("usbpool: start metadata backup worker: {error}"),
         }
+        Ok(())
     }
 
     fn run_metadata_backup(&self, snapshot: bool, delta: bool, after: u64) {
@@ -5121,6 +5138,11 @@ impl Shared {
                 Duration::from_secs(1)
             };
             while !state.stop && !self.faulted.load(Ordering::Acquire) {
+                if state.meta().deferred_since().is_some_and(|since| {
+                    since.elapsed() >= META_BATCH_FLUSH_INTERVAL
+                }) {
+                    state.meta_mut().flush_deferred()?;
+                }
                 if !state.pending_deletes.is_empty() {
                     let processed;
                     (state, processed) = self.process_pending_deletes(state)?;
@@ -5129,7 +5151,7 @@ impl Shared {
                     }
                 }
                 let metadata_delay = if !state.closing && !state.draining {
-                    self.metadata_backup_tick(&mut state, &mut metadata_worker);
+                    self.metadata_backup_tick(&mut state, &mut metadata_worker)?;
                     let schedule = &state.metadata_backup;
                     let next = schedule
                         .snapshot_interval
@@ -5211,10 +5233,11 @@ impl Shared {
                     && !state.draining
                     && state.checkpoint_at.elapsed() >= CHECKPOINT_INTERVAL
                 {
-                    let generation = state.meta().generation();
-                    if generation != state.checkpoint_generation {
-                        if state.meta().checkpoint_passive()? {
-                            state.checkpoint_generation = generation;
+                    if state.meta().has_deferred()
+                        || state.meta().generation() != state.checkpoint_generation
+                    {
+                        if state.meta_mut().checkpoint_passive()? {
+                            state.checkpoint_generation = state.meta().generation();
                         }
                         state.checkpoint_at = Instant::now();
                     }
@@ -5258,6 +5281,9 @@ impl Shared {
                     .into_iter()
                     .chain(cold_delay)
                     .chain(metadata_delay)
+                    .chain(state.meta().deferred_since().map(|since| {
+                        META_BATCH_FLUSH_INTERVAL.saturating_sub(since.elapsed())
+                    }))
                     .chain(
                         state
                             .reclaim_at

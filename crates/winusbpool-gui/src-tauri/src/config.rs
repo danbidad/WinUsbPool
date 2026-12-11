@@ -27,12 +27,22 @@ pub fn default_usb_speed_limit_percent() -> u8 {
     usbpool_core::DEFAULT_USB_SPEED_LIMIT_PERCENT
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MountMode {
+    #[default]
+    Disk,
+    Network,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RegisteredPool {
     pub pool_id: String,
     pub name: String,
     pub meta_dir: PathBuf,
     pub mount_point: String,
+    #[serde(default)]
+    pub mount_mode: MountMode,
     pub auto_mount: bool,
     #[serde(default)]
     pub raid_mode: Option<RaidMode>,
@@ -174,6 +184,7 @@ mod tests {
             name: format!("{label} pool"),
             meta_dir: root.join(format!("{label}-metadata")),
             mount_point: "M:".into(),
+            mount_mode: MountMode::Disk,
             auto_mount: true,
             raid_mode: None,
             cache_mode: CacheMode::WriteBack,
@@ -207,6 +218,32 @@ mod tests {
         assert_eq!(restored.theme, "light");
         assert_eq!(restored.language, "en");
         assert_eq!(restored.close_action, "tray");
+    }
+
+    #[test]
+    fn legacy_pool_defaults_to_disk_and_network_mode_round_trips() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("gui-config.json");
+        let config = config_with_saved_paths(temp.path(), "legacy");
+        let mut legacy = serde_json::to_value(config).unwrap();
+        assert_eq!(legacy["pools"][0]["mount_mode"], "disk");
+        assert!(legacy["pools"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("mount_mode")
+            .is_some());
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let mut restored = GuiConfig::load(&path).unwrap();
+        assert_eq!(restored.pools[0].mount_mode, MountMode::Disk);
+        restored.pools[0].mount_mode = MountMode::Network;
+        restored.save(&path).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["pools"][0]["mount_mode"], "network");
+        assert_eq!(
+            GuiConfig::load(&path).unwrap().pools[0].mount_mode,
+            MountMode::Network
+        );
     }
 
     #[test]

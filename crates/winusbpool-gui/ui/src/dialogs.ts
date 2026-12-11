@@ -3,7 +3,7 @@ import { badge, button, cacheSizeFields, driveBadge, element, empty, errorText, 
   syncCacheTiering, toast, toggle } from './components';
 import { t } from './i18n';
 import { formattable, isExfat, membershipBadge, volumeName, volumePaths } from './views/catalog';
-import type { Config, DataReport, DiskDataReport, Job, LogEntry, PoolDetail, PoolStatus, RaidMode, RegisteredPool, Scan,
+import type { Config, DataReport, DiskDataReport, Job, LogEntry, MountMode, PoolDetail, PoolStatus, RaidMode, RegisteredPool, Scan,
   UpdateCheckResult, UpdateProgressEvent, Volume } from './types';
 
 const dialog = element<HTMLDialogElement>('dialog');
@@ -695,16 +695,31 @@ export function chooseTargetPoolDialog(volume: Volume, pools: RegisteredPool[], 
     });
 }
 
-export function poolSettingsDialog(pool: RegisteredPool, letters: string[], preview: boolean, refresh: () => Promise<void>): void {
+const selectedMountMode = (values: FormData): MountMode =>
+  str(values, 'mount_mode') === 'network' ? 'network' : 'disk';
+
+function mountModeField(mode: MountMode): string {
+  return field(t('마운트 모드', 'Mount mode'), select('mount_mode',
+    choice('disk', t('로컬 디스크 (기본)', 'Local disk (default)'), mode) +
+    choice('network', t('네트워크 드라이브 (고속 쓰기)', 'Network drive (fast writes)'), mode)));
+}
+
+const networkModeNote = () => t(
+  '네트워크 드라이브 모드는 Defender로 인한 쓰기 지연을 줄여요. 탐색기의 ‘네트워크 위치’에 표시되며 삭제한 파일은 휴지통에 들어가지 않아요.',
+  'Network drive mode reduces Defender write delays. The drive appears under Network locations in File Explorer, and deleted files bypass the Recycle Bin.');
+
+export function poolSettingsDialog(pool: RegisteredPool, letters: string[], preview: boolean, mounted: boolean,
+  refresh: () => Promise<void>): void {
   if (preview) return;
   const currentLetter = pool.mount_point.replace(/:$/, '').toUpperCase();
   const driveOptions = [...new Set([currentLetter, ...letters].filter(Boolean))];
   const body = `<p><strong>${html(pool.name)}</strong><br>
     <span class="mono small muted path">${html(pool.meta_dir)}</span></p>
     <div class="split pool-settings-fields">
-      ${field(t('드라이브 문자', 'Drive letter'), `<select name="letter">
+      ${field(t('드라이브 문자', 'Drive letter'), `<select name="letter" ${mounted ? 'disabled' : ''}>
         ${currentLetter ? '' : choice('', t('드라이브 문자 선택', 'Choose a drive letter'), currentLetter)}
         ${driveOptions.map(letter => choice(letter, letter + ':', currentLetter)).join('')}</select>`)}
+      ${mountModeField(pool.mount_mode ?? 'disk')}
       ${field(t('압축', 'Compression'), select('compression', ['zstd', 'lz4', 'none'].map(codec => choice(codec, codec, pool.compression)).join('')))}
       ${field(t('쓰기 캐시 모드', 'Write cache mode'), select('cache_mode', ['write-back', 'write-through'].map(mode => choice(mode, mode, pool.cache_mode)).join('')))}
       ${field(t('USB 속도 제한 (%)', 'USB speed limit (%)'),
@@ -713,7 +728,8 @@ export function poolSettingsDialog(pool: RegisteredPool, letters: string[], prev
     </div>
     ${toggle(t('Hot/Cold 자동 티어링', 'Automatic hot/cold tiering'), 'tier', pool.auto_tier_enabled)}
     ${toggle(t('Windows 시작 시 자동 마운트', 'Auto-mount at Windows startup'), 'auto_mount', pool.auto_mount)}
-    <p class="small muted">${t('USB 속도 제한 100%는 무제한, 로컬 디스크 캐시 한도 0 MiB는 RAM 전용입니다. 압축·캐시·USB 속도 제한 변경은 다음 마운트 시 적용됩니다.', 'A 100% USB speed limit means unlimited; a 0 MiB disk cache limit means RAM-only. Changes to compression, cache, and the USB speed limit take effect on the next mount.')}</p>`;
+    <p class="small muted">${t('USB 속도 제한 100%는 무제한이고 로컬 디스크 캐시 한도 0 MiB는 RAM 전용이에요. 마운트 모드, 압축, 캐시, USB 속도 제한 변경은 다음 마운트부터 적용돼요.', 'A 100% USB speed limit means unlimited. A 0 MiB disk cache limit means RAM-only. Changes to mount mode, compression, cache, and the USB speed limit take effect on the next mount.')}</p>
+    <p class="small muted">${networkModeNote()}</p>`;
   show(t('풀 설정', 'Pool settings'), body, submitButton(t('저장', 'Save')), async values => {
     const ramCacheMb = Number(values.get('ram_cache_mb'));
     const cacheMb = Number(values.get('cache_mb'));
@@ -723,8 +739,10 @@ export function poolSettingsDialog(pool: RegisteredPool, letters: string[], prev
     const cacheMode = str(values, 'cache_mode');
     const usbSpeedLimitPercent = Number(values.get('usb_speed_limit_percent'));
     const driveLetter = str(values, 'letter').toUpperCase() || undefined;
+    const mountMode = selectedMountMode(values);
     await call<boolean>('update_pool_cache', {
-      poolId: pool.pool_id, ramCacheMb, cacheMb, autoTierEnabled, autoMount, compression, cacheMode, usbSpeedLimitPercent, driveLetter,
+      poolId: pool.pool_id, ramCacheMb, cacheMb, autoTierEnabled, autoMount, compression, cacheMode,
+      usbSpeedLimitPercent, driveLetter, mountMode,
     });
     if (dialogKind !== 'updates') dialog.close();
     await refresh();
@@ -996,6 +1014,7 @@ export function builder(cfg: Config, volumes: Volume[], letters: string[], previ
       ${toggle(t('생성 후 즉시 마운트', 'Mount after creation'), 'mount', checked('mount', true))}
       <details class="advanced" ${draft.has('advanced-open') ? 'open' : ''}><summary>${t('고급 옵션', 'Advanced options')}</summary>
         <div class="split">
+          ${mountModeField(selectedMountMode(draft))}
           ${field(t('수명 보호 예약 (%)', 'Endurance reserve (%)'), textInput('reserve', str(draft, 'reserve') || '0', 'type="number" required min="0" max="50"'))}
           ${field(t('압축', 'Compression'), select('compression', ['zstd', 'lz4', 'none'].map(c => choice(c, c, str(draft, 'compression') || 'zstd')).join('')))}
           ${field(t('쓰기 캐시 모드', 'Write cache mode'), select('cache', ['write-back', 'write-through'].map(c => choice(c, c, str(draft, 'cache') || 'write-back')).join('')))}
@@ -1078,6 +1097,8 @@ export function reviewPool(values: FormData, cfg: Config, volumes: Volume[], ref
   const raidLabel = raidMode === 'raid5' ? 'RAID 5' : 'RAID 0';
   const { logicalTotal } = capacity(values, chosen, raidMode);
   show(t('생성 내용 확인', 'Review pool setup'), `<p><strong>${html(name)} (${html(drive_letter)}:)</strong> · ${raidLabel} · ${size(logicalTotal)}</p>
+    ${mountModeField(selectedMountMode(values))}
+    <p class="small muted">${networkModeNote()}</p>
     ${inspectionSummary()}
     ${backupControl(cfg, values.has('backup'))}
     <label class="choice"><input required type="checkbox" name="confirm">
@@ -1088,6 +1109,7 @@ export function reviewPool(values: FormData, cfg: Config, volumes: Volume[], ref
       await runJob<Mutation>('create_pool_wizard', job_id => ({ req: {
         job_id, name, drive_letter, compression: str(values, 'compression'), cache_mode: str(values, 'cache'),
         raid_mode: raidMode,
+        mount_mode: selectedMountMode(final),
         reserve_percent: Number(str(values, 'reserve')), usb_speed_limit_percent: Number(str(values, 'limit')),
         ram_cache_mb, cache_mb, auto_tier_enabled: cache_mb > 0 && values.has('tier'),
         auto_mount: values.has('auto'), mount_now: values.has('mount'),

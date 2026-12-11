@@ -45,6 +45,12 @@ struct DentryCache {
     entries: HashMap<u64, (u64, String)>,
 }
 
+#[derive(Default)]
+struct DirSnapshotState {
+    populated: bool,
+    pattern: Option<String>,
+}
+
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn RtlIsNameInExpression(
@@ -71,6 +77,7 @@ pub(crate) struct FileContext {
     dirty_handle: AtomicBool,
     closed_noted: AtomicBool,
     dir_buffer: DirBuffer,
+    dir_snapshot: Mutex<DirSnapshotState>,
 }
 
 impl UsbPoolFs {
@@ -105,6 +112,7 @@ impl UsbPoolFs {
             dirty_handle: AtomicBool::new(dirty),
             closed_noted: AtomicBool::new(false),
             dir_buffer: DirBuffer::new(),
+            dir_snapshot: Mutex::default(),
         })
     }
 
@@ -555,9 +563,15 @@ impl FileSystemContext for UsbPoolFs {
         marker: DirMarker,
         buffer: &mut [u8],
     ) -> Result<u32> {
-        if marker.is_none() {
-            let pattern = pattern.map(path).transpose()?;
-            let pattern = pattern.as_deref().filter(|p| !matches!(*p, "*" | "*.*"));
+        let effective_pattern = pattern
+            .map(path)
+            .transpose()?
+            .filter(|p| !matches!(p.as_str(), "*" | "*.*"));
+        let mut snap = ctx.dir_snapshot.lock().unwrap();
+        // The kernel directory cache can supply the first page before the first read on this handle.
+        if marker.is_none() || !snap.populated || snap.pattern != effective_pattern {
+            snap.populated = false;
+            let pattern = effective_pattern.as_deref();
             let dir = self.pool.stat_id(ctx.file_id).map_err(pool_error)?;
             let lock = ctx.dir_buffer.acquire(true, None)?;
             let add = |name: &str, entry: &FileEntry| -> Result<()> {
@@ -609,6 +623,9 @@ impl FileSystemContext for UsbPoolFs {
                     add(&entry.name, &entry)?;
                 }
             }
+            drop(lock);
+            snap.populated = true;
+            snap.pattern = effective_pattern;
         }
         Ok(ctx.dir_buffer.read(marker, buffer))
     }
@@ -796,6 +813,164 @@ mod tests {
             dirty_handle: AtomicBool::new(false),
             closed_noted: AtomicBool::new(false),
             dir_buffer: DirBuffer::new(),
+            dir_snapshot: Mutex::default(),
+        }
+    }
+
+    mod read_directory_regression {
+        use super::*;
+        use winfsp::U16CString;
+
+        fn open_dir(fs: &UsbPoolFs, name: &str) -> FileContext {
+            // A zero-length optional normalized-name buffer is never written by open.
+            let mut info: OpenFileInfo = unsafe { std::mem::zeroed() };
+            fs.open(
+                &U16CString::from_str(name).unwrap(),
+                FILE_DIRECTORY_FILE,
+                0,
+                &mut info,
+            )
+            .unwrap()
+        }
+
+        fn read_page(
+            fs: &UsbPoolFs,
+            ctx: &FileContext,
+            pattern: Option<&str>,
+            marker: Option<&str>,
+        ) -> Vec<String> {
+            let pattern = pattern.map(|name| U16CString::from_str(name).unwrap());
+            let marker = marker.map(|name| U16CString::from_str(name).unwrap());
+            // winfsp 0.13 has no public DirMarker constructor. Its only field is
+            // Option<&U16CStr>; keep the backing string alive through the callback.
+            let marker: DirMarker<'_> = unsafe { std::mem::transmute(marker.as_deref()) };
+            let mut buffer = [0u8; 512];
+            let bytes = fs
+                .read_directory(ctx, pattern.as_deref(), marker, &mut buffer)
+                .unwrap() as usize;
+
+            // FSP_FSCTL_DIR_INFO stores a byte size followed by metadata and a UTF-16
+            // name. Records are aligned to eight bytes, with size zero marking EOF.
+            let header_size = std::mem::size_of::<DirInfo<0>>();
+            let mut records = &buffer[..bytes];
+            let mut names = Vec::new();
+            while !records.is_empty() {
+                let size = u16::from_le_bytes([records[0], records[1]]) as usize;
+                if size == 0 {
+                    break;
+                }
+                let name: Vec<_> = records[header_size..size]
+                    .chunks_exact(2)
+                    .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+                    .collect();
+                names.push(String::from_utf16(&name).unwrap());
+                records = &records[size.next_multiple_of(8)..];
+            }
+            names
+        }
+
+        #[test]
+        fn first_callback_resumes_after_kernel_cached_page() {
+            crate::check_winfsp().unwrap();
+            let fixture = Fixture::new();
+            let fs = &fixture.fs;
+            fs.pool.create_dir("files", 0).unwrap();
+            let names: Vec<_> = (0..2050).map(|i| format!("file-{i:04}.txt")).collect();
+            for name in &names {
+                fs.pool.create_file(&format!("files/{name}"), 0).unwrap();
+            }
+            let ctx = open_dir(fs, "\\files");
+
+            // The kernel has already returned '.', '..', and the first 513 files.
+            let mut next = 513;
+            while next < names.len() {
+                let page = read_page(fs, &ctx, None, Some(&names[next - 1]));
+                assert!(
+                    !page.is_empty(),
+                    "enumeration stopped before {}",
+                    names[next]
+                );
+                let end = next + page.len();
+                assert_eq!(page, names[next..end]);
+                next = end;
+            }
+            assert!(read_page(fs, &ctx, None, names.last().map(String::as_str)).is_empty());
+
+            fs.close(ctx);
+            fixture.shutdown();
+        }
+
+        #[test]
+        fn restart_and_pattern_change_refresh_the_snapshot() {
+            crate::check_winfsp().unwrap();
+            let fixture = Fixture::new();
+            let fs = &fixture.fs;
+            fs.pool.create_file("A.txt", 0).unwrap();
+            fs.pool.create_file("B.bin", 0).unwrap();
+            let root = open_dir(fs, "\\");
+
+            assert_eq!(read_page(fs, &root, Some("*.txt"), None), ["A.txt"]);
+            assert_eq!(read_page(fs, &root, Some("*"), Some("A.txt")), ["B.bin"]);
+            fs.pool.create_file("C", 0).unwrap();
+            // Unrestricted patterns share a snapshot until a restart.
+            assert_eq!(read_page(fs, &root, Some("*.*"), Some("A.txt")), ["B.bin"]);
+            assert_eq!(read_page(fs, &root, None, Some("A.txt")), ["B.bin"]);
+            assert_eq!(read_page(fs, &root, None, None), ["A.txt", "B.bin", "C"]);
+
+            fs.close(root);
+            fixture.shutdown();
+        }
+
+        #[test]
+        fn exact_names_and_dot_entries_follow_directory_rules() {
+            crate::check_winfsp().unwrap();
+            let fixture = Fixture::new();
+            let fs = &fixture.fs;
+            fs.pool.create_dir("files", 0).unwrap();
+            fs.pool.create_file("files/Étage.TXT", 0).unwrap();
+            let root = open_dir(fs, "\\");
+            let subdir = open_dir(fs, "\\files");
+
+            assert_eq!(read_page(fs, &root, None, None), ["files"]);
+            assert_eq!(read_page(fs, &root, Some("FILES"), None), ["files"]);
+            assert!(read_page(fs, &root, Some("."), None).is_empty());
+            assert!(read_page(fs, &root, Some(".."), None).is_empty());
+            assert_eq!(read_page(fs, &subdir, None, None), [".", "..", "Étage.TXT"]);
+            assert_eq!(read_page(fs, &subdir, Some("."), None), ["."]);
+            assert_eq!(read_page(fs, &subdir, Some(".."), None), [".."]);
+            assert_eq!(
+                read_page(fs, &subdir, Some("étage.txt"), None),
+                ["Étage.TXT"]
+            );
+            assert_eq!(read_page(fs, &subdir, Some("é*.txt"), None), ["Étage.TXT"]);
+
+            fs.close(subdir);
+            fs.close(root);
+            fixture.shutdown();
+        }
+
+        #[test]
+        fn continuation_survives_a_deleted_marker() {
+            crate::check_winfsp().unwrap();
+            let fixture = Fixture::new();
+            let fs = &fixture.fs;
+            for name in ["a.txt", "b.txt", "c.txt"] {
+                fs.pool.create_file(name, 0).unwrap();
+            }
+            let root = open_dir(fs, "\\");
+            assert_eq!(
+                read_page(fs, &root, None, None),
+                ["a.txt", "b.txt", "c.txt"]
+            );
+            fs.pool.delete_path("b.txt").unwrap();
+
+            assert_eq!(read_page(fs, &root, None, Some("b.txt")), ["c.txt"]);
+            let fresh_root = open_dir(fs, "\\");
+            assert_eq!(read_page(fs, &fresh_root, None, Some("b.txt")), ["c.txt"]);
+
+            fs.close(fresh_root);
+            fs.close(root);
+            fixture.shutdown();
         }
     }
 
@@ -964,6 +1139,7 @@ mod tests {
             dirty_handle: AtomicBool::new(false),
             closed_noted: AtomicBool::new(false),
             dir_buffer: DirBuffer::new(),
+            dir_snapshot: Mutex::default(),
         };
 
         assert_eq!(

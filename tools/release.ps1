@@ -78,6 +78,16 @@ if (-not $SkipBuild) {
             Pop-Location
         }
 
+        # The externalBin entry resolves to usbpool-<triple>.exe, so a leftover
+        # copy from an earlier release would silently bundle the old CLI.
+        $CliExe = Join-Path $Root 'target\release\usbpool.exe'
+        $CliVersion = (& $CliExe --version) -replace '^\S+\s+', ''
+        if ($CliVersion -ne $Version) {
+            throw "usbpool.exe reports $CliVersion, expected $Version"
+        }
+        $Triple = (& rustc -vV | Select-String '^host:').Line -replace '^host:\s*', ''
+        Copy-Item $CliExe (Join-Path $Root "target\release\usbpool-$Triple.exe") -Force
+
         Write-Host "==> Building signed Tauri MSI ($Version)" -ForegroundColor Cyan
         $UiDir = Join-Path $Root 'crates\winusbpool-gui\ui'
         Push-Location $UiDir

@@ -284,6 +284,7 @@ fn recent_write_with_old_mtime_waits_for_minimum_batch_then_packs() {
     let old_mtime = now_ns - 60 * 60 * 1_000_000_000;
     pool.set_file_times_and_attrs(first, None, None, Some(old_mtime), None)
         .unwrap();
+    wait_until(|| f.file_times(first).0 == old_mtime);
     let (modified_ns, last_write_ns) = f.file_times(first);
     assert_eq!(modified_ns, old_mtime);
     assert!(now_ns - last_write_ns < 5 * 1_000_000_000);

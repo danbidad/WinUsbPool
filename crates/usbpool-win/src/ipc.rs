@@ -121,6 +121,8 @@ pub enum DaemonRequest {
         members: Vec<PathBuf>,
         meta_dir: PathBuf,
         degraded: bool,
+        #[serde(default)]
+        network_mode: bool,
     },
     Unmount {
         pool_id: String,
@@ -420,3 +422,40 @@ impl<F: Fn() -> bool> Write for Connection<'_, F> {
 #[cfg(test)]
 #[path = "../tests/phase3b/ipc_sddl.rs"]
 mod ipc_sddl_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mount_request_defaults_to_disk_and_accepts_network_mode() {
+        let mut json = serde_json::json!({
+            "Mount": {
+                "pool_id": "archive",
+                "mount_point": "M:",
+                "members": ["member"],
+                "meta_dir": "meta",
+                "degraded": false
+            }
+        });
+        let legacy: DaemonRequest = serde_json::from_value(json.clone()).unwrap();
+        assert!(matches!(
+            legacy,
+            DaemonRequest::Mount {
+                network_mode: false,
+                ..
+            }
+        ));
+
+        json["Mount"]["network_mode"] = true.into();
+        let request: DaemonRequest = serde_json::from_value(json.clone()).unwrap();
+        assert!(matches!(
+            request,
+            DaemonRequest::Mount {
+                network_mode: true,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(request).unwrap(), json);
+    }
+}

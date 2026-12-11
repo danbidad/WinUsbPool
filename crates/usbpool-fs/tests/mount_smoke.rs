@@ -296,6 +296,7 @@ fn mount(members: &[PathBuf], drive: &str) -> (MountedPool, Arc<PoolEngine>) {
             mount_point: drive.into(),
             volume_label: Some("USB Pool Test".into()),
             debug: false,
+            network_mode: false,
         },
     )
     .unwrap_or_else(|error| panic!("mount {drive}: {error:?}"));

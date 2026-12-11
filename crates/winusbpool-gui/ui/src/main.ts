@@ -483,8 +483,8 @@ async function action(name: string, key: string): Promise<void> {
     case 'pool-settings': {
       const target = config.pools.find(p => p.pool_id === (key || selected));
       const detail = target ? details.get(target.pool_id) : undefined;
-      if (!target || drains.has(target.pool_id) || detail?.status !== 'offline') break;
-      poolSettingsDialog(target, letters, !desktop, refresh);
+      if (!target || drains.has(target.pool_id) || (detail?.status !== 'offline' && detail?.status !== 'mounted')) break;
+      poolSettingsDialog(target, letters, !desktop, detail.status === 'mounted', refresh);
       break;
     }
     case 'scan': if (desktop) await scanDialog(refresh, selectRegisteredPool); else info(t('기존 풀 스캔', 'Scan for existing pools'),

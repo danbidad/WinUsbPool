@@ -172,6 +172,9 @@ enum Command {
         meta: Option<PathBuf>,
         #[arg(long, value_name = "NAME")]
         label: Option<String>,
+        /// Mount as a WinFsp network drive.
+        #[arg(long)]
+        network_mode: bool,
         #[arg(long, value_enum)]
         cache_mode: Option<CacheModeArg>,
         /// Override the RAM L1 cache capacity in MiB.
@@ -639,6 +642,7 @@ fn run(cli: Cli) -> Result<()> {
             drive,
             meta,
             label,
+            network_mode,
             cache_mode,
             ram_cache_mb,
             cache_mb,
@@ -658,6 +662,7 @@ fn run(cli: Cli) -> Result<()> {
                 mount_point: drive,
                 volume_label: label,
                 debug,
+                network_mode,
             };
             let open_options = PoolOpenOptions {
                 meta_dir_override: meta,
