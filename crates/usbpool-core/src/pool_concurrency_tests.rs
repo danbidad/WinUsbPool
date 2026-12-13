@@ -15,6 +15,7 @@ fn open(mode: RaidMode) -> (tempfile::TempDir, PoolEngine) {
         &roots,
         PoolInitOptions {
             raid_mode: mode,
+            allow_shared_device_for_test: true,
             stripe_size: STRIPE,
             cache_mode: CacheMode::WriteThrough,
             compression: CompressionCodec::None,

@@ -53,6 +53,7 @@ impl PoolFixture {
                 meta_dir: Some(temp.0.join("meta")),
                 stripe_size: STRIPE_SIZE,
                 raid_mode,
+                allow_shared_device_for_test: true,
                 cache_mode: CacheMode::WriteThrough,
                 compression: CompressionCodec::None,
                 reserve_percent: 0,

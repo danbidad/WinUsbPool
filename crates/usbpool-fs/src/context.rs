@@ -3,12 +3,13 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use usbpool_core::{FileEntry, NodeKind, PoolEngine, PoolError};
+use usbpool_core::meta::MAX_NAME_UTF16_UNITS;
+use usbpool_core::{FileEntry, NodeKind, PoolEngine, PoolError, SpaceReservationGuard};
 use windows_sys::Wdk::Storage::FileSystem::{FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE};
 use windows_sys::Win32::Foundation::{
-    STATUS_ACCESS_DENIED, STATUS_DISK_FULL, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
+    STATUS_ACCESS_DENIED, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
     STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_PARAMETER, STATUS_NOT_A_DIRECTORY,
     STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_INVALID, UNICODE_STRING,
 };
@@ -18,8 +19,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use winfsp::constants::{FspCleanupFlags, FSP_FSCTL_TRANSACT_RSP_BUFFER_SIZEMAX};
 use winfsp::filesystem::{
-    DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo,
-    VolumeInfo, WideNameInfo,
+    DirBuffer, DirBufferLock, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext,
+    OpenFileInfo, VolumeInfo, WideNameInfo,
 };
 use winfsp::{FspError, Result, U16CStr};
 
@@ -32,7 +33,6 @@ pub(crate) const ALLOCATION_UNIT: u64 = 256 * 1024;
 
 const MAX_DENTRIES: usize = 4096;
 const DENTRY_RETRIES: usize = 3;
-const ALLOCATION_SPACE_CACHE_TTL: Duration = Duration::from_secs(1);
 const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
 const FSCTL_SET_ZERO_DATA: u32 = 0x0009_80C8;
 // WinFsp forwards buffered IOCTLs with a vendor device type. Both aliases require write access.
@@ -67,7 +67,6 @@ pub(crate) struct UsbPoolFs {
     label: String,
     security: SecurityDescriptor,
     dentries: Mutex<DentryCache>,
-    allocation_space_cache: Mutex<Option<(Instant, u64)>>,
 }
 
 pub(crate) struct FileContext {
@@ -78,6 +77,13 @@ pub(crate) struct FileContext {
     closed_noted: AtomicBool,
     dir_buffer: DirBuffer,
     dir_snapshot: Mutex<DirSnapshotState>,
+    space_reservation: Mutex<Option<AllocationReservation>>,
+}
+
+struct AllocationReservation {
+    end: u64,
+    written_to_end: bool,
+    guard: SpaceReservationGuard,
 }
 
 impl UsbPoolFs {
@@ -87,7 +93,6 @@ impl UsbPoolFs {
             pool,
             security: SecurityDescriptor::new()?,
             dentries: Mutex::new(DentryCache::default()),
-            allocation_space_cache: Mutex::new(None),
         })
     }
 
@@ -113,6 +118,7 @@ impl UsbPoolFs {
             closed_noted: AtomicBool::new(false),
             dir_buffer: DirBuffer::new(),
             dir_snapshot: Mutex::default(),
+            space_reservation: Mutex::default(),
         })
     }
 
@@ -123,6 +129,7 @@ impl UsbPoolFs {
     }
 
     fn finish_handle(&self, ctx: &FileContext) {
+        ctx.space_reservation.lock().unwrap().take();
         if !ctx.is_dir
             && ctx.dirty_handle.load(Ordering::Acquire)
             && !ctx.closed_noted.swap(true, Ordering::AcqRel)
@@ -217,24 +224,12 @@ impl UsbPoolFs {
             .map_err(pool_error)
     }
 
-    fn zero_range(&self, ctx: &FileContext, mut start: u64, end: u64) -> Result<()> {
+    fn zero_range(&self, ctx: &FileContext, start: u64, end: u64) -> Result<()> {
         if start >= end {
             return Ok(());
         }
-        let stripe = self.pool.manifest().stripe_size as u64;
-        let zeros = vec![0; (end - start).min(stripe).min(1024 * 1024) as usize];
         self.mark_dirty(ctx);
-        while start < end {
-            // Stop at stripe boundaries so the core can replace whole stripes without a read.
-            let len = (end - start)
-                .min(stripe - start % stripe)
-                .min(zeros.len() as u64);
-            self.pool
-                .write_at(ctx.file_id, start, &zeros[..len as usize])
-                .map_err(pool_error)?;
-            start += len;
-        }
-        Ok(())
+        self.pool.zero_range(ctx.file_id, start, end).map_err(pool_error)
     }
 }
 
@@ -333,10 +328,12 @@ impl FileSystemContext for UsbPoolFs {
         if extra_buffer.is_some_and(|bytes| !bytes.is_empty()) {
             return Err(FspError::NTSTATUS(STATUS_NOT_SUPPORTED));
         }
+        let mut reservation = ctx.space_reservation.lock().unwrap();
         let entry = self
             .pool
             .set_file_size(ctx.file_id, 0)
             .map_err(pool_error)?;
+        reservation.take();
         self.mark_dirty(ctx);
         let mut updated = attributes | FILE_ATTRIBUTE_ARCHIVE;
         if !replace_attributes {
@@ -409,11 +406,20 @@ impl FileSystemContext for UsbPoolFs {
         constrained_io: bool,
         info: &mut FileInfo,
     ) -> Result<u32> {
+        let mut reservation = ctx.space_reservation.lock().unwrap();
         let (written, entry) = self
             .pool
             .write_at_info(ctx.file_id, offset, buffer, write_to_eof, constrained_io)
             .map_err(pool_error)?;
         if written > 0 {
+            if let Some(claim) = reservation.as_mut() {
+                let end = if write_to_eof {
+                    entry.size
+                } else {
+                    offset + written as u64
+                };
+                claim.written_to_end |= end >= claim.end;
+            }
             self.mark_dirty(ctx);
         }
         *info = file_info(&entry);
@@ -423,10 +429,18 @@ impl FileSystemContext for UsbPoolFs {
     fn flush(&self, ctx: Option<&FileContext>, info: &mut FileInfo) -> Result<()> {
         match ctx {
             Some(ctx) => {
+                let mut reservation = ctx.space_reservation.lock().unwrap();
                 if !ctx.is_dir {
                     self.pool.flush_file(ctx.file_id).map_err(pool_error)?;
                 }
-                self.get_file_info(ctx, info)
+                self.get_file_info(ctx, info)?;
+                if reservation
+                    .as_ref()
+                    .is_some_and(|claim| claim.written_to_end)
+                {
+                    reservation.take().unwrap().guard.commit();
+                }
+                Ok(())
             }
             None => self.pool.flush_all().map_err(pool_error),
         }
@@ -486,34 +500,29 @@ impl FileSystemContext for UsbPoolFs {
         if ctx.is_dir {
             return Err(FspError::NTSTATUS(STATUS_FILE_IS_A_DIRECTORY));
         }
+        let mut reservation = ctx.space_reservation.lock().unwrap();
         let mut entry = self.pool.stat_id(ctx.file_id).map_err(pool_error)?;
         if set_allocation_size && new_size > entry.size {
             if new_size > i64::MAX as u64 {
                 return Err(FspError::NTSTATUS(STATUS_INVALID_PARAMETER));
             }
             let delta = new_size - entry.size;
-            let mut cache = self.allocation_space_cache.lock().unwrap();
-            match cache.as_mut() {
-                Some((updated, cached_free))
-                    if updated.elapsed() < ALLOCATION_SPACE_CACHE_TTL
-                        && delta <= *cached_free / 2 =>
-                {
-                    *cached_free = cached_free.saturating_sub(delta);
-                }
-                _ => {
-                    let space = self.pool.volume_space().map_err(|error| {
-                        *cache = None;
-                        pool_error(error)
-                    })?;
-                    if delta > space.effective_free_bytes {
-                        *cache = Some((Instant::now(), space.effective_free_bytes));
-                        return Err(FspError::NTSTATUS(STATUS_DISK_FULL));
-                    }
-                    *cache = Some((
-                        Instant::now(),
-                        space.effective_free_bytes.saturating_sub(delta),
-                    ));
-                }
+            if let Some(claim) = reservation.as_mut() {
+                self.pool
+                    .replace_space_reservation(&mut claim.guard, delta)
+                    .map_err(pool_error)?;
+                claim.end = new_size;
+                claim.written_to_end = false;
+            } else {
+                let guard = self
+                    .pool
+                    .try_reserve_space(Some(ctx.file_id), delta)
+                    .map_err(pool_error)?;
+                *reservation = Some(AllocationReservation {
+                    end: new_size,
+                    written_to_end: false,
+                    guard,
+                });
             }
         }
         if !set_allocation_size && new_size == entry.size {
@@ -521,11 +530,17 @@ impl FileSystemContext for UsbPoolFs {
             return Ok(());
         }
         if !set_allocation_size || new_size < entry.size {
+            let shrank = new_size < entry.size;
             entry = self
                 .pool
                 .set_file_size(ctx.file_id, new_size)
                 .map_err(pool_error)?;
+            if shrank {
+                reservation.take();
+            }
             self.mark_dirty(ctx);
+        } else if new_size == entry.size {
+            reservation.take();
         }
         *info = file_info(&entry);
         Ok(())
@@ -574,12 +589,7 @@ impl FileSystemContext for UsbPoolFs {
             let pattern = effective_pattern.as_deref();
             let dir = self.pool.stat_id(ctx.file_id).map_err(pool_error)?;
             let lock = ctx.dir_buffer.acquire(true, None)?;
-            let add = |name: &str, entry: &FileEntry| -> Result<()> {
-                let mut item = DirInfo::<255>::new();
-                item.set_name(name)?;
-                *item.file_info_mut() = file_info(entry);
-                lock.write(&mut item)
-            };
+            let add = |name: &str, entry: &FileEntry| write_directory_entry(&lock, name, entry);
             if let Some(exact) = pattern.filter(|p| !p.contains(['*', '?', '<', '>', '"'])) {
                 match exact {
                     "." if dir.id != dir.parent_id => add(".", &dir)?,
@@ -602,15 +612,24 @@ impl FileSystemContext for UsbPoolFs {
                     _ => {}
                 }
             } else {
-                let mut children = self.pool.list_dir_by_id(ctx.file_id).map_err(pool_error)?;
-                let matches = |name: &str| pattern.is_none_or(|p| matches_dos_pattern(p, name));
+                let compiled =
+                    pattern.map_or(CompiledDosPattern::MatchAll, CompiledDosPattern::new);
+                let mut scratch = Vec::with_capacity(260);
+                let mut matches = |name: &str| {
+                    // Legacy names that cannot fit in DirInfo must not grow the scratch buffer.
+                    (name.len() <= scratch.capacity()
+                        || name.encode_utf16().count() <= MAX_NAME_UTF16_UNITS)
+                        && compiled.matches(name, &mut scratch)
+                };
+                let children = self
+                    .pool
+                    .list_dir_shared_by_id(ctx.file_id)
+                    .map_err(pool_error)?;
                 let parent = if dir.id != dir.parent_id && matches("..") {
                     Some(self.pool.stat_id(dir.parent_id).map_err(pool_error)?)
                 } else {
                     None
                 };
-                children.retain(|entry| matches(entry.name.as_str()));
-                children.sort_unstable_by(|a, b| a.name.cmp(&b.name));
                 if dir.id != dir.parent_id {
                     if matches(".") {
                         add(".", &dir)?;
@@ -619,8 +638,10 @@ impl FileSystemContext for UsbPoolFs {
                         add("..", &parent)?;
                     }
                 }
-                for entry in children {
-                    add(&entry.name, &entry)?;
+                for entry in children.iter() {
+                    if matches(&entry.name) {
+                        add(&entry.name, entry)?;
+                    }
                 }
             }
             drop(lock);
@@ -687,7 +708,7 @@ impl FileSystemContext for UsbPoolFs {
             if start < 0 || end < start {
                 return Err(FspError::NTSTATUS(STATUS_INVALID_PARAMETER));
             }
-            self.zero_range(ctx, start as u64, (end as u64).min(entry.size))?;
+            self.zero_range(ctx, start as u64, end as u64)?;
         }
         Ok(0)
     }
@@ -697,36 +718,75 @@ fn preserve_sparse_attribute(requested: u32, existing: u32) -> u32 {
     (requested & !FILE_ATTRIBUTE_SPARSE_FILE) | (existing & FILE_ATTRIBUTE_SPARSE_FILE)
 }
 
-fn matches_dos_pattern(pattern: &str, name: &str) -> bool {
-    fn unicode_string(wide: &mut [u16]) -> UNICODE_STRING {
-        let length = (wide.len() * 2) as u16;
-        UNICODE_STRING {
-            Length: length,
-            MaximumLength: length,
-            Buffer: wide.as_mut_ptr(),
+fn write_directory_entry(lock: &DirBufferLock<'_>, name: &str, entry: &FileEntry) -> Result<()> {
+    // Older metadata can contain names that do not fit in the WinFsp entry.
+    if name.encode_utf16().count() > MAX_NAME_UTF16_UNITS {
+        return Ok(());
+    }
+    let mut item = DirInfo::<MAX_NAME_UTF16_UNITS>::new();
+    item.set_name(name)?;
+    *item.file_info_mut() = file_info(entry);
+    lock.write(&mut item)
+}
+
+enum CompiledDosPattern {
+    MatchAll,
+    TooLong,
+    Expression(Vec<u16>),
+}
+
+impl CompiledDosPattern {
+    fn new(pattern: &str) -> Self {
+        if matches!(pattern, "*" | "*.*") {
+            return Self::MatchAll;
+        }
+        if pattern.len() > u16::MAX as usize / 2 {
+            return Self::TooLong;
+        }
+        // The native matcher implements DOS_STAR (<), DOS_QM (>) and DOS_DOT (").
+        // It expects an uppercased expression when IgnoreCase is true.
+        let expression = pattern
+            .encode_utf16()
+            .map(|c| unsafe { RtlUpcaseUnicodeChar(c) })
+            .collect();
+        Self::Expression(expression)
+    }
+
+    fn matches(&self, name: &str, scratch: &mut Vec<u16>) -> bool {
+        fn unicode_string(wide: &[u16]) -> UNICODE_STRING {
+            let length = (wide.len() * 2) as u16;
+            UNICODE_STRING {
+                Length: length,
+                MaximumLength: length,
+                Buffer: wide.as_ptr().cast_mut(),
+            }
+        }
+
+        let expression = match self {
+            Self::MatchAll => return true,
+            Self::TooLong => return false,
+            Self::Expression(expression) => expression,
+        };
+        if name.len() > u16::MAX as usize / 2 {
+            return false;
+        }
+        scratch.clear();
+        scratch.extend(name.encode_utf16());
+        // The native matcher reads both buffers and does not retain their pointers.
+        unsafe {
+            RtlIsNameInExpression(
+                &unicode_string(expression),
+                &unicode_string(scratch),
+                1,
+                ptr::null(),
+            ) != 0
         }
     }
-    if pattern == "*.*" {
-        return true;
-    }
-    if pattern.len() > u16::MAX as usize / 2 || name.len() > u16::MAX as usize / 2 {
-        return false;
-    }
-    // The native matcher implements DOS_STAR (<), DOS_QM (>) and DOS_DOT (").
-    // It expects an uppercased expression when IgnoreCase is true.
-    let mut pattern: Vec<_> = pattern
-        .encode_utf16()
-        .map(|c| unsafe { RtlUpcaseUnicodeChar(c) })
-        .collect();
-    let mut name: Vec<_> = name.encode_utf16().collect();
-    unsafe {
-        RtlIsNameInExpression(
-            &unicode_string(&mut pattern),
-            &unicode_string(&mut name),
-            1,
-            ptr::null(),
-        ) != 0
-    }
+}
+
+#[cfg(test)]
+fn matches_dos_pattern(pattern: &str, name: &str) -> bool {
+    CompiledDosPattern::new(pattern).matches(name, &mut Vec::new())
 }
 
 fn path(file_name: &U16CStr) -> Result<String> {
@@ -769,6 +829,7 @@ fn file_info(entry: &FileEntry) -> FileInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Foundation::STATUS_DISK_FULL;
 
     use tempfile::{tempdir, TempDir};
     use usbpool_core::{PoolInitOptions, PoolOpenOptions};
@@ -814,11 +875,15 @@ mod tests {
             closed_noted: AtomicBool::new(false),
             dir_buffer: DirBuffer::new(),
             dir_snapshot: Mutex::default(),
+            space_reservation: Mutex::default(),
         }
     }
 
     mod read_directory_regression {
         use super::*;
+        use std::sync::Barrier;
+        use std::thread;
+        use std::time::{Duration, Instant};
         use winfsp::U16CString;
 
         fn open_dir(fs: &UsbPoolFs, name: &str) -> FileContext {
@@ -839,15 +904,24 @@ mod tests {
             pattern: Option<&str>,
             marker: Option<&str>,
         ) -> Vec<String> {
-            let pattern = pattern.map(|name| U16CString::from_str(name).unwrap());
+            read_names(marker, 512, |marker, buffer| {
+                let pattern = pattern.map(|name| U16CString::from_str(name).unwrap());
+                fs.read_directory(ctx, pattern.as_deref(), marker, buffer)
+                    .unwrap()
+            })
+        }
+
+        fn read_names(
+            marker: Option<&str>,
+            capacity: usize,
+            read: impl FnOnce(DirMarker<'_>, &mut [u8]) -> u32,
+        ) -> Vec<String> {
             let marker = marker.map(|name| U16CString::from_str(name).unwrap());
             // winfsp 0.13 has no public DirMarker constructor. Its only field is
             // Option<&U16CStr>; keep the backing string alive through the callback.
             let marker: DirMarker<'_> = unsafe { std::mem::transmute(marker.as_deref()) };
-            let mut buffer = [0u8; 512];
-            let bytes = fs
-                .read_directory(ctx, pattern.as_deref(), marker, &mut buffer)
-                .unwrap() as usize;
+            let mut buffer = vec![0u8; capacity];
+            let bytes = read(marker, &mut buffer) as usize;
 
             // FSP_FSCTL_DIR_INFO stores a byte size followed by metadata and a UTF-16
             // name. Records are aligned to eight bytes, with size zero marking EOF.
@@ -867,6 +941,53 @@ mod tests {
                 records = &records[size.next_multiple_of(8)..];
             }
             names
+        }
+
+        #[test]
+        fn utf16_names_fit_and_pages_resume_around_legacy_entries() {
+            crate::check_winfsp().unwrap();
+            let fixture = Fixture::new();
+            let fs = &fixture.fs;
+            let names = ["a".repeat(254), "c".repeat(255), format!("{}😀", "e".repeat(253))];
+            let legacy = ["b".repeat(256), format!("{}😀", "d".repeat(254))];
+            for name in &names {
+                fs.pool.create_file(name, 0).unwrap();
+            }
+            let root = open_dir(fs, "\\");
+            let read = |marker, capacity| {
+                read_names(marker, capacity, |marker, buffer| {
+                    fs.read_directory(&root, None, marker, buffer).unwrap()
+                })
+            };
+            assert_eq!(read(None, 2048), names);
+            assert_eq!(read(Some(&names[0]), 640), names[1..2]);
+            assert_eq!(read(Some(&names[1]), 640), names[2..]);
+            assert!(read(Some(&names[2]), 640).is_empty());
+
+            // Mirror legacy entries returned by the core after loading an old database.
+            // The callback uses this same writer and WinFsp buffer for both query modes.
+            let mixed = DirBuffer::new();
+            let lock = mixed.acquire(true, None).unwrap();
+            for (index, name) in names.iter().enumerate() {
+                let mut entry = fs.pool.stat_path(name).unwrap();
+                write_directory_entry(&lock, &entry.name, &entry).unwrap();
+                if let Some(name) = legacy.get(index) {
+                    entry.name.clone_from(name);
+                    write_directory_entry(&lock, &entry.name, &entry).unwrap();
+                }
+            }
+            drop(lock);
+            let read = |marker, capacity| {
+                read_names(marker, capacity, |marker, buffer| mixed.read(marker, buffer))
+            };
+            assert_eq!(read(None, 2048), names);
+            assert_eq!(read(None, 640), names[..1]);
+            assert_eq!(read(Some(&names[0]), 640), names[1..2]);
+            assert_eq!(read(Some(&names[1]), 640), names[2..]);
+            assert!(read(Some(&names[2]), 640).is_empty());
+
+            fs.close(root);
+            fixture.shutdown();
         }
 
         #[test]
@@ -972,6 +1093,209 @@ mod tests {
             fs.close(root);
             fixture.shutdown();
         }
+
+        #[test]
+        fn wildcard_pages_keep_their_snapshot_until_the_pattern_changes_or_restarts() {
+            crate::check_winfsp().unwrap();
+            let fixture = Fixture::new();
+            let fs = &fixture.fs;
+            for name in ["d.TXT", "c.txt", "b.bin", "a.TXT"] {
+                fs.pool.create_file(name, 0).unwrap();
+            }
+            let root = open_dir(fs, "\\");
+            let pattern = U16CString::from_str("*.TxT").unwrap();
+            let capacity =
+                (std::mem::size_of::<DirInfo<0>>() + 2 * "a.TXT".len()).next_multiple_of(8);
+            let first = read_names(None, capacity, |marker, buffer| {
+                fs.read_directory(&root, Some(&pattern), marker, buffer)
+                    .unwrap()
+            });
+            assert_eq!(first, ["a.TXT"]);
+
+            fs.pool.delete_path("a.TXT").unwrap();
+            fs.pool.delete_path("c.txt").unwrap();
+            fs.pool.create_file("e.txt", 0).unwrap();
+            let marker = Some(first[0].as_str());
+            assert_eq!(
+                read_page(fs, &root, Some("*.TxT"), marker),
+                ["c.txt", "d.TXT"]
+            );
+            assert_eq!(
+                read_page(fs, &root, Some("*.*"), marker),
+                ["b.bin", "d.TXT", "e.txt"]
+            );
+            assert_eq!(
+                read_page(fs, &root, Some("*.TxT"), None),
+                ["d.TXT", "e.txt"]
+            );
+
+            fs.close(root);
+            fixture.shutdown();
+        }
+
+        #[test]
+        fn wildcard_enumeration_preserves_dos_operators_and_dot_entries() {
+            crate::check_winfsp().unwrap();
+            let fixture = Fixture::new();
+            let fs = &fixture.fs;
+            fs.pool.create_dir("files", 0).unwrap();
+            for name in [
+                "readme.txt.bak",
+                "read.me.txt",
+                "file12.txt",
+                "file1.TXT",
+                "file.txt",
+                "file",
+            ] {
+                fs.pool.create_file(&format!("files/{name}"), 0).unwrap();
+            }
+            let root = open_dir(fs, "\\");
+            let subdir = open_dir(fs, "\\files");
+            assert!(read_page(fs, &root, Some(".*"), None).is_empty());
+            assert_eq!(read_page(fs, &subdir, Some(".*"), None), [".", ".."]);
+            for (pattern, expected) in [
+                (
+                    "<.TXT",
+                    &["file.txt", "file1.TXT", "file12.txt", "read.me.txt"][..],
+                ),
+                ("FILE>.txt", &["file.txt", "file1.TXT"]),
+                ("FILE\"", &["file"]),
+                ("FILE?.txt", &["file1.TXT"]),
+                ("READ*.TXT", &["read.me.txt"]),
+            ] {
+                assert_eq!(
+                    read_page(fs, &subdir, Some(pattern), None),
+                    expected,
+                    "{pattern}"
+                );
+            }
+            fs.close(subdir);
+            fs.close(root);
+            fixture.shutdown();
+        }
+
+        // Reference for the previous wildcard path. The timed fixture enumerates the root
+        // with short names, so there are no dot entries or overlong names to handle here.
+        fn read_first_page_with_owned_listing(
+            fs: &UsbPoolFs,
+            root: u64,
+            pattern: &U16CStr,
+            dir_buffer: &DirBuffer,
+            marker: DirMarker<'_>,
+            buffer: &mut [u8],
+        ) -> u32 {
+            let pattern = path(pattern).unwrap();
+            let dir = fs.pool.stat_id(root).unwrap();
+            let lock = dir_buffer.acquire(true, None).unwrap();
+            let compiled = CompiledDosPattern::new(&pattern);
+            let mut scratch = Vec::with_capacity(260);
+            let mut entries = fs.pool.list_dir_by_id(dir.id).unwrap();
+            entries.retain(|entry| compiled.matches(&entry.name, &mut scratch));
+            entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            for entry in entries {
+                write_directory_entry(&lock, &entry.name, &entry).unwrap();
+            }
+            drop(lock);
+            dir_buffer.read(marker, buffer)
+        }
+
+        #[test]
+        fn large_directory_first_pages_across_concurrent_handles() {
+            crate::check_winfsp().unwrap();
+            let count = std::env::var("USBPOOL_DIR_SEARCH_TEST_ENTRIES")
+                .map(|value| value.parse::<usize>().unwrap())
+                .unwrap_or(10_000);
+            assert!((10_000..=100_000).contains(&count) && count % 100 == 0);
+            let fixture = Fixture::new();
+            let fs = &fixture.fs;
+            let names: Vec<_> = (0..count)
+                .map(|index| {
+                    let ext = if index % 100 == 0 { "txt" } else { "bin" };
+                    format!("item-{index:06}.{ext}")
+                })
+                .collect();
+            for name in names.iter().rev() {
+                fs.pool.create_dir(name, 0).unwrap();
+            }
+            let root = fs.pool.stat_path("\\").unwrap().id;
+            let snapshot = fs.pool.list_dir_shared_by_id(root).unwrap();
+
+            for (rate, pattern, step) in [(1, "ITEM-*.TXT", 100), (100, "ITEM-*", 1)] {
+                let expected: Vec<_> = names.iter().step_by(step).map(String::as_str).collect();
+                let pattern = U16CString::from_str(pattern).unwrap();
+                for handles in [1, 10] {
+                    let start = Barrier::new(handles);
+                    let contexts: Vec<_> = (0..handles).map(|_| open_dir(fs, "\\")).collect();
+                    let (max_owned, max_shared) = thread::scope(|scope| {
+                        let readers: Vec<_> = contexts
+                            .into_iter()
+                            .map(|context| {
+                                let (start, pattern, expected) = (&start, &pattern, &expected);
+                                scope.spawn(move || {
+                                    let read = |marker: DirMarker<'_>, buffer: &mut [u8]| {
+                                        fs.read_directory(&context, Some(pattern), marker, buffer)
+                                            .unwrap()
+                                    };
+                                    let mut owned = Duration::ZERO;
+                                    let old_buffer = DirBuffer::new();
+                                    let old_page = read_names(None, 512, |marker, buffer| {
+                                        start.wait();
+                                        let now = Instant::now();
+                                        let size = read_first_page_with_owned_listing(
+                                            fs, root, pattern, &old_buffer, marker, buffer,
+                                        );
+                                        owned = now.elapsed();
+                                        size
+                                    });
+                                    drop(old_buffer);
+                                    let mut shared = Duration::ZERO;
+                                    let mut page = read_names(None, 512, |marker, buffer| {
+                                        start.wait();
+                                        let now = Instant::now();
+                                        let size = read(marker, buffer);
+                                        shared = now.elapsed();
+                                        size
+                                    });
+                                    assert_eq!(page, old_page);
+                                    assert!(!page.is_empty() && page.len() < expected.len());
+                                    let mut next = 0;
+                                    while !page.is_empty() {
+                                        let end = next + page.len();
+                                        assert_eq!(page, expected[next..end]);
+                                        next = end;
+                                        page = read_names(
+                                            page.last().map(String::as_str),
+                                            64 * 1024,
+                                            |marker, buffer| read(marker, buffer),
+                                        );
+                                    }
+                                    assert_eq!(next, expected.len());
+                                    fs.close(context);
+                                    (owned, shared)
+                                })
+                            })
+                            .collect();
+                        readers
+                            .into_iter()
+                            .map(|reader| reader.join().unwrap())
+                            .fold(
+                                (Duration::ZERO, Duration::ZERO),
+                                |(max_owned, max_shared), (owned, shared)| {
+                                    (max_owned.max(owned), max_shared.max(shared))
+                                },
+                            )
+                    });
+                    assert!(Arc::ptr_eq(
+                        &snapshot,
+                        &fs.pool.list_dir_shared_by_id(root).unwrap()
+                    ));
+                    println!(
+                        "children={count} match={rate}% handles={handles} max_owned={max_owned:?} max_shared={max_shared:?}"
+                    );
+                }
+            }
+            fixture.shutdown();
+        }
     }
 
     #[test]
@@ -1037,6 +1361,37 @@ mod tests {
     }
 
     #[test]
+    fn allocation_size_replaces_the_handles_reservation_and_close_releases_it() {
+        let fixture = Fixture::new();
+        let fs = &fixture.fs;
+        let entry = fs
+            .pool
+            .create_file("allocation-reservation.bin", 0)
+            .unwrap();
+        let context = clean_file_context(entry.id);
+        let stripe = fs.pool.manifest().stripe_size as u64;
+        let mut info = FileInfo::default();
+        fs.set_file_size(&context, stripe, true, &mut info).unwrap();
+        let first = fs.pool.reserved_space_bytes();
+        assert!(first > stripe);
+        fs.set_file_size(&context, stripe, true, &mut info).unwrap();
+        assert_eq!(fs.pool.reserved_space_bytes(), first);
+        assert_eq!(fs.pool.stat_id(entry.id).unwrap().size, 0);
+
+        let too_large = fs.pool.volume_space().unwrap().physical_usable_free_bytes + 1;
+        let error = fs
+            .set_file_size(&context, too_large, true, &mut info)
+            .unwrap_err();
+        assert!(matches!(error, FspError::NTSTATUS(STATUS_DISK_FULL)));
+        assert_eq!(fs.pool.reserved_space_bytes(), first);
+        fs.flush(Some(&context), &mut info).unwrap();
+        assert_eq!(fs.pool.reserved_space_bytes(), first);
+        fs.close(context);
+        assert_eq!(fs.pool.reserved_space_bytes(), 0);
+        fixture.shutdown();
+    }
+
+    #[test]
     fn setting_the_current_eof_does_not_dirty_a_clean_handle() {
         // F-06 contract: setting EOF to the current logical size is a no-op and must not turn a
         // clean writable handle into a dirty one, so unrelated opens do not delay tail packing.
@@ -1085,6 +1440,74 @@ mod tests {
         assert!(matches_dos_pattern("FILE\"", "FILE"));
         assert!(matches_dos_pattern("FILE\"", "FILE."));
         assert!(!matches_dos_pattern("FILE\"", "FILE.EXT"));
+    }
+
+    #[test]
+    fn compiled_dos_pattern_matches_wildcards_case_and_unicode() {
+        let cases: &[(&str, &[(&str, bool)])] = &[
+            ("*", &[("README", true), ("file.txt", true)]),
+            ("*.*", &[("README", true), ("file.txt", true)]),
+            (
+                "<.txt",
+                &[("README.archive.TXT", true), ("README.txt.bak", false)],
+            ),
+            (
+                "file>.txt",
+                &[("FILE.TXT", true), ("file1.txt", true), ("file12.txt", false)],
+            ),
+            (
+                "file\"",
+                &[("FILE", true), ("file.", true), ("file.ext", false)],
+            ),
+            (
+                "école?.txt",
+                &[("ÉCOLE1.TXT", true), ("ÉCOLE.TXT", false), ("ecole1.txt", false)],
+            ),
+        ];
+        let mut scratch = Vec::with_capacity(260);
+        for &(pattern, names) in cases {
+            let compiled = CompiledDosPattern::new(pattern);
+            for &(name, expected) in names {
+                assert_eq!(
+                    compiled.matches(name, &mut scratch),
+                    expected,
+                    "{pattern:?} against {name:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_dos_pattern_fast_paths_handle_overlong_inputs() {
+        let overlong = "a".repeat(u16::MAX as usize / 2 + 1);
+        let mut scratch = vec![u16::from(b'x')];
+        for pattern in ["*", "*.*"] {
+            let compiled = CompiledDosPattern::new(pattern);
+            assert!(matches!(compiled, CompiledDosPattern::MatchAll));
+            assert!(compiled.matches(&overlong, &mut scratch));
+        }
+        let compiled = CompiledDosPattern::new(&overlong);
+        assert!(matches!(compiled, CompiledDosPattern::TooLong));
+        assert!(!compiled.matches("file.txt", &mut scratch));
+        assert!(!CompiledDosPattern::new("*.txt").matches(&overlong, &mut scratch));
+        assert_eq!(scratch, [u16::from(b'x')]);
+    }
+
+    #[test]
+    fn compiled_dos_pattern_reuses_scratch_for_long_and_short_names() {
+        let compiled = CompiledDosPattern::new("*.txt");
+        let long_name = format!("{}😀.txt", "a".repeat(MAX_NAME_UTF16_UNITS - 6));
+        let mut scratch = Vec::with_capacity(260);
+        let capacity = scratch.capacity();
+
+        for _ in 0..1024 {
+            assert!(compiled.matches(&long_name, &mut scratch));
+            assert_eq!(scratch.len(), MAX_NAME_UTF16_UNITS);
+            assert!(!compiled.matches("x", &mut scratch));
+            assert_eq!(scratch, [u16::from(b'x')]);
+            assert!(compiled.matches("x.txt", &mut scratch));
+            assert_eq!(scratch.capacity(), capacity);
+        }
     }
 
     #[test]
@@ -1140,6 +1563,7 @@ mod tests {
             closed_noted: AtomicBool::new(false),
             dir_buffer: DirBuffer::new(),
             dir_snapshot: Mutex::default(),
+            space_reservation: Mutex::default(),
         };
 
         assert_eq!(

@@ -38,6 +38,7 @@ impl Fixture {
                 reserve_percent: 0,
                 compression: CompressionCodec::Zstd,
                 pack_replication,
+                allow_shared_device_for_test: true,
                 ..Default::default()
             },
         )
@@ -768,10 +769,21 @@ fn recovers_orphans_and_retains_packed_file_after_member_removal() {
 }
 
 fn backups(root: &Path) -> Vec<PathBuf> {
+    // Count snapshots only: cumulative member deltas (PLAN2 item 04) live in the
+    // same directory and are rotated by their own rules.
     let mut paths: Vec<_> = fs::read_dir(root.join("meta_backups"))
         .into_iter()
         .flatten()
         .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("meta_") && name.ends_with(".db.zst"))
+                && !path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains("delta"))
+        })
         .collect();
     paths.sort();
     paths

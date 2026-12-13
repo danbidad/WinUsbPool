@@ -1,5 +1,13 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PackUsageBreakdown {
+    pub logical_bytes: u64,
+    pub payload_bytes: u64,
+    pub pack_physical_bytes: u64,
+    pub pending_reclaim_bytes: u64,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SmallPackRecord {
     pub pack_id: u64,
@@ -20,6 +28,24 @@ impl SmallPackRecord {
     pub fn physical_len(self) -> u64 {
         (crate::pack::HEADER_LEN + self.stored_len) as u64
     }
+}
+
+pub(crate) fn pack_physical_signature(pack: &SmallPackRecord) -> String {
+    let replica = pack.replica_disk_idx.map(i64::from).unwrap_or(-1);
+    format!(
+        "v1:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+        pack.pack_id,
+        pack.disk_idx,
+        replica,
+        pack.stored_len,
+        pack.raw_len,
+        pack.codec as u8,
+        pack.total_count,
+        pack.total_bytes,
+        pack.live_count,
+        pack.live_bytes,
+        pack.created_ns,
+    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -69,6 +95,10 @@ pub(super) fn ensure_pack_schema(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS pending_pack_replica_cleanup (
             pack_id INTEGER PRIMARY KEY REFERENCES pending_pack_cleanup(pack_id) ON DELETE CASCADE,
             disk_idx INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pending_pack_cleanup_sizes (
+            pack_id INTEGER PRIMARY KEY REFERENCES pending_pack_cleanup(pack_id) ON DELETE CASCADE,
+            frame_len INTEGER NOT NULL CHECK(frame_len >= 0)
         );
         CREATE INDEX IF NOT EXISTS idx_small_pack_entries_pack ON small_pack_entries(pack_id);
         CREATE INDEX IF NOT EXISTS idx_small_packs_disk ON small_packs(disk_idx);
@@ -141,7 +171,7 @@ impl MetaStore {
     }
 
     pub(crate) fn allocate_pack_id_and_gens(&mut self, entry_count: usize) -> Result<(u64, u64)> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (pack, first): (i64, i64) = tx.query_row(
             "SELECT next_pack_id, next_write_gen FROM pack_state WHERE id = 1",
             [],
@@ -182,6 +212,7 @@ impl MetaStore {
         entries: &[(SmallPackEntry, FileEntry, bool)],
     ) -> Result<Vec<u64>> {
         let stripe = self.stripe_size;
+        let mut changes = UsageSqlChanges { pack: true, ..Default::default() };
         let mut committed = Vec::new();
         let mut packed_entries = Vec::new();
         let mut changed_ranges: BTreeMap<_, _> = entries.iter()
@@ -203,8 +234,8 @@ impl MetaStore {
                     return Err(PoolError::InvalidPoolState("pack tail does not match file size".into()));
                 }
                 if *from_ram {
-                    invalidate_entry(tx, node.id)?;
-                    update(tx, node)?;
+                    changes.tail |= invalidate_entry(tx, node.id)?.is_some();
+                    changes.tail |= update_with_tail_usage(tx, node, stripe)?;
                 }
                 let changed = tx.execute(
                     "INSERT INTO small_pack_entries (file_id, pack_id, offset_in_pack, len, write_gen, file_offset)
@@ -218,6 +249,8 @@ impl MetaStore {
                     ],
                 )?;
                 if changed != 0 {
+                    changes.tail = true;
+                    put_local_tail(tx, entry.file_id, None)?;
                     committed.push(entry.file_id);
                     packed_entries.push((
                         entry.file_id,
@@ -239,9 +272,16 @@ impl MetaStore {
             }
         }
         self.pack_entries.extend(packed_entries);
+        for id in &committed {
+            self.local_tails.remove(id);
+        }
         for (id, ranges) in changed_ranges {
             self.update_lost_ranges(id, ranges);
         }
+        if entries.iter().any(|(_, _, from_ram)| *from_ram) {
+            self.usage.get_mut().meta_stats_rev += 1;
+        }
+        self.invalidate_sql_usage(changes);
         Ok(committed)
     }
 
@@ -256,6 +296,7 @@ impl MetaStore {
             Ok(())
         })?;
         self.pack_entries.remove(&file_id);
+        self.invalidate_sql_usage(UsageSqlChanges { pack: true, tail: true, ..Default::default() });
         Ok(removed)
     }
 
@@ -319,7 +360,13 @@ impl MetaStore {
     }
 
     pub(crate) fn list_empty_packs(&self) -> Result<Vec<SmallPackRecord>> {
-        self.packs("WHERE live_count = 0", [])
+        // Drain an interrupted relocation's cleanup before queuing the remaining copies.
+        self.packs(
+            "WHERE live_count = 0 AND NOT EXISTS (
+                SELECT 1 FROM pending_pack_cleanup c WHERE c.pack_id = small_packs.pack_id
+            )",
+            [],
+        )
     }
 
     pub(crate) fn list_gc_candidate_packs(&self) -> Result<Vec<SmallPackRecord>> {
@@ -334,10 +381,14 @@ impl MetaStore {
     }
 
     pub(crate) fn backfill_pack_totals(&self, id: u64, count: u64, bytes: u64) -> Result<()> {
-        self.conn.execute(
-            "UPDATE small_packs SET total_count = ?2, total_bytes = ?3 WHERE pack_id = ?1",
+        let changed = self.conn.execute(
+            "UPDATE small_packs SET total_count = ?2, total_bytes = ?3
+             WHERE pack_id = ?1 AND (total_count, total_bytes) IS NOT (?2, ?3)",
             params![id, count, bytes],
         )?;
+        if changed != 0 {
+            self.invalidate_sql_usage(UsageSqlChanges { pack: true, ..Default::default() });
+        }
         Ok(())
     }
 
@@ -385,6 +436,7 @@ impl MetaStore {
             entry.pack_id = pack.pack_id;
             entry.offset_in_pack = offset;
         }
+        self.invalidate_sql_usage(UsageSqlChanges { pack: true, ..Default::default() });
         Ok(())
     }
 
@@ -392,7 +444,7 @@ impl MetaStore {
         let id = pack.pack_id;
         let disk = pack.disk_idx;
         self.with_full_sync(|meta| {
-            let tx = meta.conn.transaction()?;
+            let tx = meta.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let removed = tx.execute(
                 "DELETE FROM small_packs WHERE pack_id = ?1 AND disk_idx = ?2 AND live_count = 0",
                 params![id, disk],
@@ -404,13 +456,17 @@ impl MetaStore {
             }
             schedule_pack_cleanup(&tx, pack)?;
             tx.commit()?;
+            meta.invalidate_sql_usage(UsageSqlChanges { pack: true, ..Default::default() });
             Ok(())
         })
     }
 
     pub(crate) fn finish_pack_cleanup(&self, id: u64) -> Result<()> {
-        self.conn
+        let changed = self.conn
             .execute("DELETE FROM pending_pack_cleanup WHERE pack_id = ?1", [id])?;
+        if changed != 0 {
+            self.invalidate_sql_usage(UsageSqlChanges { pack: true, ..Default::default() });
+        }
         Ok(())
     }
 
@@ -427,13 +483,94 @@ impl MetaStore {
         self.packs("WHERE disk_idx = ?1", [disk])
     }
 
+    pub(crate) fn packs_touching_member(&self, disk: u32) -> Result<Vec<SmallPackRecord>> {
+        self.packs("WHERE disk_idx = ?1 OR replica_disk_idx = ?1", [disk])
+    }
+
+    /// Count replicated packs affected when fewer than two independent members would remain.
+    pub(crate) fn count_blocking_replicated_packs(
+        &self,
+        target_disk: u32,
+        independent_candidates: usize,
+    ) -> Result<usize> {
+        if independent_candidates >= 2 {
+            return Ok(0);
+        }
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM small_packs
+             WHERE replica_disk_idx IS NOT NULL AND (disk_idx = ?1 OR replica_disk_idx = ?1)",
+            [target_disk],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn all_small_packs(&self) -> Result<Vec<SmallPackRecord>> {
         self.packs("", [])
     }
 
+    pub(crate) fn scrub_packs_page(
+        &self,
+        after_pack_id: u64,
+        limit: usize,
+    ) -> Result<Vec<SmallPackRecord>> {
+        self.scrub_packs_in_range(after_pack_id, i64::MAX as u64, limit)
+    }
+
+    pub(crate) fn next_scrub_packs_page(
+        &self,
+        bounds: &ScrubPageBounds,
+        after_pack_id: u64,
+        limit: usize,
+    ) -> Result<Vec<SmallPackRecord>> {
+        self.scrub_packs_in_range(after_pack_id, bounds.last_pack, limit)
+    }
+
+    fn scrub_packs_in_range(
+        &self,
+        after_pack_id: u64,
+        last_pack_id: u64,
+        limit: usize,
+    ) -> Result<Vec<SmallPackRecord>> {
+        if after_pack_id >= last_pack_id || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {PACK_COLUMNS} FROM small_packs
+             WHERE pack_id > ?1 AND pack_id <= ?2 ORDER BY pack_id LIMIT ?3",
+        ))?;
+        let rows = stmt.query_map(
+            params![
+                after_pack_id,
+                last_pack_id,
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            read_pack,
+        )?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn set_pack_replica(&mut self, id: u64, replica_disk: u32) -> Result<()> {
+        self.commit(self.next_file_id, |tx| {
+            let updated = tx.execute(
+                "UPDATE small_packs SET replica_disk_idx = ?2
+                 WHERE pack_id = ?1 AND replica_disk_idx IS NULL
+                   AND live_count > 0 AND disk_idx <> ?2",
+                params![id, replica_disk],
+            )?;
+            if updated != 1 {
+                return Err(PoolError::InvalidPoolState(format!(
+                    "pack {id} cannot accept a replica on member {replica_disk}"
+                )));
+            }
+            Ok(())
+        })?;
+        self.invalidate_sql_usage(UsageSqlChanges { pack: true, ..Default::default() });
+        Ok(())
+    }
+
     pub(crate) fn update_pack_disk(&mut self, id: u64, new_disk: u32) -> Result<()> {
-        let source = self.small_pack(id)?.disk_idx;
-        if source == new_disk {
+        let pack = self.small_pack(id)?;
+        if pack.disk_idx == new_disk {
             return Ok(());
         }
         self.commit(self.next_file_id, |tx| {
@@ -441,12 +578,46 @@ impl MetaStore {
                 "UPDATE small_packs SET disk_idx = ?2 WHERE pack_id = ?1",
                 params![id, new_disk],
             )?;
-            tx.execute(
-                "INSERT INTO pending_pack_cleanup VALUES (?1, ?2)",
-                params![id, source],
-            )?;
+            schedule_pack_cleanup(tx, SmallPackRecord { replica_disk_idx: None, ..pack })?;
             Ok(())
-        })
+        })?;
+        self.invalidate_sql_usage(UsageSqlChanges { pack: true, ..Default::default() });
+        Ok(())
+    }
+
+    pub(crate) fn update_pack_replica_disk(&mut self, id: u64, new_replica_disk: u32) -> Result<()> {
+        let pack = self.small_pack(id)?;
+        if pack.disk_idx == new_replica_disk {
+            return Err(PoolError::InvalidPoolState(format!(
+                "pack {id} already has its primary on member {new_replica_disk}"
+            )));
+        }
+        let old_replica_disk = pack.replica_disk_idx;
+        if old_replica_disk == Some(new_replica_disk) {
+            return Ok(());
+        }
+        self.commit_full(|tx| {
+            let updated = tx.execute(
+                "UPDATE small_packs SET replica_disk_idx = ?2
+                 WHERE pack_id = ?1 AND disk_idx = ?3 AND replica_disk_idx IS ?4",
+                params![id, new_replica_disk, pack.disk_idx, old_replica_disk],
+            )?;
+            if updated != 1 {
+                return Err(PoolError::InvalidPoolState(format!(
+                    "pack {id} changed during replica relocation"
+                )));
+            }
+            if let Some(disk_idx) = old_replica_disk {
+                schedule_pack_cleanup(tx, SmallPackRecord {
+                    disk_idx,
+                    replica_disk_idx: None,
+                    ..pack
+                })?;
+            }
+            Ok(())
+        })?;
+        self.invalidate_sql_usage(UsageSqlChanges { pack: true, ..Default::default() });
+        Ok(())
     }
 
     pub(crate) fn packed_usage(&self) -> Result<(u64, u64)> {
@@ -516,6 +687,69 @@ pub(super) fn packed_usage(conn: &Connection) -> Result<(u64, u64)> {
     Ok(conn.prepare_cached(sql)?.query_row([crate::pack::HEADER_LEN], |row| Ok((row.get(0)?, row.get(1)?)))?)
 }
 
+pub(super) fn packed_usage_breakdown(conn: &Connection) -> Result<PackUsageBreakdown> {
+    packed_usage_with_members(conn, &BTreeMap::new())
+}
+
+pub(super) fn packed_usage_with_members(
+    conn: &Connection,
+    roots: &BTreeMap<usize, PathBuf>,
+) -> Result<PackUsageBreakdown> {
+    let mut usage = PackUsageBreakdown::default();
+    let mut packs = conn.prepare_cached(&format!("SELECT {PACK_COLUMNS} FROM small_packs"))?;
+    for pack in packs.query_map([], read_pack)? {
+        let pack = pack?;
+        let copies = 1 + u64::from(pack.replica_disk_idx.is_some());
+        let stored_len = pack.stored_len as u64;
+        if pack.live_bytes == 0 {
+            for disk in [Some(pack.disk_idx), pack.replica_disk_idx].into_iter().flatten() {
+                usage.pending_reclaim_bytes +=
+                    pending_copy_len(roots, disk, pack.pack_id, pack.physical_len())?;
+            }
+            continue;
+        }
+        usage.logical_bytes += pack.live_bytes;
+        // Older pack rows can lack the original total. All of their payload
+        // is attributed to the live entries until the pack is rewritten.
+        usage.payload_bytes += if pack.total_bytes <= pack.live_bytes {
+            stored_len
+        } else {
+            (u128::from(stored_len) * u128::from(pack.live_bytes) / u128::from(pack.total_bytes)) as u64
+        };
+        usage.pack_physical_bytes += pack.physical_len() * copies;
+    }
+
+    let mut cleanup = conn.prepare_cached(
+        "WITH copies AS (
+            SELECT pack_id, disk_idx FROM pending_pack_cleanup
+            UNION
+            SELECT pack_id, disk_idx FROM pending_pack_replica_cleanup
+        )
+        SELECT c.pack_id, c.disk_idx, coalesce(s.frame_len, p.stored_len + ?1, 0)
+        FROM copies c
+        LEFT JOIN pending_pack_cleanup_sizes s USING (pack_id)
+        LEFT JOIN small_packs p USING (pack_id)
+        WHERE p.pack_id IS NULL OR (c.disk_idx != p.disk_idx AND c.disk_idx IS NOT p.replica_disk_idx)",
+    )?;
+    let mut rows = cleanup.query([crate::pack::HEADER_LEN])?;
+    while let Some(row) = rows.next()? {
+        usage.pending_reclaim_bytes +=
+            pending_copy_len(roots, row.get(1)?, row.get(0)?, row.get(2)?)?;
+    }
+    Ok(usage)
+}
+
+fn pending_copy_len(
+    roots: &BTreeMap<usize, PathBuf>,
+    disk: u32,
+    pack_id: u64,
+    estimated_len: u64,
+) -> Result<u64> {
+    roots.get(&(disk as usize)).map_or(Ok(estimated_len), |root| {
+        usage_file_len(&crate::pack::pack_path(root, pack_id))
+    })
+}
+
 fn read_pack(row: &rusqlite::Row<'_>) -> rusqlite::Result<SmallPackRecord> {
     let codec = match row.get::<_, u8>(4)? {
         0 => StoredCodec::Raw,
@@ -569,6 +803,10 @@ fn insert_pack(tx: &Transaction<'_>, pack: &SmallPackRecord) -> Result<()> {
 
 fn schedule_pack_cleanup(tx: &Transaction<'_>, pack: SmallPackRecord) -> Result<()> {
     tx.execute("INSERT INTO pending_pack_cleanup VALUES (?1, ?2)", params![pack.pack_id, pack.disk_idx])?;
+    tx.execute(
+        "INSERT INTO pending_pack_cleanup_sizes VALUES (?1, ?2)",
+        params![pack.pack_id, pack.physical_len()],
+    )?;
     if let Some(replica) = pack.replica_disk_idx {
         tx.execute("INSERT INTO pending_pack_replica_cleanup VALUES (?1, ?2)", params![pack.pack_id, replica])?;
     }
@@ -635,6 +873,219 @@ mod tests {
         .unwrap()
     }
 
+    fn insert_scrub_test_pack(store: &mut MetaStore, pack_id: u64) -> SmallPackRecord {
+        let pack = SmallPackRecord {
+            pack_id,
+            disk_idx: 0,
+            replica_disk_idx: None,
+            stored_len: 100,
+            raw_len: 120,
+            codec: StoredCodec::Lz4,
+            live_bytes: 0,
+            live_count: 0,
+            total_count: 2,
+            total_bytes: 110,
+            created_ns: 25,
+        };
+        let tx = store.conn.transaction().unwrap();
+        insert_pack(&tx, &pack).unwrap();
+        tx.commit().unwrap();
+        pack
+    }
+
+    #[test]
+    fn pack_member_queries_include_either_copy_and_count_blockers() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = setup(dir.path());
+        let mut store = MetaStore::open(&manifest.meta_dir, &manifest.pool_id).unwrap();
+        store.register_member(1).unwrap();
+        let primary = insert_scrub_test_pack(&mut store, 1);
+        let replica = insert_scrub_test_pack(&mut store, 2);
+        let single = insert_scrub_test_pack(&mut store, 3);
+        store.update_pack_replica_disk(primary.pack_id, 1).unwrap();
+        store.update_pack_disk(replica.pack_id, 1).unwrap();
+        store.finish_pack_cleanup(replica.pack_id).unwrap();
+        store.update_pack_replica_disk(replica.pack_id, 0).unwrap();
+
+        let ids = |packs: Vec<SmallPackRecord>| {
+            packs.into_iter().map(|pack| pack.pack_id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(store.packs_on_member(0).unwrap()), [primary.pack_id, single.pack_id]);
+        assert_eq!(ids(store.packs_touching_member(0).unwrap()), [1, 2, 3]);
+        assert_eq!(ids(store.packs_touching_member(1).unwrap()), [1, 2]);
+        assert!(store.packs_touching_member(2).unwrap().is_empty());
+        assert!(store.pending_pack_cleanups().unwrap().is_empty());
+        assert_eq!(store.count_blocking_replicated_packs(0, 0).unwrap(), 2);
+        assert_eq!(store.count_blocking_replicated_packs(1, 1).unwrap(), 2);
+        assert_eq!(store.count_blocking_replicated_packs(0, 2).unwrap(), 0);
+        assert_eq!(store.count_blocking_replicated_packs(2, 0).unwrap(), 0);
+    }
+
+    #[test]
+    fn pack_replica_relocation_journals_only_the_old_replica_and_invalidates_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = setup(dir.path());
+        let mut store = MetaStore::open(&manifest.meta_dir, &manifest.pool_id).unwrap();
+        for disk in [1, 2, 3] {
+            store.register_member(disk).unwrap();
+        }
+        let mut file = store.create("packed", NodeKind::File, 0).unwrap();
+        file.size = 100;
+        store.publish_batch(&[file.clone()], &[], &[], &[]).unwrap();
+        let (id, write_gen) = store.allocate_pack_id_and_gens(1).unwrap();
+        let pack = SmallPackRecord {
+            pack_id: id,
+            disk_idx: 0,
+            replica_disk_idx: Some(1),
+            stored_len: 100,
+            raw_len: 120,
+            codec: StoredCodec::Lz4,
+            live_bytes: 0,
+            live_count: 0,
+            total_count: 1,
+            total_bytes: 100,
+            created_ns: 25,
+        };
+        let entry = SmallPackEntry {
+            file_id: file.id,
+            pack_id: id,
+            file_offset: 0,
+            offset_in_pack: 20,
+            len: 100,
+            write_gen,
+        };
+        assert_eq!(store.commit_small_pack(&pack, &[(entry, file, false)]).unwrap(), [entry.file_id]);
+        let usage = |store: &mut MetaStore| store.cached_meta_usage_summary(store.stripe_size).unwrap().pack_usage;
+        assert_eq!(usage(&mut store).pending_reclaim_bytes, 0);
+        let rev = store.usage_rev();
+        let generation = store.generation();
+        assert!(matches!(store.update_pack_replica_disk(id, 0), Err(PoolError::InvalidPoolState(_))));
+        store.update_pack_replica_disk(id, 1).unwrap();
+        assert_eq!(store.usage_rev(), rev);
+        assert_eq!(store.generation(), generation);
+        assert!(store.pending_pack_cleanups().unwrap().is_empty());
+
+        store.update_pack_replica_disk(id, 2).unwrap();
+        assert_eq!(store.usage_rev().1, rev.1 + 1);
+        assert_eq!(usage(&mut store).pack_physical_bytes, pack.physical_len() * 2);
+        assert_eq!(usage(&mut store).pending_reclaim_bytes, pack.physical_len());
+        assert!(store.packs_touching_member(1).unwrap().is_empty());
+        assert_eq!(store.packs_touching_member(2).unwrap()[0].pack_id, id);
+
+        // A retry is harmless, and a second move cannot overwrite the queued cleanup.
+        drop(store);
+        let mut store = MetaStore::open(&manifest.meta_dir, &manifest.pool_id).unwrap();
+        store.update_pack_replica_disk(id, 2).unwrap();
+        let rev = store.usage_rev();
+        assert!(store.update_pack_replica_disk(id, 3).is_err());
+        assert_eq!(store.usage_rev(), rev);
+        let moved = store.small_pack(id).unwrap();
+        assert_eq!((moved.disk_idx, moved.replica_disk_idx), (0, Some(2)));
+        assert_eq!(store.get_small_pack_entry(entry.file_id).unwrap().unwrap().pack_id, id);
+        assert_eq!(store.pending_pack_cleanups().unwrap(), [(id, 1, None)]);
+        store.unpack_small_file(entry.file_id).unwrap();
+        assert!(store.list_empty_packs().unwrap().is_empty());
+        store.finish_pack_cleanup(id).unwrap();
+        store.mark_pack_cleanup(store.list_empty_packs().unwrap()[0]).unwrap();
+        assert_eq!(store.pending_pack_cleanups().unwrap(), [(id, 0, Some(2))]);
+    }
+
+    #[test]
+    fn pack_scrub_state_persists_and_rechecks_changes_failures_and_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = setup(dir.path());
+        let mut store = MetaStore::open(&manifest.meta_dir, &manifest.pool_id).unwrap();
+        let pack = insert_scrub_test_pack(&mut store, 1);
+        let sig = pack_physical_signature(&pack);
+        let generation = store.generation();
+        assert!(!store.should_skip_incremental_pack(&pack, 10, None).unwrap());
+        store.record_pack_scrub_outcome(1, &sig, 10, true).unwrap();
+        assert_eq!(
+            store.pack_scrub_state(1).unwrap().unwrap(),
+            PhysicalScrubState {
+                last_verified_sig: String::new(),
+                last_verified_at_ns: 0,
+                unresolved: true,
+            }
+        );
+        store.record_pack_scrub_outcome(1, &sig, 20, false).unwrap();
+        assert!(store
+            .should_skip_incremental_pack(&pack, 29, Some(10))
+            .unwrap());
+        assert!(!store
+            .should_skip_incremental_pack(&pack, 30, Some(10))
+            .unwrap());
+        store
+            .record_pack_scrub_outcome(1, "changed", 30, true)
+            .unwrap();
+        store
+            .record_pack_scrub_outcome(1, "changed again", 31, true)
+            .unwrap();
+        drop(store);
+
+        let mut store = MetaStore::open(&manifest.meta_dir, &manifest.pool_id).unwrap();
+        assert_eq!(store.generation(), generation);
+        let state = store.pack_scrub_state(1).unwrap().unwrap();
+        assert_eq!(state.last_verified_sig, sig);
+        assert_eq!(state.last_verified_at_ns, 20);
+        assert!(state.unresolved);
+        assert!(!store.should_skip_incremental_pack(&pack, 31, None).unwrap());
+        store.record_pack_scrub_outcome(1, &sig, 32, false).unwrap();
+        assert!(store.should_skip_incremental_pack(&pack, 32, None).unwrap());
+
+        for changed in [
+            SmallPackRecord {
+                replica_disk_idx: Some(1),
+                ..pack
+            },
+            SmallPackRecord {
+                disk_idx: 1,
+                ..pack
+            },
+            SmallPackRecord {
+                created_ns: pack.created_ns + 1,
+                ..pack
+            },
+            SmallPackRecord { pack_id: 2, ..pack },
+        ] {
+            assert_ne!(pack_physical_signature(&changed), sig);
+            assert!(!store
+                .should_skip_incremental_pack(&changed, 32, None)
+                .unwrap());
+        }
+        store.delete_pack_scrub_state(1).unwrap();
+        assert!(store.pack_scrub_state(1).unwrap().is_none());
+        store.record_pack_scrub_outcome(1, &sig, 32, false).unwrap();
+        store.mark_pack_cleanup(pack).unwrap();
+        store.record_pack_scrub_outcome(1, &sig, 33, false).unwrap();
+        assert!(store.pack_scrub_state(1).unwrap().is_none());
+    }
+
+    #[test]
+    fn pack_scrub_pages_follow_keys_and_exclude_new_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = setup(dir.path());
+        let mut store = MetaStore::open(&manifest.meta_dir, &manifest.pool_id).unwrap();
+        for id in [9, 1, 4] {
+            insert_scrub_test_pack(&mut store, id);
+        }
+        let bounds = store.scrub_page_bounds().unwrap();
+        insert_scrub_test_pack(&mut store, 12);
+
+        let mut after = 0;
+        let mut ids = Vec::new();
+        loop {
+            let page = store.next_scrub_packs_page(&bounds, after, 2).unwrap();
+            let Some(last) = page.last() else { break };
+            assert!(last.pack_id > after);
+            after = last.pack_id;
+            ids.extend(page.into_iter().map(|pack| pack.pack_id));
+        }
+        assert_eq!(ids, [1, 4, 9]);
+        assert!(store.scrub_packs_page(0, 0).unwrap().is_empty());
+        assert_eq!(store.scrub_packs_page(9, 2).unwrap()[0].pack_id, 12);
+    }
+
     #[test]
     fn opens_legacy_v4_without_pack_tables() {
         let dir = tempfile::tempdir().unwrap();
@@ -692,7 +1143,7 @@ mod tests {
             pack_id,
             disk_idx: 0,
             raw_len: 1000,
-            stored_len: 500,
+            stored_len: 501,
             codec: StoredCodec::Zstd,
             live_bytes: 1234,
             live_count: 1234,
@@ -718,12 +1169,28 @@ mod tests {
                 )
             })
             .collect();
+        let check = |store: &mut MetaStore| {
+            let cached = store.cached_meta_usage_summary(store.stripe_size).unwrap();
+            assert_eq!(cached, store.recompute_cached_usage_from_scratch().unwrap());
+            cached
+        };
+        assert_eq!(check(&mut store).unpacked_tail_bytes, 400);
         assert_eq!(
             store.commit_small_pack(&pack, &entries).unwrap(),
             [nodes[0].id, nodes[1].id]
         );
+        assert_eq!(check(&mut store).unpacked_tail_bytes, 200);
         let record = store.small_pack(pack_id).unwrap();
         assert_eq!((record.live_count, record.live_bytes), (2, 200));
+        assert_eq!(packed_usage_breakdown(&store.conn).unwrap(), PackUsageBreakdown {
+            logical_bytes: 200,
+            payload_bytes: 250,
+            pack_physical_bytes: pack.physical_len(),
+            pending_reclaim_bytes: 0,
+        });
+        store.register_member(1).unwrap();
+        store.set_pack_replica(pack_id, 1).unwrap();
+        assert_eq!(check(&mut store).pack_usage.pack_physical_bytes, 2 * pack.physical_len());
         let other = SmallPackRecord {
             pack_id: store.allocate_pack_id_and_gens(0).unwrap().0,
             ..pack
@@ -733,13 +1200,33 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(store.pending_pack_cleanups().unwrap(), [(other.pack_id, 0, None)]);
+        assert_eq!(check(&mut store).pack_usage.pending_reclaim_bytes, other.physical_len());
         assert_eq!(store.unpack_small_file(nodes[0].id).unwrap(), Some(pack_id));
+        assert_eq!(check(&mut store).unpacked_tail_bytes, 300);
         assert_eq!(store.unpack_small_file(nodes[0].id).unwrap(), None);
         let record = store.small_pack(pack_id).unwrap();
         assert_eq!((record.live_count, record.live_bytes), (1, 100));
+        assert_eq!(packed_usage_breakdown(&store.conn).unwrap(), PackUsageBreakdown {
+            logical_bytes: 100,
+            payload_bytes: 125,
+            pack_physical_bytes: 2 * pack.physical_len(),
+            pending_reclaim_bytes: other.physical_len(),
+        });
         store.delete("delete").unwrap();
+        assert_eq!(check(&mut store).pack_usage.logical_bytes, 0);
         let record = store.small_pack(pack_id).unwrap();
         assert_eq!((record.live_count, record.live_bytes), (0, 0));
         assert!(!store.needs_file_cleanup(nodes[1].id).unwrap());
+        store.mark_pack_cleanup(record).unwrap();
+        check(&mut store);
+        store.finish_pack_cleanup(pack_id).unwrap();
+        assert_eq!(check(&mut store).pack_usage.pending_reclaim_bytes, other.physical_len());
+        let rev = store.usage_rev();
+        store.finish_pack_cleanup(pack_id).unwrap();
+        assert_eq!(store.usage_rev(), rev);
+        let before_reopen = check(&mut store);
+        drop(store);
+        let mut store = MetaStore::open(&manifest.meta_dir, &manifest.pool_id).unwrap();
+        assert_eq!(check(&mut store), before_reopen);
     }
 }

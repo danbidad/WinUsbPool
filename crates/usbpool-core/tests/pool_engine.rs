@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -5,8 +6,8 @@ use tempfile::{tempdir, TempDir};
 use usbpool_core::config::validate_manifests;
 use usbpool_core::io::shard_path;
 use usbpool_core::{
-    AutoTierConfig, CacheMode, CompressionCodec, NodeKind, PoolEngine, PoolError, PoolInitOptions,
-    PoolManifest, PoolOpenOptions, RaidMode,
+    inspect_member_devices, AutoTierConfig, CacheMode, CompressionCodec, MemberDeviceIdentity,
+    NodeKind, PoolEngine, PoolError, PoolInitOptions, PoolManifest, PoolOpenOptions, RaidMode,
 };
 
 const STRIPE: usize = 4096;
@@ -163,16 +164,64 @@ fn manifests_validate_and_shuffled_roots_are_sorted() {
         assert!(member.total_bytes > 0);
         assert!(member.free_bytes <= member.total_bytes);
     }
-    assert_eq!(
-        info.effective_total_bytes,
-        info.members.iter().map(|m| m.total_bytes).sum::<u64>()
-    );
+    let mut seen_volumes = BTreeSet::new();
+    let topology = inspect_member_devices(&info.members.iter().map(|m| m.root.clone()).collect::<Vec<_>>());
+    let expected_total = info
+        .members
+        .iter()
+        .zip(topology.members.iter())
+        .filter_map(|(m, dev)| {
+            dev.identity
+                .volume_id
+                .as_ref()
+                .map_or(true, |id| seen_volumes.insert(id.clone()))
+                .then_some(m.total_bytes)
+        })
+        .sum::<u64>();
+    assert_eq!(info.effective_total_bytes, expected_total);
     let space = pool.volume_space().unwrap();
-    assert_eq!(
-        space.effective_free_bytes,
-        space.members.iter().map(|m| m.free_bytes).sum::<u64>()
-    );
+    seen_volumes.clear();
+    let expected_free = space
+        .members
+        .iter()
+        .zip(pool.device_topology_report().members.iter())
+        .filter_map(|(m, dev)| {
+            dev.identity
+                .volume_id
+                .as_ref()
+                .map_or(true, |id| seen_volumes.insert(id.clone()))
+                .then_some(m.free_bytes)
+        })
+        .sum::<u64>();
+    assert_eq!(space.effective_free_bytes, expected_free);
     pool.shutdown().unwrap();
+    let overrides: BTreeMap<PathBuf, MemberDeviceIdentity> = shuffled
+        .iter()
+        .enumerate()
+        .map(|(idx, root)| {
+            (
+                root.clone(),
+                MemberDeviceIdentity {
+                    volume_id: Some(format!("vol-{idx}")),
+                    physical_disk_id: Some(idx as u32),
+                },
+            )
+        })
+        .collect();
+    let distinct_pool = PoolEngine::open_with_options(
+        &shuffled,
+        PoolOpenOptions {
+            device_identity_overrides: overrides,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let distinct_space = distinct_pool.volume_space().unwrap();
+    assert_eq!(
+        distinct_space.effective_total_bytes,
+        distinct_space.members.iter().map(|m| m.usable_total_bytes).sum::<u64>()
+    );
+    distinct_pool.shutdown().unwrap();
 }
 
 #[test]
@@ -821,7 +870,7 @@ fn write_through_and_write_back_rmw_are_byte_exact() {
         if mode == CacheMode::WriteBack {
             assert_eq!(
                 usb_read_bytes(&after) - usb_read_bytes(&before),
-                (2 * STRIPE) as u64
+                (2 * (STRIPE + 44)) as u64
             );
             assert_eq!(after.pending_dirty_stripes, 2);
             assert_eq!(
@@ -836,7 +885,9 @@ fn write_through_and_write_back_rmw_are_byte_exact() {
                         snapshot.read_ops = b.read_ops;
                         if b.read_ops > a.read_ops {
                             assert!(b.read_latency_ewma_us > 0);
+                            assert!(b.read_throughput_ewma_bps > 0);
                             snapshot.read_latency_ewma_us = b.read_latency_ewma_us;
+                            snapshot.read_throughput_ewma_bps = b.read_throughput_ewma_bps;
                         }
                         snapshot
                     })
@@ -845,7 +896,7 @@ fn write_through_and_write_back_rmw_are_byte_exact() {
         } else {
             assert_eq!(
                 usb_read_bytes(&after) - usb_read_bytes(&before),
-                (2 * STRIPE) as u64
+                (2 * (STRIPE + 44)) as u64
             );
             assert_eq!(after.pending_dirty_stripes, 0);
             assert!(!fixture.stage(id).exists());

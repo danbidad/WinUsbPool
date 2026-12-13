@@ -1,15 +1,21 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
-use std::io::{self, Cursor, Read, Seek, SeekFrom};
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, OptionalExtension, Transaction};
+use lru::LruCache;
+use rusqlite::{ffi, params, Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction};
 use uuid::Uuid;
 
 use crate::io::{append_parity_frame, rename_durable, shard_path, sync_parent};
 use crate::mask::{PayloadMask, DOMAIN_META_BACKUP, DOMAIN_STRIPE};
 use crate::meta::{
-    insert, name_key, path_parts, put_extents, remove_if_present, MetaStore, StripeExtent, DB_NAME,
+    add_zero_range, check_schema_version, insert, name_key, path_parts, put_extents, put_lost_ranges,
+    put_zero_ranges, read_dirty_entries, read_zero_ranges, remove_if_present, subtract_range,
+    subtract_zero_range, truncate_zero_ranges, valid_name, validate_schema_version, MetaStore,
+    StripeExtent, DB_NAME,
 };
 use crate::meta_backup::{
     backup_generation, delta_generations, read_delta, MetaDeltaOp, MetaDeltaRecord,
@@ -17,15 +23,26 @@ use crate::meta_backup::{
 use crate::pack;
 use crate::parity::{self, Group};
 use crate::pool::{
-    disk_space, hold_manifest, load_rebuild_members, read_manifest, reserved, resolve_meta_dir, ManifestRoot, MANIFEST_NAME,
+    absolute_directory_path, check_meta_dir_overlap, disk_space, hold_manifest,
+    load_rebuild_members, prospective_canonical_path, read_manifest, reserved, resolve_meta_dir,
+    ManifestRoot, MANIFEST_NAME,
 };
+use crate::recovery_log::{scan_recovery_log_streaming, FileState, Operation, Record, RenameState};
 use crate::shard_frame::{
-    scan_shard_file, verify_extent_frame, FileHint, ScannedStripe, STRIPE_HEADER_LEN,
+    scan_shard_file_with_config, verify_extent_frame, CountedReader, FileHint, ScannedStripe,
+    STRIPE_HEADER_LEN,
 };
 use crate::stage::StripeKey;
 use crate::{
     FileEntry, FileTier, NodeKind, PoolError, PoolManifest, RaidMode, Result, StoredCodec,
 };
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
+pub enum LostRangeKind {
+    #[default]
+    Missing,
+    StaleUsbAvailable,
+}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
 pub struct LostRange {
@@ -33,22 +50,73 @@ pub struct LostRange {
     pub path: String,
     pub offset: u64,
     pub len: u64,
+    pub kind: LostRangeKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+pub enum FileRecoveryStatus {
+    Recovered,
+    PartialLoss,
+    StaleOnly,
+    Unverifiable,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct FileRecoveryReport {
+    pub file_id: u64,
+    pub path: String,
+    pub size: u64,
+    pub status: FileRecoveryStatus,
+    pub evidence_gen: Option<u64>,
+    pub lost_bytes: Option<u64>,
+    pub lost_ranges: Vec<LostRange>,
+    pub notes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
 pub struct RebuildReport {
+    pub dry_run: bool,
+    pub estimated_meta_bytes: u64,
+    pub estimated_parity_bytes: u64,
+    pub preserved_backup_dir: Option<PathBuf>,
     pub used_backup_gen: Option<u64>,
     pub recovered_files: u64,
     pub partial_files: u64,
+    pub stale_only_files: u64,
+    pub unverifiable_files: u64,
     pub missing_members: Vec<u32>,
     pub lost_bytes: u64,
+    pub loss_bytes_unknown: bool,
     pub lost_ranges: Vec<LostRange>,
+    pub file_reports: Vec<FileRecoveryReport>,
     pub unprotected_stripes: u64,
     pub regenerated_parity_groups: u64,
     pub unrecoverable_files: u64,
     pub recovered_packs: u64,
     pub recovered_stripes: u64,
     pub skipped_corrupt: u64,
+    pub unreadable_member_files: u64,
+    pub unreadable_members: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RebuildOptions {
+    pub force: bool,
+    pub dry_run: bool,
+}
+
+impl RebuildReport {
+    /// Serialize this report to a JSON writer.
+    pub fn write_json(&self, writer: impl io::Write) -> serde_json::Result<()> {
+        serde_json::to_writer(writer, self)
+    }
+
+    fn record_unreadable_member_file(&mut self, member_id: u32) {
+        self.unreadable_member_files += 1;
+        if let Err(index) = self.unreadable_members.binary_search(&member_id) {
+            self.unreadable_members.insert(index, member_id);
+        }
+    }
 }
 
 /// Reconstruct metadata from offline pool members. When using a new metadata directory,
@@ -58,14 +126,49 @@ pub fn rebuild_meta_from_members(
     meta_dir: &Path,
     force: bool,
 ) -> Result<RebuildReport> {
-    rebuild_with_space(roots, meta_dir, force, disk_space)
+    rebuild_meta_with_options(
+        roots,
+        meta_dir,
+        RebuildOptions {
+            force,
+            dry_run: false,
+        },
+    )
+}
+
+/// Analyze an offline pool and, unless previewing, publish the rebuilt metadata.
+pub fn rebuild_meta_with_options(
+    roots: &[PathBuf],
+    meta_dir: &Path,
+    options: RebuildOptions,
+) -> Result<RebuildReport> {
+    rebuild_with_space(roots, meta_dir, options, disk_space)
 }
 
 fn rebuild_with_space(
     roots: &[PathBuf],
     meta_dir: &Path,
-    force: bool,
+    options: RebuildOptions,
     measure: impl Fn(&Path) -> io::Result<(u64, u64)>,
+) -> Result<RebuildReport> {
+    rebuild_with_io_stats(roots, meta_dir, options, measure, &mut RebuildIoStats::default())
+}
+
+// Shard I/O only. Backup, log, pack and parity files use separate paths.
+#[derive(Default, Debug)]
+struct RebuildIoStats {
+    file_opens: u64,
+    usb_bytes_read: u64,
+    read_calls: u64,
+    verified_extents_reused: u64,
+}
+
+fn rebuild_with_io_stats(
+    roots: &[PathBuf],
+    meta_dir: &Path,
+    options: RebuildOptions,
+    measure: impl Fn(&Path) -> io::Result<(u64, u64)>,
+    io_stats: &mut RebuildIoStats,
 ) -> Result<RebuildReport> {
     let (members, roots) = load_rebuild_members(roots)?;
     let mut locks = Vec::with_capacity(members.len());
@@ -78,30 +181,68 @@ fn rebuild_with_space(
         }
         locks.push(lock);
     }
-    let absolute = std::path::absolute(meta_dir)?;
-    if let Some(parent) = absolute.ancestors().find(|dir| dir.is_dir()) {
-        resolve_meta_dir(parent, &roots)?;
-    }
-    fs::create_dir_all(meta_dir)?;
-    let meta_dir = resolve_meta_dir(meta_dir, &roots)?;
-    let target = meta_dir.join(DB_NAME);
-    if !force && target.try_exists()? {
-        return Err(PoolError::AlreadyExists);
-    }
     let mut settings = members[0].0.clone();
-    settings.meta_dir = meta_dir.clone();
     let mask = settings
         .payload_mask_key
         .as_deref()
         .map(PayloadMask::from_hex)
         .transpose()?;
-    let scratch = Scratch(meta_dir.join(format!(".rebuild-{}", Uuid::new_v4())));
-    fs::create_dir(&scratch.0)?;
-    let mut report = RebuildReport::default();
-    let mut meta = restore_backup(&scratch.0, &members, &settings, mask.as_ref(), &mut report)?;
+    let mut report = RebuildReport {
+        dry_run: options.dry_run,
+        ..Default::default()
+    };
+    let mut scan = Scan::default();
+    for (_, root) in &members {
+        report.skipped_corrupt += scan_recovery_log_streaming(root, mask, |record| {
+            scan.max_gen = scan.max_gen.max(record.write_gen);
+            scan.recovery_records.entry(record.write_gen).or_insert(record);
+        })?;
+    }
+
+    let absolute = absolute_directory_path(meta_dir)?;
+    let prospective = prospective_canonical_path(&absolute)?;
+    check_meta_dir_overlap(&prospective, &roots)?;
+    let meta_dir = if options.dry_run {
+        prospective
+    } else {
+        fs::create_dir_all(&absolute)?;
+        resolve_meta_dir(&absolute, &roots)?
+    };
+    let _target_lock = if options.dry_run {
+        None
+    } else {
+        Some(lock_rebuild_target(&meta_dir)?)
+    };
+    let target = meta_dir.join(DB_NAME);
+    let scratch_parent = if options.dry_run {
+        std::env::temp_dir()
+    } else {
+        meta_dir.clone()
+    };
+    check_rebuild_target_version(&meta_dir, &scratch_parent)?;
+    if !options.force && !options.dry_run && target.try_exists()? {
+        return Err(PoolError::AlreadyExists);
+    }
+    settings.meta_dir = meta_dir.clone();
+    let scratch = if options.dry_run {
+        Scratch::create(&scratch_parent, "usbpool-rebuild-dryrun-")?
+    } else {
+        Scratch::create(&meta_dir, ".rebuild-")?
+    };
+    let mut meta = restore_backup(&scratch.0, &members, &settings, mask, &mut report, &measure)?;
     let delta = restore_delta(&mut meta, &members, &settings, mask.as_ref(), &mut report)?;
-    let scan = scan_members(&members, &settings, mask.as_ref(), &mut report)?;
-    merge(&mut meta, &members, &settings, scan, &delta, mask, &mut report, &measure)?;
+    scan_members(&mut scan, &members, &settings, mask, &mut report, io_stats)?;
+    merge(
+        &mut meta,
+        &members,
+        &settings,
+        scan,
+        &delta,
+        mask,
+        &mut report,
+        &measure,
+        io_stats,
+    )?;
     meta.sync()?;
     drop(meta);
 
@@ -110,80 +251,570 @@ fn rebuild_with_space(
         .write(true)
         .open(&rebuilt)?
         .sync_all()?;
-    if !force && target.try_exists()? {
+    report.estimated_meta_bytes = rebuilt.metadata()?.len();
+    if options.dry_run {
+        return Ok(report);
+    }
+    if !options.force && target.try_exists()? {
         return Err(PoolError::AlreadyExists);
     }
-    for suffix in ["-wal", "-shm"] {
-        remove_if_present(&meta_dir.join(format!("{DB_NAME}{suffix}")))?;
+    if options.force {
+        report.preserved_backup_dir =
+            preserve_original(&meta_dir, report.estimated_meta_bytes, &measure)?;
     }
-    if force || cfg!(windows) {
-        rename_durable(&rebuilt, &target, force)?;
-    } else {
-        // Atomically publish only if the target is still vacant.
-        fs::hard_link(&rebuilt, &target)?;
-    }
+    let mut displaced = Scratch::create(&meta_dir, ".rebuild-sidecars-")?;
+    replace_artifacts(&meta_dir, &mut displaced, &DB_FILES[1..], None, || {
+        if options.force || cfg!(windows) {
+            rename_durable(&rebuilt, &target, options.force)
+        } else {
+            // Atomically publish only if the target is still vacant.
+            fs::hard_link(&rebuilt, &target)
+        }
+    })?;
     sync_parent(&target)?;
     Ok(report)
 }
 
 struct Scratch(PathBuf);
 
+impl Scratch {
+    fn create(parent: &Path, prefix: &str) -> io::Result<Self> {
+        let path = parent.join(format!("{prefix}{}", Uuid::new_v4()));
+        fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
 impl Drop for Scratch {
     fn drop(&mut self) {
-        for name in [DB_NAME, "meta.db-wal", "meta.db-shm", "meta.db-journal"] {
-            let _ = remove_if_present(&self.0.join(name));
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.0);
         }
-        let _ = fs::remove_dir(&self.0);
     }
+}
+
+const DB_FILES: [&str; 4] = [DB_NAME, "meta.db-wal", "meta.db-shm", "meta.db-journal"];
+const META_ARTIFACTS: [&str; 6] = [
+    DB_NAME,
+    "meta.db-wal",
+    "meta.db-shm",
+    "meta.db-journal",
+    "stage",
+    "tails",
+];
+const BACKUP_BUFFER: usize = 64 * 1024;
+const MAX_DECODED_BACKUP: u64 = 64 * 1024 * 1024 * 1024;
+
+fn check_rebuild_target_version(meta_dir: &Path, scratch_parent: &Path) -> Result<()> {
+    let target = meta_dir.join(DB_NAME);
+    if !target.try_exists()? {
+        return Ok(());
+    }
+    if meta_dir.join("meta.db-wal").try_exists()? || meta_dir.join("meta.db-journal").try_exists()? {
+        // Consult committed WAL frames or roll back a hot journal on a private copy.
+        let source = Scratch::create(scratch_parent, ".rebuild-version-")?;
+        copy_artifacts(meta_dir, &source.0, &DB_FILES)?;
+        let conn = Connection::open(source.0.join(DB_NAME))?;
+        return match check_schema_version(&conn) {
+            Ok(_) => Ok(()),
+            Err(PoolError::Sqlite(err)) if corrupt_sqlite(&err) => Ok(()),
+            Err(err) => Err(err),
+        };
+    }
+
+    // Without a journal, the SQLite header contains the effective user_version.
+    // Reading it directly avoids creating WAL sidecars on the original.
+    let mut header = [0; 100];
+    match File::open(target)?.read_exact(&mut header) {
+        Ok(()) if header.starts_with(b"SQLite format 3\0") => {
+            validate_schema_version(i32::from_be_bytes(pack::field(&header, 60)))
+        }
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn lock_rebuild_target(meta_dir: &Path) -> io::Result<File> {
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(meta_dir.join(".rebuild.lock"))?;
+    lock.try_lock()?;
+    Ok(lock)
+}
+
+struct MaskedReader<R: Read> {
+    inner: R,
+    mask: Option<PayloadMask>,
+    gen: u64,
+    offset: u64,
+    source_error: bool,
+}
+
+impl<R: Read> Read for MaskedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf).inspect_err(|err| {
+            self.source_error = err.kind() != io::ErrorKind::Interrupted;
+        })?;
+        if let Some(mask) = self.mask {
+            mask.apply(DOMAIN_META_BACKUP, self.gen, 0, self.offset, &mut buf[..n]);
+        }
+        self.offset += n as u64;
+        Ok(n)
+    }
+}
+
+fn storage_full(cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> PoolError {
+    io::Error::new(io::ErrorKind::StorageFull, cause).into()
+}
+
+enum MemberBackup<T> {
+    Valid(T),
+    Unreadable,
+    Corrupt,
+}
+
+fn member_backup_paths(root: &Path) -> io::Result<Vec<PathBuf>> {
+    match fs::read_dir(root.join("meta_backups")) {
+        Ok(entries) => entries.map(|entry| entry.map(|entry| entry.path())).collect(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
+}
+
+fn is_regular_backup_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|info| info.is_file())
+}
+
+fn decode_backup(
+    source: File,
+    db: &Path,
+    mask: Option<PayloadMask>,
+    gen: u64,
+    limit: u64,
+) -> Result<MemberBackup<()>> {
+    let source = MaskedReader {
+        inner: BufReader::with_capacity(BACKUP_BUFFER, source),
+        mask,
+        gen,
+        offset: 0,
+        source_error: false,
+    };
+    let mut decoder = zstd::stream::read::Decoder::new(source)?;
+    decoder.window_log_max(27)?;
+    let mut file = File::create(db)?;
+    let mut buf = [0; BACKUP_BUFFER];
+    let mut written = 0;
+    loop {
+        let n = match decoder.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) if decoder.get_ref().get_ref().source_error => {
+                return Ok(MemberBackup::Unreadable);
+            }
+            Err(_) => return Ok(MemberBackup::Corrupt),
+        };
+        written += n as u64;
+        if written > limit {
+            return Err(storage_full(
+                "metadata backup exceeds the temporary decode space limit",
+            ));
+        }
+        file.write_all(&buf[..n])?;
+    }
+    file.sync_all()?;
+    Ok(MemberBackup::Valid(()))
 }
 
 fn restore_backup(
     scratch: &Path,
     members: &[ManifestRoot],
     settings: &PoolManifest,
-    mask: Option<&PayloadMask>,
+    mask: Option<PayloadMask>,
     report: &mut RebuildReport,
+    measure: &impl Fn(&Path) -> io::Result<(u64, u64)>,
 ) -> Result<MetaStore> {
     let mut backups = Vec::new();
-    for (_, root) in members {
-        for path in files_under(&root.join("meta_backups"), false)? {
+    for (member, root) in members {
+        for path in member_backup_paths(root)? {
             if let Some(gen) = path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .and_then(backup_generation)
             {
-                backups.push((gen, path));
+                backups.push((gen, member.member_id, path));
             }
         }
     }
-    backups.sort_unstable_by(|a, b| b.cmp(a));
+    backups.sort_unstable_by(|a, b| (b.0, &b.2).cmp(&(a.0, &a.2)));
     let db = scratch.join(DB_NAME);
-    for (gen, path) in backups {
-        let mut bytes = fs::read(path)?;
-        if let Some(mask) = mask {
-            mask.apply(DOMAIN_META_BACKUP, gen, 0, 0, &mut bytes);
-        }
-        if let Ok(data) = zstd::stream::decode_all(Cursor::new(bytes)) {
-            fs::write(&db, data)?;
-            if gen < i64::MAX as u64 {
-                if let Ok(meta) = MetaStore::open(scratch, &settings.pool_id) {
-                    report.used_backup_gen = Some(gen);
-                    return Ok(meta);
+    for (gen, member_id, path) in backups {
+        let restored = (|| -> Result<MemberBackup<MetaStore>> {
+            if gen >= i64::MAX as u64 {
+                return Ok(MemberBackup::Corrupt);
+            }
+            if !is_regular_backup_file(&path) {
+                return Ok(MemberBackup::Unreadable);
+            }
+            let Ok(source) = File::open(&path) else {
+                return Ok(MemberBackup::Unreadable);
+            };
+            let (_, avail) = measure(scratch)?;
+            match decode_backup(source, &db, mask, gen, avail.min(MAX_DECODED_BACKUP))? {
+                MemberBackup::Unreadable => return Ok(MemberBackup::Unreadable),
+                MemberBackup::Corrupt => return Ok(MemberBackup::Corrupt),
+                MemberBackup::Valid(()) => {}
+            }
+            match MetaStore::open(scratch, &settings.pool_id) {
+                Ok(meta) => Ok(MemberBackup::Valid(meta)),
+                Err(PoolError::Sqlite(err))
+                    if err.sqlite_error_code() == Some(ErrorCode::DiskFull) =>
+                {
+                    Err(storage_full("not enough temporary space to open restored metadata"))
                 }
+                Err(err) if invalid_backup(&err) => Ok(MemberBackup::Corrupt),
+                Err(err) => Err(err),
             }
-            for name in [DB_NAME, "meta.db-wal", "meta.db-shm", "meta.db-journal"] {
-                remove_if_present(&scratch.join(name))?;
-            }
+        })();
+        if let Ok(MemberBackup::Valid(meta)) = restored {
+            report.used_backup_gen = Some(gen);
+            return Ok(meta);
         }
-        report.skipped_corrupt += 1;
+        let cleanup = DB_FILES
+            .into_iter()
+            .try_for_each(|name| remove_if_present(&scratch.join(name)));
+        let restored = restored?;
+        cleanup?;
+        match restored {
+            MemberBackup::Unreadable => report.record_unreadable_member_file(member_id),
+            MemberBackup::Corrupt => report.skipped_corrupt += 1,
+            MemberBackup::Valid(_) => unreachable!(),
+        }
     }
     MetaStore::initialize(scratch, settings, 0)
+}
+
+fn corrupt_sqlite(err: &rusqlite::Error) -> bool {
+    matches!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+    )
+}
+
+fn invalid_backup(err: &PoolError) -> bool {
+    match err {
+        PoolError::MemberMismatch(_) | PoolError::InvalidPoolState(_) | PoolError::Json(_) => true,
+        PoolError::Sqlite(err) => {
+            corrupt_sqlite(err)
+                || matches!(err.sqlite_error_code(), Some(ErrorCode::Unknown))
+                || matches!(
+                    err,
+                    rusqlite::Error::QueryReturnedNoRows
+                        | rusqlite::Error::InvalidColumnType(..)
+                        | rusqlite::Error::IntegralValueOutOfRange(..)
+                )
+        }
+        _ => false,
+    }
+}
+
+fn artifact(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    let info = match fs::symlink_metadata(path) {
+        Ok(info) => info,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if info.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "metadata artifact is a reparse point",
+            ));
+        }
+    }
+    if !info.is_file() && !info.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsupported metadata artifact",
+        ));
+    }
+    Ok(Some(info))
+}
+
+fn visit_artifact(source: &Path, dest: Option<&Path>) -> io::Result<u64> {
+    let Some(info) = artifact(source)? else {
+        return Ok(0);
+    };
+    if info.is_file() {
+        if let Some(dest) = dest {
+            let mut out = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dest)?;
+            io::copy(&mut File::open(source)?, &mut out)?;
+            out.sync_all()?;
+        }
+        return Ok(info.len());
+    }
+    if let Some(dest) = dest {
+        fs::create_dir(dest)?;
+    }
+    let mut size = 0u64;
+    for child in fs::read_dir(source)? {
+        let child = child?;
+        let dest_child = dest.map(|dir| dir.join(child.file_name()));
+        size = size.saturating_add(visit_artifact(&child.path(), dest_child.as_deref())?);
+    }
+    if let Some(dest) = dest {
+        sync_parent(&dest.join(DB_NAME))?;
+    }
+    Ok(size)
+}
+
+fn copy_artifacts(source: &Path, dest: &Path, names: &[&str]) -> io::Result<()> {
+    for name in names {
+        visit_artifact(&source.join(name), Some(&dest.join(name)))?;
+    }
+    sync_parent(&dest.join(DB_NAME))
+}
+
+fn sqlite_snapshot(source: &Path, dest: &Path) -> rusqlite::Result<()> {
+    let open_source = || Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY);
+    let check = |conn: &Connection| {
+        conn.query_row("PRAGMA quick_check(1)", [], |row| row.get::<_, String>(0))
+    };
+    let mut source_conn = open_source()?;
+    let status = match check(&source_conn) {
+        Err(rusqlite::Error::SqliteFailure(err, _))
+            if err.extended_code == ffi::SQLITE_READONLY_ROLLBACK =>
+        {
+            // Only the temporary copy can need rollback of a hot journal.
+            drop(source_conn);
+            let recovery = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            check(&recovery)?;
+            recovery.close().map_err(|(_, err)| err)?;
+            source_conn = open_source()?;
+            check(&source_conn)?
+        }
+        status => status?,
+    };
+    if status != "ok" {
+        return Err(rusqlite::Error::SqliteFailure(
+            ffi::Error::new(ffi::SQLITE_CORRUPT),
+            Some(status),
+        ));
+    }
+    let dest = Connection::open(dest)?;
+    // SAFETY: Both connections stay alive on this thread, and no other call
+    // uses the destination until the backup handle is released.
+    unsafe {
+        let handle = ffi::sqlite3_backup_init(
+            dest.handle(),
+            c"main".as_ptr(),
+            source_conn.handle(),
+            c"main".as_ptr(),
+        );
+        if handle.is_null() {
+            return Err(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(ffi::sqlite3_errcode(dest.handle())),
+                None,
+            ));
+        }
+        let mut rc = ffi::sqlite3_backup_step(handle, 128);
+        while rc == ffi::SQLITE_OK {
+            rc = ffi::sqlite3_backup_step(handle, 128);
+        }
+        let finish = ffi::sqlite3_backup_finish(handle);
+        let rc = if rc == ffi::SQLITE_DONE { finish } else { rc };
+        if rc != ffi::SQLITE_OK {
+            return Err(rusqlite::Error::SqliteFailure(ffi::Error::new(rc), None));
+        }
+    }
+    dest.close().map_err(|(_, err)| err)
+}
+
+fn preserve_original(
+    meta_dir: &Path,
+    rebuilt_size: u64,
+    measure: &impl Fn(&Path) -> io::Result<(u64, u64)>,
+) -> Result<Option<PathBuf>> {
+    let mut needed = rebuilt_size;
+    let mut present = false;
+    for name in META_ARTIFACTS {
+        let path = meta_dir.join(name);
+        if let Some(info) = artifact(&path)? {
+            if info.is_dir() != matches!(name, "stage" | "tails") {
+                return Err(PoolError::InvalidPoolState(format!(
+                    "unexpected metadata artifact type: {name}"
+                )));
+            }
+            present = true;
+            needed = needed.saturating_add(visit_artifact(&path, None)?);
+        }
+    }
+    if !present {
+        return Ok(None);
+    }
+    if measure(meta_dir)?.1 < needed {
+        return Err(storage_full(
+            "not enough space to preserve original metadata and publish rebuilt metadata",
+        ));
+    }
+    let backups = meta_dir.join("rebuild_backups");
+    match artifact(&backups)? {
+        None => fs::create_dir(&backups)?,
+        Some(info) if info.is_dir() => (),
+        Some(_) => {
+            return Err(PoolError::InvalidPoolState(
+                "rebuild_backups is not a directory".into(),
+            ))
+        }
+    }
+    let staging = Scratch::create(&backups, ".tmp-")?;
+    let mut mode = "raw_corrupt_files";
+    if meta_dir.join(DB_NAME).try_exists()? {
+        // Read-only SQLite can create or update WAL sidecars. Work against a
+        // private copy of the offline file set to leave the source byte-exact.
+        let source = Scratch::create(&staging.0, ".sqlite-source-")?;
+        copy_artifacts(meta_dir, &source.0, &DB_FILES)?;
+        let snapshot = staging.0.join(DB_NAME);
+        let result = sqlite_snapshot(&source.0.join(DB_NAME), &snapshot);
+        fs::remove_dir_all(&source.0)?;
+        match result {
+            Ok(()) => {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(snapshot)?
+                    .sync_all()?;
+                mode = "sqlite_snapshot";
+            }
+            Err(err) if corrupt_sqlite(&err) => {
+                for name in DB_FILES {
+                    remove_if_present(&staging.0.join(name))?;
+                }
+            }
+            Err(err) if err.sqlite_error_code() == Some(ErrorCode::DiskFull) => {
+                return Err(storage_full(
+                    "not enough space for the original metadata snapshot",
+                ));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let names = if mode == "sqlite_snapshot" {
+        &META_ARTIFACTS[4..]
+    } else {
+        &META_ARTIFACTS[..]
+    };
+    copy_artifacts(meta_dir, &staging.0, names)?;
+    let mut manifest = File::create(staging.0.join("preservation.json"))?;
+    write!(manifest, "{{\"mode\":\"{mode}\"}}\n")?;
+    manifest.sync_all()?;
+    drop(manifest);
+    sync_parent(&staging.0.join(DB_NAME))?;
+    sync_parent(&backups)?;
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let published = backups.join(format!("backup-{timestamp}-{}", Uuid::new_v4()));
+    rename_durable(&staging.0, &published, false)?;
+    sync_parent(&published)?;
+    Ok(Some(published))
+}
+
+fn replace_artifacts(
+    meta_dir: &Path,
+    displaced: &mut Scratch,
+    names: &[&str],
+    replacement: Option<&Path>,
+    publish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let mut saved = Vec::new();
+    let mut installed = Vec::new();
+    let result = (|| {
+        for &name in names {
+            let path = meta_dir.join(name);
+            if artifact(&path)?.is_some() {
+                rename_durable(&path, &displaced.0.join(name), false)?;
+                saved.push(name);
+            }
+        }
+        if let Some(replacement) = replacement {
+            for &name in names {
+                let path = replacement.join(name);
+                if path.try_exists()? {
+                    rename_durable(&path, &meta_dir.join(name), false)?;
+                    installed.push(name);
+                }
+            }
+        }
+        publish()
+    })();
+    if let Err(error) = result {
+        let mut rollback_error = None;
+        if let Some(replacement) = replacement {
+            for name in installed.into_iter().rev() {
+                if let Err(err) =
+                    rename_durable(&meta_dir.join(name), &replacement.join(name), false)
+                {
+                    rollback_error = Some(err);
+                }
+            }
+        }
+        for name in saved.into_iter().rev() {
+            if let Err(err) = rename_durable(&displaced.0.join(name), &meta_dir.join(name), false) {
+                rollback_error = Some(err);
+            }
+        }
+        if let Err(err) = sync_parent(&meta_dir.join(DB_NAME)) {
+            rollback_error = Some(err);
+        }
+        if let Some(rollback_error) = rollback_error {
+            let retained = std::mem::take(&mut displaced.0);
+            return Err(io::Error::other(format!(
+                "{error}; rollback failed ({rollback_error}), retained originals at {}",
+                retained.display()
+            )));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Restore a preserved metadata file set with the pool offline.
+pub fn restore_preserved_meta_backup(preserved_dir: &Path, meta_dir: &Path) -> Result<()> {
+    let preserved_dir = fs::canonicalize(preserved_dir)?;
+    let meta_dir = fs::canonicalize(meta_dir)?;
+    if preserved_dir == meta_dir || !preserved_dir.join("preservation.json").is_file() {
+        return Err(PoolError::InvalidPath);
+    }
+    let _target_lock = lock_rebuild_target(&meta_dir)?;
+    let replacement = Scratch::create(&meta_dir, ".rebuild-restore-")?;
+    copy_artifacts(&preserved_dir, &replacement.0, &META_ARTIFACTS)?;
+    let mut displaced = Scratch::create(&meta_dir, ".rebuild-previous-")?;
+    replace_artifacts(
+        &meta_dir,
+        &mut displaced,
+        &META_ARTIFACTS,
+        Some(&replacement.0),
+        || sync_parent(&meta_dir.join(DB_NAME)),
+    )?;
+    Ok(())
 }
 
 #[derive(Default)]
 struct DeltaReplay {
     deleted: HashSet<u64>,
     files: HashMap<u64, DeltaFile>,
+    path_generations: HashMap<u64, u64>,
+    directory_moves: HashMap<u64, u64>,
     next_write_gen: u64,
 }
 
@@ -192,6 +823,54 @@ struct DeltaFile {
     size: u64,
     next_write_gen: u64,
     shrinks: Vec<(u64, u64)>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("delta replay ({stage}): {source}")]
+struct DeltaTargetError {
+    stage: &'static str,
+    source: PoolError,
+}
+
+fn delta_target_error(stage: &'static str, source: impl Into<PoolError>) -> PoolError {
+    let source = source.into();
+    let cause = DeltaTargetError { stage, source };
+    match &cause.source {
+        PoolError::Sqlite(err) if err.sqlite_error_code() == Some(ErrorCode::DiskFull) => {
+            storage_full(cause)
+        }
+        PoolError::Io(err) => io::Error::new(err.kind(), cause).into(),
+        _ => io::Error::other(cause).into(),
+    }
+}
+
+fn read_delta_candidate(
+    path: &Path,
+    start: u64,
+    end: u64,
+    mask: Option<&PayloadMask>,
+) -> Result<MemberBackup<Vec<MetaDeltaRecord>>> {
+    if !is_regular_backup_file(path) {
+        return Ok(MemberBackup::Unreadable);
+    }
+    match read_delta(path, start, end, mask) {
+        Ok(records) => Ok(MemberBackup::Valid(records)),
+        // read_delta reads the file into memory before decoding. File I/O can
+        // carry an OS error, while zstd and UTF-8 checks on the in-memory data
+        // produce synthetic Other, UnexpectedEof or InvalidData errors.
+        Err(PoolError::Io(err))
+            if err.raw_os_error().is_none()
+                && matches!(
+                    err.kind(),
+                    io::ErrorKind::Other | io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+                ) =>
+        {
+            Ok(MemberBackup::Corrupt)
+        }
+        Err(PoolError::Io(_)) => Ok(MemberBackup::Unreadable),
+        Err(PoolError::InvalidPoolState(_) | PoolError::Json(_)) => Ok(MemberBackup::Corrupt),
+        Err(err) => Err(err),
+    }
 }
 
 fn restore_delta(
@@ -205,41 +884,67 @@ fn restore_delta(
         return Ok(DeltaReplay::default());
     };
     let mut journals = Vec::new();
-    for (_, root) in members {
-        for path in files_under(&root.join("meta_backups"), false)? {
+    for (member, root) in members {
+        for path in member_backup_paths(root)? {
             if let Some((start, end)) = path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .and_then(delta_generations)
                 .filter(|&(start, end)| start <= base && end > base)
             {
-                journals.push((end, start, path));
+                journals.push((end, start, member.member_id, path));
             }
         }
     }
     // A journal is cumulative. An earlier base can still cover this snapshot
     // if the snapshot reached USB before its local watermark was committed.
     journals.sort_unstable_by(|a, b| b.cmp(a));
-    for (end, start, path) in journals {
-        let restored = read_delta(&path, start, end, mask).and_then(|records| {
-            let tx = meta.conn.transaction()?;
-            let mut replay = DeltaReplay::default();
-            for record in records
-                .into_iter()
-                .filter(|record| record.generation > base)
-            {
-                replay.apply(&tx, record, settings.stripe_size as u64)?;
+    #[cfg(test)]
+    let _test_lock = tests::DELTA_TARGET_SETUP
+        .with(|setup| setup.take().and_then(|setup| setup(&mut meta.conn)));
+    for (end, start, member_id, path) in journals {
+        let records = match read_delta_candidate(&path, start, end, mask)? {
+            MemberBackup::Valid(records) => records,
+            MemberBackup::Unreadable => {
+                report.record_unreadable_member_file(member_id);
+                continue;
             }
-            tx.execute("UPDATE meta_state SET generation = ?1 WHERE id = 1", [end])?;
-            tx.commit()?;
-            Ok(replay)
-        });
-        match restored {
-            Ok(replay) => return Ok(replay),
-            Err(_) => report.skipped_corrupt += 1,
+            MemberBackup::Corrupt => {
+                report.skipped_corrupt += 1;
+                continue;
+            }
+        };
+        if let Some(replay) = apply_delta(meta, settings, base, end, records)? {
+            return Ok(replay);
         }
+        report.skipped_corrupt += 1;
     }
     Ok(DeltaReplay::default())
+}
+
+fn apply_delta(
+    meta: &mut MetaStore,
+    settings: &PoolManifest,
+    base: u64,
+    end: u64,
+    records: Vec<MetaDeltaRecord>,
+) -> Result<Option<DeltaReplay>> {
+    let tx = meta.conn.transaction().map_err(|err| delta_target_error("begin", err))?;
+    let mut replay = DeltaReplay::default();
+    for record in records.into_iter().filter(|record| record.generation > base) {
+        match replay.apply(&tx, record, settings.stripe_size as u64) {
+            Ok(()) => {}
+            Err(PoolError::InvalidPoolState(_) | PoolError::Json(_)) => {
+                tx.rollback().map_err(|err| delta_target_error("rollback", err))?;
+                return Ok(None);
+            }
+            Err(err) => return Err(delta_target_error("apply", err)),
+        }
+    }
+    tx.execute("UPDATE meta_state SET generation = ?1 WHERE id = 1", [end])
+        .map_err(|err| delta_target_error("apply", err))?;
+    tx.commit().map_err(|err| delta_target_error("commit", err))?;
+    Ok(Some(replay))
 }
 
 impl DeltaReplay {
@@ -250,6 +955,10 @@ impl DeltaReplay {
         if id == 0
             || id >= i64::MAX as u64
             || delta.kind > 1
+            || delta.parent_id > i64::MAX as u64
+            || delta.size > i64::MAX as u64
+            || delta.previous_size > i64::MAX as u64
+            || delta.next_write_gen > i64::MAX as u64
             || (id == 1 && !matches!(delta.op, MetaDeltaOp::SetAttrs))
         {
             return Err(malformed());
@@ -258,6 +967,7 @@ impl DeltaReplay {
             tx.execute("DELETE FROM nodes WHERE id = ?1", [id])?;
             self.deleted.insert(id);
             self.files.remove(&id);
+            self.path_generations.remove(&id);
             return Ok(());
         }
         if id != 1
@@ -271,7 +981,7 @@ impl DeltaReplay {
             return Err(malformed());
         }
         if matches!(delta.op, MetaDeltaOp::Create) {
-            insert(
+            let result = insert(
                 tx,
                 &FileEntry {
                     id,
@@ -292,7 +1002,13 @@ impl DeltaReplay {
                     random_writes: 0,
                     incompressible: false,
                 },
-            )?;
+            );
+            if matches!(&result, Err(PoolError::Sqlite(rusqlite::Error::SqliteFailure(err, _)))
+                if err.extended_code == ffi::SQLITE_CONSTRAINT_PRIMARYKEY)
+            {
+                return Err(malformed());
+            }
+            result?;
             tx.execute(
                 "UPDATE meta_state SET next_file_id = max(next_file_id, ?1) WHERE id = 1",
                 [id + 1],
@@ -315,6 +1031,10 @@ impl DeltaReplay {
         {
             return Err(malformed());
         }
+        self.path_generations.insert(id, delta.next_write_gen);
+        if delta.kind == 1 && matches!(delta.op, MetaDeltaOp::Rename) {
+            self.directory_moves.insert(id, delta.next_write_gen);
+        }
         if delta.kind == 0 {
             let file = self.files.entry(id).or_default();
             file.size = delta.size;
@@ -322,6 +1042,7 @@ impl DeltaReplay {
             if matches!(delta.op, MetaDeltaOp::SetSize) && delta.size < delta.previous_size {
                 let full = delta.size / stripe;
                 file.shrinks.push((full, delta.next_write_gen));
+                truncate_rebuilt_zeros(tx, id, full)?;
                 tx.execute(
                     "DELETE FROM stripe_map WHERE file_id = ?1 AND stripe_idx >= ?2",
                     params![id, full],
@@ -408,7 +1129,26 @@ struct PackEntry {
 #[derive(Default)]
 struct ShardFile {
     hint: Option<(u64, FileHint)>,
+    candidates: Vec<(u32, ScannedStripe)>,
     stripes: BTreeMap<u64, (u32, ScannedStripe)>,
+    verified_replacements: HashSet<u64>,
+    corrupt_stripes: BTreeMap<u64, u64>,
+    corrupt_locations: HashMap<u64, (u32, u64)>,
+    had_unidentified_corrupt: bool,
+}
+
+// Identity of a fully verified on-member frame. Member locks remain held through merge.
+type VerifiedExtent = (u64, u64, usize, u64, usize, u8);
+
+fn extent_identity((file, idx): StripeKey, extent: StripeExtent) -> VerifiedExtent {
+    (
+        file,
+        idx,
+        extent.disk_idx,
+        extent.disk_offset,
+        extent.stored_len,
+        extent.codec as u8,
+    )
 }
 
 #[derive(Default)]
@@ -417,15 +1157,18 @@ struct Scan {
     packed: BTreeMap<u64, PackEntry>,
     shards: BTreeMap<u64, ShardFile>,
     max_gen: u64,
+    recovery_records: BTreeMap<u64, Record>,
+    verified_extents: HashSet<VerifiedExtent>,
 }
 
 fn scan_members(
+    scan: &mut Scan,
     members: &[ManifestRoot],
     settings: &PoolManifest,
-    mask: Option<&PayloadMask>,
+    mask: Option<PayloadMask>,
     report: &mut RebuildReport,
-) -> Result<Scan> {
-    let mut scan = Scan::default();
+    stats: &mut RebuildIoStats,
+) -> Result<()> {
     for (member, root) in members {
         let disk = member.member_id;
         for path in files_under(&root.join("packs"), true)? {
@@ -441,7 +1184,7 @@ fn scan_members(
             let encoded_crc = pack::crc32(&bytes);
             let codec = bytes.get(10).copied().unwrap_or_default();
             let stored_len = bytes.len().saturating_sub(pack::HEADER_LEN);
-            let Ok(raw) = pack::decode(bytes, id, mask) else {
+            let Ok(raw) = pack::decode(bytes, id, mask.as_ref()) else {
                 report.skipped_corrupt += 1;
                 continue;
             };
@@ -515,9 +1258,25 @@ fn scan_members(
                 report.skipped_corrupt += 1;
                 continue;
             };
-            let shard = scan_shard_file(&path, id)?;
+            let shard = scan_shard_file_with_config(&path, id, settings.stripe_size, mask)?;
+            stats.file_opens += 1;
+            stats.usb_bytes_read += shard.bytes_read;
+            stats.read_calls += shard.read_calls;
             report.skipped_corrupt += shard.skipped_corrupt;
             let file = scan.shards.entry(id).or_default();
+            file.had_unidentified_corrupt |= shard.had_unidentified_corrupt;
+            for stripe in shard.corrupt_stripes {
+                if !stripe.header_verified {
+                    file.had_unidentified_corrupt = true;
+                    continue;
+                }
+                scan.max_gen = scan.max_gen.max(stripe.write_gen);
+                let generation = file.corrupt_stripes.entry(stripe.stripe_idx).or_default();
+                if *generation < stripe.write_gen {
+                    *generation = stripe.write_gen;
+                    file.corrupt_locations.insert(stripe.stripe_idx, (disk, stripe.payload_offset));
+                }
+            }
             if let Some(hint) = shard.hint {
                 let gen = shard
                     .stripes
@@ -544,30 +1303,524 @@ fn scan_members(
                     report.skipped_corrupt += 1;
                     continue;
                 }
-                scan.max_gen = scan.max_gen.max(stripe.write_gen);
-                if file
-                    .stripes
-                    .get(&stripe.stripe_idx)
-                    .is_none_or(|(_, old)| old.write_gen < stripe.write_gen)
-                {
-                    file.stripes.insert(stripe.stripe_idx, (disk, stripe));
+                scan.verified_extents.insert((id, stripe.stripe_idx, disk as usize,
+                    stripe.payload_offset, length, stripe.codec as u8));
+                if stripe.header_verified {
+                    scan.max_gen = scan.max_gen.max(stripe.write_gen);
                 }
+                file.candidates.push((disk, stripe));
             }
         }
     }
     report.recovered_packs = scan.packs.len() as u64;
-    Ok(scan)
+    Ok(())
+}
+
+impl ShardFile {
+    fn newest(&self) -> Option<u64> {
+        self.stripes.values().map(|(_, stripe)| stripe.write_gen)
+            .chain(self.corrupt_stripes.values().copied()).max()
+    }
+}
+
+fn resolve_shard_candidates(
+    tx: &Transaction<'_>,
+    scan: &mut Scan,
+    delta: &DeltaReplay,
+    backup_next_gen: u64,
+    stripe_size: u64,
+    report: &mut RebuildReport,
+) -> Result<HashSet<u64>> {
+    let mut latest_records = HashMap::new();
+    for record in scan.recovery_records.values() {
+        if !matches!(record.op, Operation::Rename(_)) {
+            latest_records.insert(record.file_id, record);
+        }
+    }
+    let mut current = tx.prepare(
+        "SELECT disk_idx, disk_offset, stored_len, codec FROM stripe_map
+         WHERE file_id = ?1 AND stripe_idx = ?2",
+    )?;
+    let mut conflicts = HashSet::new();
+    for (&id, file) in &mut scan.shards {
+        let mut candidates = std::mem::take(&mut file.candidates);
+        candidates.sort_unstable_by_key(|(disk, stripe)| {
+            (stripe.stripe_idx, *disk, stripe.payload_offset)
+        });
+        for candidates in candidates.chunk_by(|a, b| a.1.stripe_idx == b.1.stripe_idx) {
+            let idx = candidates[0].1.stripe_idx;
+            let best = |rejected: &[bool], verified_only: bool| {
+                // Preserve the first member/offset on a generation tie.
+                candidates
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .filter(|&(i, (_, stripe))| {
+                        !rejected.get(i).copied().unwrap_or(false)
+                            && (!verified_only || stripe.header_verified)
+                    })
+                    .max_by_key(|(_, (_, stripe))| stripe.write_gen)
+                    .map(|(_, &candidate)| candidate)
+            };
+            if candidates.len() == 1 || candidates.iter().all(|(_, stripe)| stripe.header_verified)
+            {
+                let winner = best(&[], false).unwrap();
+                scan.max_gen = scan.max_gen.max(winner.1.write_gen);
+                file.stripes.insert(idx, winner);
+                continue;
+            }
+
+            let snapshot = if report.used_backup_gen.is_some() {
+                let location = current
+                    .query_row(params![id, idx], |row| {
+                        Ok((
+                            row.get::<_, u32>(0)?,
+                            row.get::<_, u64>(1)?,
+                            row.get::<_, usize>(2)?,
+                            row.get::<_, u8>(3)?,
+                        ))
+                    })
+                    .optional()?;
+                candidates.iter().position(|(disk, stripe)| {
+                    location
+                        == Some((
+                            *disk,
+                            stripe.payload_offset,
+                            stripe.stored_len as usize,
+                            stripe.codec as u8,
+                        ))
+                })
+            } else {
+                None
+            };
+            let mut rejected = vec![false; candidates.len()];
+            let mut generation_conflict = false;
+            let mut rejected_snapshot = false;
+            let mut start = 0;
+            for member in candidates.chunk_by(|a, b| a.0 == b.0) {
+                let end = start + member.len();
+                let member_rejected = &mut rejected[start..end];
+                reject_inconsistent_legacy_headers(member, member_rejected);
+                report.skipped_corrupt +=
+                    member_rejected.iter().filter(|&&reject| reject).count() as u64;
+                rejected_snapshot |=
+                    snapshot.is_some_and(|i| (start..end).contains(&i) && rejected[i]);
+                start = end;
+            }
+            // Across members, physical offsets cannot establish ordering. The journal
+            // and log record file state, so they can bound a plausible write generation.
+            let supported = |generation| {
+                !scan.recovery_records.contains_key(&generation)
+                    && (delta.files.get(&id).is_some_and(|file| {
+                        generation < file.next_write_gen && idx < file.size.div_ceil(stripe_size)
+                    }) || latest_records.get(&id).is_some_and(|record| {
+                        generation < record.write_gen && matches!(&record.op, Operation::SetState(state)
+                            if idx < state.logical_size.div_ceil(stripe_size) && !is_logged_zero(state, idx))
+                    }))
+            };
+            if let Some(snapshot) = snapshot.filter(|&i| !rejected[i]) {
+                let (snapshot_disk, snapshot_stripe) = candidates[snapshot];
+                for (i, &(disk, stripe)) in candidates.iter().enumerate() {
+                    if i != snapshot
+                        && !rejected[i]
+                        && !stripe.header_verified
+                        && stripe.write_gen >= backup_next_gen
+                        && (if disk == snapshot_disk {
+                            stripe.payload_offset < snapshot_stripe.payload_offset
+                        } else {
+                            !supported(stripe.write_gen)
+                        })
+                    {
+                        rejected[i] = true;
+                        generation_conflict = true;
+                    }
+                }
+            }
+            let snapshot = snapshot.filter(|&i| !rejected[i]);
+
+            // Among conflicting legacy copies on the same member, exclude the older
+            // physical copy. A verified header or surviving snapshot can still win.
+            let mut disk = None;
+            let mut later_legacy_gen = u64::MAX;
+            for (i, &(member, stripe)) in candidates.iter().enumerate().rev() {
+                if disk != Some(member) {
+                    disk = Some(member);
+                    later_legacy_gen = u64::MAX;
+                }
+                if !rejected[i] && !stripe.header_verified {
+                    if stripe.write_gen >= later_legacy_gen {
+                        rejected[i] = true;
+                        generation_conflict = true;
+                    } else {
+                        later_legacy_gen = stripe.write_gen;
+                    }
+                }
+            }
+            let winner = if generation_conflict {
+                conflicts.insert(id);
+                let snapshot = snapshot.filter(|&i| !rejected[i]).map(|i| candidates[i]);
+                best(&rejected, true)
+                    .filter(|(_, stripe)| snapshot.is_none() || stripe.write_gen >= backup_next_gen)
+                    .or(snapshot)
+                    .or_else(|| best(&rejected, false))
+            } else {
+                best(&rejected, false)
+            };
+            if let Some(winner) = winner {
+                if rejected_snapshot && winner.1.header_verified {
+                    file.verified_replacements.insert(idx);
+                }
+                scan.max_gen = scan.max_gen.max(winner.1.write_gen);
+                file.stripes.insert(idx, winner);
+            }
+        }
+    }
+    Ok(conflicts)
+}
+
+fn reject_inconsistent_legacy_headers(member: &[(u32, ScannedStripe)], rejected: &mut [bool]) {
+    let mut earlier_verified_gen = 0;
+    for ((_, stripe), reject) in member.iter().zip(rejected.iter_mut()) {
+        if stripe.header_verified {
+            earlier_verified_gen = earlier_verified_gen.max(stripe.write_gen);
+        } else if stripe.write_gen <= earlier_verified_gen {
+            *reject = true;
+        }
+    }
+    let mut later_verified_gen = u64::MAX;
+    for ((_, stripe), reject) in member.iter().zip(rejected).rev() {
+        if stripe.header_verified {
+            later_verified_gen = later_verified_gen.min(stripe.write_gen);
+        } else if stripe.write_gen >= later_verified_gen {
+            *reject = true;
+        }
+    }
+}
+
+#[derive(Default)]
+struct LoggedFile<'a> {
+    state: Option<(u64, &'a FileState)>,
+    shrinks: Vec<(u64, u64)>,
+    truncate: Option<(u64, u64)>,
+    deleted: bool,
+    path_gen: u64,
+}
+
+fn is_logged_zero(state: &FileState, idx: u64) -> bool {
+    let pos = state.zero_ranges.partition_point(|&(start, _)| start <= idx);
+    pos > 0 && idx - state.zero_ranges[pos - 1].0 < state.zero_ranges[pos - 1].1
+}
+
+fn replay_recovery_log<'a>(
+    tx: &Transaction<'_>,
+    records: &'a BTreeMap<u64, Record>,
+    scan: &Scan,
+    evidence: &BTreeMap<u64, u64>,
+    delta: &DeltaReplay,
+    backup: (u64, u64),
+    stripe_size: u64,
+    tree: &mut RecoveryTree,
+) -> Result<BTreeMap<u64, LoggedFile<'a>>> {
+    let (backup_next_gen, backup_next_id) = backup;
+    let mut seed_states = HashMap::new();
+    for (&gen, record) in records.range(backup_next_gen..) {
+        if let Operation::SetState(state) = &record.op {
+            seed_states.entry(record.file_id).or_insert((gen, state));
+        }
+    }
+    let mut files = BTreeMap::<u64, LoggedFile<'a>>::new();
+    let mut pending_paths = Vec::new();
+    for (&gen, record) in records.range(backup_next_gen..) {
+        let id = record.file_id;
+        if delta.deleted.contains(&id) {
+            continue;
+        }
+        let journaled = delta.files.get(&id);
+        let file = files.entry(id).or_default();
+        if file.deleted {
+            continue;
+        }
+        match &record.op {
+            Operation::Delete => {
+                if evidence.get(&id).is_none_or(|&newest| gen > newest)
+                    && journaled.is_none_or(|file| gen >= file.next_write_gen)
+                {
+                    file.state = None;
+                    file.deleted = true;
+                    if tree.nodes.get(&id).is_none_or(|node| node.kind == NodeKind::File) {
+                        tree.remove_node(tx, id)?;
+                    }
+                }
+            }
+            Operation::SetState(state) => {
+                if journaled.is_none_or(|file| gen >= file.next_write_gen) {
+                    file.state = Some((gen, state));
+                    let end = state.logical_size.div_ceil(stripe_size);
+                    // SetState contains the complete zero index at this generation.
+                    // A missing newer write must not inherit a hole from the snapshot.
+                    tx.execute("DELETE FROM zero_ranges WHERE file_id = ?1", [id])?;
+                    tx.execute("DELETE FROM stripe_map WHERE file_id = ?1 AND (stripe_idx >= ?2 OR codec = ?3)",
+                        params![id, end, StoredCodec::Zero as u8])?;
+                    for &(start, count) in &state.zero_ranges {
+                        let end = (start + count).min(state.logical_size.div_ceil(stripe_size));
+                        if start >= end {
+                            continue;
+                        }
+                        tx.execute("DELETE FROM stripe_map WHERE file_id = ?1 AND stripe_idx >= ?2 AND stripe_idx < ?3",
+                            params![id, start, end])?;
+                        tx.execute("DELETE FROM dirty_stripes WHERE file_id = ?1 AND stripe_idx >= ?2 AND stripe_idx < ?3 AND write_gen < ?4",
+                            params![id, start, end, gen])?;
+                    }
+                }
+            }
+            Operation::Truncate(size) => {
+                let first = size / stripe_size;
+                file.shrinks.push((first, gen));
+                file.truncate = Some((gen, *size));
+                if journaled.is_none_or(|file| gen >= file.next_write_gen) {
+                    truncate_rebuilt_zeros(tx, id, first)?;
+                    tx.execute("DELETE FROM stripe_map WHERE file_id = ?1 AND stripe_idx >= ?2", params![id, first])?;
+                    tx.execute("DELETE FROM dirty_stripes WHERE file_id = ?1 AND stripe_idx >= ?2 AND write_gen < ?3", params![id, first, gen])?;
+                    tx.execute("DELETE FROM small_pack_entries WHERE file_id = ?1 AND file_offset >= ?2 AND write_gen < ?3",
+                        params![id, first * stripe_size, gen])?;
+                }
+            }
+            Operation::Rename(rename) if rename.kind == 0 && !tree.nodes.contains_key(&id) => {
+                // The scan is complete. Establish the source ID from its file data or
+                // a SetState before replaying the move, even if a later file reuses its name.
+                if delta.path_generations.get(&id).is_none_or(|&latest| gen > latest) {
+                    let shard = scan.shards.get(&id).and_then(|file| file.hint.as_ref());
+                    let entry = seed_states.get(&id).map(|&(gen, state)| {
+                        (gen, state.path.as_str(), state.logical_size, state.modified_ns)
+                    }).or_else(|| scan.packed.get(&id).map(|pack| {
+                        (pack.generation, pack.path.as_str(), pack.file_offset + pack.len as u64, pack.modified_ns)
+                    })).or_else(|| shard.map(|(gen, hint)| {
+                        (*gen, hint.path.as_str(), 0, hint.modified_ns)
+                    }));
+                    if let Some((gen, path, size, modified)) = entry {
+                        if !tree.was_deleted(id, backup_next_id, gen, backup_next_gen) {
+                            tree.ensure_file(tx, id, path, size, modified)?;
+                        }
+                    }
+                }
+            }
+            Operation::Rename(_) => {}
+        }
+        if !apply_recovery_path(tx, tree, &mut files, delta, record)? {
+            pending_paths.push(record);
+        }
+    }
+    // A later record can supply a missing node or release a contested name.
+    // Retry in generation order while changes are still possible.
+    loop {
+        let count = pending_paths.len();
+        let mut blocked = Vec::new();
+        for record in pending_paths {
+            if !apply_recovery_path(tx, tree, &mut files, delta, record)? {
+                blocked.push(record);
+            }
+        }
+        pending_paths = blocked;
+        if pending_paths.len() == count {
+            break;
+        }
+    }
+    for record in pending_paths {
+        let id = record.file_id;
+        if files[&id].deleted || files[&id].path_gen >= record.write_gen {
+            continue;
+        }
+        let path = match &record.op {
+            Operation::Rename(rename) => tree.path_at(rename.parent_id, &rename.name),
+            Operation::SetState(state) => state.path.clone(),
+            _ => unreachable!(),
+        };
+        tree.path_conflicts.insert(id, path);
+    }
+    Ok(files)
+}
+
+fn apply_recovery_path(
+    tx: &Transaction<'_>,
+    tree: &mut RecoveryTree,
+    files: &mut BTreeMap<u64, LoggedFile<'_>>,
+    delta: &DeltaReplay,
+    record: &Record,
+) -> Result<bool> {
+    let id = record.file_id;
+    let gen = record.write_gen;
+    if files[&id].deleted || files[&id].path_gen >= gen {
+        return Ok(true);
+    }
+    let delta_gen = delta.path_generations.get(&id).copied().unwrap_or(0);
+    match &record.op {
+        Operation::Rename(rename) if gen > delta_gen => {
+            if !tree.rename_node(tx, id, rename)? {
+                return Ok(false);
+            }
+            if let Some(victim) = rename.replaced_id {
+                let removed = files.entry(victim).or_default();
+                removed.deleted = true;
+                removed.state = None;
+            }
+        }
+        Operation::SetState(state) if gen >= delta_gen && !state.path.is_empty() => {
+            if tree.ancestors(id).any(|ancestor| {
+                delta.directory_moves.get(&ancestor).is_some_and(|&newest| newest > gen)
+            }) {
+                // A newer journaled directory move also covers paths of its children.
+                return Ok(true);
+            }
+            if !tree.place_file_at_path(tx, id, &state.path, state.logical_size, state.modified_ns)? {
+                return Ok(false);
+            }
+        }
+        _ => return Ok(true),
+    }
+    files.get_mut(&id).unwrap().path_gen = gen;
+    Ok(true)
+}
+
+fn truncate_rebuilt_zeros(tx: &Transaction<'_>, id: u64, end: u64) -> Result<()> {
+    let mut zeros = read_zero_ranges(tx, id)?;
+    if zeros
+        .last()
+        .is_some_and(|&(start, count)| start + count > end)
+    {
+        truncate_zero_ranges(&mut zeros, end);
+        put_zero_ranges(tx, id, &zeros)?;
+    }
+    Ok(())
+}
+
+fn record_log_gaps(
+    tx: &Transaction<'_>,
+    stripe_size: u64,
+    known_lengths: &HashSet<u64>,
+    unidentified: &HashSet<u64>,
+    log: &BTreeMap<u64, LoggedFile<'_>>,
+    mut inferred: BTreeMap<u64, Vec<(u64, u64)>>,
+    missing_dirty: &[StripeKey],
+) -> Result<()> {
+    for id in query_ids(tx, "SELECT DISTINCT file_id FROM zero_ranges")? {
+        for (start, count) in read_zero_ranges(tx, id)? {
+            add_zero_range(inferred.entry(id).or_default(), start, count);
+        }
+    }
+    for (&id, file) in log {
+        let Some((generation, state)) = file.state else {
+            continue;
+        };
+        let end = file
+            .truncate
+            .filter(|&(gen, _)| gen > generation)
+            .map_or(state.logical_size / stripe_size, |(_, size)| {
+                size / stripe_size
+            });
+        let ranges = inferred.entry(id).or_default();
+        for &(start, count) in &state.zero_ranges {
+            add_zero_range(
+                ranges,
+                start,
+                (start + count).min(end).saturating_sub(start),
+            );
+        }
+    }
+    for &id in known_lengths.union(unidentified) {
+        inferred.entry(id).or_default();
+    }
+
+    let mut occupied = tx.prepare(
+        "SELECT stripe_idx FROM stripe_map WHERE file_id = ?1
+         UNION SELECT stripe_idx FROM dirty_stripes WHERE file_id = ?1 ORDER BY stripe_idx",
+    )?;
+    let mut lost =
+        tx.prepare("SELECT offset, len FROM lost_ranges WHERE file_id = ?1 ORDER BY offset")?;
+    let mut packed = tx.prepare("SELECT file_offset FROM small_pack_entries WHERE file_id = ?1")?;
+    let mut insert_loss = tx.prepare(
+        "INSERT INTO lost_ranges (file_id, offset, len) VALUES (?1, ?2, ?3)
+         ON CONFLICT(file_id, offset) DO UPDATE SET len = max(len, excluded.len)",
+    )?;
+    let mut missing_by_file = BTreeMap::<u64, Vec<u64>>::new();
+    for &(id, idx) in missing_dirty {
+        missing_by_file.entry(id).or_default().push(idx);
+    }
+    for (id, mut zeros) in inferred {
+        let Some(size) = tx
+            .query_row("SELECT size FROM nodes WHERE id = ?1", [id], |row| {
+                row.get::<_, u64>(0)
+            })
+            .optional()?
+        else {
+            continue;
+        };
+        // Bounds also keep ranges disjoint from a packed or local partial tail.
+        let full = size / stripe_size;
+        truncate_zero_ranges(&mut zeros, full);
+        if let Some(offset) = packed
+            .query_row([id], |row| row.get::<_, u64>(0))
+            .optional()?
+        {
+            truncate_zero_ranges(&mut zeros, offset / stripe_size);
+        }
+        let mut coverage = Vec::new();
+        for idx in occupied.query_map([id], |row| row.get::<_, u64>(0))? {
+            let idx = idx?;
+            subtract_zero_range(&mut zeros, idx, idx + 1);
+            add_zero_range(&mut coverage, idx, 1);
+        }
+        for range in lost.query_map([id], |row| {
+            Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?))
+        })? {
+            let (start, len) = range?;
+            subtract_zero_range(
+                &mut zeros,
+                start / stripe_size,
+                start.saturating_add(len).div_ceil(stripe_size),
+            );
+        }
+        for idx in missing_by_file.remove(&id).into_iter().flatten() {
+            subtract_zero_range(&mut zeros, idx, idx + 1);
+        }
+        put_zero_ranges(tx, id, &zeros)?;
+        if known_lengths.contains(&id) || unidentified.contains(&id) {
+            for (start, count) in zeros {
+                add_zero_range(&mut coverage, start, count);
+            }
+            let mut next = 0;
+            for (start, count) in coverage {
+                let end = start.min(full);
+                if next < end {
+                    insert_loss.execute(params![
+                        id,
+                        next * stripe_size,
+                        (end - next) * stripe_size
+                    ])?;
+                }
+                next = (start + count).min(full);
+            }
+            if next < full {
+                insert_loss.execute(params![
+                    id,
+                    next * stripe_size,
+                    (full - next) * stripe_size
+                ])?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn merge(
     meta: &mut MetaStore,
     members: &[ManifestRoot],
     settings: &PoolManifest,
-    scan: Scan,
+    mut scan: Scan,
     delta: &DeltaReplay,
     mask: Option<PayloadMask>,
     report: &mut RebuildReport,
     measure: &impl Fn(&Path) -> io::Result<(u64, u64)>,
+    io_stats: &mut RebuildIoStats,
 ) -> Result<()> {
     let tx = meta.conn.transaction()?;
     let (backup_next_gen, backup_next_id): (u64, u64) = tx.query_row(
@@ -575,6 +1828,26 @@ fn merge(
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    let stripe_size = settings.stripe_size as u64;
+    let generation_conflicts =
+        resolve_shard_candidates(&tx, &mut scan, delta, backup_next_gen, stripe_size, report)?;
+    let pending_dirty = pending_dirty_generations(&tx)?;
+    let supersedes_dirty = |key, generation| {
+        pending_dirty
+            .get(&key)
+            .is_none_or(|&(dirty_gen, _)| generation >= backup_next_gen && generation > dirty_gen)
+    };
+    let mut evidence = BTreeMap::new();
+    for (&id, packed) in &scan.packed {
+        evidence.insert(id, packed.generation);
+    }
+    for (&id, file) in &scan.shards {
+        if let Some(newest) = file.newest()
+        {
+            let generation = evidence.entry(id).or_default();
+            *generation = (*generation).max(newest);
+        }
+    }
     let roots: BTreeMap<_, _> = members
         .iter()
         .map(|(m, root)| (m.member_id, root))
@@ -604,6 +1877,37 @@ fn merge(
     }
 
     let mut tree = RecoveryTree::load(&tx, &scan)?;
+    let log = replay_recovery_log(
+        &tx, &scan.recovery_records, &scan, &evidence, delta,
+        (backup_next_gen, backup_next_id), stripe_size, &mut tree,
+    )?;
+    let mut known_lengths = HashSet::new();
+    let mut exact_sizes = HashMap::new();
+    for (&id, file) in &log {
+        if file.deleted {
+            continue;
+        }
+        let newest = evidence.get(&id).copied().unwrap_or(0);
+        let state = file.state;
+        let truncate = file.truncate.filter(|&(gen, _)| {
+            gen > newest && state.is_none_or(|(state_gen, _)| gen > state_gen)
+                && delta.files.get(&id).is_none_or(|file| gen >= file.next_write_gen)
+        });
+        let size = truncate.map(|(_, size)| size).or_else(|| {
+            state.filter(|(gen, _)| *gen > newest).map(|(_, state)| state.logical_size)
+        });
+        if let Some(size) = size {
+            let hint = scan.shards.get(&id).and_then(|file| file.hint.as_ref()).map(|(_, hint)| hint);
+            let (path, modified) = state.map(|(_, state)| (state.path.as_str(), state.modified_ns))
+                .or_else(|| hint.map(|hint| (hint.path.as_str(), hint.modified_ns)))
+                .unwrap_or(("", 0));
+            if tree.ensure_file(&tx, id, path, size, modified)? {
+                known_lengths.insert(id);
+                exact_sizes.insert(id, size);
+                tx.execute("UPDATE nodes SET size = ?2, modified_ns = max(modified_ns, ?3) WHERE id = ?1", params![id, size, modified])?;
+            }
+        }
+    }
     for (&id, pack) in &scan.packs {
         tx.execute(
             "INSERT INTO small_packs (pack_id, disk_idx, stored_len, raw_len, codec, live_bytes, live_count, created_ns, replica_disk_idx, total_count, total_bytes)
@@ -626,13 +1930,25 @@ fn merge(
         )?;
     }
 
-    let stripe_size = settings.stripe_size as u64;
     let mut shards = scan.shards;
     for (&id, file) in &mut shards {
-        if let Some(journaled) = delta.files.get(&id) {
-            file.stripes.retain(|idx, (_, stripe)| {
-                !journaled.shrinks.iter().any(|&(first, cutoff)| *idx >= first && stripe.write_gen < cutoff)
-            });
+        let recovered = log.get(&id);
+        let obsolete = |idx, generation| {
+            let shrunk = delta.files.get(&id).into_iter().flat_map(|file| &file.shrinks)
+                .chain(recovered.into_iter().flat_map(|file| &file.shrinks))
+                .any(|&(first, cutoff)| idx >= first && generation < cutoff);
+            shrunk || recovered.and_then(|file| file.state).is_some_and(|(gen, state)| {
+                generation < gen && (idx >= state.logical_size.div_ceil(stripe_size) || is_logged_zero(state, idx))
+            })
+        };
+        file.stripes.retain(|&idx, (_, stripe)| !obsolete(idx, stripe.write_gen));
+        file.corrupt_stripes.retain(|&idx, generation| !obsolete(idx, *generation));
+        file.corrupt_stripes.retain(|idx, generation| {
+            file.stripes.get(idx).is_none_or(|(_, stripe)| stripe.write_gen <= *generation)
+        });
+        if known_lengths.contains(&id) {
+            tx.execute("DELETE FROM stripe_map WHERE file_id = ?1 AND stripe_idx >= ?2",
+                params![id, exact_sizes[&id].div_ceil(stripe_size)])?;
         }
         if tree.nodes.contains_key(&id) {
             // Ignore historical frames superseded by an indexed hole or truncate.
@@ -642,7 +1958,7 @@ fn merge(
             )?;
             let mut keep = BTreeMap::new();
             for (idx, (disk, stripe)) in std::mem::take(&mut file.stripes) {
-                if stripe.write_gen >= backup_next_gen || current.exists(params![
+                if stripe.write_gen >= backup_next_gen || file.verified_replacements.contains(&idx) || current.exists(params![
                     id, idx, disk, stripe.payload_offset, stripe.stored_len, stripe.codec as u8
                 ])? {
                     keep.insert(idx, (disk, stripe));
@@ -655,7 +1971,14 @@ fn merge(
         let tail_idx = packed.file_offset / stripe_size;
         let size = packed.file_offset + packed.len as u64;
         let journaled = delta.files.get(&id);
-        if delta.deleted.contains(&id)
+        if pending_dirty
+            .range((id, tail_idx)..=(id, u64::MAX))
+            .any(|(&key, _)| !supersedes_dirty(key, packed.generation))
+            || delta.deleted.contains(&id)
+            || log.get(&id).is_some_and(|file| file.deleted
+                || file.shrinks.iter().any(|&(first, cutoff)| tail_idx >= first && packed.generation < cutoff)
+                || file.state.is_some_and(|(gen, state)| packed.generation < gen
+                    && (size != state.logical_size || is_logged_zero(state, tail_idx))))
             || journaled.is_some_and(|file| {
                 file.shrinks
                     .iter()
@@ -674,6 +1997,7 @@ fn merge(
         if current_pack.is_some_and(|current| current >= packed.generation)
             || shards.get(&id).is_some_and(|file| {
                 file.stripes.range(tail_idx..).any(|(_, (_, stripe))| stripe.write_gen >= packed.generation)
+                    || file.corrupt_stripes.range(tail_idx..).any(|(_, &gen)| gen >= packed.generation)
             })
             || (tree.nodes.contains_key(&id)
                 && current_pack.is_none()
@@ -685,15 +2009,22 @@ fn merge(
         }
         if journaled.is_none_or(|file| packed.generation >= file.next_write_gen) {
             tx.execute(
-                "UPDATE nodes SET size = ?2, modified_ns = ?3, tier = 0 WHERE id = ?1",
+                "UPDATE nodes SET size = ?2, modified_ns = max(modified_ns, ?3), tier = 0 WHERE id = ?1",
                 params![id, size, packed.modified_ns],
             )?;
         } else if journaled.is_some_and(|file| file.size != size) {
             continue;
         }
-        tx.execute("DELETE FROM stripe_map WHERE file_id = ?1 AND stripe_idx >= ?2", params![id, tail_idx])?;
-        tx.execute("DELETE FROM lost_ranges WHERE file_id = ?1 AND offset >= ?2", params![id, packed.file_offset])?;
-        tx.execute("DELETE FROM dirty_stripes WHERE file_id = ?1 AND stripe_idx >= ?2", params![id, tail_idx])?;
+        tx.execute(
+            "DELETE FROM stripe_map WHERE file_id = ?1 AND stripe_idx >= ?2",
+            params![id, tail_idx],
+        )?;
+        truncate_rebuilt_zeros(&tx, id, tail_idx)?;
+        clear_recovered_ranges(&tx, id, [(packed.file_offset, size)])?;
+        tx.execute(
+            "DELETE FROM dirty_stripes WHERE file_id = ?1 AND stripe_idx >= ?2",
+            params![id, tail_idx],
+        )?;
         tx.execute(
             "INSERT OR REPLACE INTO small_pack_entries (file_id, pack_id, offset_in_pack, len, write_gen, file_offset)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -708,8 +2039,11 @@ fn merge(
         )?;
     }
 
+    let mut inferred_zeros = BTreeMap::new();
+    let mut corrupt_missing = Vec::new();
+    let mut unidentified = HashSet::new();
     for (id, mut file) in shards {
-        if delta.deleted.contains(&id) {
+        if delta.deleted.contains(&id) || log.get(&id).is_some_and(|file| file.deleted) {
             continue;
         }
         let journaled = delta.files.get(&id);
@@ -719,21 +2053,21 @@ fn merge(
         ).optional()?;
         if let Some((offset, generation)) = current_pack {
             let first = offset / stripe_size;
-            if file.stripes.range(first..).any(|(_, (_, stripe))| stripe.write_gen >= generation) {
+            if file.stripes.range(first..).any(|(_, (_, stripe))| stripe.write_gen >= generation)
+                || file.corrupt_stripes.range(first..).any(|(_, &gen)| gen >= generation) {
                 tx.execute("DELETE FROM small_pack_entries WHERE file_id = ?1", [id])?;
             } else {
                 file.stripes.retain(|idx, _| *idx < first);
+                file.corrupt_stripes.retain(|idx, _| *idx < first);
             }
         }
-        let Some((&last, _)) = file.stripes.last_key_value() else {
+        let last = file.stripes.keys().chain(file.corrupt_stripes.keys()).copied().max();
+        let Some((last, newest)) = last.zip(file.newest()) else {
+            if file.had_unidentified_corrupt && tree.nodes.contains_key(&id) {
+                unidentified.insert(id);
+            }
             continue;
         };
-        let newest = file
-            .stripes
-            .values()
-            .map(|(_, stripe)| stripe.write_gen)
-            .max()
-            .unwrap();
         if tree.was_deleted(id, backup_next_id, newest, backup_next_gen) {
             continue;
         }
@@ -742,38 +2076,49 @@ fn merge(
             .as_ref()
             .map_or(("", 0), |(_, hint)| (&hint.path, hint.modified_ns));
         let size = (last + 1) * settings.stripe_size as u64;
-        let size = journaled
-            .filter(|file| newest < file.next_write_gen)
-            .map_or(size, |file| file.size);
+        let size = if known_lengths.contains(&id) {
+            exact_sizes[&id]
+        } else {
+            journaled.filter(|file| newest < file.next_write_gen).map_or(size, |file| file.size)
+        };
         if !tree.ensure_file(&tx, id, path, size, modified_ns)? {
             report.skipped_corrupt += 1;
             continue;
         }
-        tx.execute(
-            "UPDATE nodes SET size = max(size, ?2), tier = 0 WHERE id = ?1",
-            params![id, size],
-        )?;
-
+        if file.had_unidentified_corrupt {
+            unidentified.insert(id);
+        }
+        for idx in file.corrupt_stripes.keys().copied() {
+            file.stripes.remove(&idx);
+            let (disk, offset) = file.corrupt_locations[&idx];
+            // A backed-up extent at this location can still be served by verified RAID5 parity.
+            if !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM stripe_map WHERE file_id = ?1 AND stripe_idx = ?2
+                    AND disk_idx = ?3 AND disk_offset = ?4)",
+                params![id, idx, disk, offset],
+                |row| row.get::<_, bool>(0),
+            )? {
+                tx.execute("DELETE FROM stripe_map WHERE file_id = ?1 AND stripe_idx = ?2", params![id, idx])?;
+                corrupt_missing.push((id, idx));
+            }
+        }
         let mut extents = Vec::with_capacity(file.stripes.len());
+        let mut recovered = Vec::new();
         let mut first = 0;
-        let mut put_zero =
-            tx.prepare("INSERT OR IGNORE INTO stripe_map VALUES (?1, ?2, ?3, 0, 0, ?4)")?;
+        let mut zeros = Vec::new();
         let mut clear_dirty =
             tx.prepare("DELETE FROM dirty_stripes WHERE file_id = ?1 AND stripe_idx = ?2")?;
         for (idx, (disk, stripe)) in file.stripes {
-            // Very large sparse gaps already read as zero without index rows.
-            if idx - first <= 1_000_000 {
-                for missing in first..idx {
-                    put_zero.execute(params![
-                        id,
-                        missing,
-                        members[0].0.member_id,
-                        StoredCodec::Zero as u8
-                    ])?;
-                }
+            if !known_lengths.contains(&id) && !file.had_unidentified_corrupt {
+                add_zero_range(&mut zeros, first, idx - first);
             }
             first = idx + 1;
-            clear_dirty.execute(params![id, idx])?;
+            if supersedes_dirty((id, idx), stripe.write_gen) {
+                clear_dirty.execute(params![id, idx])?;
+                if stripe.write_gen >= backup_next_gen {
+                    recovered.push((idx * stripe_size, (idx + 1) * stripe_size));
+                }
+            }
             extents.push((
                 (id, idx),
                 StripeExtent {
@@ -784,11 +2129,20 @@ fn merge(
                 },
             ));
         }
-        put_extents(&tx, &extents)?;
-        for &((file, idx), _) in &extents {
-            let offset = idx * settings.stripe_size as u64;
-            tx.execute("DELETE FROM lost_ranges WHERE file_id = ?1 AND offset = ?2", params![file, offset])?;
+        for idx in file.corrupt_stripes.keys().copied() {
+            subtract_zero_range(&mut zeros, idx, idx + 1);
         }
+        if !zeros.is_empty() {
+            inferred_zeros.insert(id, zeros);
+        }
+        put_extents(&tx, &extents)?;
+        clear_recovered_ranges(&tx, id, recovered)?;
+        tx.execute(
+            "UPDATE nodes SET size = max(size, ?2), tier = CASE WHEN EXISTS (
+                SELECT 1 FROM dirty_stripes WHERE file_id = ?1
+             ) THEN tier ELSE 0 END WHERE id = ?1",
+            params![id, size],
+        )?;
         report.recovered_stripes += extents.len() as u64;
     }
 
@@ -800,7 +2154,13 @@ fn merge(
             tx.execute("DELETE FROM small_packs WHERE pack_id = ?1", [id])?;
         }
     }
-    restore_protection(&tx, &roots, settings, mask, report, measure)?;
+    let (live_dirty, missing_dirty, legacy_stage) = check_stage(&tx, settings, mask, report)?;
+    let apply_writes = !report.dry_run;
+    restore_protection(&tx, &roots, settings, mask, &live_dirty, report, measure, apply_writes,
+        &scan.verified_extents, io_stats)?;
+    corrupt_missing.retain(|key| !live_dirty.contains(key));
+    record_missing_dirty(&tx, stripe_size, corrupt_missing)?;
+    record_log_gaps(&tx, stripe_size, &known_lengths, &unidentified, &log, inferred_zeros, &missing_dirty)?;
     for id in query_ids(&tx, "SELECT member_id FROM members")? {
         if !roots.contains_key(&(id as u32))
             && (settings.raid_mode != RaidMode::Raid5 || !report.missing_members.contains(&(id as u32)))
@@ -808,7 +2168,9 @@ fn merge(
             tx.execute("DELETE FROM members WHERE member_id = ?1", [id])?;
         }
     }
-    clean_local_state(&tx, settings, report)?;
+    clean_local_state(&tx, settings, &known_lengths, report)?;
+    record_missing_dirty(&tx, stripe_size, missing_dirty)?;
+    tree.relocate_invalid_names(&tx)?;
     tx.execute_batch(
         "UPDATE small_packs SET
             live_bytes = (SELECT coalesce(sum(len), 0) FROM small_pack_entries WHERE pack_id = small_packs.pack_id),
@@ -816,10 +2178,10 @@ fn merge(
     )?;
     let gen = report.used_backup_gen.unwrap_or(0);
     tx.execute(
-        "UPDATE meta_state SET next_file_id = max(next_file_id, 2, (SELECT max(id)+1 FROM nodes)),
+        "UPDATE meta_state SET next_file_id = max(next_file_id, ?3, (SELECT max(id)+1 FROM nodes)),
             next_member_id = (SELECT max(member_id)+1 FROM members),
             settings = ?1, generation = max(generation, ?2) + 1 WHERE id = 1",
-        params![serde_json::to_string(settings)?, gen],
+        params![serde_json::to_string(settings)?, gen, tree.next_directory],
     )?;
     tx.execute(
         "UPDATE pack_state SET next_pack_id = (SELECT coalesce(max(pack_id), 0)+1 FROM small_packs),
@@ -827,11 +2189,7 @@ fn merge(
             last_backup_gen = ?1 WHERE id = 1",
         [gen],
     )?;
-    tx.execute_batch(
-        "DELETE FROM lost_ranges WHERE offset >= (SELECT size FROM nodes WHERE id = file_id);
-         UPDATE lost_ranges SET len = min(len, (SELECT size FROM nodes WHERE id = file_id) - offset);",
-    )?;
-    summarize_lost_ranges(&tx, report)?;
+    summarize_recovery(&tx, stripe_size, &evidence, &legacy_stage, &known_lengths, &generation_conflicts, &mut tree, report)?;
     tx.commit()?;
     Ok(())
 }
@@ -842,26 +2200,88 @@ fn query_ids(tx: &Transaction<'_>, sql: &str) -> Result<Vec<u64>> {
     Ok(ids.collect::<rusqlite::Result<_>>()?)
 }
 
+fn pending_dirty_generations(tx: &Transaction<'_>) -> Result<BTreeMap<StripeKey, (u64, Option<u32>)>> {
+    Ok(read_dirty_entries(tx)?.into_iter().map(|(key, generation, crc)| (key, (generation, crc))).collect())
+}
+
+fn check_stage(
+    tx: &Transaction<'_>,
+    settings: &PoolManifest,
+    mask: Option<PayloadMask>,
+    report: &mut RebuildReport,
+) -> Result<(HashSet<StripeKey>, Vec<StripeKey>, HashSet<u64>)> {
+    let stripe_size = settings.stripe_size;
+    let mut live = HashSet::new();
+    let mut missing = Vec::new();
+    let mut corrupt = Vec::new();
+    let mut legacy = HashSet::new();
+    let mut stage = crate::stage::StageStore::read_only(settings.meta_dir.clone(), mask);
+    let mut buf = vec![0; stripe_size];
+    let mut last_id = None;
+    let mut available = 0;
+    for ((id, idx), (_, crc)) in pending_dirty_generations(tx)? {
+        if last_id != Some(id) {
+            available = available_len(&crate::stage::path(&settings.meta_dir, id))? / stripe_size as u64;
+            last_id = Some(id);
+        }
+        if idx >= available {
+            missing.push((id, idx));
+            continue;
+        }
+        if let Some(expected) = crc {
+            match stage.read_verified(&settings.pool_id, id, idx, stripe_size, expected, &mut buf) {
+                Ok(true) => {}
+                Ok(false) => {
+                    report.skipped_corrupt += 1;
+                    corrupt.push((id, idx));
+                    continue;
+                }
+                Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof) => {
+                    missing.push((id, idx));
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            legacy.insert(id);
+        }
+        live.insert((id, idx));
+    }
+    let mut delete =
+        tx.prepare("DELETE FROM dirty_stripes WHERE file_id = ?1 AND stripe_idx = ?2")?;
+    for &(id, idx) in missing.iter().chain(&corrupt) {
+        delete.execute(params![id, idx])?;
+    }
+    record_missing_dirty(tx, stripe_size as u64, corrupt)?;
+    Ok((live, missing, legacy))
+}
+
+fn record_missing_dirty(
+    tx: &Transaction<'_>,
+    stripe_size: u64,
+    missing_dirty: Vec<StripeKey>,
+) -> Result<()> {
+    let mut insert = tx.prepare(
+        "INSERT INTO lost_ranges (file_id, offset, len)
+         SELECT id, ?2, min(?3, size - ?2) FROM nodes WHERE id = ?1 AND size > ?2
+         ON CONFLICT(file_id, offset) DO UPDATE SET len = max(len, excluded.len)",
+    )?;
+    for (id, idx) in missing_dirty {
+        let offset = idx.saturating_mul(stripe_size);
+        if offset < i64::MAX as u64 {
+            insert.execute(params![id, offset, stripe_size])?;
+        }
+    }
+    Ok(())
+}
+
 fn clean_local_state(
     tx: &Transaction<'_>,
     settings: &PoolManifest,
+    known_lengths: &HashSet<u64>,
     report: &mut RebuildReport,
 ) -> Result<()> {
-    let mut stmt =
-        tx.prepare("SELECT file_id, max(stripe_idx) FROM dirty_stripes GROUP BY file_id")?;
-    let dirty = stmt
-        .query_map([], |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
     let stripe_size = settings.stripe_size as u64;
-    for (id, last) in dirty {
-        let len = available_len(&crate::stage::path(&settings.meta_dir, id))?;
-        if len / stripe_size <= last {
-            tx.execute(
-                "DELETE FROM dirty_stripes WHERE file_id = ?1 AND stripe_idx >= ?2",
-                params![id, len / stripe_size],
-            )?;
-        }
-    }
     tx.execute(
         "DELETE FROM small_pack_entries WHERE NOT EXISTS (
             SELECT 1 FROM nodes WHERE id = file_id AND file_offset = size - size % ?1 AND len = size % ?1
@@ -872,7 +2292,8 @@ fn clean_local_state(
         "SELECT id, size,
             (SELECT count(*) FROM stripe_map WHERE file_id = nodes.id) +
             (SELECT count(*) FROM dirty_stripes WHERE file_id = nodes.id) +
-            (SELECT count(*) FROM lost_ranges WHERE file_id = nodes.id)
+            (SELECT count(*) FROM lost_ranges WHERE file_id = nodes.id) +
+            EXISTS(SELECT 1 FROM zero_ranges WHERE file_id = nodes.id)
             , EXISTS(SELECT 1 FROM small_pack_entries WHERE file_id = nodes.id
                 AND file_offset = size - size % ?1 AND len = size % ?1)
          FROM nodes WHERE kind = 0 AND size > 0",
@@ -892,10 +2313,10 @@ fn clean_local_state(
         let tail_len = size % stripe_size;
         let tail_ok =
             tail_len == 0 || packed_tail || available_len(&crate::tail::path(&settings.meta_dir, id))? >= tail_len;
-        if stripe_count == 0 && !packed_tail && (full_stripes > 0 || !tail_ok) {
+        if stripe_count == 0 && !packed_tail && (full_stripes > 0 || !tail_ok) && !known_lengths.contains(&id) {
             tx.execute("DELETE FROM nodes WHERE id = ?1", [id])?;
             report.unrecoverable_files += 1;
-        } else if full_stripes > 0 && !tail_ok {
+        } else if !tail_ok && (full_stripes > 0 || known_lengths.contains(&id)) {
             tx.execute(
                 "INSERT OR REPLACE INTO lost_ranges (file_id, offset, len) VALUES (?1, ?2, ?3)",
                 params![id, full_stripes * stripe_size, tail_len],
@@ -918,8 +2339,12 @@ fn restore_protection(
     roots: &BTreeMap<u32, &PathBuf>,
     settings: &PoolManifest,
     mask: Option<PayloadMask>,
+    live_dirty: &HashSet<StripeKey>,
     report: &mut RebuildReport,
     measure: &impl Fn(&Path) -> io::Result<(u64, u64)>,
+    apply_writes: bool,
+    verified: &HashSet<VerifiedExtent>,
+    io_stats: &mut RebuildIoStats,
 ) -> Result<()> {
     let mut query = tx.prepare(
         "SELECT file_id, stripe_idx, disk_idx, disk_offset, stored_len, codec FROM stripe_map
@@ -940,51 +2365,68 @@ fn restore_protection(
     })?;
     let mut extents = rows.collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
     let size = settings.stripe_size;
-    let read_stripe = |key, extent| read_member_stripe(roots, key, extent, size, mask);
-    let damaged: HashSet<_> = extents
-        .iter()
-        .filter_map(|(&key, &extent)| read_stripe(key, extent).err().map(|_| key))
-        .collect();
-
-    let mut protected = HashSet::new();
-    if settings.raid_mode == RaidMode::Raid5 {
+    let groups = if settings.raid_mode == RaidMode::Raid5 {
         tx.execute(
             "DELETE FROM parity_groups WHERE parity_len != stripe_size OR write_gen != group_id",
             [],
         )?;
-        for group in parity::all_groups(tx)? {
-            let mut disks = HashSet::from([group.disk as usize]);
-            let mut current = Vec::new();
-            let mut unavailable = 0;
-            let mut historical_ok = true;
-            let file = group.stripes.first().map(|(key, _)| key.0);
-            for &(key, extent) in &group.stripes {
-                if !disks.insert(extent.disk_idx)
-                    || Some(key.0) != file
-                    || extent.codec == StoredCodec::Zero
-                {
-                    historical_ok = false;
-                    break;
-                }
-                if extents.get(&key) == Some(&extent) {
-                    current.push(key);
-                    unavailable += usize::from(damaged.contains(&key));
-                } else if read_stripe(key, extent).is_err() {
-                    historical_ok = false;
-                    break;
-                }
+        parity::all_groups(tx)?
+    } else {
+        Vec::new()
+    };
+    let mut reader = ShardReaderCache::new(roots, size, mask, io_stats);
+    let checks = extents.iter().map(|(&key, &extent)| (key, extent))
+        .chain(groups.iter().flat_map(|group| group.stripes.iter().copied()));
+    let mut pending = Vec::new();
+    for (key, extent) in checks {
+        if verified.contains(&extent_identity(key, extent)) {
+            reader.stats.verified_extents_reused += 1;
+        } else {
+            pending.push((key, extent));
+        }
+    }
+    let plan = ShardReadPlan::new(&mut pending, size);
+    let failed: HashSet<_> = pending.into_iter()
+        .filter(|&(key, extent)| reader.read_member_stripe(key, extent, &plan).is_err())
+        .map(|(key, extent)| extent_identity(key, extent))
+        .collect();
+    let damaged: HashSet<_> = extents.iter()
+        .filter_map(|(&key, &extent)| failed.contains(&extent_identity(key, extent)).then_some(key))
+        .collect();
+
+    let mut protected = HashSet::new();
+    for group in groups {
+        let mut disks = HashSet::from([group.disk as usize]);
+        let mut current = Vec::new();
+        let mut unavailable = 0;
+        let mut historical_ok = true;
+        let file = group.stripes.first().map(|(key, _)| key.0);
+        for &(key, extent) in &group.stripes {
+            if !disks.insert(extent.disk_idx)
+                || Some(key.0) != file
+                || extent.codec == StoredCodec::Zero
+            {
+                historical_ok = false;
+                break;
             }
-            let mut valid = false;
-            if group.size == size && !current.is_empty() && historical_ok && unavailable <= 1 {
-                if let Some(root) = roots.get(&group.disk) {
-                    valid = verify_parity_file(&root.join("data/parity.par"), &group, mask).is_ok();
-                }
+            if extents.get(&key) == Some(&extent) {
+                current.push(key);
+                unavailable += usize::from(damaged.contains(&key));
+            } else if failed.contains(&extent_identity(key, extent)) {
+                historical_ok = false;
+                break;
             }
-            if valid {
-                protected.extend(current);
-            } else {
-                tx.execute("DELETE FROM parity_groups WHERE group_id = ?1", [group.id])?;
+        }
+        let mut valid = false;
+        if group.size == size && !current.is_empty() && historical_ok && unavailable <= 1 {
+            if let Some(root) = roots.get(&group.disk) {
+                valid = verify_parity_file(&root.join("data/parity.par"), &group, mask).is_ok();
             }
+        }
+        if valid {
+            protected.extend(current);
+        } else {
+            tx.execute("DELETE FROM parity_groups WHERE group_id = ?1", [group.id])?;
         }
     }
     let mut insert_lost = tx.prepare(
@@ -992,15 +2434,17 @@ fn restore_protection(
          SELECT id, ?2, min(?3, size - ?2) FROM nodes WHERE id = ?1 AND size > ?2",
     )?;
     for key @ (file, idx) in damaged {
-        if protected.contains(&key) {
+        if protected.contains(&key) && !live_dirty.contains(&key) {
             continue;
         }
-        if roots.contains_key(&(extents[&key].disk_idx as u32)) {
-            report.skipped_corrupt += 1;
-        }
-        insert_lost.execute(params![file, idx * size as u64, size])?;
-        if settings.raid_mode == RaidMode::Raid5 {
-            report.unprotected_stripes += 1;
+        if !live_dirty.contains(&key) {
+            if roots.contains_key(&(extents[&key].disk_idx as u32)) {
+                report.skipped_corrupt += 1;
+            }
+            insert_lost.execute(params![file, idx * size as u64, size])?;
+            if settings.raid_mode == RaidMode::Raid5 {
+                report.unprotected_stripes += 1;
+            }
         }
         tx.execute(
             "DELETE FROM stripe_map WHERE file_id = ?1 AND stripe_idx = ?2",
@@ -1051,6 +2495,11 @@ fn restore_protection(
     }).collect::<Result<BTreeMap<_, _>>>()?;
     let parity_frame_len = (parity::HEADER_LEN + size) as u64;
     for mut file in unprotected.into_values() {
+        let mut reads: Vec<_> = file.values().flatten().copied().collect();
+        let plan = ShardReadPlan::new(&mut reads, size);
+        for extents in file.values_mut() {
+            extents.sort_unstable_by_key(|(_, extent)| std::cmp::Reverse(extent.disk_offset));
+        }
         while !file.is_empty() {
             let Some((&disk, avail)) = free.iter_mut()
                 .filter(|(disk, avail)| **avail >= parity_frame_len
@@ -1066,7 +2515,7 @@ fn restore_protection(
                     continue;
                 }
                 let (key, extent) = extents.pop().unwrap();
-                if let Ok(plain) = read_stripe(key, extent) {
+                if let Ok(plain) = reader.read_member_stripe(key, extent, &plan) {
                     parity::xor_into(&mut xor, &plain);
                     stripes.push((key, extent));
                 }
@@ -1083,17 +2532,20 @@ fn restore_protection(
                 crc: 0,
                 stripes,
             };
-            let frame = group.frame(xor, mask);
-            group.offset = match append_parity_frame(&roots[&disk].join("data/parity.par"), &frame) {
-                Ok(offset) => offset,
-                Err(err) if err.kind() == io::ErrorKind::StorageFull => {
-                    *avail = 0;
-                    continue;
-                }
-                Err(err) => return Err(crate::error::member_io(disk as usize, err)),
-            };
-            *avail -= frame.len() as u64;
+            if apply_writes {
+                let frame = group.frame(xor, mask);
+                group.offset = match append_parity_frame(&roots[&disk].join("data/parity.par"), &frame) {
+                    Ok(offset) => offset,
+                    Err(err) if err.kind() == io::ErrorKind::StorageFull => {
+                        *avail = 0;
+                        continue;
+                    }
+                    Err(err) => return Err(crate::error::member_io(disk as usize, err)),
+                };
+            }
+            *avail -= parity_frame_len;
             parity::insert(tx, &group)?;
+            report.estimated_parity_bytes += parity_frame_len;
             report.regenerated_parity_groups += 1;
             report.unprotected_stripes -= group.stripes.len() as u64;
         }
@@ -1101,32 +2553,189 @@ fn restore_protection(
     Ok(())
 }
 
-fn read_member_stripe(
-    roots: &BTreeMap<u32, &PathBuf>,
-    (file, idx): StripeKey,
-    extent: StripeExtent,
+const SHARD_READ_CACHE_LIMIT: usize = 64;
+const SHARD_READ_MAX_GAP: u64 = 4 * 1024;
+const SHARD_READ_MAX_CHUNK: u64 = 1024 * 1024;
+
+type ShardKey = (u32, u64);
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct ReadChunk {
+    shard: ShardKey,
+    start: u64,
+    end: u64,
+}
+
+fn extent_bounds(extent: StripeExtent, size: usize) -> Option<(u64, u64)> {
+    if extent.stored_len == 0 || extent.stored_len > size {
+        return None;
+    }
+    Some((
+        extent.disk_offset.checked_sub(STRIPE_HEADER_LEN as u64)?,
+        extent.disk_offset.checked_add(extent.stored_len as u64)?,
+    ))
+}
+
+struct ShardReadPlan(HashMap<VerifiedExtent, ReadChunk>);
+
+impl ShardReadPlan {
+    fn new(extents: &mut Vec<(StripeKey, StripeExtent)>, size: usize) -> Self {
+        extents.sort_unstable_by_key(|&(key, extent)| {
+            (
+                extent.disk_idx,
+                key.0,
+                extent.disk_offset,
+                key.1,
+                extent.stored_len,
+                extent.codec as u8,
+            )
+        });
+        extents.dedup();
+        let mut chunks = HashMap::new();
+        let mut current: Option<ReadChunk> = None;
+        let mut frames = Vec::new();
+        for &(key, extent) in extents.iter() {
+            let Some((start, end)) = extent_bounds(extent, size) else {
+                continue;
+            };
+            let shard = (extent.disk_idx as u32, key.0);
+            if let Some(chunk) = current.as_mut().filter(|chunk| {
+                chunk.shard == shard
+                    && start <= chunk.end.saturating_add(SHARD_READ_MAX_GAP)
+                    && end.saturating_sub(chunk.start) <= SHARD_READ_MAX_CHUNK
+            }) {
+                chunk.end = chunk.end.max(end);
+            } else {
+                if let Some(chunk) = current {
+                    chunks.extend(frames.drain(..).map(|frame| (frame, chunk)));
+                }
+                current = Some(ReadChunk { shard, start, end });
+            }
+            frames.push(extent_identity(key, extent));
+        }
+        if let Some(chunk) = current {
+            chunks.extend(frames.into_iter().map(|frame| (frame, chunk)));
+        }
+        Self(chunks)
+    }
+}
+
+struct ShardReaderCache<'a> {
+    roots: &'a BTreeMap<u32, &'a PathBuf>,
+    files: LruCache<ShardKey, File>,
+    chunks: LruCache<ReadChunk, Vec<u8>>,
+    missing: HashSet<ShardKey>,
     size: usize,
     mask: Option<PayloadMask>,
-) -> Result<Vec<u8>> {
-    let invalid = || PoolError::InvalidPoolState(format!("unreadable stripe ({file}, {idx})"));
-    let root = roots.get(&(extent.disk_idx as u32)).ok_or_else(invalid)?;
-    let offset = extent
-        .disk_offset
-        .checked_sub(STRIPE_HEADER_LEN as u64)
-        .ok_or_else(invalid)?;
-    if extent.stored_len == 0 || extent.stored_len > size {
-        return Err(invalid());
+    stats: &'a mut RebuildIoStats,
+}
+
+impl<'a> ShardReaderCache<'a> {
+    fn new(
+        roots: &'a BTreeMap<u32, &'a PathBuf>,
+        size: usize,
+        mask: Option<PayloadMask>,
+        stats: &'a mut RebuildIoStats,
+    ) -> Self {
+        let limit = NonZeroUsize::new(SHARD_READ_CACHE_LIMIT).unwrap();
+        Self {
+            roots,
+            files: LruCache::new(limit),
+            chunks: LruCache::new(limit),
+            missing: HashSet::new(),
+            size,
+            mask,
+            stats,
+        }
     }
-    let mut frame = vec![0; STRIPE_HEADER_LEN + extent.stored_len];
-    read_frame(&shard_path(root, file), offset, &mut frame)?;
-    verify_extent_frame(&frame, file, idx, extent, mask.is_some())?;
-    let payload = &mut frame[STRIPE_HEADER_LEN..];
-    if let Some(mask) = mask {
-        mask.apply(DOMAIN_STRIPE, file, idx, 0, payload);
+
+    fn read_chunk(&mut self, chunk: ReadChunk) -> io::Result<Vec<u8>> {
+        let (disk, id) = chunk.shard;
+        if self.missing.contains(&chunk.shard) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        if !self.files.contains(&chunk.shard) {
+            let root = self.roots.get(&disk).ok_or(io::ErrorKind::NotFound)?;
+            if self.files.len() == self.files.cap().get() {
+                self.files.pop_lru();
+            }
+            self.stats.file_opens += 1;
+            let file = File::open(shard_path(root, id)).inspect_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    self.missing.insert(chunk.shard);
+                }
+            })?;
+            self.files.put(chunk.shard, file);
+        }
+        let mut file = CountedReader {
+            inner: self.files.get_mut(&chunk.shard).unwrap(),
+            bytes_read: 0,
+            read_calls: 0,
+        };
+        file.seek(SeekFrom::Start(chunk.start))?;
+        let mut frame = vec![0; (chunk.end - chunk.start) as usize];
+        let result = file.read_exact(&mut frame);
+        self.stats.usb_bytes_read += file.bytes_read;
+        self.stats.read_calls += file.read_calls;
+        // Preserve complete frames before a short read, including on a truncated shard.
+        if result.is_ok() || file.bytes_read > 0 {
+            frame.truncate(file.bytes_read as usize);
+            Ok(frame)
+        } else {
+            result.map(|()| frame)
+        }
     }
-    let mut plain = vec![0; size];
-    crate::compress::decompress_stripe(extent.codec, payload, size, &mut plain)?;
-    Ok(plain)
+
+    fn read_member_stripe(
+        &mut self,
+        key @ (file, idx): StripeKey,
+        extent: StripeExtent,
+        plan: &ShardReadPlan,
+    ) -> Result<Vec<u8>> {
+        let invalid = || PoolError::InvalidPoolState(format!("unreadable stripe ({file}, {idx})"));
+        let (start, end) = extent_bounds(extent, self.size).ok_or_else(invalid)?;
+        let chunk = plan
+            .0
+            .get(&extent_identity(key, extent))
+            .copied()
+            .ok_or_else(invalid)?;
+        let fallback;
+        let frame = if chunk.end - chunk.start > SHARD_READ_MAX_CHUNK {
+            fallback = self.read_chunk(chunk)?;
+            &fallback
+        } else {
+            let window = (start - chunk.start) as usize..(end - chunk.start) as usize;
+            if !self.chunks.contains(&chunk) {
+                let bytes = self.read_chunk(chunk).unwrap_or_default();
+                self.chunks.put(chunk, bytes);
+            }
+            match self.chunks.get(&chunk).and_then(|bytes| bytes.get(window)) {
+                Some(frame) => frame,
+                None => {
+                    if chunk.start == start && chunk.end == end {
+                        return Err(invalid());
+                    }
+                    fallback = self.read_chunk(ReadChunk {
+                        start,
+                        end,
+                        ..chunk
+                    })?;
+                    &fallback
+                }
+            }
+        };
+        if frame.len() as u64 != end - start {
+            return Err(invalid());
+        }
+        verify_extent_frame(frame, file, idx, extent, self.mask.is_some())?;
+        let mut payload = frame[STRIPE_HEADER_LEN..].to_vec();
+        if let Some(mask) = self.mask {
+            mask.apply(DOMAIN_STRIPE, file, idx, 0, &mut payload);
+        }
+        let mut plain = vec![0; self.size];
+        crate::compress::decompress_stripe(extent.codec, &payload, self.size, &mut plain)?;
+        Ok(plain)
+    }
 }
 
 fn verify_parity_file(path: &Path, group: &Group, mask: Option<PayloadMask>) -> Result<()> {
@@ -1142,7 +2751,61 @@ fn read_frame(path: &Path, offset: u64, frame: &mut [u8]) -> io::Result<()> {
     file.read_exact(frame)
 }
 
-fn summarize_lost_ranges(tx: &Transaction<'_>, report: &mut RebuildReport) -> Result<()> {
+fn normalize_ranges(ranges: impl Iterator<Item = (u64, u64)>, size: u64) -> Vec<(u64, u64)> {
+    let mut merged = Vec::<(u64, u64)>::new();
+    for (offset, len) in ranges {
+        let end = offset.saturating_add(len).min(size);
+        if offset >= end {
+            continue;
+        }
+        match merged.last_mut() {
+            Some((start, len)) if offset <= *start + *len => {
+                *len = (*len).max(end - *start);
+            }
+            _ => merged.push((offset, end - offset)),
+        }
+    }
+    merged
+}
+
+fn clear_recovered_ranges(
+    tx: &Transaction<'_>,
+    id: u64,
+    recovered: impl IntoIterator<Item = (u64, u64)>,
+) -> Result<()> {
+    let mut recovered = recovered.into_iter().peekable();
+    if recovered.peek().is_none() {
+        return Ok(());
+    }
+    let mut query = tx
+        .prepare_cached("SELECT offset, len FROM lost_ranges WHERE file_id = ?1 ORDER BY offset")?;
+    let rows = query
+        .query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !rows.is_empty() {
+        let mut ranges = normalize_ranges(rows.iter().copied(), u64::MAX);
+        let repaired =
+            normalize_ranges(recovered.map(|(start, end)| (start, end - start)), u64::MAX);
+        for (start, len) in repaired {
+            subtract_range(&mut ranges, start, start + len);
+        }
+        if rows != ranges {
+            put_lost_ranges(tx, id, &ranges)?;
+        }
+    }
+    Ok(())
+}
+
+fn summarize_recovery(
+    tx: &Transaction<'_>,
+    stripe_size: u64,
+    evidence: &BTreeMap<u64, u64>,
+    legacy_stage: &HashSet<u64>,
+    known_lengths: &HashSet<u64>,
+    generation_conflicts: &HashSet<u64>,
+    tree: &mut RecoveryTree,
+    report: &mut RebuildReport,
+) -> Result<()> {
     let mut query = tx.prepare(
         "WITH RECURSIVE paths(id, path) AS (
             SELECT id, '' FROM nodes WHERE id = 1
@@ -1150,27 +2813,157 @@ fn summarize_lost_ranges(tx: &Transaction<'_>, report: &mut RebuildReport) -> Re
             SELECT n.id, CASE WHEN p.path = '' THEN n.name ELSE p.path || '/' || n.name END
             FROM nodes n JOIN paths p ON n.parent_id = p.id WHERE n.id != 1
          )
-         SELECT l.file_id, p.path, l.offset, l.len FROM lost_ranges l
-         JOIN paths p ON p.id = l.file_id ORDER BY l.file_id, l.offset",
+         SELECT n.id, p.path, n.size FROM nodes n
+         JOIN paths p ON p.id = n.id WHERE n.kind = 0 ORDER BY n.id",
     )?;
-    report.lost_ranges = query
-        .query_map([], |row| {
-            Ok(LostRange {
-                file_id: row.get(0)?,
-                path: row.get(1)?,
-                offset: row.get(2)?,
-                len: row.get(3)?,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?;
-    report.lost_bytes = report.lost_ranges.iter().map(|range| range.len).sum();
-    (report.partial_files, report.recovered_files) = tx.query_row(
-        "SELECT (SELECT count(DISTINCT file_id) FROM lost_ranges),
-            (SELECT count(*) FROM nodes WHERE kind = 0 AND NOT EXISTS
-                (SELECT 1 FROM lost_ranges WHERE file_id = nodes.id))",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+    let mut losses =
+        tx.prepare("SELECT file_id, offset, len FROM lost_ranges ORDER BY file_id, offset")?;
+    let mut by_file = BTreeMap::<u64, Vec<_>>::new();
+    let mut rows = losses.query([])?;
+    while let Some(row) = rows.next()? {
+        by_file
+            .entry(row.get(0)?)
+            .or_default()
+            .push((row.get(1)?, row.get(2)?));
+    }
+    drop(rows);
+    let mut stale = tx.prepare(
+        "SELECT stripe_idx FROM stripe_map WHERE file_id = ?1
+         AND stripe_idx BETWEEN ?2 AND ?3 AND codec != ?4 ORDER BY stripe_idx",
     )?;
+    let mut has_pack = tx.prepare("SELECT 1 FROM small_pack_entries WHERE file_id = ?1")?;
+    for file in query.query_map([], |row| {
+        Ok((row.get(0)?, row.get::<_, String>(1)?, row.get(2)?))
+    })? {
+        let (id, path, size) = file?;
+        let mut lost_ranges = Vec::new();
+        if let Some(raw) = by_file.remove(&id) {
+            let normalized = normalize_ranges(raw.iter().copied(), size);
+            if normalized != raw {
+                put_lost_ranges(tx, id, &normalized)?;
+            }
+            let mut push = |kind, start, end| {
+                if start < end {
+                    lost_ranges.push(LostRange {
+                        file_id: id,
+                        path: path.clone(),
+                        offset: start,
+                        len: end - start,
+                        kind,
+                    });
+                }
+            };
+            for (start, len) in normalized {
+                let end = start + len;
+                // Unreadable USB extents were removed during protection recovery.
+                // A surviving nonzero extent inside a lost range is an older copy,
+                // including when the range was already recorded in the backup.
+                let stale_usb_stripes = stale
+                    .query_map(
+                        params![
+                            id,
+                            start / stripe_size,
+                            (end - 1) / stripe_size,
+                            StoredCodec::Zero as u8
+                        ],
+                        |row| row.get::<_, u64>(0),
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let stale_ranges = normalize_ranges(
+                    stale_usb_stripes.into_iter().map(|idx| {
+                        let stripe_start = idx * stripe_size;
+                        let offset = stripe_start.max(start);
+                        (offset, (stripe_start + stripe_size).min(end) - offset)
+                    }),
+                    size,
+                );
+                let mut offset = start;
+                for (stale_start, stale_len) in stale_ranges {
+                    push(LostRangeKind::Missing, offset, stale_start);
+                    offset = stale_start + stale_len;
+                    push(LostRangeKind::StaleUsbAvailable, stale_start, offset);
+                }
+                push(LostRangeKind::Missing, offset, end);
+            }
+        }
+        let lost_bytes = lost_ranges.iter().map(|range| range.len).sum();
+        let has_stale = lost_ranges
+            .iter()
+            .any(|range| range.kind == LostRangeKind::StaleUsbAvailable);
+        let mut notes = Vec::new();
+        if let Some(original) = tree.original_paths.remove(&id) {
+            notes.push(format!("original_path: {original}"));
+        }
+        if has_stale {
+            notes.push("stale_usb_available".into());
+        }
+        if legacy_stage.contains(&id) {
+            notes.push("unverified_legacy_stage".into());
+        }
+        let unknown_length = report.used_backup_gen.is_none() && !known_lengths.contains(&id)
+            && !has_pack.exists([id])?;
+        if unknown_length {
+            report.loss_bytes_unknown = true;
+            notes.push("length_unverified_without_backup".into());
+        }
+        let generation_conflict = generation_conflicts.contains(&id);
+        if generation_conflict {
+            report.loss_bytes_unknown = true;
+            notes.push("generation_conflict".into());
+        }
+        let path_conflict = tree.path_conflicts.remove(&id).is_some();
+        if path_conflict {
+            report.loss_bytes_unknown = true;
+            notes.push("path_conflict".into());
+        }
+        let status = if path_conflict || generation_conflict || unknown_length || (lost_ranges.is_empty() && legacy_stage.contains(&id)) {
+            report.unverifiable_files += 1;
+            FileRecoveryStatus::Unverifiable
+        } else if lost_ranges.is_empty() {
+            report.recovered_files += 1;
+            FileRecoveryStatus::Recovered
+        } else if size > 0
+            && lost_bytes == size
+            && lost_ranges
+                .iter()
+                .all(|range| range.kind == LostRangeKind::StaleUsbAvailable)
+        {
+            report.stale_only_files += 1;
+            FileRecoveryStatus::StaleOnly
+        } else {
+            report.partial_files += 1;
+            FileRecoveryStatus::PartialLoss
+        };
+        report.lost_bytes += lost_bytes;
+        report.lost_ranges.extend(lost_ranges.iter().cloned());
+        report.file_reports.push(FileRecoveryReport {
+            file_id: id,
+            path,
+            size,
+            status,
+            evidence_gen: evidence.get(&id).copied().or(report.used_backup_gen),
+            lost_bytes: (!(unknown_length || generation_conflict || path_conflict)).then_some(lost_bytes),
+            lost_ranges,
+            notes,
+        });
+    }
+    // An unresolved operation can refer to a directory or to a node with no
+    // surviving entry. Include it even though it is absent from the file query.
+    for (&id, path) in &tree.path_conflicts {
+        report.loss_bytes_unknown = true;
+        report.unverifiable_files += 1;
+        report.file_reports.push(FileRecoveryReport {
+            file_id: id,
+            path: path.clone(),
+            size: 0,
+            status: FileRecoveryStatus::Unverifiable,
+            evidence_gen: evidence.get(&id).copied().or(report.used_backup_gen),
+            lost_bytes: None,
+            lost_ranges: Vec::new(),
+            notes: vec!["path_conflict".into()],
+        });
+    }
+    report.file_reports.sort_unstable_by_key(|file| file.file_id);
     Ok(())
 }
 
@@ -1183,9 +2976,17 @@ fn available_len(path: &Path) -> io::Result<u64> {
 }
 
 struct RecoveryTree {
-    nodes: HashMap<u64, NodeKind>,
+    nodes: HashMap<u64, RecoveryNode>,
     children: HashMap<(u64, String), u64>,
     next_directory: u64,
+    path_conflicts: BTreeMap<u64, String>,
+    original_paths: HashMap<u64, String>,
+}
+
+struct RecoveryNode {
+    parent: u64,
+    name: String,
+    kind: NodeKind,
 }
 
 impl RecoveryTree {
@@ -1193,15 +2994,24 @@ impl RecoveryTree {
         let mut tree = Self {
             nodes: HashMap::new(),
             children: HashMap::new(),
+            path_conflicts: BTreeMap::new(),
+            original_paths: HashMap::new(),
             next_directory: scan
                 .packed
                 .keys()
                 .chain(scan.shards.keys())
+                .chain(scan.recovery_records.values().map(|record| &record.file_id))
                 .copied()
                 .max()
                 .unwrap_or(1)
                 + 1,
         };
+        for record in scan.recovery_records.values() {
+            if let Operation::Rename(rename) = &record.op {
+                let reserved = rename.parent_id.max(rename.replaced_id.unwrap_or(0));
+                tree.next_directory = tree.next_directory.max(reserved + 1);
+            }
+        }
         let next_file_id = tx.query_row(
             "SELECT next_file_id FROM meta_state WHERE id = 1",
             [],
@@ -1218,8 +3028,7 @@ impl RecoveryTree {
             } else {
                 NodeKind::Directory
             };
-            tree.nodes.insert(id, kind);
-            tree.children.insert((row.get(1)?, name_key(&name)), id);
+            tree.add_node(id, row.get(1)?, name, kind);
             tree.next_directory = tree.next_directory.max(id + 1);
         }
         Ok(tree)
@@ -1227,6 +3036,96 @@ impl RecoveryTree {
 
     fn was_deleted(&self, id: u64, next_id: u64, generation: u64, next_gen: u64) -> bool {
         id < next_id && generation < next_gen && !self.nodes.contains_key(&id)
+    }
+
+    fn add_node(&mut self, id: u64, parent: u64, name: String, kind: NodeKind) {
+        self.children.insert((parent, name_key(&name)), id);
+        self.nodes.insert(id, RecoveryNode { parent, name, kind });
+    }
+
+    fn remove_node(&mut self, tx: &Transaction<'_>, id: u64) -> Result<()> {
+        tx.execute("DELETE FROM nodes WHERE id = ?1", [id])?;
+        if let Some(node) = self.nodes.remove(&id) {
+            self.children.remove(&(node.parent, name_key(&node.name)));
+        }
+        Ok(())
+    }
+
+    fn ancestors(&self, id: u64) -> impl Iterator<Item = u64> + '_ {
+        std::iter::successors(self.nodes.get(&id).map(|node| node.parent), |&parent| {
+            let node = self.nodes.get(&parent)?;
+            (parent != 1).then_some(node.parent)
+        })
+        .take(self.nodes.len())
+    }
+
+    fn path_at(&self, parent: u64, name: &str) -> String {
+        let mut parts = vec![name];
+        for id in std::iter::once(parent).chain(self.ancestors(parent)) {
+            if id == 1 {
+                break;
+            }
+            if let Some(node) = self.nodes.get(&id) {
+                parts.push(&node.name);
+            }
+        }
+        parts.reverse();
+        parts.join("/")
+    }
+
+    fn move_node(
+        &mut self,
+        tx: &Transaction<'_>,
+        id: u64,
+        parent: u64,
+        name: &str,
+        modified_ns: i64,
+    ) -> Result<()> {
+        let node = self.nodes.get_mut(&id).unwrap();
+        tx.execute(
+            "UPDATE nodes SET parent_id = ?2, name = ?3, modified_ns = max(modified_ns, ?4)
+             WHERE id = ?1",
+            params![id, parent, name, modified_ns],
+        )?;
+        self.children.remove(&(node.parent, name_key(&node.name)));
+        self.children.insert((parent, name_key(name)), id);
+        node.parent = parent;
+        node.name = name.to_owned();
+        Ok(())
+    }
+
+    fn rename_node(&mut self, tx: &Transaction<'_>, id: u64, rename: &RenameState) -> Result<bool> {
+        let Some(node) = self.nodes.get(&id) else {
+            return Ok(false);
+        };
+        let parent = rename.parent_id;
+        if rename.kind != u8::from(node.kind == NodeKind::Directory)
+            || self.nodes.get(&parent).is_none_or(|node| node.kind != NodeKind::Directory)
+            || parent == id
+            || (parent != 1 && !self.ancestors(parent)
+                .take_while(|&ancestor| ancestor != id)
+                .any(|ancestor| ancestor == 1))
+        {
+            return Ok(false);
+        }
+        let key = (parent, name_key(&rename.name));
+        let occupant = self.children.get(&key).copied().filter(|&other| other != id);
+        if occupant.is_some() && occupant != rename.replaced_id {
+            return Ok(false);
+        }
+        if let Some(victim) = rename.replaced_id {
+            if let Some(target) = self.nodes.get(&victim) {
+                if occupant != Some(victim) || target.kind != node.kind
+                    || (target.kind == NodeKind::Directory
+                        && self.children.keys().any(|&(parent, _)| parent == victim))
+                {
+                    return Ok(false);
+                }
+                self.remove_node(tx, victim)?;
+            }
+        }
+        self.move_node(tx, id, parent, &rename.name, rename.modified_ns)?;
+        Ok(true)
     }
 
     fn ensure_file(
@@ -1238,28 +3137,98 @@ impl RecoveryTree {
         modified_ns: i64,
     ) -> Result<bool> {
         if let Some(kind) = self.nodes.get(&id) {
-            return Ok(*kind == NodeKind::File);
+            return Ok(kind.kind == NodeKind::File);
         }
+        if self.place_file_at_path(tx, id, path, size, modified_ns)? {
+            return Ok(true);
+        }
+        self.place_fallback_file(tx, id, size, modified_ns)
+    }
+
+    fn place_file_at_path(
+        &mut self,
+        tx: &Transaction<'_>,
+        id: u64,
+        path: &str,
+        size: u64,
+        time: i64,
+    ) -> Result<bool> {
         if let Ok(parts) = path_parts(path) {
-            if self.insert_path(tx, id, &parts, size, modified_ns)? {
+            if self.place_file(tx, id, &parts, size, time)? {
                 return Ok(true);
             }
+            if parts.iter().all(|part| valid_name(part)) {
+                return Ok(false);
+            }
+        }
+        if !self.place_fallback_file(tx, id, size, time)? {
+            return Ok(false);
+        }
+        self.original_paths.insert(id, path.to_owned());
+        Ok(true)
+    }
+
+    fn place_fallback_file(
+        &mut self,
+        tx: &Transaction<'_>,
+        id: u64,
+        size: u64,
+        modified_ns: i64,
+    ) -> Result<bool> {
+        if self.nodes.get(&id).is_some_and(|node| node.kind != NodeKind::File) {
+            return Ok(false);
         }
         let name = format!("{id:016x}.bin");
-        if self.insert_path(tx, id, &["recovered", &name], size, modified_ns)? {
+        if self.place_file(tx, id, &["recovered", &name], size, modified_ns)? {
             return Ok(true);
         }
         // Even the fallback directory or name can be claimed by a real node.
         for suffix in 0u64.. {
             let name = format!("recovered-{id:016x}-{suffix}.bin");
-            if self.insert_path(tx, id, &[&name], size, modified_ns)? {
+            if self.place_file(tx, id, &[&name], size, modified_ns)? {
                 return Ok(true);
             }
         }
         unreachable!()
     }
 
-    fn insert_path(
+    fn relocate_invalid_names(&mut self, tx: &Transaction<'_>) -> Result<()> {
+        // Keep legacy names during replay so renames and replacements can resolve
+        // their original targets. Publish only names the mount can enumerate.
+        let mut invalid: Vec<_> = self.nodes.iter()
+            .filter_map(|(&id, node)| (id != 1 && !valid_name(&node.name)).then_some(id))
+            .collect();
+        if invalid.is_empty() {
+            return Ok(());
+        }
+        invalid.sort_unstable();
+        let invalid_dirs: HashSet<_> = invalid.iter().copied()
+            .filter(|id| self.nodes[id].kind == NodeKind::Directory)
+            .collect();
+        for (&id, node) in &self.nodes {
+            if node.kind == NodeKind::File && (!valid_name(&node.name)
+                || self.ancestors(id).any(|parent| invalid_dirs.contains(&parent)))
+            {
+                self.original_paths.insert(id, self.path_at(node.parent, &node.name));
+            }
+        }
+        for id in invalid {
+            let node = &self.nodes[&id];
+            if node.kind == NodeKind::File {
+                self.place_fallback_file(tx, id, 0, 0)?;
+            } else {
+                let parent = node.parent;
+                let name = (0u64..)
+                    .map(|suffix| format!("recovered-{id:016x}-{suffix}"))
+                    .find(|name| !self.children.contains_key(&(parent, name_key(name))))
+                    .unwrap();
+                self.move_node(tx, id, parent, &name, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn place_file(
         &mut self,
         tx: &Transaction<'_>,
         id: u64,
@@ -1274,7 +3243,7 @@ impl RecoveryTree {
         for &dir in parents {
             let key = (parent, name_key(dir));
             if let Some(&child) = self.children.get(&key) {
-                if self.nodes[&child] != NodeKind::Directory {
+                if self.nodes[&child].kind != NodeKind::Directory {
                     return Ok(false);
                 }
                 parent = child;
@@ -1290,21 +3259,28 @@ impl RecoveryTree {
                     tx,
                     &recovered_entry(child, parent, dir, NodeKind::Directory, 0, time),
                 )?;
-                self.nodes.insert(child, NodeKind::Directory);
-                self.children.insert(key, child);
+                self.add_node(child, parent, dir.to_owned(), NodeKind::Directory);
                 parent = child;
             }
         }
         let key = (parent, name_key(name));
-        if self.children.contains_key(&key) {
+        if self.children.get(&key).is_some_and(|&other| other != id) {
             return Ok(false);
+        }
+        if let Some(node) = self.nodes.get(&id) {
+            if node.kind != NodeKind::File {
+                return Ok(false);
+            }
+            if node.parent != parent || node.name != name {
+                self.move_node(tx, id, parent, name, time)?;
+            }
+            return Ok(true);
         }
         insert(
             tx,
             &recovered_entry(id, parent, name, NodeKind::File, size, time),
         )?;
-        self.nodes.insert(id, NodeKind::File);
-        self.children.insert(key, id);
+        self.add_node(id, parent, name.to_owned(), NodeKind::File);
         Ok(true)
     }
 }
@@ -1337,10 +3313,390 @@ fn recovered_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    type DeltaTargetSetup = fn(&mut Connection) -> Option<Connection>;
+    thread_local! {
+        pub(super) static DELTA_TARGET_SETUP: Cell<Option<DeltaTargetSetup>> = const { Cell::new(None) };
+    }
+
+    #[test]
+    fn loss_normalization_keeps_nonadjacent_stripes_separate() {
+        let stripe = 4096;
+        let expected = [(stripe, stripe), (3 * stripe, stripe), (5 * stripe, stripe)];
+        assert_eq!(normalize_ranges(expected.into_iter(), 6 * stripe), expected);
+    }
 
     use crate::{CacheMode, PoolEngine, PoolInitOptions, PoolOpenOptions};
 
     const STRIPE: usize = 4096;
+
+    fn limit_delta_pages(conn: &mut Connection) -> Option<Connection> {
+        let pages: u64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0)).unwrap();
+        conn.pragma_update(None, "max_page_count", pages).unwrap();
+        None
+    }
+
+    fn lock_delta_target(conn: &mut Connection) -> Option<Connection> {
+        conn.busy_timeout(Duration::ZERO).unwrap();
+        let writer = Connection::open(conn.path().unwrap()).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        Some(writer)
+    }
+
+    fn assert_delta_storage_failure(err: PoolError, expected: ErrorCode, kind: io::ErrorKind) {
+        let PoolError::Io(err) = err else {
+            panic!("expected target I/O failure, got {err:?}");
+        };
+        assert_eq!(err.kind(), kind);
+        let failure = err.get_ref().unwrap().downcast_ref::<DeltaTargetError>().unwrap();
+        assert_eq!(failure.stage, "apply");
+        let PoolError::Sqlite(cause) = &failure.source else {
+            panic!("expected original SQLite failure, got {failure:?}");
+        };
+        assert_eq!(cause.sqlite_error_code(), Some(expected));
+        assert!(err.to_string().contains("delta replay (apply)"));
+        assert!(err.to_string().contains(&cause.to_string()));
+    }
+
+    fn delta_storage_failure_keeps_original(
+        setup: DeltaTargetSetup,
+        expected: ErrorCode,
+        kind: io::ErrorKind,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [dir.path().join("member")];
+        let target = dir.path().join("target");
+        let settings = PoolEngine::init(
+            &roots,
+            PoolInitOptions {
+                meta_dir: Some(target.clone()),
+                payload_mask: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pool = PoolEngine::open(&roots).unwrap();
+        pool.create_file("original", 0).unwrap();
+        pool.shutdown().unwrap();
+        let original = fs::read(target.join(DB_NAME)).unwrap();
+        let (members, _) = load_rebuild_members(&roots).unwrap();
+        let scratch = Scratch::create(dir.path(), "delta-test-").unwrap();
+        let mut report = RebuildReport::default();
+        let mut meta = restore_backup(&scratch.0, &members, &settings, None, &mut report, &disk_space)
+            .unwrap();
+        let base = report.used_backup_gen.unwrap();
+        let end = base + 1;
+        let mut encoder = zstd::stream::Encoder::new(Vec::new(), 3).unwrap();
+        encoder.include_checksum(true).unwrap();
+        for file_id in 100..356 {
+            let record = MetaDeltaRecord {
+                generation: end,
+                op: MetaDeltaOp::Create,
+                file_id,
+                parent_id: 1,
+                name: format!("file-{file_id}-{}", "a".repeat(180)),
+                kind: 0,
+                size: 0,
+                previous_size: 0,
+                attributes: 0,
+                created_ns: 0,
+                modified_ns: 0,
+                accessed_ns: 0,
+                next_write_gen: 1,
+            };
+            serde_json::to_writer(&mut encoder, &record).unwrap();
+            encoder.write_all(b"\n").unwrap();
+        }
+        fs::write(
+            roots[0].join(format!("meta_backups/delta_{base:016x}_{end:016x}.jsonl.zst")),
+            encoder.finish().unwrap(),
+        )
+        .unwrap();
+
+        let lock = setup(&mut meta.conn);
+        let err = restore_delta(&mut meta, &members, &settings, None, &mut report)
+            .err()
+            .expect("target SQLite error must abort delta recovery");
+        drop(lock);
+        assert_delta_storage_failure(err, expected, kind);
+        assert_eq!(report.skipped_corrupt, 0);
+        assert_eq!(report.unreadable_member_files, 0);
+        let inserted: u64 = meta.conn
+            .query_row("SELECT count(*) FROM nodes WHERE id >= 100", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(inserted, 0);
+
+        DELTA_TARGET_SETUP.with(|hook| hook.set(Some(setup)));
+        let result = rebuild_meta_from_members(&roots, &target, true);
+        assert!(DELTA_TARGET_SETUP.with(|hook| hook.take()).is_none());
+        assert_delta_storage_failure(result.unwrap_err(), expected, kind);
+        assert_eq!(fs::read(target.join(DB_NAME)).unwrap(), original);
+        assert!(!target.join("rebuild_backups").exists());
+        assert!(fs::read_dir(&target).unwrap().all(|entry| {
+            !entry.unwrap().file_name().to_string_lossy().starts_with(".rebuild-")
+        }));
+    }
+
+    #[test]
+    fn sqlite_full_during_delta_replay_aborts_before_publication() {
+        delta_storage_failure_keeps_original(
+            limit_delta_pages,
+            ErrorCode::DiskFull,
+            io::ErrorKind::StorageFull,
+        );
+    }
+
+    #[test]
+    fn sqlite_busy_during_delta_replay_aborts_before_publication() {
+        delta_storage_failure_keeps_original(
+            lock_delta_target,
+            ErrorCode::DatabaseBusy,
+            io::ErrorKind::Other,
+        );
+    }
+
+    #[test]
+    fn insufficient_decode_or_preservation_space_keeps_the_original_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = vec![dir.path().join("member")];
+        let target = dir.path().join("target");
+        let settings = PoolEngine::init(
+            &roots,
+            PoolInitOptions {
+                meta_dir: Some(target.clone()),
+                payload_mask: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pool = PoolEngine::open(&roots).unwrap();
+        pool.create_file("original", 0).unwrap();
+        pool.shutdown().unwrap();
+        for (name, bytes) in [
+            ("meta.db-wal", b"old wal".as_slice()),
+            ("stage/file", b"original stage"),
+            ("tails/file", b"original tail"),
+        ] {
+            let path = target.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let original_paths = ["meta.db", "meta.db-wal", "stage/file", "tails/file"];
+        let original = original_paths.map(|name| fs::read(target.join(name)).unwrap());
+        let options = RebuildOptions {
+            force: true,
+            dry_run: false,
+        };
+        let scratch = Scratch::create(dir.path(), "decode-test-").unwrap();
+        let (members, _) = load_rebuild_members(&roots).unwrap();
+        let mut report = RebuildReport::default();
+        let err = restore_backup(&scratch.0, &members, &settings, None, &mut report, &|_| {
+            Ok((1024, 1024))
+        })
+        .err()
+        .unwrap();
+        assert!(matches!(err, PoolError::Io(err) if err.kind() == io::ErrorKind::StorageFull));
+        assert_eq!(report.skipped_corrupt, 0);
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+
+        for fail_on_scratch in [true, false] {
+            let result = rebuild_with_space(&roots, &target, options.clone(), |path| {
+                let is_scratch = path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".rebuild-");
+                let avail = if is_scratch == fail_on_scratch {
+                    1024
+                } else {
+                    u64::MAX
+                };
+                Ok((u64::MAX, avail))
+            });
+            assert!(
+                matches!(result, Err(PoolError::Io(err)) if err.kind() == io::ErrorKind::StorageFull)
+            );
+            assert_eq!(
+                original,
+                original_paths.map(|name| fs::read(target.join(name)).unwrap())
+            );
+            assert!(!target.join("rebuild_backups").exists());
+        }
+    }
+
+    #[test]
+    fn publish_failure_rolls_back_displaced_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut displaced = Scratch::create(dir.path(), "displaced-").unwrap();
+        let replacement = Scratch::create(dir.path(), "replacement-").unwrap();
+        for name in DB_FILES {
+            fs::write(dir.path().join(name), name).unwrap();
+        }
+        fs::write(replacement.0.join(DB_NAME), b"replacement").unwrap();
+        let err = replace_artifacts(
+            dir.path(),
+            &mut displaced,
+            &DB_FILES,
+            Some(&replacement.0),
+            || Err(io::ErrorKind::PermissionDenied.into()),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        for name in DB_FILES {
+            assert_eq!(fs::read(dir.path().join(name)).unwrap(), name.as_bytes());
+        }
+        assert_eq!(
+            fs::read(replacement.0.join(DB_NAME)).unwrap(),
+            b"replacement"
+        );
+    }
+
+    #[test]
+    fn p2_rebuild_reuses_verified_raw_and_compressed_shards() {
+        use crate::CompressionCodec;
+        for codec in [
+            CompressionCodec::None,
+            CompressionCodec::Lz4,
+            CompressionCodec::Zstd,
+        ] {
+            for masked in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let roots = [dir.path().join("first"), dir.path().join("second")];
+                let source = dir.path().join("source");
+                PoolEngine::init(
+                    &roots,
+                    PoolInitOptions {
+                        meta_dir: Some(source.clone()),
+                        stripe_size: STRIPE,
+                        cache_mode: CacheMode::WriteThrough,
+                        compression: codec,
+                        payload_mask: masked,
+                        reserve_percent: 0,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let pool = PoolEngine::open(&roots).unwrap();
+                let id = pool.create_file("many-stripes.bin", 0).unwrap().id;
+                let count = 96u64;
+                let data: Vec<_> = (1..=count)
+                    .flat_map(|idx| vec![idx as u8; STRIPE])
+                    .collect();
+                pool.write_at(id, 0, &data).unwrap();
+                pool.shutdown().unwrap();
+
+                let (old_verify_bytes, min_codec, max_codec): (u64, u8, u8) =
+                    Connection::open(source.join(DB_NAME)).unwrap().query_row(
+                        "SELECT sum(stored_len + ?1), min(codec), max(codec) FROM stripe_map WHERE file_id = ?2",
+                        params![STRIPE_HEADER_LEN, id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    ).unwrap();
+                let expected_codec = match codec {
+                    CompressionCodec::None => StoredCodec::Raw,
+                    CompressionCodec::Lz4 => StoredCodec::Lz4,
+                    CompressionCodec::Zstd => StoredCodec::Zstd,
+                } as u8;
+                assert_eq!((min_codec, max_codec), (expected_codec, expected_codec));
+                let scanned_bytes: u64 = roots
+                    .iter()
+                    .map(|root| fs::metadata(shard_path(root, id)).unwrap().len())
+                    .sum();
+
+                let mut stats = RebuildIoStats::default();
+                let target = dir.path().join("rebuilt");
+                let start = std::time::Instant::now();
+                let report = rebuild_with_io_stats(
+                    &roots,
+                    &target,
+                    RebuildOptions::default(),
+                    disk_space,
+                    &mut stats,
+                )
+                .unwrap();
+                let old_opens = roots.len() as u64 + count;
+                let old_bytes = scanned_bytes + old_verify_bytes;
+                eprintln!("P2 {codec:?} masked={masked}: opens {} vs {old_opens}, bytes {} vs {old_bytes}, reads {}, {:.3} ms",
+                    stats.file_opens, stats.usb_bytes_read, stats.read_calls, start.elapsed().as_secs_f64() * 1000.0);
+                assert_eq!(stats.file_opens, roots.len() as u64);
+                assert_eq!(stats.usb_bytes_read, scanned_bytes);
+                assert_eq!(stats.verified_extents_reused, count);
+                assert!(stats.file_opens * 10 < old_opens);
+                assert!(stats.usb_bytes_read * 3 < old_bytes * 2);
+                assert_eq!(report.skipped_corrupt, 0);
+                let pool = PoolEngine::open_with_options(
+                    &roots,
+                    crate::PoolOpenOptions {
+                        meta_dir_override: Some(target),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let mut actual = vec![0; data.len()];
+                assert_eq!(pool.read_at(id, 0, &mut actual).unwrap(), actual.len());
+                assert_eq!(actual, data);
+                pool.shutdown_with_mode(false).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn p2_fallback_merges_reads_and_preserves_complete_frames_before_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let path = shard_path(&root, 2);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut bytes = Vec::new();
+        let mut extents = Vec::new();
+        for idx in 0..300 {
+            let payload = vec![idx as u8; STRIPE];
+            let header = crate::shard_frame::encode_stripe_header(
+                2,
+                idx,
+                idx + 1,
+                StoredCodec::Raw,
+                false,
+                &payload,
+            );
+            let disk_offset = (bytes.len() + header.len()) as u64;
+            bytes.extend_from_slice(&header);
+            bytes.extend_from_slice(&payload);
+            extents.push((
+                (2, idx),
+                StripeExtent {
+                    disk_idx: 7,
+                    disk_offset,
+                    stored_len: STRIPE,
+                    codec: StoredCodec::Raw,
+                },
+            ));
+        }
+        extents.reverse();
+        let plan = ShardReadPlan::new(&mut extents, STRIPE);
+        fs::write(&path, &bytes).unwrap();
+        let roots = BTreeMap::from([(7, &root)]);
+        let mut stats = RebuildIoStats::default();
+        let mut reader = ShardReaderCache::new(&roots, STRIPE, None, &mut stats);
+        for &(key, extent) in &extents {
+            let plain = reader.read_member_stripe(key, extent, &plan).unwrap();
+            assert_eq!(plain, vec![key.1 as u8; STRIPE]);
+        }
+        eprintln!(
+            "P2 fallback: opens {} vs 300, reads {} vs 300, bytes {}",
+            stats.file_opens, stats.read_calls, stats.usb_bytes_read
+        );
+        assert_eq!(stats.file_opens, 1);
+        assert_eq!(stats.read_calls, 2);
+        assert_eq!(stats.usb_bytes_read, bytes.len() as u64);
+
+        fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        let mut stats = RebuildIoStats::default();
+        let mut reader = ShardReaderCache::new(&roots, STRIPE, None, &mut stats);
+        let (key, extent) = extents[298];
+        assert!(reader.read_member_stripe(key, extent, &plan).is_ok());
+        let (key, extent) = extents[299];
+        assert!(reader.read_member_stripe(key, extent, &plan).is_err());
+    }
 
     fn raid5_without_member_parity(dir: &Path) -> (Vec<PathBuf>, u64, u32, Vec<u8>) {
         let roots: Vec<_> = (0..3).map(|id| dir.join(format!("member{id}"))).collect();
@@ -1351,6 +3707,7 @@ mod tests {
                 meta_dir: Some(meta.clone()),
                 stripe_size: STRIPE,
                 raid_mode: RaidMode::Raid5,
+                allow_shared_device_for_test: true,
                 reserve_percent: 0,
                 cache_mode: CacheMode::WriteThrough,
                 ..Default::default()
@@ -1397,7 +3754,7 @@ mod tests {
         let parity_member = *candidates.last().unwrap();
         let meta_dir = dir.path().join("rebuilt-with-space");
         let frame_len = (parity::HEADER_LEN + STRIPE) as u64;
-        let report = rebuild_with_space(&roots, &meta_dir, false, |root| {
+        let report = rebuild_with_space(&roots, &meta_dir, RebuildOptions::default(), |root| {
             let member = root
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -1440,7 +3797,7 @@ mod tests {
         let (roots, file_id, _data_member, data) = raid5_without_member_parity(dir.path());
         let meta_dir = dir.path().join("rebuilt-without-space");
         let frame_len = (parity::HEADER_LEN + STRIPE) as u64;
-        let report = rebuild_with_space(&roots, &meta_dir, false, |_| {
+        let report = rebuild_with_space(&roots, &meta_dir, RebuildOptions::default(), |_| {
             Ok((frame_len, frame_len - 1))
         })
         .unwrap();

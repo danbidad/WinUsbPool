@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::OsString,
     fs, io, mem,
     path::{Path, PathBuf},
@@ -307,46 +307,144 @@ pub fn usb3_member_roots(member_roots: &[PathBuf]) -> BTreeSet<PathBuf> {
     let Ok(volumes) = list_volumes(true) else {
         return BTreeSet::new();
     };
+    usb3_member_roots_with_volumes(member_roots, &volumes)
+}
+
+/// Identify USB 3.x member roots using an existing Windows volume inventory.
+pub fn usb3_member_roots_with_volumes(
+    member_roots: &[PathBuf],
+    volumes: &[VolumeInfo],
+) -> BTreeSet<PathBuf> {
+    if volumes.is_empty() {
+        return BTreeSet::new();
+    }
     member_roots
         .iter()
         .filter(|root| {
-            // Follow junctions and symlinks to the volume that will serve the I/O.
-            let resolved = fs::canonicalize(root)
-                .or_else(|_| std::path::absolute(root))
-                .unwrap_or_else(|_| (*root).clone());
-            let guid = containing_volume_guid(&resolved)
-                .ok()
-                .or_else(|| {
-                    resolved
-                        .ancestors()
-                        .find_map(|path| canonical_guid(&path.to_string_lossy()))
-                });
-            let volume = if let Some(guid) = guid {
-                volumes
-                    .iter()
-                    .find(|volume| volume.volume_guid.eq_ignore_ascii_case(&guid))
-            } else {
-                let root_key = access_key(&resolved.to_string_lossy());
-                // Prefer the deepest mount point when one volume is mounted inside another.
-                volumes
-                    .iter()
-                    .flat_map(|volume| volume.access_paths.iter().map(move |path| (volume, path)))
-                    .filter_map(|(volume, path)| {
-                        let key = access_key(path);
-                        let matches_root = root_key == key
-                            || root_key
-                                .strip_prefix(&key)
-                                .is_some_and(|rest| rest.starts_with('\\'));
-                        matches_root.then_some((volume, key.len()))
-                    })
-                    .max_by_key(|(_, len)| *len)
-                    .map(|(volume, _)| volume)
-            };
-            volume
-                .is_some_and(|volume| volume.bus_type == BusKind::Usb && volume.usb_speed.is_usb3())
+            let resolved = resolved_member_root(root);
+            member_volume(&resolved, volumes, |path| containing_volume_guid(path).ok())
+                .is_some_and(is_usb3_volume)
         })
         .cloned()
         .collect()
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MemberUsbTopology {
+    pub usb3_member_roots: BTreeSet<PathBuf>,
+    pub member_hub_groups: BTreeMap<u32, u32>,
+}
+
+impl MemberUsbTopology {
+    /// Match supplied member paths against an inventory, optionally resolving their volume GUIDs.
+    pub fn from_volumes(
+        members: &[(u32, PathBuf)],
+        volumes: &[VolumeInfo],
+        mut resolve_guid: impl FnMut(&Path) -> Option<String>,
+    ) -> Self {
+        collect_member_usb_topology(members, volumes, |root| {
+            member_volume(root, volumes, &mut resolve_guid)
+        })
+    }
+}
+
+/// Map actual member IDs to known hub groups using the supplied inventory and GUID resolver.
+pub fn member_hub_groups_from_volumes(
+    members: &[(u32, PathBuf)],
+    volumes: &[VolumeInfo],
+    resolve_guid: impl FnMut(&Path) -> Option<String>,
+) -> BTreeMap<u32, u32> {
+    MemberUsbTopology::from_volumes(members, volumes, resolve_guid).member_hub_groups
+}
+
+/// Inspect both USB link speeds and hub groups with a single Windows volume enumeration.
+pub fn inspect_member_usb_topology(members: &[(u32, PathBuf)]) -> MemberUsbTopology {
+    let Ok(volumes) = list_volumes(true) else {
+        return MemberUsbTopology::default();
+    };
+    inspect_member_usb_topology_with_volumes(members, &volumes)
+}
+
+/// Inspect member topology using an existing Windows volume inventory.
+pub fn inspect_member_usb_topology_with_volumes(
+    members: &[(u32, PathBuf)],
+    volumes: &[VolumeInfo],
+) -> MemberUsbTopology {
+    collect_member_usb_topology(members, volumes, |root| {
+        let resolved = resolved_member_root(root);
+        member_volume(&resolved, volumes, |path| containing_volume_guid(path).ok())
+    })
+}
+
+pub fn member_hub_groups_for_members(members: &[(u32, PathBuf)]) -> BTreeMap<u32, u32> {
+    inspect_member_usb_topology(members).member_hub_groups
+}
+
+fn collect_member_usb_topology<'a>(
+    members: &[(u32, PathBuf)],
+    volumes: &[VolumeInfo],
+    mut find_volume: impl FnMut(&Path) -> Option<&'a VolumeInfo>,
+) -> MemberUsbTopology {
+    let mut topology = MemberUsbTopology::default();
+    if volumes.is_empty() {
+        return topology;
+    }
+    let groups = analyze_usb_hub_groups(volumes);
+    for (id, root) in members {
+        let Some(volume) = find_volume(root) else {
+            continue;
+        };
+        if is_usb3_volume(volume) {
+            topology.usb3_member_roots.insert(root.clone());
+        }
+        if let Some(&group) = groups.get(&volume.volume_guid) {
+            topology.member_hub_groups.insert(*id, group);
+        }
+    }
+    topology
+}
+
+fn is_usb3_volume(volume: &VolumeInfo) -> bool {
+    volume.bus_type == BusKind::Usb && volume.usb_speed.is_usb3()
+}
+
+fn resolved_member_root(root: &Path) -> PathBuf {
+    // Follow junctions and symlinks to the volume that will serve the I/O.
+    fs::canonicalize(root)
+        .or_else(|_| std::path::absolute(root))
+        .unwrap_or_else(|_| root.to_owned())
+}
+
+fn member_volume<'a>(
+    root: &Path,
+    volumes: &'a [VolumeInfo],
+    mut resolve_guid: impl FnMut(&Path) -> Option<String>,
+) -> Option<&'a VolumeInfo> {
+    let guid = resolve_guid(root).or_else(|| {
+        root.ancestors()
+            .find_map(|path| canonical_guid(&path.to_string_lossy()))
+    });
+    if let Some(guid) = guid {
+        return volumes
+            .iter()
+            .find(|volume| volume.volume_guid.eq_ignore_ascii_case(&guid));
+    }
+
+    let root_key = access_key(&root.to_string_lossy());
+    // Prefer the deepest mount point when one volume is mounted inside another.
+    volumes
+        .iter()
+        .flat_map(|volume| volume.access_paths.iter().map(move |path| (volume, path)))
+        .filter_map(|(volume, path)| {
+            let key = access_key(path);
+            let matches_root = root_key == key
+                || root_key
+                    .strip_prefix(&key)
+                    .is_some_and(|rest| rest.starts_with('\\'));
+            matches_root.then_some((volume, key.len()))
+        })
+        .max_by_key(|(_, len)| *len)
+        .map(|(volume, _)| volume)
 }
 
 pub fn resolve_volume(query: &str) -> Result<VolumeInfo> {

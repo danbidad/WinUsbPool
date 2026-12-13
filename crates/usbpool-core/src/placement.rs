@@ -2,11 +2,14 @@
 
 use crate::{PoolError, Result};
 
+const MAX_THROUGHPUT_PENALTY: u64 = 4;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MemberPlacementHint {
     pub member_id: u32,
     pub usable_free_bytes: u64,
     pub write_latency_ewma_us: u64,
+    pub write_throughput_ewma_bps: u64,
     pub pending_ops: u64,
     pub hub_group: Option<u32>,
 }
@@ -16,6 +19,8 @@ pub struct CapacityPlacement {
     stripe_size: u64,
     members: Vec<Candidate>,
     fastest_write_us: u64,
+    throughput_weighting: bool,
+    fastest_write_bps: u64,
 }
 
 #[derive(Clone)]
@@ -44,7 +49,17 @@ impl CapacityPlacement {
             stripe_size: stripe_size as u64,
             members,
             fastest_write_us: 1,
+            throughput_weighting: false,
+            fastest_write_bps: 0,
         }
+    }
+
+    pub fn set_throughput_weighting(&mut self, enabled: bool) {
+        self.throughput_weighting = enabled;
+    }
+
+    pub fn throughput_weighting(&self) -> bool {
+        self.throughput_weighting
     }
 
     pub(crate) fn refresh(&mut self, free: &[(u32, u64)]) {
@@ -71,6 +86,12 @@ impl CapacityPlacement {
             .filter(|&sample| sample != 0)
             .min()
             .unwrap_or(1);
+        self.fastest_write_bps = self
+            .members
+            .iter()
+            .map(|member| member.hint.write_throughput_ewma_bps)
+            .max()
+            .unwrap_or(0);
     }
 
     pub(crate) fn feedback(&self) -> impl Iterator<Item = MemberPlacementHint> + '_ {
@@ -150,11 +171,18 @@ impl CapacityPlacement {
             if avoid_hub.is_some_and(|hub| hint.hub_group.is_none_or(|group| group == hub)) {
                 continue;
             }
-            let latency_penalty = (hint.write_latency_ewma_us / self.fastest_write_us).max(1);
+            let speed_penalty = if self.throughput_weighting
+                && self.fastest_write_bps > 0
+                && hint.write_throughput_ewma_bps > 0
+            {
+                (self.fastest_write_bps / hint.write_throughput_ewma_bps)
+                    .clamp(1, MAX_THROUGHPUT_PENALTY)
+            } else {
+                (hint.write_latency_ewma_us / self.fastest_write_us).max(1)
+            };
             let queue_penalty = hint.pending_ops.saturating_add(1);
             let weight = i128::from(
-                (hint.usable_free_bytes / self.stripe_size / latency_penalty / queue_penalty)
-                    .max(1),
+                (hint.usable_free_bytes / self.stripe_size / speed_penalty / queue_penalty).max(1),
             );
             total += weight;
             member.current += weight;
@@ -189,5 +217,98 @@ mod tests {
         assert_eq!(placer.place(1024).unwrap(), 3);
         assert!(matches!(placer.place(1), Err(PoolError::OutOfSpace(_))));
         assert!(placer.place(0).is_ok());
+    }
+
+    #[test]
+    fn throughput_replaces_latency_and_caps_the_penalty() {
+        const FREE: u64 = 1 << 30;
+        let mut placer = CapacityPlacement::new(4096, &[(0, FREE), (1, FREE)]);
+        let mut hints = [
+            MemberPlacementHint {
+                member_id: 0,
+                usable_free_bytes: FREE,
+                write_latency_ewma_us: 100,
+                write_throughput_ewma_bps: 4096 * 1_000_000 / 100,
+                ..Default::default()
+            },
+            MemberPlacementHint {
+                member_id: 1,
+                usable_free_bytes: FREE,
+                write_latency_ewma_us: 400,
+                write_throughput_ewma_bps: 65536 * 1_000_000 / 400,
+                ..Default::default()
+            },
+        ];
+        let sample_placements = |mut placer: CapacityPlacement| {
+            let mut counts = [0; 2];
+            for _ in 0..100 {
+                counts[placer.place(4096).unwrap() as usize] += 1;
+            }
+            counts
+        };
+        placer.update_feedback(&hints);
+        assert!(!placer.throughput_weighting());
+        let latency = sample_placements(placer.clone());
+        placer.set_throughput_weighting(true);
+        assert!(placer.throughput_weighting());
+        let throughput = sample_placements(placer.clone());
+        hints[0].write_throughput_ewma_bps = 1;
+        placer.update_feedback(&hints);
+        let capped = sample_placements(placer.clone());
+        assert_eq!(latency, [80, 20]);
+        assert_eq!(throughput, [20, 80]);
+        assert_eq!(capped, throughput);
+        println!("placements A/B of 100: latency={latency:?}, throughput={throughput:?}, extreme ratio={capped:?}");
+
+        hints[1].write_throughput_ewma_bps = 0;
+        placer.update_feedback(&hints);
+        assert_eq!(sample_placements(placer.clone()), latency);
+        hints[0].write_throughput_ewma_bps = 0;
+        placer.update_feedback(&hints);
+        assert_eq!(sample_placements(placer.clone()), latency);
+        placer.set_throughput_weighting(false);
+        assert!(!placer.throughput_weighting());
+    }
+
+    #[test]
+    fn throughput_preserves_hub_avoidance_exclusions_and_reservations() {
+        let mut placer = CapacityPlacement::new(4, &[(0, 18), (1, 6), (2, 6)]);
+        placer.set_throughput_weighting(true);
+        placer.update_feedback(&[
+            MemberPlacementHint {
+                member_id: 0,
+                usable_free_bytes: 18,
+                write_throughput_ewma_bps: 1_000_000,
+                hub_group: Some(7),
+                ..Default::default()
+            },
+            MemberPlacementHint {
+                member_id: 1,
+                usable_free_bytes: 6,
+                write_throughput_ewma_bps: 1,
+                hub_group: Some(7),
+                ..Default::default()
+            },
+            MemberPlacementHint {
+                member_id: 2,
+                usable_free_bytes: 6,
+                write_throughput_ewma_bps: 1,
+                hub_group: Some(9),
+                ..Default::default()
+            },
+        ]);
+        let mut place = |last_hub, excluded: &[u32]| {
+            placer.place_excluding_with_overhead(4, last_hub, excluded, |_| 2)
+        };
+        assert_eq!(place(Some(7), &[]).unwrap(), 2);
+        assert_eq!(place(Some(9), &[0, 2]).unwrap(), 1);
+        assert!(matches!(
+            place(Some(7), &[0]),
+            Err(PoolError::OutOfSpace(_))
+        ));
+        assert_eq!(place(Some(7), &[]).unwrap(), 0);
+        assert_eq!(place(Some(7), &[]).unwrap(), 0);
+        assert_eq!(place(Some(7), &[]).unwrap(), 0);
+        assert!(matches!(place(None, &[]), Err(PoolError::OutOfSpace(_))));
     }
 }

@@ -1,3 +1,4 @@
+use super::scrub::scrub_lane;
 use super::*;
 use crate::meta::{SmallPackEntry, SmallPackRecord};
 use crate::pack::{self, PackFile, HEADER_LEN};
@@ -10,6 +11,26 @@ const SMALL_PACK_MAX_IDLE_NS: i64 = 300_000_000_000;
 const WRITE_THROUGH_PACK_GRACE_NS: i64 = 2_000_000_000;
 // Each TOC entry takes at least 42 bytes, so this can fill a pack even with tiny files.
 const CANDIDATE_LIMIT: usize = 100 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackProtectionStatus {
+    pub configured_replication: u8,
+    pub supported_max_replication: u8,
+    pub target_replication: u8,
+    pub effective_replication: u8,
+    pub total_packs: usize,
+    pub under_replicated_packs: usize,
+    pub config_exceeds_supported: bool,
+    pub insufficient_members: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PackReReplicationReport {
+    pub checked_packs: usize,
+    pub replicated_packs: usize,
+    pub failed_packs: Vec<u64>,
+    pub remaining_under_replicated: usize,
+}
 
 #[derive(Default)]
 pub(super) struct PackLoad {
@@ -106,6 +127,115 @@ pub(super) type PackTestHook = Arc<dyn Fn(PackTestEvent) + Send + Sync>;
 mod concurrency_tests;
 
 impl Shared {
+    fn writable_pack_members(&self) -> impl Iterator<Item = usize> + '_ {
+        self.backend
+            .member_ids()
+            .iter()
+            .copied()
+            .filter(|&disk| self.backend.is_writable(disk))
+    }
+
+    fn live_packs(&self) -> Result<Vec<SmallPackRecord>> {
+        let mut packs = self.lock_open()?.meta().all_small_packs()?;
+        packs.retain(|pack| pack.live_count > 0);
+        Ok(packs)
+    }
+
+    fn pack_protection(&self, packs: &[SmallPackRecord]) -> PackProtectionStatus {
+        let configured_replication = self.pack_replication;
+        let target_replication =
+            configured_replication.clamp(MIN_PACK_REPLICATION, MAX_PACK_REPLICATION);
+        let writable_members = self.writable_pack_members().count();
+        let under_replicated_packs = if target_replication == MAX_PACK_REPLICATION {
+            packs
+                .iter()
+                .filter(|&&pack| {
+                    pack.replica_disk_idx.is_none_or(|disk| {
+                        disk == pack.disk_idx || self.decode_pack_copy(pack, disk).is_err()
+                    })
+                })
+                .count()
+        } else {
+            0
+        };
+        PackProtectionStatus {
+            configured_replication,
+            supported_max_replication: MAX_PACK_REPLICATION,
+            target_replication,
+            effective_replication: usize::from(target_replication).min(writable_members) as u8,
+            total_packs: packs.len(),
+            under_replicated_packs,
+            config_exceeds_supported: configured_replication != target_replication,
+            insufficient_members: writable_members < usize::from(target_replication),
+        }
+    }
+
+    pub(super) fn pack_protection_status(&self) -> Result<PackProtectionStatus> {
+        Ok(self.pack_protection(&self.live_packs()?))
+    }
+
+    pub(super) fn re_replicate_packs(&self) -> Result<PackReReplicationReport> {
+        let packs = self.live_packs()?;
+        let mut report = PackReReplicationReport::default();
+        if self.pack_replication < MAX_PACK_REPLICATION
+            || self.writable_pack_members().count() < usize::from(MAX_PACK_REPLICATION)
+        {
+            report.remaining_under_replicated = self.pack_protection(&packs).under_replicated_packs;
+            return Ok(report);
+        }
+        for candidate in packs
+            .into_iter()
+            .filter(|pack| pack.replica_disk_idx.is_none())
+        {
+            // Keep the live record stable through verification, copy, and publication.
+            let mut state = self.lock_write()?;
+            let pack = match state.meta().small_pack(candidate.pack_id) {
+                Ok(pack) if pack.live_count > 0 && pack.replica_disk_idx.is_none() => pack,
+                Ok(_) | Err(PoolError::Sqlite(rusqlite::Error::QueryReturnedNoRows)) => continue,
+                Err(error) => return Err(error),
+            };
+            report.checked_packs += 1;
+            match self.re_replicate_pack(state.meta_mut(), pack) {
+                Ok(()) => report.replicated_packs += 1,
+                Err(_) => report.failed_packs.push(pack.pack_id),
+            }
+        }
+        report.remaining_under_replicated = self.pack_protection_status()?.under_replicated_packs;
+        Ok(report)
+    }
+
+    fn re_replicate_pack(&self, meta: &mut MetaStore, pack: SmallPackRecord) -> Result<()> {
+        let bytes = self.backend.read_pack(pack.disk_idx, pack.pack_id)?;
+        self.validate_pack(pack, bytes.clone())?;
+        let disk = self
+            .writable_pack_members()
+            .filter(|&disk| disk != pack.disk_idx as usize)
+            .find(|&disk| self.usable_free(disk).is_ok_and(|free| free >= pack.physical_len()))
+            .ok_or_else(|| {
+                PoolError::OutOfSpace(format!("no member can replicate pack {}", pack.pack_id))
+            })? as u32;
+        let result = self
+            .backend
+            .write_pack(disk, pack.pack_id, Arc::new(bytes))
+            .and_then(|()| self.decode_pack_copy(pack, disk))
+            .and_then(|_| meta.set_pack_replica(pack.pack_id, disk));
+        self.placement.lock().unwrap().refreshed_at = None;
+        if let Err(error) = &result {
+            // A write can fail after renaming the file. A preexisting path is
+            // reported as AlreadyExists and is left alone.
+            if matches!(error, PoolError::Io(io) if io.kind() == std::io::ErrorKind::AlreadyExists) {
+                return result;
+            }
+            if let Err(error) = self.backend.delete_pack(disk, pack.pack_id) {
+                eprintln!(
+                    "usbpool: cleaning up uncommitted replica of pack {}: {error}",
+                    pack.pack_id
+                );
+            }
+        }
+        result
+    }
+
     #[cfg(test)]
     pub(super) fn pack_test_event(&self, event: PackTestEvent) {
         let hook = self.pack_test_hook.lock().unwrap().clone();
@@ -184,65 +314,93 @@ impl Shared {
     }
 
     fn validate_pack(&self, record: SmallPackRecord, bytes: Vec<u8>) -> Result<Arc<Vec<u8>>> {
-        let id = record.pack_id;
-        if bytes.len() as u64 != record.physical_len()
-            || bytes.get(10) != Some(&(record.codec as u8))
-        {
-            return Err(invalid_pack_index(id));
-        }
-        let raw = pack::decode(bytes, id, self.payload_mask.as_ref())?;
-        if raw.len() != record.raw_len {
-            return Err(invalid_pack_index(id));
-        }
-        Ok(raw)
+        pack::verify_pack_bytes(record, bytes, self.payload_mask.as_ref(), |_| Ok(()))
     }
 
-    pub(super) fn scrub_packs(
+    pub(super) fn scrub_pack_item(
         &self,
-        state: &mut State,
-        report: &mut ScrubReport,
+        pack: SmallPackRecord,
+        hubs: &BTreeMap<u32, u32>,
         repair: bool,
-    ) -> Result<()> {
-        for pack in state.meta().all_small_packs()? {
-            report.packs_checked += 1;
-            let verify = |disk| {
-                let bytes = self.backend.read_pack(disk, pack.pack_id)?;
-                self.validate_pack(pack, bytes.clone())?;
-                Ok::<_, PoolError>(bytes)
-            };
-            let primary = verify(pack.disk_idx);
-            let replica = pack.replica_disk_idx.map(|disk| (disk, verify(disk)));
-            let repair = match (primary, replica) {
-                (Ok(_), None | Some((_, Ok(_)))) => continue,
-                (Ok(bytes), Some((disk, Err(error)))) => {
-                    if repair {
-                        self.backend.repair_pack(disk, pack.pack_id, bytes)
-                    } else {
-                        Err(error)
-                    }
-                }
-                (Err(error), Some((_, Ok(bytes)))) => {
-                    if repair {
-                        self.backend.repair_pack(pack.disk_idx, pack.pack_id, bytes)
-                    } else {
-                        Err(error)
-                    }
-                }
-                (Err(error), None) => Err(error),
-                (Err(primary), Some((_, Err(replica)))) => Err(PoolError::InvalidPoolState(
-                    format!("both copies failed ({primary}, {replica})"),
-                )),
-            };
-            state.pack_cache.remove(pack.pack_id);
-            report.packs_corrupt += 1;
-            match repair {
-                Ok(()) => report.packs_repaired += 1,
-                Err(error) => report
-                    .errors
-                    .push(format!("pack {}: {error}", pack.pack_id)),
+        cancel: &AtomicBool,
+        report: &mut ScrubReport,
+    ) -> Result<bool> {
+        let verify = |disk| {
+            let bytes = self.backend.read_pack(disk, pack.pack_id)?;
+            self.validate_pack(pack, bytes.clone())?;
+            Ok::<_, PoolError>(bytes)
+        };
+        let (primary, replica) = match pack.replica_disk_idx {
+            Some(disk)
+                if scrub_lane(hubs, pack.disk_idx as usize) != scrub_lane(hubs, disk as usize) =>
+            {
+                thread::scope(|scope| {
+                    let replica = scope.spawn(|| verify(disk));
+                    (verify(pack.disk_idx), Some((disk, replica.join().unwrap())))
+                })
             }
+            replica => (verify(pack.disk_idx), replica.map(|disk| (disk, verify(disk)))),
+        };
+        if primary.is_ok() && replica.as_ref().is_none_or(|(_, result)| result.is_ok()) {
+            report.packs_checked += 1;
+            return Ok(true);
         }
-        Ok(())
+        if repair && cancel.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+
+        let _mutation = repair.then(|| self.mutations.write().unwrap());
+        let mut state = if repair {
+            self.lock_scrub_repair()?
+        } else {
+            self.lock_open()?
+        };
+        if repair && cancel.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+
+        // The snapshot can outlive a deletion, relocation, or repack.
+        let current = match state.meta().small_pack(pack.pack_id) {
+            Ok(record) => {
+                record.live_count > 0
+                    && record.disk_idx == pack.disk_idx
+                    && record.replica_disk_idx == pack.replica_disk_idx
+                    && record.stored_len == pack.stored_len
+                    && record.raw_len == pack.raw_len
+                    && record.created_ns == pack.created_ns
+            }
+            Err(PoolError::Sqlite(rusqlite::Error::QueryReturnedNoRows)) => false,
+            Err(error) => return Err(error),
+        };
+        if !current {
+            report.packs_checked += 1;
+            return Ok(true);
+        }
+
+        let result = match (primary, replica) {
+            (Ok(bytes), Some((disk, Err(_)))) if repair => {
+                self.backend.repair_pack(disk, pack.pack_id, bytes)
+            }
+            (Err(_), Some((_, Ok(bytes)))) if repair => {
+                self.backend.repair_pack(pack.disk_idx, pack.pack_id, bytes)
+            }
+            (Ok(_), Some((_, Err(error)))) | (Err(error), None | Some((_, Ok(_)))) => Err(error),
+            (Err(primary), Some((_, Err(replica)))) => Err(PoolError::InvalidPoolState(
+                format!("both copies failed ({primary}, {replica})"),
+            )),
+            (Ok(_), None | Some((_, Ok(_)))) => unreachable!(),
+        };
+        if repair && result.is_err() && cancel.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        report.packs_checked += 1;
+        state.pack_cache.remove(pack.pack_id);
+        report.packs_corrupt += 1;
+        match result {
+            Ok(()) => report.packs_repaired += 1,
+            Err(error) => report.errors.push(format!("pack {}: {error}", pack.pack_id)),
+        }
+        Ok(true)
     }
 
     pub(super) fn read_packed(
@@ -288,6 +446,7 @@ impl Shared {
         let data = entry_data(&raw, entry)?;
         let mut state = self.make_ram_space(state, data.len() as u64, Some(id), None)?;
         let saved_size = state.meta().entry(id)?.size;
+        state.invalidate_recovery(id);
         state.tail_cache.insert_dirty(id, data.to_vec());
         state.shadow_unpacked.insert(id);
         state.pending_files.entry(id).or_insert(PendingFile { saved_size });
@@ -370,13 +529,14 @@ impl Shared {
         Ok((state, packed || gc))
     }
 
-    pub(super) fn pack_small_files(
-        &self,
-        mut state: MutexGuard<'_, State>,
+    pub(super) fn pack_small_files<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State>,
         force: bool,
         only: Option<u64>,
     ) -> Result<bool> {
         self.commit_destaged(&mut state)?;
+        state = self.publish_ready_recovery(state)?;
         let stripe = self.stripe();
         let now = now_ns();
         let fast_write_through = self.mode == CacheMode::WriteThrough && !self.pack_short_grace;
@@ -514,31 +674,41 @@ impl Shared {
             if from_ram {
                 self.flush_pending(&mut state, Some(node.id), false)?;
             }
-            if let Some(entry) = state.tail_cache.peek(node.id) {
-                file.data.clone_from(&entry.data);
+            if from_ram {
+                file.data.clone_from(&state.tail_cache.peek(node.id).unwrap().data);
             }
+            let tail_meta = state.meta().local_tail(node.id);
             raw_len += raw_size;
-            files.push((node, from_ram, file));
+            files.push((node, from_ram, file, tail_meta));
         }
         if files.is_empty() {
             return Ok(false);
         }
-        let (id, first_gen) = state.meta_mut().allocate_pack_id_and_gens(files.len())?;
-        let pins = self.pin_files(&mut state, files.iter().map(|(node, _, _)| node.id));
+        let pins = self.pin_files(&mut state, files.iter().map(|(node, _, _, _)| node.id));
         drop(state);
 
-        for (node, _, file) in &mut files {
+        let mut legacy_reads = 0;
+        for (node, _, file, tail_meta) in &mut files {
             if file.data.is_empty() {
-                file.data.resize((node.size % stripe) as usize, 0);
-                tail::read(&self.meta_dir, self.payload_mask.as_ref(), node.id, 0, &mut file.data)?;
+                let (data, verified) = tail::read_verified(
+                    &self.meta_dir, self.payload_mask.as_ref(), &self.pool_id, node.id,
+                    file.file_offset, (node.size % stripe) as usize, *tail_meta,
+                )?;
+                file.data = data;
+                legacy_reads += u64::from(!verified);
             }
         }
-        files.sort_by_cached_key(|(node, _, file)| {
+        let (id, first_gen) = {
+            let mut state = self.state.lock().unwrap();
+            state.stats.legacy_unverified_reads += legacy_reads;
+            state.meta_mut().allocate_pack_id_and_gens(files.len())?
+        };
+        files.sort_by_cached_key(|(node, _, file, _)| {
             let extension = Path::new(&file.path).extension().unwrap_or_default();
             (node.parent_id, extension.to_string_lossy().to_lowercase(), node.id)
         });
         let (nodes, files): (Vec<_>, Vec<_>) = files.into_iter().enumerate()
-            .map(|(index, (node, from_ram, mut file))| {
+            .map(|(index, (node, from_ram, mut file, _))| {
                 file.write_gen = first_gen + index as u64;
                 ((node, from_ram), file)
             }).unzip();
@@ -552,6 +722,7 @@ impl Shared {
             state.pack_cache.insert(record.pack_id, raw);
         }
         for &id in &committed {
+            state.invalidate_recovery(id);
             state.tail_cache.remove(id);
             state.shadow_unpacked.remove(&id);
             state.pending_files.remove(&id);
@@ -671,6 +842,9 @@ impl Shared {
         state
             .meta_mut()
             .commit_gc_repack(&record, &entries, &old_ids)?;
+        for entry in &entries {
+            state.invalidate_recovery(entry.file_id);
+        }
         for id in old_ids {
             state.pack_cache.remove(id);
         }

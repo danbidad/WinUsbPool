@@ -3,6 +3,7 @@
 pub mod compress;
 pub mod config;
 pub mod crypto;
+pub mod device_id;
 pub mod error;
 pub mod io;
 pub mod layout;
@@ -15,6 +16,7 @@ mod parity;
 pub mod placement;
 pub mod pool;
 mod rebuild;
+mod recovery_log;
 pub mod scan;
 mod shard_frame;
 mod stage;
@@ -27,22 +29,35 @@ pub use config::{
     PoolManifest, PoolOpenOptions, RaidMode, DEFAULT_COMPRESSION_LEVEL, DEFAULT_DESTAGE_GRACE_MS,
     DEFAULT_DESTAGE_GRACE_SECS, DEFAULT_MAX_CACHE_BYTES, DEFAULT_RAM_CACHE_BYTES,
     DEFAULT_RESERVE_PERCENT, DEFAULT_USB_SPEED_LIMIT_PERCENT,
+    MAX_PACK_REPLICATION, MIN_PACK_REPLICATION,
 };
 pub use crypto::{
     unwrap_key_dpapi, unwrap_key_with_password, wrap_key_dpapi, wrap_key_with_password, AeadCipher,
     KeyEnvelope, PasswordWrappedKey,
 };
+pub use device_id::{
+    inspect_member_devices, DeviceFaultDomainReport, MemberDeviceIdentity, MemberDeviceReport,
+};
 pub use error::{PoolError, Result};
 pub use layout::{LayoutEngine, Raid0Layout};
 pub use mask::PayloadMask;
 pub use meta::{inspect_meta_dir, FileEntry, FileTier, InspectedMetaDir, NodeKind};
-pub use pool::{MemberSpace, PoolEngine, PoolInfo, ScrubReport, VolumeSpace};
-pub use stats::{DiskStatsSnapshot, PoolStatsSnapshot};
+pub use pool::{
+    MemberSpace, PackProtectionStatus, PackReReplicationReport, PoolEngine, PoolInfo, ScrubMode,
+    ScrubOptions, ScrubReport, SpaceReservationGuard, VolumeSpace,
+};
+pub use stats::{
+    CodecCompressionStatsSnapshot, CompressionStatsSnapshot, DiskStatsSnapshot, PoolStatsSnapshot,
+};
 
 pub use maintenance::{
-    rebalance_cancellable, remove_member_cancellable, MemberTarget, RebalanceSummary,
+    rebalance_cancellable, remove_member_cancellable, MaintenancePreflightReport, MemberTarget, RebalanceSummary,
     RemoveSummary, TransferProgress, TransferReport,
 };
 pub use scan::{resolve_pool_members, scan_pools, ScannedMember, ScannedPool};
 
-pub use rebuild::{rebuild_meta_from_members, LostRange, RebuildReport};
+pub use rebuild::{
+    rebuild_meta_from_members, rebuild_meta_with_options, restore_preserved_meta_backup,
+    FileRecoveryReport, FileRecoveryStatus, LostRange, LostRangeKind, RebuildOptions,
+    RebuildReport,
+};

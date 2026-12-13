@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -5,8 +6,10 @@ use std::time::{Duration, Instant};
 use rusqlite::Connection;
 use tempfile::{tempdir, TempDir};
 use usbpool_core::io::shard_path;
+use usbpool_core::pack::pack_path;
 use usbpool_core::{
-    CompressionCodec, FileTier, PoolEngine, PoolInitOptions, PoolOpenOptions, StoredCodec,
+    CompressionCodec, FileTier, MemberDeviceIdentity, PoolEngine, PoolInitOptions, PoolOpenOptions,
+    StoredCodec,
 };
 
 const STRIPE: usize = 256 * 1024;
@@ -121,13 +124,22 @@ fn compressed_shards_reopen_with_parallel_and_unaligned_reads() {
         assert!(physical > 0 && physical < data.len() as u64 * 30 / 100);
         let frame_bytes = 20 * 44 + 3 * (42 + "bulk.txt".len() as u64);
         let db = Connection::open(fixture.meta.join("meta.db")).unwrap();
-        let pack_bytes: u64 = db.query_row(
-            "SELECT sum(stored_len + 36) FROM small_packs", [], |row| row.get(0)
-        ).unwrap();
+        let pack_id: u64 = db
+            .query_row("SELECT pack_id FROM small_packs", [], |row| row.get(0))
+            .unwrap();
         drop(db);
-        assert_eq!(pool.stats().physical_usb_bytes + frame_bytes, physical + pack_bytes);
-        assert_eq!(pool.stats().logical_usb_bytes, data.len() as u64);
+        let pack_bytes: u64 = fixture
+            .roots
+            .iter()
+            .map(|root| file_bytes(&pack_path(root, pack_id)))
+            .sum();
         let stats = pool.stats();
+        assert_eq!(
+            stats.payload_usb_bytes + frame_bytes + 36,
+            physical + pack_bytes
+        );
+        assert_eq!(stats.physical_usb_bytes, physical + pack_bytes);
+        assert_eq!(stats.logical_usb_bytes, data.len() as u64);
         assert!(stats.disks.iter().all(|disk| disk.write_ops > 0));
         let write_ops: u64 = stats.disks.iter().map(|disk| disk.write_ops).sum();
         // Scheduling and placement can vary the number of members touched
@@ -153,7 +165,24 @@ fn compressed_shards_reopen_with_parallel_and_unaligned_reads() {
 #[test]
 fn all_zero_stripes_are_indexed_without_member_io() {
     let fixture = Fixture::new(3, PoolInitOptions::default());
-    let pool = fixture.open(PoolOpenOptions::default());
+    let overrides: BTreeMap<PathBuf, MemberDeviceIdentity> = fixture
+        .roots
+        .iter()
+        .enumerate()
+        .map(|(idx, root)| {
+            (
+                root.clone(),
+                MemberDeviceIdentity {
+                    volume_id: Some(format!("vol-{idx}")),
+                    physical_disk_id: Some(idx as u32),
+                },
+            )
+        })
+        .collect();
+    let pool = fixture.open(PoolOpenOptions {
+        device_identity_overrides: overrides,
+        ..Default::default()
+    });
     let id = pool.create_file("all-zero.zip", 0).unwrap().id;
     let data = vec![0; 8 * STRIPE];
     pool.write_at(id, 0, &data).unwrap();
@@ -247,10 +276,12 @@ fn compaction_reclaims_appended_compressed_extents_and_preserves_data() {
         read(&pool, id, 0, &data);
         if physical < peak {
             assert!(peak - physical > 850_000);
+            let stats = pool.stats();
             assert_eq!(
                 physical,
-                pool.stats().physical_usb_bytes + 44 + 42 + "compact.bin".len() as u64
+                stats.payload_usb_bytes + 44 + 42 + "compact.bin".len() as u64
             );
+            assert_eq!(stats.physical_usb_bytes, physical);
             pool.shutdown().unwrap();
             let pool = fixture.open(PoolOpenOptions::default());
             read(&pool, id, 0, &data);
@@ -264,7 +295,24 @@ fn compaction_reclaims_appended_compressed_extents_and_preserves_data() {
 #[test]
 fn reserved_capacity_is_excluded_per_member() {
     let fixture = Fixture::new(3, PoolInitOptions::default());
-    let pool = fixture.open(PoolOpenOptions::default());
+    let overrides: BTreeMap<PathBuf, MemberDeviceIdentity> = fixture
+        .roots
+        .iter()
+        .enumerate()
+        .map(|(idx, root)| {
+            (
+                root.clone(),
+                MemberDeviceIdentity {
+                    volume_id: Some(format!("vol-{idx}")),
+                    physical_disk_id: Some(idx as u32),
+                },
+            )
+        })
+        .collect();
+    let pool = fixture.open(PoolOpenOptions {
+        device_identity_overrides: overrides,
+        ..Default::default()
+    });
     let space = pool.volume_space().unwrap();
     for member in &space.members {
         let reserved = member.total_bytes * 15 / 100;

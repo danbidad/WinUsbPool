@@ -5,6 +5,7 @@ pub const DOMAIN_TAIL: u32 = 2;
 pub const DOMAIN_STAGE: u32 = 3;
 pub const DOMAIN_PACK: u32 = 4;
 pub const DOMAIN_META_BACKUP: u32 = 5;
+pub const DOMAIN_RECOVERY_LOG: u32 = 7;
 
 /// Reversible on-disk payload masking with a key stored in the pool manifest.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

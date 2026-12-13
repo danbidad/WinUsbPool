@@ -134,7 +134,10 @@ fn merge_eligibility_blocks_unavailable_nonremovable_and_pool_volumes() {
         inventory.disk_merge_block_reason(7, &[&unavailable]),
         Some("media is unavailable")
     );
-    assert_eq!(inventory.disk_merge_block_reason(7, &[&unavailable, &target]), None);
+    assert_eq!(
+        inventory.disk_merge_block_reason(7, &[&unavailable, &target]),
+        None
+    );
 
     let mut fixed_non_usb = target.clone();
     fixed_non_usb.drive_type = DriveKind::Fixed;
@@ -163,7 +166,8 @@ fn reserved_partition_protection_does_not_mistake_a_usb_disk_for_a_windows_syste
     // A locally protected EFI/active partition can share a removable USB disk; CIM inventory still decides system-disk safety.
     let mut reserved_partition = volume(DATA_GUID);
     reserved_partition.is_system_protected = true;
-    reserved_partition.protection_reason = Some("EFI, recovery, active or reserved partition".into());
+    reserved_partition.protection_reason =
+        Some("EFI, recovery, active or reserved partition".into());
     let usb_sibling = volume("22222222-2222-2222-2222-222222222222");
     let mut usb_sibling = usb_sibling;
     usb_sibling.bus_type = BusKind::Usb;
@@ -251,9 +255,18 @@ fn gpt_data_partition_safety_matches_the_basic_data_guid_and_rejects_reserved_at
     // A GPT partition is user data only for the basic-data GUID without hidden, system, or no-drive-letter flags.
     const BASIC_DATA: GUID = GUID::from_u128(0xebd0a0a2_b9e5_4433_87c0_68b6b72699c7);
     const OTHER_TYPE: GUID = GUID::from_u128(0x00000000_0000_0000_0000_000000000001);
-    assert_eq!(partition_safety(gpt_partition(BASIC_DATA, 0)), PartitionSafety::Data);
-    assert_eq!(partition_safety(gpt_partition(OTHER_TYPE, 0)), PartitionSafety::Reserved);
-    assert_eq!(partition_safety(gpt_partition(BASIC_DATA, 1 << 63)), PartitionSafety::Reserved);
+    assert_eq!(
+        partition_safety(gpt_partition(BASIC_DATA, 0)),
+        PartitionSafety::Data
+    );
+    assert_eq!(
+        partition_safety(gpt_partition(OTHER_TYPE, 0)),
+        PartitionSafety::Reserved
+    );
+    assert_eq!(
+        partition_safety(gpt_partition(BASIC_DATA, 1 << 63)),
+        PartitionSafety::Reserved
+    );
 }
 
 #[test]

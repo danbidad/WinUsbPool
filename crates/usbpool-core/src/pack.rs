@@ -5,6 +5,7 @@ use lru::LruCache;
 
 use crate::compress::{self, StoredCodec};
 use crate::mask::{PayloadMask, DOMAIN_PACK};
+use crate::meta::SmallPackRecord;
 use crate::{CompressionCodec, PoolError, Result};
 
 const MAGIC: &[u8; 8] = b"USBPACK1";
@@ -189,6 +190,23 @@ pub fn decode(
         return Err(invalid("decoded length"));
     }
     Ok(Arc::new(raw))
+}
+
+pub(crate) fn verify_pack_bytes(
+    record: SmallPackRecord,
+    bytes: Vec<u8>,
+    mask: Option<&PayloadMask>,
+    check_toc: impl FnOnce(&[TocEntry<'_>]) -> Result<()>,
+) -> Result<Arc<Vec<u8>>> {
+    if bytes.len() as u64 != record.physical_len() || bytes.get(10) != Some(&(record.codec as u8)) {
+        return Err(invalid("indexed physical length or codec"));
+    }
+    let raw = decode(bytes, record.pack_id, mask)?;
+    if raw.len() != record.raw_len {
+        return Err(invalid("indexed raw length"));
+    }
+    check_toc(&parse_toc(&raw)?)?;
+    Ok(raw)
 }
 
 pub fn parse_toc(raw: &[u8]) -> Result<Vec<TocEntry<'_>>> {

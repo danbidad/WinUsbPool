@@ -13,7 +13,8 @@ use usbpool_win::{
     admin::{AdminBatchRequest, AdminBatchResponse, AdminOp, AdminOpResult},
     backup::{
         backup_volume_data, inspect_existing_data, inspect_reviewed_data, restore_volume_data,
-        verify_backup_contents, BackupManifest, BackupVerificationLevel, UserDataCounts,
+        restore_volume_data_with_policy, verify_backup_contents, BackupManifest,
+        BackupVerificationLevel, UserDataCounts, CURRENT_MANIFEST_VERSION,
     },
     mount_ops::{
         format_volume_exfat, mount_volume_to_folder, restore_volume_drive_letter,
@@ -260,21 +261,50 @@ fn backup_manifest_load_reports_content_hash_and_legacy_count_levels() {
 
     let (loaded, level) = BackupManifest::load_with_verification_level(&manifest_path).unwrap();
     assert_eq!(loaded.file_count, 1);
+    assert_eq!(loaded.manifest_version, Some(CURRENT_MANIFEST_VERSION));
+    assert_eq!(
+        loaded.required_verification,
+        Some(BackupVerificationLevel::ContentHashes)
+    );
     assert_eq!(level, BackupVerificationLevel::ContentHashes);
+    let cancel = AtomicBool::new(false);
+    assert_eq!(verify_backup_contents(&loaded, &cancel).unwrap(), level);
+    let restored = temp.source.path().join("restored");
+    fs::create_dir(&restored).unwrap();
+    assert_eq!(
+        restore_volume_data_with_policy(&loaded, &restored, true, &cancel, |_| {}).unwrap(),
+        level
+    );
+    assert_eq!(
+        fs::read(restored.join("payload.bin")).unwrap(),
+        b"verified contents"
+    );
 
     let mut legacy_value: serde_json::Value =
         serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-    legacy_value.as_object_mut().unwrap().remove("entries");
-    legacy_value
-        .as_object_mut()
-        .unwrap()
-        .remove("source_fingerprint");
+    let fields = legacy_value.as_object_mut().unwrap();
+    for key in [
+        "manifest_version",
+        "required_verification",
+        "source_fingerprint",
+        "entries",
+    ] {
+        fields.remove(key);
+    }
     let legacy_path = temp.source.path().join("legacy_manifest.json");
     fs::write(&legacy_path, serde_json::to_vec(&legacy_value).unwrap()).unwrap();
 
     let (legacy, level) = BackupManifest::load_with_verification_level(&legacy_path).unwrap();
     assert_eq!(legacy.file_count, 1);
     assert_eq!(level, BackupVerificationLevel::CountsOnly);
+    assert_eq!(verify_backup_contents(&legacy, &cancel).unwrap(), level);
+    let legacy_destination = temp.source.path().join("legacy-restored");
+    fs::create_dir(&legacy_destination).unwrap();
+    assert!(matches!(
+        restore_volume_data_with_policy(&legacy, &legacy_destination, true, &cancel, |_| {}),
+        Err(WinError::CommandFailed(message)) if message == "refusing automatic restore of counts-only legacy backup"
+    ));
+    assert_eq!(fs::read_dir(legacy_destination).unwrap().count(), 0);
 }
 
 #[test]

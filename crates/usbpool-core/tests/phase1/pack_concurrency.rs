@@ -17,6 +17,7 @@ fn open_pool_for_roots(temp: &Path, roots: &[PathBuf], pack_replication: u8) -> 
             cache_mode: CacheMode::WriteThrough,
             reserve_percent: 0,
             pack_replication,
+            allow_shared_device_for_test: true,
             meta_dir: Some(temp.join("ssd")),
             ..Default::default()
         },

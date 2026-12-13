@@ -3,14 +3,17 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use usbpool_core::{
-    resolve_pool_members, scan_pools, AutoTierConfig, CacheMode, CompressionCodec, MemberState,
-    MemberTarget, PoolEngine, PoolInitOptions, PoolManifest, PoolOpenOptions, PoolStatsSnapshot,
-    RaidMode, TransferProgress, DEFAULT_COMPRESSION_LEVEL, DEFAULT_DESTAGE_GRACE_SECS,
-    DEFAULT_RAM_CACHE_BYTES, DEFAULT_RESERVE_PERCENT, DEFAULT_USB_SPEED_LIMIT_PERCENT,
+    resolve_pool_members, scan_pools, AutoTierConfig, CacheMode, CompressionCodec,
+    FileRecoveryStatus, LostRangeKind, MemberState, MemberTarget, PoolEngine, PoolInitOptions,
+    PoolManifest, PoolOpenOptions, PoolStatsSnapshot, RaidMode, RebuildReport, ScrubMode,
+    ScrubOptions, TransferProgress,
+    DEFAULT_COMPRESSION_LEVEL, DEFAULT_DESTAGE_GRACE_SECS, DEFAULT_RAM_CACHE_BYTES,
+    DEFAULT_RESERVE_PERCENT, DEFAULT_USB_SPEED_LIMIT_PERCENT,
 };
 
 mod bench;
@@ -82,6 +85,9 @@ enum Command {
         no_mask: bool,
         #[arg(long)]
         force: bool,
+        /// Allow a protected pool on shared or unidentified devices in tests.
+        #[arg(long)]
+        allow_shared_device_for_test: bool,
     },
     /// Rebuild lost metadata from member backups and recovery frames.
     Rebuild {
@@ -91,9 +97,15 @@ enum Command {
         meta: PathBuf,
         #[arg(long)]
         force: bool,
+        /// Preview the rebuild without modifying the pool.
+        #[arg(long)]
+        dry_run: bool,
         /// Return success even if some data could not be recovered.
         #[arg(long)]
         allow_partial: bool,
+        /// Print the rebuild report as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Show pool metadata and capacity.
     Info {
@@ -116,6 +128,9 @@ enum Command {
         new_disk: PathBuf,
         #[arg(long)]
         force: bool,
+        /// Allow a protected pool on shared or unidentified devices in tests.
+        #[arg(long)]
+        allow_shared_device_for_test: bool,
     },
     /// Evacuate and remove a member while the pool is offline.
     RemoveMember {
@@ -139,6 +154,16 @@ enum Command {
     Scrub {
         #[command(flatten)]
         pool: MaintenancePool,
+        #[arg(long)]
+        incremental: bool,
+        #[arg(long)]
+        resume: bool,
+        #[arg(long)]
+        verify_only: bool,
+        #[arg(long)]
+        stale_after_secs: Option<u64>,
+        #[arg(long)]
+        full_interval_secs: Option<u64>,
     },
     /// Inspect and manage Windows volumes.
     #[cfg(windows)]
@@ -224,6 +249,39 @@ enum Command {
     /// List pools mounted by the daemon.
     #[cfg(windows)]
     DaemonList {
+        #[arg(long, default_value = usbpool_win::ipc::DEFAULT_PIPE_NAME)]
+        pipe: String,
+    },
+    /// Start unmounting a daemon pool and print its job ID.
+    #[cfg(windows)]
+    DaemonUnmount {
+        pool_id: String,
+        #[arg(long, default_value = usbpool_win::ipc::DEFAULT_PIPE_NAME)]
+        pipe: String,
+        /// Sync pending data to SSD without draining it to USB first.
+        #[arg(long)]
+        fast: bool,
+        /// Reuse this ID to retrieve the same job after a retry.
+        #[arg(long)]
+        request_id: Option<String>,
+    },
+    /// Show the state of a daemon job.
+    #[cfg(windows)]
+    DaemonJobStatus {
+        job_id: String,
+        #[arg(long, default_value = usbpool_win::ipc::DEFAULT_PIPE_NAME)]
+        pipe: String,
+    },
+    /// List the daemon's jobs.
+    #[cfg(windows)]
+    DaemonJobs {
+        #[arg(long, default_value = usbpool_win::ipc::DEFAULT_PIPE_NAME)]
+        pipe: String,
+    },
+    /// Request a fast unmount for a running daemon job.
+    #[cfg(windows)]
+    DaemonCancelJob {
+        job_id: String,
         #[arg(long, default_value = usbpool_win::ipc::DEFAULT_PIPE_NAME)]
         pipe: String,
     },
@@ -353,6 +411,78 @@ fn main() -> ExitCode {
     }
 }
 
+fn print_rebuild_report(report: &RebuildReport) {
+    if report.dry_run {
+        println!("Dry run: true (no files modified)");
+    }
+    println!("Estimated meta bytes: {}", report.estimated_meta_bytes);
+    if report.estimated_parity_bytes > 0 {
+        println!("Estimated parity bytes: {}", report.estimated_parity_bytes);
+    }
+    if let Some(path) = &report.preserved_backup_dir {
+        println!("Preserved original metadata: {}", path.display());
+    }
+    let backup = report
+        .used_backup_gen
+        .map_or_else(|| "none".into(), |gen| gen.to_string());
+    println!("Backup generation: {backup}");
+    println!("Recovered files: {}", report.recovered_files);
+    println!("Partial files: {}", report.partial_files);
+    println!("Lost bytes: {}", report.lost_bytes);
+    if report.stale_only_files > 0 {
+        println!("Stale-only files: {}", report.stale_only_files);
+    }
+    if report.unverifiable_files > 0 {
+        println!("Unverifiable files: {}", report.unverifiable_files);
+    }
+    if report.loss_bytes_unknown {
+        println!("Total loss includes an unknown number of bytes");
+    }
+    if !report.missing_members.is_empty() {
+        println!("Missing members: {:?}", report.missing_members);
+    }
+    if report.unrecoverable_files > 0 {
+        println!(
+            "Unrecoverable SSD-only files dropped: {}",
+            report.unrecoverable_files
+        );
+    }
+    println!("Recovered packs: {}", report.recovered_packs);
+    println!("Recovered stripes: {}", report.recovered_stripes);
+    if report.unprotected_stripes > 0 {
+        println!("Unprotected stripes: {}", report.unprotected_stripes);
+    }
+    if report.regenerated_parity_groups > 0 {
+        println!(
+            "Regenerated parity groups: {}",
+            report.regenerated_parity_groups
+        );
+    }
+    println!("Skipped corrupt: {}", report.skipped_corrupt);
+    for file in &report.file_reports {
+        if file.status == FileRecoveryStatus::Recovered {
+            continue;
+        }
+        let evidence = file
+            .evidence_gen
+            .map_or_else(|| "unknown".into(), |gen| gen.to_string());
+        let lost = file
+            .lost_bytes
+            .map_or_else(|| "unknown".into(), |bytes| bytes.to_string());
+        println!(
+            "File {} {:?}: {:?}, evidence generation: {evidence}, lost bytes: {lost}",
+            file.file_id, file.path, file.status
+        );
+        for range in &file.lost_ranges {
+            let kind = match range.kind {
+                LostRangeKind::Missing => "missing",
+                LostRangeKind::StaleUsbAvailable => "stale-usb-available",
+            };
+            println!("  {}..{} {kind}", range.offset, range.offset + range.len);
+        }
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Init {
@@ -377,6 +507,7 @@ fn run(cli: Cli) -> Result<()> {
             no_auto_tier,
             no_mask,
             force,
+            allow_shared_device_for_test,
         } => {
             let max_cache_bytes = mib_allow_zero(cache_mb)?;
             let mut auto_tier = AutoTierConfig {
@@ -415,53 +546,41 @@ fn run(cli: Cli) -> Result<()> {
                     auto_tier,
                     payload_mask: !no_mask,
                     pack_replication: 1,
+                    allow_shared_device_for_test,
+                    ..PoolInitOptions::default()
                 },
             )?;
             println!("Initialized pool");
             print_manifest(&manifest);
             println!("Members: {}", disks.len());
             println!("Meta dir: {}", manifest.meta_dir.display());
+            print_device_topology(&PoolEngine::inspect_member_devices(&disks));
         }
         Command::Rebuild {
             disks,
             meta,
             force,
+            dry_run,
             allow_partial,
+            json,
         } => {
-            let report = usbpool_core::rebuild_meta_from_members(&disks, &meta, force)?;
-            let backup = report
-                .used_backup_gen
-                .map_or_else(|| "none".into(), |gen| gen.to_string());
-            println!("Backup generation: {backup}");
-            println!("Recovered files: {}", report.recovered_files);
-            if report.partial_files > 0 || report.lost_bytes > 0 {
-                println!("Partial files: {}", report.partial_files);
-                println!("Lost bytes: {}", report.lost_bytes);
+            let report = usbpool_core::rebuild_meta_with_options(
+                &disks,
+                &meta,
+                usbpool_core::RebuildOptions { force, dry_run },
+            )?;
+            if json {
+                report.write_json(io::stdout().lock())?;
+                println!();
+            } else {
+                print_rebuild_report(&report);
             }
-            if !report.missing_members.is_empty() {
-                println!("Missing members: {:?}", report.missing_members);
-            }
-            if report.unrecoverable_files > 0 {
-                println!(
-                    "Unrecoverable SSD-only files dropped: {}",
-                    report.unrecoverable_files
-                );
-            }
-            println!("Recovered packs: {}", report.recovered_packs);
-            println!("Recovered stripes: {}", report.recovered_stripes);
-            if report.unprotected_stripes > 0 {
-                println!("Unprotected stripes: {}", report.unprotected_stripes);
-            }
-            if report.regenerated_parity_groups > 0 {
-                println!(
-                    "Regenerated parity groups: {}",
-                    report.regenerated_parity_groups
-                );
-            }
-            println!("Skipped corrupt: {}", report.skipped_corrupt);
             if !allow_partial
                 && (report.partial_files > 0
+                    || report.stale_only_files > 0
+                    || report.unverifiable_files > 0
                     || report.lost_bytes > 0
+                    || report.loss_bytes_unknown
                     || report.unrecoverable_files > 0
                     || report.skipped_corrupt > 0)
             {
@@ -504,6 +623,7 @@ fn run(cli: Cli) -> Result<()> {
                     human_size(member.reserved_bytes)
                 );
             }
+            print_device_topology(&info.device_topology);
             println!(
                 "Effective usable capacity: {} total, {} free",
                 human_size(info.effective_total_bytes),
@@ -528,10 +648,19 @@ fn run(cli: Cli) -> Result<()> {
             pool,
             new_disk,
             force,
+            allow_shared_device_for_test,
         } => {
-            let existing = pool.member_paths()?;
-            let id = PoolEngine::add_member(&pool.meta, &existing, &new_disk, force)?;
+            let mut existing = pool.member_paths()?;
+            let id = PoolEngine::add_member_with_options(
+                &pool.meta,
+                &existing,
+                &new_disk,
+                force,
+                allow_shared_device_for_test,
+            )?;
             println!("Added member {id} at {}", new_disk.display());
+            existing.push(new_disk);
+            print_device_topology(&PoolEngine::inspect_member_devices(&existing));
         }
         Command::RemoveMember {
             pool,
@@ -595,23 +724,85 @@ fn run(cli: Cli) -> Result<()> {
             daemon::client(&pipe, usbpool_win::ipc::DaemonRequest::ListMounts)?
         }
         #[cfg(windows)]
+        Command::DaemonUnmount {
+            pool_id,
+            pipe,
+            fast,
+            request_id,
+        } => daemon::client(
+            &pipe,
+            usbpool_win::ipc::DaemonRequest::StartUnmount {
+                pool_id,
+                drain: !fast,
+                request_id,
+            },
+        )?,
+        #[cfg(windows)]
+        Command::DaemonJobStatus { job_id, pipe } => {
+            daemon::client(&pipe, usbpool_win::ipc::DaemonRequest::JobStatus { job_id })?
+        }
+        #[cfg(windows)]
+        Command::DaemonJobs { pipe } => {
+            daemon::client(&pipe, usbpool_win::ipc::DaemonRequest::ListJobs)?
+        }
+        #[cfg(windows)]
+        Command::DaemonCancelJob { job_id, pipe } => {
+            daemon::client(&pipe, usbpool_win::ipc::DaemonRequest::CancelJob { job_id })?
+        }
+        #[cfg(windows)]
         Command::DaemonStop { pipe, fast } => {
             daemon::client(
                 &pipe,
                 usbpool_win::ipc::DaemonRequest::Shutdown { drain: !fast },
             )?;
         }
-        Command::Scrub { pool } => {
+        Command::Scrub { pool, incremental, resume, verify_only, stale_after_secs, full_interval_secs } => {
+            let cancel = std::sync::Arc::new(AtomicBool::new(false));
+            #[cfg(windows)]
+            {
+                let cancel = cancel.clone();
+                ctrlc::set_handler(move || cancel.store(true, std::sync::atomic::Ordering::Release))?;
+            }
+            let members = pool.member_paths()?;
             let engine = PoolEngine::open_with_options(
-                &pool.member_paths()?,
+                &members,
                 PoolOpenOptions {
                     meta_dir_override: Some(pool.meta),
                     ..PoolOpenOptions::default()
                 },
             )?;
-            let report = engine.scrub();
+            #[cfg(windows)]
+            mount::apply_windows_member_hub_groups(
+                &engine,
+                &members,
+                usbpool_win::volumes::member_hub_groups_for_members,
+            );
+            let report = engine.scrub_cancellable(
+                ScrubOptions {
+                    repair: !verify_only,
+                    mode: if incremental { ScrubMode::Incremental } else { ScrubMode::Full },
+                    stale_after: stale_after_secs.map(Duration::from_secs),
+                    full_scrub_interval: full_interval_secs.map(Duration::from_secs),
+                    resume,
+                    ..ScrubOptions::default()
+                },
+                &cancel,
+            );
             let shutdown = engine.shutdown_with_mode(false);
             let report = report?;
+            println!("Scrub mode: {:?}", report.mode);
+            if report.promoted_to_full {
+                println!("Promoted to full: true");
+            }
+            if report.resumed {
+                println!("Resumed: true");
+            }
+            if report.cancelled && report.checkpoint_saved {
+                println!("Cancelled: true (checkpoint saved)");
+            }
+            if report.skipped_unchanged_stripes > 0 {
+                println!("Skipped unchanged stripes: {}", report.skipped_unchanged_stripes);
+            }
             println!(
                 "Stripes checked: {}, corrupt: {}, repaired: {}",
                 report.stripes_checked, report.stripes_corrupt, report.stripes_repaired
@@ -692,10 +883,6 @@ fn run(cli: Cli) -> Result<()> {
                 )?;
             } else {
                 let disks = member_paths(open_options.meta_dir_override.as_deref(), &disks, &[])?;
-                let open_options = PoolOpenOptions {
-                    usb3_member_roots: usbpool_win::volumes::usb3_member_roots(&disks),
-                    ..open_options
-                };
                 mount::run(
                     &disks,
                     mount_options,
@@ -824,6 +1011,29 @@ fn print_transfer(action: &str, progress: TransferProgress) {
     );
 }
 
+fn print_device_topology(report: &usbpool_core::DeviceFaultDomainReport) {
+    println!(
+        "Independent physical devices: {}",
+        report.independent_physical_devices
+    );
+    if !report.shared_volume_groups.is_empty() {
+        println!("Shared volume member indices: {:?}", report.shared_volume_groups);
+    }
+    if !report.shared_physical_disk_groups.is_empty() {
+        println!(
+            "Shared physical disk member indices: {:?}",
+            report.shared_physical_disk_groups
+        );
+    }
+    if !report.unidentifiable_members.is_empty() {
+        println!("Unidentifiable member indices: {:?}", report.unidentifiable_members);
+    }
+    println!(
+        "Independent device protection available: {}",
+        report.protection_fault_domain_satisfied
+    );
+}
+
 fn print_manifest(manifest: &PoolManifest) {
     println!("Pool ID: {}", manifest.pool_id);
     println!("Name: {}", manifest.pool_name);
@@ -949,10 +1159,31 @@ fn print_stats(
         to_mib(current.stage_bytes_written),
         to_mib(current.stage_bytes_read),
     );
-    print_usb_storage(
-        "USB physical/logical",
-        current.physical_usb_bytes,
-        current.logical_usb_bytes,
+    println!(
+        "USB compression: {} logical / {} payload ({:.2}x, saved {:.1}%)",
+        human_size(current.logical_usb_bytes),
+        human_size(current.payload_usb_bytes),
+        current.compression_ratio(),
+        current.compression_saved_percent(),
+    );
+    let physical_comparison = if current.logical_usb_bytes == 0 {
+        "n/a".to_string()
+    } else if current.active_protected_usb_bytes > current.logical_usb_bytes {
+        format!("+{:.1}% overhead", current.storage_overhead_percent())
+    } else {
+        let saved = current.logical_usb_bytes - current.active_protected_usb_bytes;
+        let percent = 100.0 * saved as f64 / current.logical_usb_bytes as f64;
+        format!("saved {percent:.1}%")
+    };
+    println!(
+        "USB physical/logical: {} active physical (incl. headers, parity and replicas) / {} logical ({physical_comparison})",
+        human_size(current.active_protected_usb_bytes),
+        human_size(current.logical_usb_bytes),
+    );
+    println!(
+        "USB allocation: {} pending reclaim, {} allocated",
+        human_size(current.pending_reclaim_usb_bytes),
+        human_size(current.allocated_usb_bytes),
     );
     print_hot_usage(current.hot_files_count, current.hot_tier_bytes);
 }

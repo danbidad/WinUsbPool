@@ -3156,6 +3156,9 @@ fn pool_detail_for_state(state: &AppState, pool_id: &str) -> Result<Value> {
                 detail["space"] = json!(SpaceSnapshot::from(usbpool_core::VolumeSpace {
                     effective_total_bytes: info.effective_total_bytes,
                     effective_free_bytes: info.effective_free_bytes,
+                    theoretical_free_bytes: info.effective_free_bytes,
+                    reserved_write_bytes: 0,
+                    conservative_writable_bytes: info.effective_free_bytes,
                     physical_usable_total_bytes: info.physical_usable_total_bytes,
                     physical_usable_free_bytes: info.physical_usable_free_bytes,
                     reserved_total_bytes: info.reserved_usb_bytes,
@@ -3826,6 +3829,7 @@ mod tests {
                 compression: CompressionCodec::None,
                 raid_mode,
                 payload_mask: false,
+                allow_shared_device_for_test: raid_mode == RaidMode::Raid5,
                 auto_tier: AutoTierConfig {
                     enabled: false,
                     ..AutoTierConfig::default()
@@ -3873,31 +3877,21 @@ mod tests {
     }
 
     #[test]
-    fn verification_rejects_readable_raid0_data_with_a_bad_checksum() {
+    fn verification_rejects_raid0_data_with_a_bad_checksum() {
         let temp = tempfile::tempdir().unwrap();
-        let (roots, file_id, original) = verification_pool(temp.path(), RaidMode::Raid0);
+        let (roots, file_id, _original) = verification_pool(temp.path(), RaidMode::Raid0);
         flip_verification_shard_bit(&roots, file_id);
         let engine = PoolEngine::open(&roots).unwrap();
 
-        // The GUI's 1 MiB read succeeds even though one payload bit changed (Issue 7).
+        // Since PLAN2 Item 27, normal RAID 0 reads also verify the frame CRC32 immediately.
         let mut actual = vec![0; VERIFICATION_FILE_SIZE];
-        assert_eq!(
-            engine.read_at(file_id, 0, &mut actual).unwrap(),
-            actual.len()
-        );
-        assert_eq!(
-            actual
-                .iter()
-                .zip(&original)
-                .map(|(a, b)| (a ^ b).count_ones())
-                .sum::<u32>(),
-            1,
-        );
+        let read_err = engine.read_at(file_id, 0, &mut actual).unwrap_err();
+        assert!(read_err.to_string().contains("CRC32 mismatch"), "{read_err}");
         let error = run_pool_verification(&engine, false, |_, _| {}).unwrap_err();
         let (readability, checksum) = error.split_once('\n').unwrap();
         assert!(
-            readability.contains("읽기 정상 · 1개 · 1048576바이트")
-                || readability.contains("Read OK · 1 files · 1048576 bytes"),
+            (readability.contains("읽기 실패") || readability.contains("Read failed"))
+                && readability.contains("CRC32 mismatch"),
             "{error}"
         );
         assert!(
@@ -3963,6 +3957,7 @@ mod tests {
                 pool_name: "RAID 5 GUI test".into(),
                 meta_dir: Some(temp.join("raid5-metadata")),
                 raid_mode: RaidMode::Raid5,
+                allow_shared_device_for_test: true,
                 ..PoolInitOptions::default()
             },
         )

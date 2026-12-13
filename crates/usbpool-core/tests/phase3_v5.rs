@@ -81,6 +81,7 @@ impl Fixture {
             stripe_size: STRIPE,
             raid_mode,
             cache_mode,
+            allow_shared_device_for_test: true,
             compression,
             payload_mask: false,
             reserve_percent: 0,

@@ -661,7 +661,8 @@ fn shrinking_and_promoting_a_large_tail_rebuilds_from_usb_without_backup() {
     let stripes: u64 = fixture
         .db()
         .query_row(
-            "SELECT count(*) FROM stripe_map WHERE file_id = ?1",
+            "SELECT (SELECT count(*) FROM stripe_map WHERE file_id = ?1)
+                + (SELECT coalesce(sum(stripe_count), 0) FROM zero_ranges WHERE file_id = ?1)",
             [id],
             |row| row.get(0),
         )

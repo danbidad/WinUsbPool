@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -5,8 +6,8 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 use tempfile::TempDir;
 use usbpool_core::{
-    resolve_pool_members, scan_pools, MemberState, MemberTarget, PoolEngine, PoolError,
-    PoolInitOptions, PoolOpenOptions, TransferProgress,
+    resolve_pool_members, scan_pools, MemberDeviceIdentity, MemberState, MemberTarget, PoolEngine,
+    PoolError, PoolInitOptions, PoolOpenOptions, TransferProgress,
 };
 
 const STRIPE: usize = 4096;
@@ -131,10 +132,25 @@ fn add_and_evacuate_mixed_extents_across_gapped_member_ids() {
         matches!(PoolEngine::open(&[fixture.roots[0].clone(), new.clone()]),
         Err(PoolError::MemberMismatch(msg)) if msg.contains("[1]"))
     );
+    let overrides: BTreeMap<PathBuf, MemberDeviceIdentity> = fixture
+        .roots
+        .iter()
+        .enumerate()
+        .map(|(idx, root)| {
+            (
+                root.clone(),
+                MemberDeviceIdentity {
+                    volume_id: Some(format!("vol-{idx}")),
+                    physical_disk_id: Some(idx as u32),
+                },
+            )
+        })
+        .collect();
     let pool = PoolEngine::open_with_options(
         &fixture.roots,
         PoolOpenOptions {
             destage_grace_ms: Some(60_000),
+            device_identity_overrides: overrides,
             ..Default::default()
         },
     )

@@ -1,0 +1,467 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use crate::io::{rename_durable, sync_parent};
+use crate::mask::{PayloadMask, DOMAIN_RECOVERY_LOG};
+use crate::pack::{crc32, field};
+use crate::{PoolError, Result};
+
+const MAGIC: &[u8; 8] = b"USBFREC1";
+const HEADER_LEN: usize = 24;
+const READER_CAPACITY: usize = 64 * 1024;
+const MAX_PAYLOAD_BYTES: u32 = 16 * 1024 * 1024;
+const SEGMENT_ROTATE_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug)]
+pub(crate) struct Record {
+    pub file_id: u64,
+    pub write_gen: u64,
+    pub op: Operation,
+}
+
+#[derive(Debug)]
+pub(crate) struct FileState {
+    pub logical_size: u64,
+    pub modified_ns: i64,
+    pub path: String,
+    pub zero_ranges: Vec<(u64, u64)>,
+}
+
+#[derive(Debug)]
+pub(crate) struct RenameState {
+    pub parent_id: u64,
+    pub kind: u8,
+    pub modified_ns: i64,
+    pub name: String,
+    pub replaced_id: Option<u64>,
+}
+
+impl RenameState {
+    fn is_valid(&self, file_id: u64) -> bool {
+        (1..i64::MAX as u64).contains(&self.parent_id)
+            && self.kind <= 1
+            && crate::meta::path_parts(&self.name).ok().as_deref() == Some(&[self.name.as_str()])
+            && self
+                .replaced_id
+                .is_none_or(|id| (2..i64::MAX as u64).contains(&id) && id != file_id)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum Operation {
+    SetState(FileState),
+    Truncate(u64),
+    Delete,
+    Rename(RenameState),
+}
+
+impl Record {
+    pub(crate) fn encode(&self, mask: Option<PayloadMask>) -> io::Result<Vec<u8>> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&self.file_id.to_le_bytes());
+        payload.extend_from_slice(&self.write_gen.to_le_bytes());
+        let op = match &self.op {
+            Operation::SetState(state) => {
+                let to_u32 = |n| u32::try_from(n).map_err(io::Error::other);
+                payload.extend_from_slice(&state.logical_size.to_le_bytes());
+                payload.extend_from_slice(&state.modified_ns.to_le_bytes());
+                payload.extend_from_slice(&to_u32(state.path.len())?.to_le_bytes());
+                payload.extend_from_slice(state.path.as_bytes());
+                payload.extend_from_slice(&to_u32(state.zero_ranges.len())?.to_le_bytes());
+                for &(start, count) in &state.zero_ranges {
+                    payload.extend_from_slice(&start.to_le_bytes());
+                    payload.extend_from_slice(&count.to_le_bytes());
+                }
+                1
+            }
+            Operation::Truncate(size) => {
+                payload.extend_from_slice(&size.to_le_bytes());
+                2
+            }
+            Operation::Delete => 3,
+            Operation::Rename(state) => {
+                if !state.is_valid(self.file_id) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid rename record",
+                    ));
+                }
+                let len = u32::try_from(state.name.len()).map_err(io::Error::other)?;
+                payload.extend_from_slice(&state.parent_id.to_le_bytes());
+                payload.push(state.kind);
+                payload.extend_from_slice(&state.modified_ns.to_le_bytes());
+                payload.extend_from_slice(&state.replaced_id.unwrap_or(0).to_le_bytes());
+                payload.extend_from_slice(&len.to_le_bytes());
+                payload.extend_from_slice(state.name.as_bytes());
+                4
+            }
+        };
+        let len = u32::try_from(payload.len()).map_err(io::Error::other)?;
+        if len > MAX_PAYLOAD_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "recovery payload too large",
+            ));
+        }
+        if let Some(mask) = mask {
+            mask.apply(DOMAIN_RECOVERY_LOG, self.write_gen, 0, 0, &mut payload);
+        }
+        let mut frame = Vec::with_capacity(HEADER_LEN + payload.len() + 4);
+        frame.extend_from_slice(MAGIC);
+        frame.extend_from_slice(&1u16.to_le_bytes());
+        frame.push(op);
+        frame.push(u8::from(mask.is_some()));
+        frame.extend_from_slice(&len.to_le_bytes());
+        frame.extend_from_slice(&self.write_gen.to_le_bytes());
+        frame.extend_from_slice(&payload);
+        frame.extend_from_slice(&crc32(&frame).to_le_bytes());
+        Ok(frame)
+    }
+}
+
+fn path(root: &Path) -> PathBuf {
+    root.join("data/file_meta.log")
+}
+
+pub(crate) fn append(root: &Path, frame: &[u8], mask: Option<PayloadMask>) -> io::Result<()> {
+    let path = path(root);
+    match fs::metadata(&path) {
+        Ok(info) if info.len() >= SEGMENT_ROTATE_BYTES => rotate_segment(&path, mask)?,
+        Ok(_) => (),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    file.write_all(frame)?;
+    file.sync_all()?;
+    sync_parent(&path)
+}
+
+fn rotate_segment(active: &Path, mask: Option<PayloadMask>) -> io::Result<()> {
+    let mut max_write_gen = 0;
+    let mut frames = FrameReader::new(File::open(active)?);
+    frames
+        .scan(|frame| {
+            max_write_gen = max_write_gen.max(u64::from_le_bytes(field(frame, 16)));
+            // Match replay's resynchronization even when a CRC-valid frame
+            // has an invalid payload that conceals another frame.
+            decode_record(frame, mask).is_some()
+        })
+        .map_err(|error| match error {
+            PoolError::Io(error) => error,
+            error => io::Error::new(io::ErrorKind::InvalidData, error),
+        })?;
+    drop(frames);
+
+    // Appenders are serialized by the recovery log lock. Leave any previous
+    // archive with this generation intact, including after an interrupted write.
+    let stem = format!("file_meta_{max_write_gen:016x}");
+    for ordinal in 0u64.. {
+        let name = if ordinal == 0 {
+            format!("{stem}.log")
+        } else {
+            format!("{stem}_{ordinal:016x}.log")
+        };
+        let closed = active.with_file_name(name);
+        match fs::symlink_metadata(&closed) {
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        rename_durable(active, &closed, false)?;
+        return sync_parent(&closed);
+    }
+    unreachable!()
+}
+
+fn segment_key(name: &str) -> Option<(u64, u64)> {
+    fn hex(value: &str) -> Option<u64> {
+        (value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then(|| u64::from_str_radix(value, 16).ok())
+            .flatten()
+    }
+
+    let stem = name.strip_prefix("file_meta_")?.strip_suffix(".log")?;
+    match stem.split_once('_') {
+        Some((generation, ordinal)) => Some((hex(generation)?, hex(ordinal)?)),
+        None => Some((hex(stem)?, 0)),
+    }
+}
+
+fn closed_segments(root: &Path) -> io::Result<Vec<((u64, u64), PathBuf)>> {
+    let entries = match fs::read_dir(root.join("data")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut segments = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if let Some(key) = entry.file_name().to_str().and_then(segment_key) {
+            if entry.file_type()?.is_file() {
+                segments.push((key, entry.path()));
+            }
+        }
+    }
+    segments.sort_unstable();
+    Ok(segments)
+}
+
+pub(crate) fn prune_segments(root: &Path, cutoff: u64) -> io::Result<()> {
+    if cutoff == 0 {
+        return Ok(());
+    }
+    for (_, segment) in closed_segments(root)?
+        .into_iter()
+        .take_while(|((max_write_gen, _), _)| *max_write_gen < cutoff)
+    {
+        crate::meta::remove_if_present(&segment)?;
+        sync_parent(&segment)?;
+    }
+    Ok(())
+}
+
+#[allow(dead_code)] // Compatibility wrapper for callers that need collected records.
+pub(crate) fn scan_recovery_log(
+    root: &Path,
+    mask: Option<PayloadMask>,
+) -> Result<(Vec<Record>, u64)> {
+    let mut records = Vec::new();
+    let skipped = scan_recovery_log_streaming(root, mask, |record| records.push(record))?;
+    Ok((records, skipped))
+}
+
+pub(crate) fn scan_recovery_log_streaming(
+    root: &Path,
+    mask: Option<PayloadMask>,
+    mut on_record: impl FnMut(Record),
+) -> Result<u64> {
+    scan_frames(root, |frame| {
+        let Some(record) = decode_record(frame, mask) else {
+            return false;
+        };
+        on_record(record);
+        true
+    })
+}
+
+pub(crate) fn check_supported_version(root: &Path) -> Result<()> {
+    scan_frames(root, |_| true)?;
+    Ok(())
+}
+
+fn scan_frames(root: &Path, mut accept: impl FnMut(&mut [u8]) -> bool) -> Result<u64> {
+    let mut skipped = 0;
+    for (segment, active) in closed_segments(root)?
+        .into_iter()
+        .map(|(_, segment)| (segment, false))
+        .chain([(path(root), true)])
+    {
+        let file = match File::open(segment) {
+            Ok(file) => file,
+            Err(error) if active && error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        skipped += FrameReader::new(file).scan(&mut accept)?;
+    }
+    Ok(skipped)
+}
+
+struct FrameReader {
+    reader: BufReader<File>,
+    bytes: Vec<u8>,
+    start: usize,
+    eof: bool,
+}
+
+impl FrameReader {
+    fn new(file: File) -> Self {
+        Self {
+            reader: BufReader::with_capacity(READER_CAPACITY, file),
+            bytes: Vec::with_capacity(READER_CAPACITY),
+            start: 0,
+            eof: false,
+        }
+    }
+
+    fn fill(&mut self, needed: usize) -> io::Result<bool> {
+        if self.bytes.len() - self.start < needed && !self.eof {
+            self.bytes.copy_within(self.start.., 0);
+            self.bytes.truncate(self.bytes.len() - self.start);
+            self.start = 0;
+            let target = needed.max(READER_CAPACITY);
+            while self.bytes.len() < needed {
+                let available = match self.reader.fill_buf() {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    result => result?,
+                };
+                if available.is_empty() {
+                    self.eof = true;
+                    break;
+                }
+                let count = available.len().min(target - self.bytes.len());
+                self.bytes.extend_from_slice(&available[..count]);
+                self.reader.consume(count);
+            }
+        }
+        Ok(self.bytes.len() - self.start >= needed)
+    }
+
+    fn frame_len(&mut self) -> io::Result<Option<usize>> {
+        if !self.fill(HEADER_LEN)? {
+            return Ok(None);
+        }
+        let header = &self.bytes[self.start..];
+        let payload_len = u32::from_le_bytes(field(header, 12));
+        if &header[..MAGIC.len()] != MAGIC || payload_len > MAX_PAYLOAD_BYTES {
+            return Ok(None);
+        }
+        let end = HEADER_LEN + payload_len as usize;
+        if !self.fill(end + 4)? {
+            return Ok(None);
+        }
+        let bytes = &self.bytes[self.start..];
+        Ok((crc32(&bytes[..end]) == u32::from_le_bytes(field(bytes, end))).then_some(end))
+    }
+
+    fn seek_magic(&mut self) -> io::Result<()> {
+        while self.fill(MAGIC.len())? {
+            let remaining = &self.bytes[self.start..];
+            if let Some(next) = remaining
+                .windows(MAGIC.len())
+                .position(|bytes| bytes == MAGIC)
+            {
+                self.start += next;
+                return Ok(());
+            }
+            // Retain possible magic bytes split across two reads.
+            self.start += remaining.len() - (MAGIC.len() - 1);
+        }
+        self.start = self.bytes.len();
+        Ok(())
+    }
+
+    fn scan(&mut self, mut accept: impl FnMut(&mut [u8]) -> bool) -> Result<u64> {
+        let mut skipped = 0;
+        while self.fill(1)? {
+            if let Some(len) = self.frame_len()? {
+                let frame = &mut self.bytes[self.start..self.start + len];
+                let version = u16::from_le_bytes(field(frame, 8));
+                if version != 1 {
+                    return Err(PoolError::InvalidConfig(format!(
+                        "unsupported recovery log version {version}"
+                    )));
+                }
+                if accept(frame) {
+                    self.start += len + 4;
+                    continue;
+                }
+            }
+            skipped += 1;
+            self.start += 1;
+            self.seek_magic()?;
+        }
+        Ok(skipped)
+    }
+}
+
+fn decode_record(frame: &mut [u8], mask: Option<PayloadMask>) -> Option<Record> {
+    if frame[11] != u8::from(mask.is_some()) || frame.len() < HEADER_LEN + 16 {
+        return None;
+    }
+    let seq = u64::from_le_bytes(field(frame, 16));
+    let op = frame[10];
+    let payload = &mut frame[HEADER_LEN..];
+    if let Some(mask) = mask {
+        mask.apply(DOMAIN_RECOVERY_LOG, seq, 0, 0, payload);
+    }
+    let record = decode_payload(payload, op, seq);
+    if record.is_none() {
+        // Failed candidates are searched again in their original on-disk form.
+        if let Some(mask) = mask {
+            mask.apply(DOMAIN_RECOVERY_LOG, seq, 0, 0, payload);
+        }
+    }
+    record
+}
+
+fn decode_payload(payload: &[u8], op: u8, seq: u64) -> Option<Record> {
+    let file_id = u64::from_le_bytes(field(payload, 0));
+    let write_gen = u64::from_le_bytes(field(payload, 8));
+    if !(2..i64::MAX as u64).contains(&file_id)
+        || !(1..i64::MAX as u64).contains(&write_gen)
+        || write_gen != seq
+    {
+        return None;
+    }
+    let op = match op {
+        1 => Operation::SetState(decode_state(payload)?),
+        2 if payload.len() == 24 => {
+            let size = u64::from_le_bytes(field(payload, 16));
+            if size > i64::MAX as u64 {
+                return None;
+            }
+            Operation::Truncate(size)
+        }
+        3 if payload.len() == 16 => Operation::Delete,
+        4 => Operation::Rename(decode_rename(payload, file_id)?),
+        _ => return None,
+    };
+    Some(Record {
+        file_id,
+        write_gen,
+        op,
+    })
+}
+
+fn decode_rename(payload: &[u8], file_id: u64) -> Option<RenameState> {
+    let name = payload.get(45..)?;
+    if name.len() != u32::from_le_bytes(field(payload, 41)) as usize {
+        return None;
+    }
+    let replaced = u64::from_le_bytes(field(payload, 33));
+    let state = RenameState {
+        parent_id: u64::from_le_bytes(field(payload, 16)),
+        kind: payload[24],
+        modified_ns: i64::from_le_bytes(field(payload, 25)),
+        name: std::str::from_utf8(name).ok()?.to_owned(),
+        replaced_id: (replaced != 0).then_some(replaced),
+    };
+    state.is_valid(file_id).then_some(state)
+}
+
+fn decode_state(payload: &[u8]) -> Option<FileState> {
+    payload.get(..36)?;
+    let logical_size = u64::from_le_bytes(field(payload, 16));
+    if logical_size > i64::MAX as u64 {
+        return None;
+    }
+    let modified_ns = i64::from_le_bytes(field(payload, 24));
+    let path_end = 36usize.checked_add(u32::from_le_bytes(field(payload, 32)) as usize)?;
+    let range_start = path_end.checked_add(4)?;
+    let ranges = payload.get(range_start..)?;
+    let count = u32::from_le_bytes(field(payload, path_end)) as usize;
+    let (ranges, remainder) = ranges.as_chunks::<16>();
+    if !remainder.is_empty() || ranges.len() != count {
+        return None;
+    }
+    let path = std::str::from_utf8(&payload[36..path_end]).ok()?.to_owned();
+    let mut zero_ranges = Vec::with_capacity(count);
+    let mut previous_end = 0;
+    for range in ranges {
+        let start = u64::from_le_bytes(field(range, 0));
+        let count = u64::from_le_bytes(field(range, 8));
+        if count == 0 || start < previous_end {
+            return None;
+        }
+        previous_end = start.checked_add(count)?;
+        zero_ranges.push((start, count));
+    }
+    Some(FileState {
+        logical_size,
+        modified_ns,
+        path,
+        zero_ranges,
+    })
+}

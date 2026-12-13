@@ -8,6 +8,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::PathBuf;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,7 +17,8 @@ use windows_sys::core::{BOOL, PCWSTR, PWSTR};
 use windows_sys::Win32::{
     Foundation::{
         LocalFree, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-        ERROR_PIPE_LISTENING, ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+        ERROR_PIPE_LISTENING, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT, HANDLE,
+        INVALID_HANDLE_VALUE,
     },
     Security::{
         GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
@@ -25,8 +27,8 @@ use windows_sys::Win32::{
     Storage::FileSystem::{
         ReadFile, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
     },
-    System::IO::OVERLAPPED,
     System::Threading::{GetCurrentProcess, OpenProcessToken},
+    System::IO::OVERLAPPED,
 };
 
 use crate::win::{from_wide, ok, Handle};
@@ -35,8 +37,10 @@ pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\WinUsbPoolDaemon";
 const PIPE_PREFIX: &str = r"\\.\pipe\";
 const PIPE_NOWAIT: u32 = 1;
 const PIPE_REJECT_REMOTE_CLIENTS: u32 = 8;
+const PIPE_UNLIMITED_INSTANCES: u32 = 255;
 const CONNECT_TIMEOUT_MS: u32 = 5_000;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const LONG_RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 
@@ -58,6 +62,12 @@ extern "system" {
     fn ConnectNamedPipe(pipe: HANDLE, overlapped: *mut OVERLAPPED) -> BOOL;
     fn DisconnectNamedPipe(pipe: HANDLE) -> BOOL;
     fn WaitNamedPipeW(name: PCWSTR, timeout: u32) -> BOOL;
+    fn SetNamedPipeHandleState(
+        pipe: HANDLE,
+        mode: *const u32,
+        max_collection_count: *const u32,
+        collect_data_timeout: *const u32,
+    ) -> BOOL;
 }
 
 fn pipe_sddl(elevated: bool, user_sid: &str) -> String {
@@ -131,6 +141,19 @@ pub enum DaemonRequest {
     Shutdown {
         drain: bool,
     },
+    StartUnmount {
+        pool_id: String,
+        drain: bool,
+        #[serde(default)]
+        request_id: Option<String>,
+    },
+    JobStatus {
+        job_id: String,
+    },
+    ListJobs,
+    CancelJob {
+        job_id: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +162,37 @@ pub enum DaemonResponse {
     Mounts { mounts: Vec<DaemonMountInfo> },
     Ok { message: String },
     Error { message: String },
+    JobAccepted { job: DaemonJobInfo },
+    Job { job: DaemonJobInfo },
+    Jobs { jobs: Vec<DaemonJobInfo> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DaemonJobKind {
+    Unmount,
+    Shutdown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DaemonJobState {
+    Pending,
+    Running,
+    Cancelling,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonJobInfo {
+    pub job_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    pub pool_id: String,
+    pub kind: DaemonJobKind,
+    pub state: DaemonJobState,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +204,7 @@ pub struct DaemonMountInfo {
 }
 
 pub struct IpcServer {
+    name: Vec<u16>,
     pipe: File,
 }
 
@@ -181,28 +236,12 @@ impl IpcServer {
             lpSecurityDescriptor: descriptor,
             bInheritHandle: 0,
         };
-        let handle = unsafe {
-            CreateNamedPipeW(
-                wide.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                1,
-                64 * 1024,
-                64 * 1024,
-                CONNECT_TIMEOUT_MS,
-                &security,
-            )
-        };
-        let result = if handle == INVALID_HANDLE_VALUE {
-            Err(io::Error::last_os_error())
-        } else {
-            // CreateNamedPipeW returned an owned handle.
-            Ok(Self {
-                pipe: unsafe { File::from_raw_handle(handle) },
-            })
-        };
+        let result = create_instance(&wide, FILE_FLAG_FIRST_PIPE_INSTANCE, &security);
         unsafe { LocalFree(descriptor) };
-        result
+        Ok(Self {
+            name: wide,
+            pipe: result?,
+        })
     }
 
     /// Serve until cancellation or until the handler returns Break with its final response.
@@ -211,46 +250,131 @@ impl IpcServer {
         cancelled: impl Fn() -> bool,
         mut handle: impl FnMut(DaemonRequest) -> ControlFlow<DaemonResponse, DaemonResponse>,
     ) -> io::Result<()> {
-        while !cancelled() {
-            let pipe = self.pipe.as_raw_handle();
-            if unsafe { ConnectNamedPipe(pipe, null_mut()) } != 0 {
-                // In nonblocking mode this means the instance is ready for a connection.
-                continue;
-            }
-            let error = io::Error::last_os_error();
-            match error.raw_os_error().map(|code| code as u32) {
-                Some(ERROR_PIPE_LISTENING) => thread::sleep(POLL_INTERVAL),
-                Some(ERROR_NO_DATA) => disconnect(pipe)?,
-                Some(ERROR_PIPE_CONNECTED) => {
-                    let mut connection = Connection::new(&self.pipe, &cancelled);
-                    let outcome = match read_line(&mut connection) {
-                        Ok(request) if !cancelled() => handle(request),
-                        Ok(_) => break,
-                        Err(error) => ControlFlow::Continue(DaemonResponse::Error {
-                            message: format!("reading daemon request: {error}"),
-                        }),
-                    };
-                    let (response, stop) = match outcome {
-                        ControlFlow::Continue(response) => (response, false),
-                        ControlFlow::Break(response) => (response, true),
-                    };
-                    // A stalled or disconnected client cannot stop the server.
-                    let mut connection = Connection::new(&self.pipe, &cancelled);
-                    if write_line(&mut connection, &response).is_ok() {
-                        // The client closes after reading the response. DisconnectNamedPipe
-                        // discards unread data, and FlushFileBuffers can block indefinitely.
-                        let _ = connection.read(&mut [0]);
-                    }
-                    disconnect(pipe)?;
-                    if stop {
-                        break;
-                    }
-                }
-                _ => return Err(error),
+        while accept(&self.pipe, &cancelled)? {
+            let stop = respond(&self.pipe, &cancelled, &cancelled, &mut handle);
+            disconnect(self.pipe.as_raw_handle())?;
+            if stop {
+                break;
             }
         }
         Ok(())
     }
+
+    /// Serve each accepted connection on its own worker. A Break sends its
+    /// final response, stops acceptance, and lets in-flight handlers finish.
+    pub fn serve_concurrent(
+        &mut self,
+        cancelled: impl Fn() -> bool + Sync,
+        handle: impl Fn(DaemonRequest) -> ControlFlow<DaemonResponse, DaemonResponse> + Sync,
+    ) -> io::Result<()> {
+        let stopping = AtomicBool::new(false);
+        let stop_accepting = || stopping.load(Ordering::Acquire) || cancelled();
+        thread::scope(|scope| {
+            let mut workers: Vec<thread::ScopedJoinHandle<'_, ()>> = Vec::new();
+            let result = (|| {
+                while !stop_accepting() {
+                    workers.retain(|worker| !worker.is_finished());
+                    // Reserve one pipe instance for the listener.
+                    if workers.len() >= PIPE_UNLIMITED_INSTANCES as usize - 1 {
+                        thread::sleep(POLL_INTERVAL);
+                        continue;
+                    }
+                    if !accept(&self.pipe, &stop_accepting)? {
+                        break;
+                    }
+                    // Additional instances share the original pipe object's security.
+                    let next = create_instance(&self.name, 0, std::ptr::null())?;
+                    let pipe = std::mem::replace(&mut self.pipe, next);
+                    workers.push(thread::Builder::new().spawn_scoped(scope, {
+                        let cancelled = &cancelled;
+                        let stop_accepting = &stop_accepting;
+                        let handle = &handle;
+                        let stopping = &stopping;
+                        move || {
+                            if respond(&pipe, stop_accepting, cancelled, handle) {
+                                stopping.store(true, Ordering::Release);
+                            }
+                            let _ = disconnect(pipe.as_raw_handle());
+                        }
+                    })?);
+                }
+                Ok(())
+            })();
+            stopping.store(true, Ordering::Release);
+            result
+        })
+    }
+}
+
+fn create_instance(
+    name: &[u16],
+    flags: u32,
+    security: *const SECURITY_ATTRIBUTES,
+) -> io::Result<File> {
+    let handle = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            PIPE_ACCESS_DUPLEX | flags,
+            PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            64 * 1024,
+            64 * 1024,
+            CONNECT_TIMEOUT_MS,
+            security,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_handle(handle) })
+}
+
+fn accept(pipe: &File, cancelled: &impl Fn() -> bool) -> io::Result<bool> {
+    let pipe = pipe.as_raw_handle();
+    while !cancelled() {
+        if unsafe { ConnectNamedPipe(pipe, null_mut()) } != 0 {
+            // In nonblocking mode this means the instance is ready for a connection.
+            continue;
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error().map(|code| code as u32) {
+            Some(ERROR_PIPE_LISTENING) => thread::sleep(POLL_INTERVAL),
+            Some(ERROR_NO_DATA) => disconnect(pipe)?,
+            Some(ERROR_PIPE_CONNECTED) => return Ok(true),
+            _ => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+fn respond(
+    pipe: &File,
+    stop_reading: &impl Fn() -> bool,
+    stop_writing: &impl Fn() -> bool,
+    handle: impl FnOnce(DaemonRequest) -> ControlFlow<DaemonResponse, DaemonResponse>,
+) -> bool {
+    let request = read_line(Connection::new(pipe, stop_reading, IO_TIMEOUT));
+    if stop_reading() {
+        return false;
+    }
+    let outcome = match request {
+        Ok(request) => handle(request),
+        Err(error) => ControlFlow::Continue(DaemonResponse::Error {
+            message: format!("reading daemon request: {error}"),
+        }),
+    };
+    let (response, stop) = match outcome {
+        ControlFlow::Continue(response) => (response, false),
+        ControlFlow::Break(response) => (response, true),
+    };
+    // Send shutdown replies even as acceptance stops, unless the server itself was cancelled.
+    let mut connection = Connection::new(pipe, stop_writing, IO_TIMEOUT);
+    if write_line(&mut connection, &response).is_ok() {
+        // The client closes after reading. DisconnectNamedPipe discards unread
+        // data, and FlushFileBuffers can block indefinitely.
+        let _ = connection.read(&mut [0]);
+    }
+    stop
 }
 
 fn disconnect(pipe: HANDLE) -> io::Result<()> {
@@ -276,13 +400,29 @@ impl IpcClient {
     }
 
     pub fn request(&self, request: &DaemonRequest) -> io::Result<DaemonResponse> {
+        let timeout = match request {
+            DaemonRequest::Mount { .. }
+            | DaemonRequest::Unmount { .. }
+            | DaemonRequest::Shutdown { .. } => LONG_RESPONSE_TIMEOUT,
+            _ => IO_TIMEOUT,
+        };
+        self.request_with_timeout(request, timeout)
+    }
+
+    /// Limit the wait for the complete response after writing the request.
+    /// Connecting and writing have separate time limits.
+    pub fn request_with_timeout(
+        &self,
+        request: &DaemonRequest,
+        timeout: Duration,
+    ) -> io::Result<DaemonResponse> {
         let mut open = OpenOptions::new();
         open.read(true)
             .write(true)
             .security_qos_flags(SECURITY_IDENTIFICATION);
         let name = wide(&self.name);
         let deadline = Instant::now() + Duration::from_millis(CONNECT_TIMEOUT_MS.into());
-        let mut pipe = loop {
+        let pipe = loop {
             match open.open(&self.name) {
                 Ok(pipe) => break pipe,
                 Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
@@ -293,14 +433,26 @@ impl IpcClient {
                     if unsafe { WaitNamedPipeW(name.as_ptr(), remaining.as_millis().max(1) as u32) }
                         == 0
                     {
-                        return Err(io::Error::last_os_error());
+                        let error = io::Error::last_os_error();
+                        if error.raw_os_error() == Some(ERROR_SEM_TIMEOUT as i32) {
+                            return Err(io::Error::from(io::ErrorKind::TimedOut));
+                        }
+                        return Err(error);
                     }
                 }
                 Err(error) => return Err(error),
             }
         };
-        write_line(&mut pipe, request)?;
-        read_line(pipe)
+        ok(unsafe {
+            SetNamedPipeHandleState(
+                pipe.as_raw_handle(),
+                &PIPE_NOWAIT,
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        })?;
+        write_line(&mut Connection::new(&pipe, &|| false, IO_TIMEOUT), request)?;
+        read_line(Connection::new(&pipe, &|| false, timeout))
     }
 }
 
@@ -352,15 +504,17 @@ fn write_line(output: &mut impl Write, value: &impl Serialize) -> io::Result<()>
 struct Connection<'a, F> {
     pipe: &'a File,
     cancelled: &'a F,
-    deadline: Instant,
+    started: Instant,
+    timeout: Duration,
 }
 
 impl<'a, F: Fn() -> bool> Connection<'a, F> {
-    fn new(pipe: &'a File, cancelled: &'a F) -> Self {
+    fn new(pipe: &'a File, cancelled: &'a F, timeout: Duration) -> Self {
         Self {
             pipe,
             cancelled,
-            deadline: Instant::now() + IO_TIMEOUT,
+            started: Instant::now(),
+            timeout,
         }
     }
 
@@ -368,10 +522,14 @@ impl<'a, F: Fn() -> bool> Connection<'a, F> {
         if (self.cancelled)() {
             return Err(io::Error::from(io::ErrorKind::ConnectionAborted));
         }
-        if Instant::now() >= self.deadline {
+        if self.started.elapsed() >= self.timeout {
             return Err(io::Error::from(io::ErrorKind::TimedOut));
         }
         Ok(())
+    }
+
+    fn wait(&self) {
+        thread::sleep(POLL_INTERVAL.min(self.timeout.saturating_sub(self.started.elapsed())));
     }
 }
 
@@ -395,7 +553,7 @@ impl<F: Fn() -> bool> Read for Connection<'_, F> {
             }
             let error = io::Error::last_os_error();
             match error.raw_os_error().map(|code| code as u32) {
-                Some(ERROR_NO_DATA) => thread::sleep(POLL_INTERVAL),
+                Some(ERROR_NO_DATA) => self.wait(),
                 Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED) => return Ok(0),
                 _ => return Err(error),
             }
@@ -408,7 +566,7 @@ impl<F: Fn() -> bool> Write for Connection<'_, F> {
         loop {
             self.check()?;
             match self.pipe.write(buffer) {
-                Ok(0) if !buffer.is_empty() => thread::sleep(POLL_INTERVAL),
+                Ok(0) if !buffer.is_empty() => self.wait(),
                 result => return result,
             }
         }
@@ -426,6 +584,47 @@ mod ipc_sddl_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_requests_and_responses_keep_their_wire_format() {
+        for wire in [
+            r#""Ping""#,
+            r#""ListMounts""#,
+            r#"{"Unmount":{"pool_id":"archive","drain":true}}"#,
+            r#"{"Shutdown":{"drain":false}}"#,
+        ] {
+            let request: DaemonRequest = serde_json::from_str(wire).unwrap();
+            assert_eq!(serde_json::to_string(&request).unwrap(), wire);
+        }
+        for wire in [
+            r#"{"Pong":{"pid":42}}"#,
+            r#"{"Mounts":{"mounts":[{"pool_id":"archive","mount_point":"M:","degraded":false,"faulted":true}]}}"#,
+            r#"{"Ok":{"message":"done"}}"#,
+            r#"{"Error":{"message":"failed"}}"#,
+        ] {
+            let response: DaemonResponse = serde_json::from_str(wire).unwrap();
+            assert_eq!(serde_json::to_string(&response).unwrap(), wire);
+        }
+    }
+
+    #[test]
+    fn job_messages_allow_missing_optional_fields() {
+        let wire = r#"{"StartUnmount":{"pool_id":"archive","drain":true}}"#;
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(wire).unwrap(),
+            DaemonRequest::StartUnmount {
+                request_id: None,
+                ..
+            }
+        ));
+        let wire = r#"{"JobAccepted":{"job":{"job_id":"1","pool_id":"archive","kind":"Unmount","state":"Pending"}}}"#;
+        let response: DaemonResponse = serde_json::from_str(wire).unwrap();
+        assert!(matches!(
+            &response,
+            DaemonResponse::JobAccepted { job } if job.request_id.is_none() && job.message.is_empty()
+        ));
+        assert_eq!(serde_json::to_string(&response).unwrap(), wire);
+    }
 
     #[test]
     fn mount_request_defaults_to_disk_and_accepts_network_mode() {

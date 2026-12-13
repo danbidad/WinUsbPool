@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::config::validate_manifest_set;
@@ -29,75 +30,305 @@ pub struct ScannedPool {
     pub removing_member_ids: Vec<u32>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScanCandidateSource {
+    SystemVolume,
+    ExplicitDir,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScanFailureStage {
+    ManifestOpen,
+    ManifestParse,
+    ManifestValidate,
+    Canonicalize,
+    DiskSpace,
+    DuplicateMemberId,
+    MetaInspect,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScanFailureKind {
+    MissingManifest,
+    IoError,
+    CorruptJson,
+    UnsupportedVersion,
+    InvalidManifest,
+    CanonicalizeFailed,
+    DiskSpaceFailed,
+    DuplicateMemberId,
+    MetaInspectFailed,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScanDiagnostic {
+    /// Candidate directory, or the metadata directory for `MetaInspect`.
+    pub path: PathBuf,
+    pub source: ScanCandidateSource,
+    pub stage: ScanFailureStage,
+    pub kind: ScanFailureKind,
+    pub pool_id: Option<String>,
+    pub member_id: Option<u32>,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScanPoolsReport {
+    pub pools: Vec<ScannedPool>,
+    pub diagnostics: Vec<ScanDiagnostic>,
+}
+
 pub fn scan_pools(extra_dirs: &[PathBuf]) -> Result<Vec<ScannedPool>> {
+    Ok(scan_pools_with_diagnostics(extra_dirs)?.pools)
+}
+
+/// Discovers pools and reports candidate and metadata failures in path and stage order.
+pub fn scan_pools_with_diagnostics(extra_dirs: &[PathBuf]) -> Result<ScanPoolsReport> {
+    scan_pools_with_diagnostics_and_options(extra_dirs, disk_space)
+}
+
+/// Scans using the supplied space query, which receives each canonical member root
+/// and returns its total and available bytes.
+pub fn scan_pools_with_diagnostics_and_options(
+    extra_dirs: &[PathBuf],
+    query_disk_space: impl Fn(&Path) -> io::Result<(u64, u64)>,
+) -> Result<ScanPoolsReport> {
     #[cfg(windows)]
     let _quiet = QuietVolumes::new();
-    let mut candidates = volume_candidates();
-    for dir in extra_dirs {
-        candidates.push((dir.clone(), None));
-        candidates.push((dir.join(".usbpool"), None));
+    Ok(scan_candidates_with_diagnostics(
+        volume_candidates(),
+        extra_dirs,
+        query_disk_space,
+    ))
+}
+
+fn scan_candidates_with_diagnostics(
+    system_candidates: Vec<(PathBuf, Option<String>)>,
+    extra_dirs: &[PathBuf],
+    query_disk_space: impl Fn(&Path) -> io::Result<(u64, u64)>,
+) -> ScanPoolsReport {
+    let mut scan = PoolScan::default();
+    for (path, volume_name) in system_candidates {
+        scan.scan_at(
+            &path,
+            ScanCandidateSource::SystemVolume,
+            volume_name,
+            &query_disk_space,
+        );
     }
-    let mut seen = BTreeSet::new();
-    let mut pools = BTreeMap::new();
-    for (path, volume_name) in candidates {
-        let Ok(file) = File::open(path.join(MANIFEST_NAME)) else {
-            continue;
-        };
-        let Ok(manifest) = read_manifest(file) else {
-            continue;
-        };
-        if validate_manifest_set(std::slice::from_ref(&manifest), true).is_err() {
-            continue;
-        }
-        let Ok(root) = canonicalize(&path) else {
-            continue;
-        };
-        if !seen.insert(root.clone()) {
-            continue;
-        }
-        let Ok((total_bytes, free_bytes)) = disk_space(&root) else {
-            continue;
-        };
-        let pool = pools
-            .entry(manifest.pool_id.clone())
-            .or_insert_with(|| ScannedPool {
-                pool_id: manifest.pool_id,
-                pool_name: manifest.pool_name,
-                meta_dir: manifest.meta_dir,
-                found_members: Vec::new(),
-                expected_member_ids: None,
-                missing_member_ids: Vec::new(),
-                removing_member_ids: Vec::new(),
+    for dir in extra_dirs {
+        let source = ScanCandidateSource::ExplicitDir;
+        let direct = scan.scan_at(dir, source, None, &query_disk_space);
+        let nested = scan.scan_at(&dir.join(".usbpool"), source, None, &query_disk_space);
+        if !direct && !nested {
+            scan.diagnostics.push(ScanDiagnostic {
+                path: dir.clone(),
+                source,
+                stage: ScanFailureStage::ManifestOpen,
+                kind: ScanFailureKind::MissingManifest,
+                pool_id: None,
+                member_id: None,
+                detail: format!("{MANIFEST_NAME} was not found in this directory or .usbpool"),
             });
-        pool.found_members.push(ScannedMember {
+        }
+    }
+    scan.finish()
+}
+
+struct DiscoveredPool {
+    pool: ScannedPool,
+    source: ScanCandidateSource,
+    member_roots: BTreeMap<u32, PathBuf>,
+}
+
+#[derive(Default)]
+struct PoolScan {
+    seen: BTreeSet<PathBuf>,
+    pools: BTreeMap<String, DiscoveredPool>,
+    diagnostics: Vec<ScanDiagnostic>,
+}
+
+impl PoolScan {
+    /// Returns false only if the candidate manifest was not found.
+    fn scan_at(
+        &mut self,
+        path: &Path,
+        source: ScanCandidateSource,
+        volume_name: Option<String>,
+        query_disk_space: impl Fn(&Path) -> io::Result<(u64, u64)>,
+    ) -> bool {
+        match self.scan_candidate(path, source, volume_name, query_disk_space) {
+            Ok(found) => found,
+            Err(diagnostic) => {
+                self.diagnostics.push(diagnostic);
+                true
+            }
+        }
+    }
+
+    fn scan_candidate(
+        &mut self,
+        path: &Path,
+        source: ScanCandidateSource,
+        volume_name: Option<String>,
+        query_disk_space: impl Fn(&Path) -> io::Result<(u64, u64)>,
+    ) -> std::result::Result<bool, ScanDiagnostic> {
+        let failure = |stage, kind, detail| ScanDiagnostic {
+            path: path.to_path_buf(),
+            source,
+            stage,
+            kind,
+            pool_id: None,
+            member_id: None,
+            detail,
+        };
+        let file = match File::open(path.join(MANIFEST_NAME)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => {
+                return Err(failure(
+                    ScanFailureStage::ManifestOpen,
+                    ScanFailureKind::IoError,
+                    error.to_string(),
+                ));
+            }
+        };
+        let manifest = read_manifest(file).map_err(|error| {
+            let (stage, kind) = manifest_failure(&error);
+            failure(stage, kind, error.to_string())
+        })?;
+        let member_failure = |stage, kind, detail| ScanDiagnostic {
+            pool_id: Some(manifest.pool_id.clone()),
+            member_id: Some(manifest.member_id),
+            ..failure(stage, kind, detail)
+        };
+        validate_manifest_set(std::slice::from_ref(&manifest), true).map_err(|error| {
+            let (stage, kind) = manifest_failure(&error);
+            member_failure(stage, kind, error.to_string())
+        })?;
+        let root = canonicalize(path).map_err(|error| {
+            member_failure(
+                ScanFailureStage::Canonicalize,
+                ScanFailureKind::CanonicalizeFailed,
+                error.to_string(),
+            )
+        })?;
+        if !self.seen.insert(root.clone()) {
+            return Ok(true);
+        }
+        let (total_bytes, free_bytes) = query_disk_space(&root).map_err(|error| {
+            member_failure(
+                ScanFailureStage::DiskSpace,
+                ScanFailureKind::DiskSpaceFailed,
+                error.to_string(),
+            )
+        })?;
+        let discovered = self
+            .pools
+            .entry(manifest.pool_id.clone())
+            .or_insert_with(|| DiscoveredPool {
+                pool: ScannedPool {
+                    pool_id: manifest.pool_id.clone(),
+                    pool_name: manifest.pool_name,
+                    meta_dir: manifest.meta_dir,
+                    found_members: Vec::new(),
+                    expected_member_ids: None,
+                    missing_member_ids: Vec::new(),
+                    removing_member_ids: Vec::new(),
+                },
+                source,
+                member_roots: BTreeMap::new(),
+            });
+        if let Some(first_root) = discovered.member_roots.get(&manifest.member_id) {
+            self.diagnostics.push(member_failure(
+                ScanFailureStage::DuplicateMemberId,
+                ScanFailureKind::DuplicateMemberId,
+                format!("member ID also found at {}", first_root.display()),
+            ));
+        } else {
+            discovered
+                .member_roots
+                .insert(manifest.member_id, root.clone());
+        }
+        // Keep both roots so resolution still detects ambiguous member IDs.
+        discovered.pool.found_members.push(ScannedMember {
             member_id: manifest.member_id,
             root,
             volume_name,
             total_bytes,
             free_bytes,
         });
+        Ok(true)
     }
-    for pool in pools.values_mut() {
-        pool.found_members
-            .sort_by(|a, b| (a.member_id, &a.root).cmp(&(b.member_id, &b.root)));
-        if let Ok((id, members)) = MetaStore::inspect_members(&pool.meta_dir) {
-            if id == pool.pool_id {
-                let found: BTreeSet<_> = pool.found_members.iter().map(|m| m.member_id).collect();
-                pool.expected_member_ids = Some(members.iter().map(|m| m.member_id).collect());
-                pool.missing_member_ids = members
-                    .iter()
-                    .filter(|m| !found.contains(&m.member_id))
-                    .map(|m| m.member_id)
-                    .collect();
-                pool.removing_member_ids = members
-                    .iter()
-                    .filter(|m| m.state == MemberState::Removing)
-                    .map(|m| m.member_id)
-                    .collect();
+
+    fn finish(mut self) -> ScanPoolsReport {
+        let mut pools = Vec::with_capacity(self.pools.len());
+        for discovered in self.pools.into_values() {
+            let DiscoveredPool {
+                mut pool,
+                source,
+                member_roots,
+            } = discovered;
+            pool.found_members
+                .sort_by(|a, b| (a.member_id, &a.root).cmp(&(b.member_id, &b.root)));
+            match MetaStore::inspect_members(&pool.meta_dir) {
+                Ok((id, members)) if id == pool.pool_id => {
+                    pool.expected_member_ids = Some(members.iter().map(|m| m.member_id).collect());
+                    pool.missing_member_ids = members
+                        .iter()
+                        .filter(|m| !member_roots.contains_key(&m.member_id))
+                        .map(|m| m.member_id)
+                        .collect();
+                    pool.removing_member_ids = members
+                        .iter()
+                        .filter(|m| m.state == MemberState::Removing)
+                        .map(|m| m.member_id)
+                        .collect();
+                }
+                result => {
+                    let detail = match result {
+                        Ok((id, _)) => format!("metadata belongs to pool {id}"),
+                        Err(error) => error.to_string(),
+                    };
+                    self.diagnostics.push(ScanDiagnostic {
+                        path: pool.meta_dir.clone(),
+                        source,
+                        stage: ScanFailureStage::MetaInspect,
+                        kind: ScanFailureKind::MetaInspectFailed,
+                        pool_id: Some(pool.pool_id.clone()),
+                        member_id: None,
+                        detail,
+                    });
+                }
             }
+            pools.push(pool);
+        }
+        self.diagnostics.sort_by(|a, b| {
+            (&a.path, a.stage as u8, a.source as u8).cmp(&(&b.path, b.stage as u8, b.source as u8))
+        });
+        ScanPoolsReport {
+            pools,
+            diagnostics: self.diagnostics,
         }
     }
-    Ok(pools.into_values().collect())
+}
+
+fn manifest_failure(error: &PoolError) -> (ScanFailureStage, ScanFailureKind) {
+    use ScanFailureKind::{CorruptJson, InvalidManifest, IoError, UnsupportedVersion};
+    use ScanFailureStage::{ManifestOpen, ManifestParse, ManifestValidate};
+
+    match error {
+        PoolError::Io(_) => (ManifestOpen, IoError),
+        PoolError::Json(error) if error.is_io() => (ManifestOpen, IoError),
+        PoolError::Json(_) => (ManifestParse, CorruptJson),
+        // The shared reader and validator currently use InvalidConfig for version mismatches.
+        PoolError::InvalidConfig(detail)
+            if detail.starts_with("unsupported pool format version ") =>
+        {
+            (ManifestValidate, UnsupportedVersion)
+        }
+        _ => (ManifestValidate, InvalidManifest),
+    }
 }
 
 pub fn resolve_pool_members(
@@ -226,5 +457,36 @@ impl Drop for QuietVolumes {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_volumes_skip_absent_manifests_but_report_io_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let empty = temp.path().join("empty");
+        let unreadable = temp.path().join("unreadable");
+        std::fs::create_dir(&empty).unwrap();
+        std::fs::create_dir_all(unreadable.join(MANIFEST_NAME)).unwrap();
+
+        let report = scan_candidates_with_diagnostics(
+            vec![(empty, None), (unreadable.clone(), None)],
+            &[],
+            |_| panic!("space queried without a valid manifest"),
+        );
+        let [diagnostic] = report.diagnostics.as_slice() else {
+            panic!(
+                "expected only the I/O failure, got {:?}",
+                report.diagnostics
+            );
+        };
+        assert!(report.pools.is_empty());
+        assert_eq!(diagnostic.path, unreadable);
+        assert_eq!(diagnostic.source, ScanCandidateSource::SystemVolume);
+        assert_eq!(diagnostic.stage, ScanFailureStage::ManifestOpen);
+        assert_eq!(diagnostic.kind, ScanFailureKind::IoError);
     }
 }

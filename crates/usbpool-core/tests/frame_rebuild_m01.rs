@@ -33,6 +33,7 @@ impl Fixture {
                 meta_dir: Some(meta.clone()),
                 stripe_size: STRIPE,
                 raid_mode,
+                allow_shared_device_for_test: true,
                 reserve_percent: 0,
                 compression: CompressionCodec::None,
                 payload_mask: false,

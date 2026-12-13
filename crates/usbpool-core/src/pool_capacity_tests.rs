@@ -9,6 +9,82 @@ use std::sync::{atomic::AtomicBool, Arc};
 
 const STRIPE: usize = 4096;
 
+fn layered_raid5_capacity(capacities: &[u64], stripe_size: u64) -> u64 {
+    let slot_bytes = stripe_size.saturating_add(shard_frame::STRIPE_HEADER_LEN as u64);
+    let mut slots: Vec<_> = capacities
+        .iter()
+        .map(|bytes| bytes / slot_bytes)
+        .filter(|&slots| slots != 0)
+        .collect();
+    slots.sort_unstable_by(|a, b| b.cmp(a));
+    let mut data_stripes = 0u64;
+    while slots.len() >= 2 {
+        let min_slots = *slots.last().unwrap();
+        data_stripes =
+            data_stripes.saturating_add(min_slots.saturating_mul(slots.len() as u64 - 1));
+        for remaining in &mut slots {
+            *remaining -= min_slots;
+        }
+        slots.retain(|&remaining| remaining != 0);
+    }
+    data_stripes.saturating_mul(stripe_size)
+}
+
+#[test]
+fn raid5_capacity_matches_layered_subtraction() {
+    let stripe = STRIPE as u64;
+    let slot = stripe + shard_frame::STRIPE_HEADER_LEN as u64;
+    for (capacities, stripe_size) in [
+        (vec![], stripe),
+        (vec![u64::MAX], stripe),
+        (vec![7 * slot; 4], stripe),
+        (vec![0, slot - 1, slot, u64::MAX], stripe),
+        (vec![u64::MAX; 128], stripe),
+        (vec![u64::MAX - 1, u64::MAX, u64::MAX], u64::MAX),
+        (
+            vec![u64::MAX; 3],
+            u64::MAX - shard_frame::STRIPE_HEADER_LEN as u64,
+        ),
+        (vec![u64::MAX; 16], 0),
+    ] {
+        assert_eq!(
+            raid5_logical_capacity(&capacities, stripe_size),
+            layered_raid5_capacity(&capacities, stripe_size),
+            "capacities={capacities:?}, stripe_size={stripe_size}",
+        );
+    }
+
+    let mut seed = 0xc51e_8f9a_3d60_f72bu64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for case in 0..1_000 {
+        let stripe_size = match case % 4 {
+            0 => next() % 65_537,
+            1 => next(),
+            2 => u64::MAX - next() % 128,
+            _ => stripe,
+        };
+        let capacities: Vec<_> = (0..next() % 96)
+            .map(|_| {
+                if case % 3 == 0 {
+                    next() % (128 * slot)
+                } else {
+                    next()
+                }
+            })
+            .collect();
+        assert_eq!(
+            raid5_logical_capacity(&capacities, stripe_size),
+            layered_raid5_capacity(&capacities, stripe_size),
+            "case={case}, stripe_size={stripe_size}, capacities={capacities:?}",
+        );
+    }
+}
+
 #[test]
 fn p04_new_shard_placement_reserves_its_file_hint_before_selecting_a_member() {
     // Regression P-04: a new shard must be placed only on a member that can fit

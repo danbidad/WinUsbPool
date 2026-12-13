@@ -1,12 +1,12 @@
 //! Per-member blocking I/O workers and shard storage.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc, Arc, Condvar, Mutex,
 };
 use std::thread::{self, JoinHandle};
@@ -38,6 +38,34 @@ pub trait DiskBackend: Send + Sync {
 }
 
 const HANDLE_CACHE_SIZE: NonZeroUsize = NonZeroUsize::new(64).unwrap();
+pub const DEFAULT_MAX_CONSECUTIVE_REALTIME: usize = 4;
+pub const DEFAULT_MAX_BACKGROUND_WAIT: Duration = Duration::from_millis(25);
+
+/// Longest enqueue-to-dequeue waits and the number of times background work
+/// was selected while realtime work was also waiting.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DiskQueueWaitSnapshot {
+    pub realtime_max_wait_ns: u64,
+    pub background_max_wait_ns: u64,
+    pub background_yields: u64,
+}
+
+#[derive(Default)]
+struct DiskQueueMetrics {
+    realtime_max_wait_ns: AtomicU64,
+    background_max_wait_ns: AtomicU64,
+    background_yields: AtomicU64,
+}
+
+impl DiskQueueMetrics {
+    fn snapshot(&self) -> DiskQueueWaitSnapshot {
+        DiskQueueWaitSnapshot {
+            realtime_max_wait_ns: self.realtime_max_wait_ns.load(Ordering::Relaxed),
+            background_max_wait_ns: self.background_max_wait_ns.load(Ordering::Relaxed),
+            background_yields: self.background_yields.load(Ordering::Relaxed),
+        }
+    }
+}
 
 #[cfg(test)]
 type MemberReadHook = Arc<dyn Fn(usize, u64) + Send + Sync>;
@@ -47,6 +75,9 @@ type MemberWriteHook = Arc<dyn Fn(u32, u64) + Send + Sync>;
 
 #[cfg(test)]
 pub(crate) type PackWriteTestHook = Arc<dyn Fn(usize, u64) -> Option<io::ErrorKind> + Send + Sync>;
+
+#[cfg(test)]
+type ParityBatchWriteHook = Arc<dyn Fn(usize, usize) -> io::Result<()> + Send + Sync>;
 
 #[cfg(test)]
 pub(crate) type SpeedLimitTestHook = Arc<dyn Fn(usize, SpeedLimitTestEvent) + Send + Sync>;
@@ -65,6 +96,7 @@ pub struct FsDiskBackend {
     writable: Vec<bool>,
     missing_members: BTreeSet<u32>,
     stats: Arc<PoolStats>,
+    queue_metrics: Vec<Arc<DiskQueueMetrics>>,
     faulted: Arc<AtomicBool>,
     retry_delays: Arc<Vec<Duration>>,
     retry_control: Arc<RetryControl>,
@@ -74,6 +106,8 @@ pub struct FsDiskBackend {
     pub(crate) write_test_hook: Mutex<Option<MemberWriteHook>>,
     #[cfg(test)]
     pack_write_test_hook: Mutex<Option<PackWriteTestHook>>,
+    #[cfg(test)]
+    parity_batch_write_hook: Mutex<Option<ParityBatchWriteHook>>,
     #[cfg(test)]
     pub(crate) speed_limit_test_hook: Arc<Mutex<Option<SpeedLimitTestHook>>>,
 }
@@ -85,25 +119,95 @@ enum JobPriority {
 
 type MemberQueue = Arc<(Mutex<WorkerQueue>, Condvar)>;
 
+struct QueueFairnessConfig {
+    max_consecutive_realtime: usize,
+    max_background_wait: Duration,
+}
+
+impl Default for QueueFairnessConfig {
+    fn default() -> Self {
+        Self {
+            max_consecutive_realtime: DEFAULT_MAX_CONSECUTIVE_REALTIME,
+            max_background_wait: DEFAULT_MAX_BACKGROUND_WAIT,
+        }
+    }
+}
+
 #[derive(Default)]
 struct WorkerQueue {
     realtime: VecDeque<Job>,
     background: VecDeque<Job>,
     closed: bool,
+    next_seq: u64,
+    consecutive_realtime: usize,
+    fairness: QueueFairnessConfig,
+    metrics: Arc<DiskQueueMetrics>,
 }
 
 impl WorkerQueue {
-    fn push(&mut self, job: Job) {
+    fn push(
+        &mut self,
+        command: Command,
+        reply: mpsc::Sender<Result<Vec<ReadChunk>>>,
+        now: Instant,
+    ) {
+        let job = Job {
+            command,
+            reply,
+            enqueued_seq: self.next_seq,
+            enqueued_at: now,
+        };
+        self.next_seq = self
+            .next_seq
+            .checked_add(1)
+            .expect("worker queue sequence exhausted");
         match job.command.priority() {
             JobPriority::Realtime => self.realtime.push_back(job),
             JobPriority::Background => self.background.push_back(job),
         }
     }
 
-    fn pop(&mut self) -> Option<Job> {
-        self.realtime
-            .pop_front()
-            .or_else(|| self.background.pop_front())
+    fn pop_at(&mut self, now: Instant) -> Option<Job> {
+        let (take_background, keep_streak) = match (self.realtime.front(), self.background.front())
+        {
+            (None, _) => (true, false),
+            (Some(_), None) => (false, false),
+            (Some(rt), Some(bg)) => {
+                let should_yield = self.consecutive_realtime
+                    >= self.fairness.max_consecutive_realtime
+                    || now.saturating_duration_since(bg.enqueued_at)
+                        >= self.fairness.max_background_wait;
+                // Keep the streak while draining reads that would have been overtaken.
+                let keep_streak = should_yield
+                    && bg.command.is_read_barrier()
+                    && rt.enqueued_seq < bg.enqueued_seq;
+                (should_yield && !keep_streak, keep_streak)
+            }
+        };
+
+        if take_background {
+            let job = self.background.pop_front()?;
+            self.consecutive_realtime = 0;
+            Self::record_wait(&self.metrics.background_max_wait_ns, &job, now);
+            if !self.realtime.is_empty() {
+                self.metrics
+                    .background_yields
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            Some(job)
+        } else {
+            let job = self.realtime.pop_front()?;
+            self.consecutive_realtime = self
+                .consecutive_realtime
+                .saturating_add(usize::from(!keep_streak));
+            Self::record_wait(&self.metrics.realtime_max_wait_ns, &job, now);
+            Some(job)
+        }
+    }
+
+    fn record_wait(max_wait: &AtomicU64, job: &Job, now: Instant) {
+        let wait_ns = now.saturating_duration_since(job.enqueued_at).as_nanos();
+        max_wait.fetch_max(wait_ns.min(u64::MAX.into()) as u64, Ordering::Relaxed);
     }
 }
 
@@ -114,7 +218,7 @@ impl QueueReceiver {
         let (queue, ready) = &*self.0;
         let mut queue = queue.lock().unwrap();
         loop {
-            if let Some(job) = queue.pop() {
+            if let Some(job) = queue.pop_at(Instant::now()) {
                 return Some(job);
             }
             if queue.closed {
@@ -269,6 +373,8 @@ struct WorkerHandle {
 struct Job {
     command: Command,
     reply: mpsc::Sender<Result<Vec<ReadChunk>>>,
+    enqueued_seq: u64,
+    enqueued_at: Instant,
 }
 
 pub(crate) struct CompactRange {
@@ -291,6 +397,12 @@ enum Command {
     PackRead(u64),
     PackWrite(u64, Arc<Vec<u8>>, bool),
     ParityAppend(Vec<u8>, mpsc::Sender<u64>),
+    ParityAppendBatch {
+        frames: Vec<Vec<u8>>,
+        reply: mpsc::Sender<Vec<u64>>,
+        #[cfg(test)]
+        write_hook: Option<(usize, ParityBatchWriteHook)>,
+    },
     ParityRead(u64, usize),
     ParityLen(mpsc::Sender<u64>),
     ParityDelete,
@@ -312,6 +424,7 @@ impl Command {
                 | Self::PackRead(..)
                 | Self::PackWrite(..)
                 | Self::ParityAppend(..)
+                | Self::ParityAppendBatch { .. }
                 | Self::ParityRead(..)
                 | Self::ParityWriteCompact(..)
                 | Self::PrepareCompact(..)
@@ -327,6 +440,21 @@ impl Command {
         }
     }
 
+    fn is_read_barrier(&self) -> bool {
+        matches!(
+            self,
+            Self::InstallCompact(..)
+                | Self::ParityInstallCompact
+                | Self::DiscardCompact(..)
+                | Self::ParityDiscardCompact
+                | Self::ParityUseCompact
+                | Self::UsePendingCompaction(..)
+                | Self::Delete(..)
+                | Self::PackDelete(..)
+                | Self::ParityDelete
+        )
+    }
+
     fn retryable(&self) -> bool {
         !matches!(
             self,
@@ -334,6 +462,7 @@ impl Command {
                 | Self::InstallCompact(..)
                 | Self::DiscardCompact(..)
                 | Self::ParityAppend(..)
+                | Self::ParityAppendBatch { .. }
                 | Self::ParityWriteCompact(..)
         )
     }
@@ -376,6 +505,16 @@ impl PendingIo {
             buf[chunk.buf_offset..chunk.buf_offset + chunk.data.len()].copy_from_slice(&chunk.data);
         })
     }
+}
+
+fn update_ewma(counter: &AtomicU64, sample: u128) {
+    let old = counter.load(Ordering::Relaxed);
+    let ewma = if old == 0 {
+        sample
+    } else {
+        (u128::from(old) * 7 + sample) / 8
+    };
+    counter.store(ewma as u64, Ordering::Relaxed);
 }
 
 impl FsDiskBackend {
@@ -454,7 +593,7 @@ impl FsDiskBackend {
         if worker_indices.len() != members.len() {
             return Err(PoolError::InvalidConfig("duplicate member ID".into()));
         }
-        let backend = Self {
+        let mut backend = Self {
             member_ids,
             worker_indices,
             missing_members,
@@ -464,6 +603,7 @@ impl FsDiskBackend {
                 .collect(),
             workers: Mutex::new(Some(Vec::new())),
             stats: Arc::new(PoolStats::new(members.len())),
+            queue_metrics: Vec::with_capacity(members.len()),
             faulted,
             retry_delays: Arc::new(retry_delays),
             retry_control: Arc::new(RetryControl::default()),
@@ -474,11 +614,15 @@ impl FsDiskBackend {
             #[cfg(test)]
             pack_write_test_hook: Mutex::new(None),
             #[cfg(test)]
+            parity_batch_write_hook: Mutex::new(None),
+            #[cfg(test)]
             speed_limit_test_hook: Arc::new(Mutex::new(None)),
         };
         for (idx, (id, root, _)) in members.iter().enumerate() {
             let id = *id as usize;
-            let queue = Arc::new((Mutex::new(WorkerQueue::default()), Condvar::new()));
+            let queue = WorkerQueue::default();
+            backend.queue_metrics.push(Arc::clone(&queue.metrics));
+            let queue = Arc::new((Mutex::new(queue), Condvar::new()));
             let receive = QueueReceiver(Arc::clone(&queue));
             let retry_delays = Arc::clone(&backend.retry_delays);
             let retry_control = Arc::clone(&backend.retry_control);
@@ -503,15 +647,19 @@ impl FsDiskBackend {
                 .name(format!("usbpool-member-{id}"))
                 .spawn(move || {
                     let mut last_active_end = None;
-                    while let Some(Job { command, reply }) = receive.next() {
+                    while let Some(Job { command, reply, .. }) = receive.next() {
                         let disk = &stats.disks[idx];
-                        let latency = match command {
-                            Command::Read(..) | Command::PackRead(..) => {
-                                Some(&disk.read_latency_ewma_us)
-                            }
-                            Command::Write(..) | Command::PackWrite(..) => {
-                                Some(&disk.write_latency_ewma_us)
-                            }
+                        let telemetry = match command {
+                            Command::Read(..) | Command::PackRead(..) => Some((
+                                &disk.read_latency_ewma_us,
+                                &disk.read_throughput_ewma_bps,
+                                &disk.bytes_read,
+                            )),
+                            Command::Write(..) | Command::PackWrite(..) => Some((
+                                &disk.write_latency_ewma_us,
+                                &disk.write_throughput_ewma_bps,
+                                &disk.bytes_written,
+                            )),
                             _ => None,
                         };
                         let throttled = limiter.is_enabled() && command.is_data_io();
@@ -520,7 +668,10 @@ impl FsDiskBackend {
                                 limiter.cool_for_idle(Instant::now().saturating_duration_since(end));
                             }
                         }
-                        let started = latency.map(|_| Instant::now());
+                        let measurement = telemetry.map(|(latency, throughput, bytes)| {
+                            let before = bytes.load(Ordering::Relaxed);
+                            (latency, throughput, bytes, before, Instant::now())
+                        });
                         #[cfg(test)]
                         if let Command::Read(file, ..) = &command {
                             let hook = read_test_hook.lock().unwrap().clone();
@@ -548,15 +699,16 @@ impl FsDiskBackend {
                             if degraded { &[] } else { &retry_delays },
                         );
                         let io_elapsed = io_started.map(|start| start.elapsed());
-                        if let Some((latency, started)) = latency.zip(started) {
-                            let sample = started.elapsed().as_micros().clamp(1, u64::MAX.into());
-                            let old = latency.load(Ordering::Relaxed);
-                            let ewma = if old == 0 {
-                                sample
-                            } else {
-                                (u128::from(old) * 7 + sample) / 8
-                            };
-                            latency.store(ewma as u64, Ordering::Relaxed);
+                        if let Some((latency, throughput, bytes, before, started)) = measurement {
+                            let elapsed_us = started.elapsed().as_micros().max(1);
+                            update_ewma(latency, elapsed_us.min(u64::MAX.into()));
+                            // The same member worker updates both byte counters and EWMAs.
+                            let delta_bytes = bytes.load(Ordering::Relaxed).wrapping_sub(before);
+                            if delta_bytes > 0 {
+                                let sample_bps = (u128::from(delta_bytes) * 1_000_000 / elapsed_us)
+                                    .clamp(1, u64::MAX.into());
+                                update_ewma(throughput, sample_bps);
+                            }
                         }
                         if let Some(io_elapsed) = io_elapsed {
                             let pause = limiter.record_io(io_elapsed);
@@ -627,6 +779,19 @@ impl FsDiskBackend {
         self.stats.snapshot()
     }
 
+    pub(crate) fn stats_counters(&self) -> &PoolStats {
+        &self.stats
+    }
+
+    /// Return lifetime queue wait metrics in the member order given at construction.
+    /// The counters remain available after shutdown.
+    pub fn queue_wait_stats(&self) -> Vec<DiskQueueWaitSnapshot> {
+        self.queue_metrics
+            .iter()
+            .map(|metrics| metrics.snapshot())
+            .collect()
+    }
+
     fn dispatch(&self, commands: impl IntoIterator<Item = (usize, Command)>) -> Result<PendingIo> {
         let workers = self.workers.lock().unwrap();
         let workers = workers.as_ref().ok_or_else(worker_stopped)?;
@@ -642,7 +807,7 @@ impl FsDiskBackend {
                 pending.dispatch_error = Some(worker_stopped());
             } else {
                 self.stats.disks[idx].pending_ops.fetch_add(1, Ordering::Relaxed);
-                queue.push(Job { command, reply });
+                queue.push(command, reply, Instant::now());
                 pending.replies.push(receive);
                 ready.notify_one();
             }
@@ -792,6 +957,63 @@ impl FsDiskBackend {
         self.dispatch([(self.writable_index(disk as usize)?, Command::ParityAppend(bytes, send))])?
             .finish(|_| {})?;
         receive.recv().map_err(|_| worker_stopped())
+    }
+
+    /// Append nonempty frames in input order and return their offsets after all workers sync.
+    /// Empty member batches are skipped. Repeated member IDs are combined in input order.
+    /// A failed batch can leave bytes in its parity files. Offsets are returned only on success.
+    pub(crate) fn append_parity_batch(
+        &self,
+        batches: Vec<(usize, Vec<Vec<u8>>)>,
+    ) -> Result<BTreeMap<usize, Vec<u64>>> {
+        let mut by_member = BTreeMap::<_, Vec<_>>::new();
+        for (id, frames) in batches {
+            if frames.is_empty() {
+                continue;
+            }
+            if frames.iter().any(Vec::is_empty) {
+                return Err(PoolError::InvalidConfig(format!(
+                    "empty parity frame for member {id}"
+                )));
+            }
+            match by_member.entry(id) {
+                Entry::Vacant(entry) => {
+                    entry.insert(frames);
+                }
+                Entry::Occupied(mut entry) => entry.get_mut().extend(frames),
+            }
+        }
+        if by_member.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+
+        #[cfg(test)]
+        let write_hook = self.parity_batch_write_hook.lock().unwrap().clone();
+        let mut commands = Vec::with_capacity(by_member.len());
+        let mut receivers = Vec::with_capacity(by_member.len());
+        for (id, frames) in by_member {
+            let index = self.writable_index(id)?;
+            let (reply, receive) = mpsc::channel();
+            commands.push((
+                index,
+                Command::ParityAppendBatch {
+                    frames,
+                    reply,
+                    #[cfg(test)]
+                    write_hook: write_hook.clone().map(|hook| (id, hook)),
+                },
+            ));
+            receivers.push((id, receive));
+        }
+
+        self.dispatch(commands)?.finish(|_| {})?;
+        receivers
+            .into_iter()
+            .map(|(id, receive)| {
+                let offsets = receive.recv().map_err(|_| worker_stopped())?;
+                Ok((id, offsets))
+            })
+            .collect()
     }
 
     pub(crate) fn read_parity(&self, disk: u32, offset: u64, len: usize) -> Result<Vec<u8>> {
@@ -1112,6 +1334,34 @@ impl Worker {
                 self.check_data_root()?;
                 let offset = append_parity_frame(&self.data_root.join("parity.par"), data)?;
                 let _ = reply.send(offset);
+            }
+            Command::ParityAppendBatch {
+                frames,
+                reply,
+                #[cfg(test)]
+                write_hook,
+            } => {
+                self.check_data_root()?;
+                let path = self.data_root.join("parity.par");
+                let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+                let mut offset = file.metadata()?.len();
+                let mut offsets = Vec::with_capacity(frames.len());
+                for frame in frames {
+                    #[cfg(test)]
+                    if let Some((id, hook)) = write_hook {
+                        hook(*id, offsets.len())?;
+                    }
+                    let end = offset
+                        .checked_add(frame.len() as u64)
+                        .ok_or(ErrorKind::InvalidInput)?;
+                    file.write_all(frame)?;
+                    offsets.push(offset);
+                    offset = end;
+                }
+                file.sync_all()?;
+                // A previous failed append may have created the file before syncing its parent.
+                sync_parent(&path)?;
+                let _ = reply.send(offsets);
             }
             Command::ParityRead(offset, len) => {
                 self.check_data_root()?;
@@ -1603,6 +1853,123 @@ pub(crate) fn write_positioned(file: &File, data: &[u8], offset: u64) -> io::Res
 mod tests {
     use super::*;
 
+    #[test]
+    fn parity_batch_appends_on_three_members_in_parallel() {
+        let dirs = [(); 3].map(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir(dir.path().join("data")).unwrap();
+            dir
+        });
+        let backend = FsDiskBackend::new_with_retry_delays(
+            &dirs.each_ref().map(|dir| dir.path().to_path_buf()),
+            vec![],
+        )
+        .unwrap();
+        let delays = [450, 250, 250].map(Duration::from_millis);
+        *backend.parity_batch_write_hook.lock().unwrap() = Some(Arc::new(move |id, _| {
+            thread::sleep(delays[id]);
+            Ok(())
+        }));
+
+        let start = Instant::now();
+        let offsets = backend
+            .append_parity_batch(vec![(0, vec![vec![1]]), (1, vec![vec![2]]), (2, vec![vec![3]])])
+            .unwrap();
+        let elapsed = start.elapsed();
+        let serial_delay: Duration = delays.into_iter().sum();
+        eprintln!(
+            "parity batch: {elapsed:.3?}, longest delay: {:?}, sequential delays: {serial_delay:?}",
+            delays[0]
+        );
+        assert!(elapsed >= delays[0] && elapsed < serial_delay, "unexpected elapsed time {elapsed:?}");
+        assert_eq!(
+            offsets,
+            BTreeMap::from([(0, vec![0]), (1, vec![0]), (2, vec![0])])
+        );
+        for (id, dir) in dirs.iter().enumerate() {
+            assert_eq!(
+                fs::read(dir.path().join("data/parity.par")).unwrap(),
+                [id as u8 + 1]
+            );
+        }
+    }
+
+    #[test]
+    fn parity_batch_preserves_frame_offsets_and_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("data")).unwrap();
+        let backend = FsDiskBackend::new_with_members(&[(7, dir.path().to_path_buf())]).unwrap();
+
+        assert_eq!(backend.append_parity(7, b"prior".to_vec()).unwrap(), 0);
+        let offsets = backend
+            .append_parity_batch(vec![
+                (7, vec![b"abc".to_vec(), b"d".to_vec()]),
+                (9, vec![]),
+                (7, vec![b"ef".to_vec()]),
+            ])
+            .unwrap();
+        assert_eq!(offsets, BTreeMap::from([(7, vec![5, 8, 9])]));
+        assert!(matches!(
+            backend.append_parity_batch(vec![(7, vec![b"extra".to_vec(), vec![]])]),
+            Err(PoolError::InvalidConfig(_))
+        ));
+        assert_eq!(
+            fs::read(dir.path().join("data/parity.par")).unwrap(),
+            b"priorabcdef"
+        );
+    }
+
+    #[test]
+    fn parity_batch_returns_write_error_without_retrying_partial_batch() {
+        let failed = tempfile::tempdir().unwrap();
+        let healthy = tempfile::tempdir().unwrap();
+        let roots = [failed.path().to_path_buf(), healthy.path().to_path_buf()];
+        for root in &roots {
+            fs::create_dir(root.join("data")).unwrap();
+        }
+        let backend = FsDiskBackend::new_with_retry_delays(&roots, vec![Duration::ZERO]).unwrap();
+        *backend.parity_batch_write_hook.lock().unwrap() = Some(Arc::new(|id, frame_index| {
+            if id == 0 && frame_index == 1 {
+                return Err(io::Error::new(
+                    ErrorKind::NotConnected,
+                    "injected parity write failure",
+                ));
+            }
+            Ok(())
+        }));
+
+        let result = backend.append_parity_batch(vec![
+            (0, vec![b"first".to_vec(), b"fail".to_vec(), b"later".to_vec()]),
+            (1, vec![b"healthy".to_vec()]),
+        ]);
+        assert!(matches!(
+            result,
+            Err(PoolError::MemberDisconnected {
+                member_index: 0,
+                ..
+            })
+        ));
+        assert_eq!(fs::read(roots[0].join("data/parity.par")).unwrap(), b"first");
+        assert_eq!(fs::read(roots[1].join("data/parity.par")).unwrap(), b"healthy");
+    }
+
+    #[test]
+    fn pack_worker_samples_throughput_only_when_bytes_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("data")).unwrap();
+        let backend = FsDiskBackend::new_with_retry_delays(&[dir.path().to_path_buf()], vec![])
+            .unwrap();
+        assert!(backend.read_pack(0, 1).is_err());
+        assert_eq!(backend.stats().disks[0].read_throughput_ewma_bps, 0);
+        let data = Arc::new(vec![0x57; 4096]);
+        backend.write_pack(0, 1, Arc::clone(&data)).unwrap();
+        assert_eq!(backend.read_pack(0, 1).unwrap(), *data);
+        let stats = backend.stats();
+        assert!(stats.disks[0].write_throughput_ewma_bps > 0);
+        assert!(stats.disks[0].read_throughput_ewma_bps > 0);
+        backend.shutdown().unwrap();
+    }
+
     // A surviving mount folder can still return NotFound from pack I/O after its data root disappears.
     #[test]
     fn pack_commands_distinguish_a_missing_pack_from_a_missing_data_root() {
@@ -1653,13 +2020,21 @@ mod tests {
 
     #[test]
     fn queued_reads_and_pack_reads_run_before_background_jobs() {
-        let queue = Arc::new((Mutex::new(WorkerQueue::default()), Condvar::new()));
+        let queue = Arc::new((
+            Mutex::new(WorkerQueue {
+                fairness: QueueFairnessConfig {
+                    max_background_wait: Duration::MAX,
+                    ..QueueFairnessConfig::default()
+                },
+                ..WorkerQueue::default()
+            }),
+            Condvar::new(),
+        ));
         let receive = QueueReceiver(Arc::clone(&queue));
         {
             let mut queue = queue.0.lock().unwrap();
             let mut enqueue = |command| {
-                let (reply, _) = mpsc::channel();
-                queue.push(Job { command, reply });
+                enqueue_at(&mut queue, command, Instant::now());
             };
             for id in 0..10 {
                 enqueue(Command::Delete(id));
@@ -1677,6 +2052,212 @@ mod tests {
             assert!(matches!(receive.next().unwrap().command, Command::Delete(file) if file == id));
         }
         assert!(receive.next().is_none());
+    }
+
+    fn enqueue_at(queue: &mut WorkerQueue, command: Command, now: Instant) {
+        let (reply, _) = mpsc::channel();
+        queue.push(command, reply, now);
+    }
+
+    #[test]
+    fn realtime_budget_yields_to_same_file_write_and_flush_in_fifo_order() {
+        let mut queue = WorkerQueue::default();
+        let now = Instant::now();
+        enqueue_at(&mut queue, Command::Write(1, vec![], Arc::new(vec![])), now);
+        enqueue_at(&mut queue, Command::Flush(1), now);
+        let budget = DEFAULT_MAX_CONSECUTIVE_REALTIME as u64;
+        for _ in 0..2 * budget + 1 {
+            enqueue_at(&mut queue, Command::Read(1, vec![], 0), now);
+        }
+
+        for seq in 2..2 + budget {
+            assert_eq!(queue.pop_at(now).unwrap().enqueued_seq, seq);
+        }
+        assert!(matches!(
+            queue.pop_at(now).unwrap().command,
+            Command::Write(1, ..)
+        ));
+        assert_eq!(queue.consecutive_realtime, 0);
+        for seq in 2 + budget..2 + 2 * budget {
+            assert_eq!(queue.pop_at(now).unwrap().enqueued_seq, seq);
+        }
+        assert!(matches!(
+            queue.pop_at(now).unwrap().command,
+            Command::Flush(1)
+        ));
+        assert!(matches!(
+            queue.pop_at(now).unwrap().command,
+            Command::Read(1, ..)
+        ));
+        assert!(queue.pop_at(now).is_none());
+        assert_eq!(queue.metrics.snapshot().background_yields, 2);
+    }
+
+    #[test]
+    fn background_wait_limit_yields_before_the_realtime_budget_is_exhausted() {
+        let mut queue = WorkerQueue::default();
+        let start = Instant::now();
+        let read_arrival = start + Duration::from_millis(5);
+        let deadline = start + DEFAULT_MAX_BACKGROUND_WAIT;
+        enqueue_at(&mut queue, Command::Flush(1), start);
+        enqueue_at(&mut queue, Command::Read(1, vec![], 0), read_arrival);
+        enqueue_at(&mut queue, Command::PackRead(2), read_arrival);
+        assert!(matches!(
+            queue
+                .pop_at(deadline - Duration::from_nanos(1))
+                .unwrap()
+                .command,
+            Command::Read(1, ..)
+        ));
+        assert!(matches!(
+            queue.pop_at(deadline).unwrap().command,
+            Command::Flush(1)
+        ));
+        assert!(matches!(
+            queue.pop_at(deadline).unwrap().command,
+            Command::PackRead(2)
+        ));
+        assert_eq!(
+            queue.metrics.snapshot(),
+            DiskQueueWaitSnapshot {
+                realtime_max_wait_ns: (deadline - read_arrival).as_nanos() as u64,
+                background_max_wait_ns: DEFAULT_MAX_BACKGROUND_WAIT.as_nanos() as u64,
+                background_yields: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn read_barriers_drain_older_reads_then_overtake_newer_reads() {
+        for barrier in [
+            Command::InstallCompact(1, 1),
+            Command::ParityInstallCompact,
+            Command::DiscardCompact(1),
+            Command::ParityDiscardCompact,
+            Command::ParityUseCompact,
+            Command::UsePendingCompaction(1, 1),
+            Command::Delete(1),
+            Command::PackDelete(1),
+            Command::ParityDelete,
+        ] {
+            let mut queue = WorkerQueue::default();
+            let now = Instant::now();
+            let older_reads = DEFAULT_MAX_CONSECUTIVE_REALTIME + 2;
+            for _ in 0..older_reads {
+                enqueue_at(&mut queue, Command::Read(1, vec![], 0), now);
+            }
+            enqueue_at(&mut queue, barrier, now);
+            for seq in 0..older_reads as u64 {
+                enqueue_at(&mut queue, Command::ParityRead(0, 1), now);
+                assert_eq!(queue.pop_at(now).unwrap().enqueued_seq, seq);
+            }
+            assert_eq!(queue.consecutive_realtime, DEFAULT_MAX_CONSECUTIVE_REALTIME);
+            assert_eq!(queue.metrics.snapshot().background_yields, 0);
+            let next = queue.pop_at(now).unwrap();
+            assert!(next.command.is_read_barrier());
+            assert_eq!(next.enqueued_seq, older_reads as u64);
+            assert_eq!(queue.metrics.snapshot().background_yields, 1);
+            assert_eq!(
+                queue.pop_at(now).unwrap().enqueued_seq,
+                older_reads as u64 + 1
+            );
+        }
+    }
+
+    #[test]
+    fn shutdown_drains_old_reads_before_shard_replacement_and_new_reads_after_it() {
+        const FILE: u64 = 1;
+        const GATE_FILE: u64 = 2;
+        const OLD_OFFSET: u64 = 4096;
+        const LIMIT: Duration = Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("data")).unwrap();
+        let backend = Arc::new(
+            FsDiskBackend::new_with_retry_delays(&[dir.path().to_path_buf()], vec![]).unwrap(),
+        );
+        backend
+            .execute_writes(
+                FILE,
+                &[DiskWriteOp {
+                    disk_idx: 0,
+                    shard_offset: OLD_OFFSET,
+                    buf_offset: 0,
+                    len: 1,
+                }],
+                &[0x57],
+            )
+            .unwrap();
+        backend
+            .prepare_compact(
+                FILE,
+                0,
+                vec![CompactRange {
+                    offset: OLD_OFFSET,
+                    len: 1,
+                    payload_crc: None,
+                    write_gen: None,
+                }],
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+
+        let (entered, in_worker) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        *backend.read_test_hook.lock().unwrap() = Some(Arc::new(move |_, id| {
+            if id == GATE_FILE {
+                entered.send(()).unwrap();
+                let _ = wait.lock().unwrap().recv_timeout(LIMIT);
+            }
+        }));
+        let read = |id, offset, end| {
+            let op = DiskReadOp {
+                disk_idx: 0,
+                shard_offset: offset,
+                buf_offset: 0,
+                len: 1,
+            };
+            backend
+                .dispatch_extent_reads(id, &[op], 1, &BTreeMap::from([(0, end)]))
+                .unwrap()
+        };
+        let gate_read = read(GATE_FILE, 0, 0);
+        in_worker.recv_timeout(LIMIT).unwrap();
+        let older_reads = (0..DEFAULT_MAX_CONSECUTIVE_REALTIME + 2)
+            .map(|_| read(FILE, OLD_OFFSET, OLD_OFFSET + 1))
+            .collect::<Vec<_>>();
+        let install = backend
+            .dispatch([(0, Command::InstallCompact(FILE, 1))])
+            .unwrap();
+        let newer_reads = (0..DEFAULT_MAX_CONSECUTIVE_REALTIME + 2)
+            .map(|_| read(FILE, 0, 1))
+            .collect::<Vec<_>>();
+
+        let queue = Arc::clone(&backend.workers.lock().unwrap().as_ref().unwrap()[0].queue);
+        let (stopped, shutdown) = mpsc::channel();
+        let stopping = Arc::clone(&backend);
+        let shutdown_thread = thread::spawn(move || stopped.send(stopping.shutdown()).unwrap());
+        let deadline = Instant::now() + LIMIT;
+        while !queue.0.lock().unwrap().closed {
+            assert!(
+                Instant::now() < deadline,
+                "shutdown did not close the queue"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        release.send(()).unwrap();
+        shutdown.recv_timeout(LIMIT).unwrap().unwrap();
+        shutdown_thread.join().unwrap();
+
+        gate_read.read_into(&mut [0]).unwrap();
+        install.finish(|_| {}).unwrap();
+        for pending in older_reads.into_iter().chain(newer_reads) {
+            let mut data = [0];
+            pending.read_into(&mut data).unwrap();
+            assert_eq!(data, [0x57]);
+        }
+        assert_eq!(fs::read(shard_path(dir.path(), FILE)).unwrap(), [0x57]);
+        assert_eq!(backend.queue_wait_stats()[0].background_yields, 1);
     }
 
     fn speed_limit_config(

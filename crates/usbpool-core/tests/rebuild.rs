@@ -1,16 +1,624 @@
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use usbpool_core::io::shard_path;
 use usbpool_core::{
-    rebuild_meta_from_members, CacheMode, CompressionCodec, FileEntry, FileTier, MemberTarget,
-    PoolEngine, PoolError, PoolInitOptions, PoolOpenOptions, RaidMode,
+    rebuild_meta_from_members, rebuild_meta_with_options, restore_preserved_meta_backup, CacheMode,
+    CompressionCodec, FileEntry, FileRecoveryStatus, FileTier, LostRangeKind, MemberTarget,
+    PoolEngine, PoolError, PoolInitOptions, PoolOpenOptions, RaidMode, RebuildOptions,
 };
 
 const STRIPE: usize = 4096;
+
+fn directory_snapshot(root: &Path) -> BTreeMap<PathBuf, (std::time::SystemTime, Option<Vec<u8>>)> {
+    fn visit(
+        root: &Path,
+        path: &Path,
+        entries: &mut BTreeMap<PathBuf, (std::time::SystemTime, Option<Vec<u8>>)>,
+    ) {
+        let info = path.metadata().unwrap();
+        let bytes = if info.is_dir() {
+            None
+        } else {
+            Some(fs::read(path).unwrap())
+        };
+        entries.insert(
+            path.strip_prefix(root).unwrap().to_owned(),
+            (info.modified().unwrap(), bytes),
+        );
+        if info.is_dir() {
+            for child in fs::read_dir(path).unwrap() {
+                visit(root, &child.unwrap().path(), entries);
+            }
+        }
+    }
+    let mut entries = BTreeMap::new();
+    visit(root, root, &mut entries);
+    entries
+}
+
+fn leave_wal(meta: &Path, sql: &str) {
+    let conn = Connection::open(meta.join("meta.db")).unwrap();
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )
+    .unwrap();
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        .unwrap();
+    conn.execute_batch(sql).unwrap();
+    conn.close().unwrap();
+    assert!(meta.join("meta.db-wal").metadata().unwrap().len() > 32);
+}
+
+#[test]
+fn streams_large_backups_with_and_without_masking_and_skips_a_truncated_generation() {
+    for masked in [false, true] {
+        let f = Fixture::new(1, masked, CacheMode::WriteThrough);
+        let pool = f.open();
+        for id in 0..512 {
+            pool.create_file(&format!("file-{id:04}"), 0).unwrap();
+        }
+        let mask = pool
+            .manifest()
+            .payload_mask_key
+            .as_deref()
+            .map(usbpool_core::PayloadMask::from_hex)
+            .transpose()
+            .unwrap();
+        let conn = Connection::open(f.meta.join("meta.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE payload (bytes BLOB); INSERT INTO payload VALUES (randomblob(524288));",
+        )
+        .unwrap();
+        drop(conn);
+        pool.shutdown().unwrap();
+
+        let backups = f.roots[0].join("meta_backups");
+        let good = fs::read_dir(&backups)
+            .unwrap()
+            .map(|item| item.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("meta_")
+            })
+            .max()
+            .unwrap();
+        let filename = good.file_name().unwrap().to_str().unwrap();
+        let gen = u64::from_str_radix(&filename[5..21], 16).unwrap();
+        let mut truncated = fs::read(&good).unwrap();
+        assert!(truncated.len() > 512 * 1024);
+        truncated.truncate(truncated.len() - 43);
+        if let Some(mask) = mask {
+            // Translate the nonce from the valid backup generation to its truncated successor.
+            mask.apply(5, gen, 0, 0, &mut truncated);
+            mask.apply(5, gen + 1, 0, 0, &mut truncated);
+        }
+        fs::write(
+            backups.join(format!("meta_{:016x}.db.zst", gen + 1)),
+            truncated,
+        )
+        .unwrap();
+        let restored = f.dir.path().join("large-restored");
+        let report = rebuild_meta_from_members(&f.roots, &restored, false).unwrap();
+        assert_eq!(report.used_backup_gen, Some(gen));
+        assert_eq!(report.skipped_corrupt, 1);
+        assert_eq!(report.recovered_files, 512);
+        assert!(report.estimated_meta_bytes > 512 * 1024);
+        let db = Connection::open(restored.join("meta.db")).unwrap();
+        let len: u64 = db
+            .query_row("SELECT length(bytes) FROM payload", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(len, 512 * 1024);
+        assert!(fs::read_dir(restored).unwrap().all(|item| !item
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".rebuild-")));
+    }
+}
+
+#[test]
+fn preview_regenerates_no_parity_and_leaves_all_source_artifacts_byte_exact() {
+    let f = Fixture::with_raid(2, true, CacheMode::WriteThrough, RaidMode::Raid5);
+    let pool = f.open();
+    write(&pool, "protected.bin", &vec![43; 6 * STRIPE]);
+    pool.shutdown().unwrap();
+    f.discard_backup();
+    for root in &f.roots {
+        let parity = root.join("data/parity.par");
+        if parity.exists() {
+            fs::remove_file(parity).unwrap();
+        }
+    }
+    leave_wal(
+        &f.meta,
+        "CREATE TABLE wal_only (v INTEGER); INSERT INTO wal_only VALUES (42);",
+    );
+    for name in ["stage", "tails"] {
+        fs::create_dir_all(f.meta.join(name)).unwrap();
+        fs::write(f.meta.join(name).join("keep"), name).unwrap();
+    }
+    let paths: Vec<_> = std::iter::once(&f.meta).chain(&f.roots).collect();
+    let before: Vec<_> = paths.iter().map(|path| directory_snapshot(path)).collect();
+    let options = RebuildOptions {
+        dry_run: true,
+        force: false,
+    };
+    let preview = rebuild_meta_with_options(&f.roots, &f.meta, options.clone()).unwrap();
+    assert!(
+        preview.dry_run && preview.estimated_meta_bytes > 0 && preview.estimated_parity_bytes > 0
+    );
+    assert_eq!(preview.preserved_backup_dir, None);
+    assert_eq!(
+        before,
+        paths
+            .iter()
+            .map(|path| directory_snapshot(path))
+            .collect::<Vec<_>>()
+    );
+    let absent = f.dir.path().join("absent").join("ssd");
+    rebuild_meta_with_options(&f.roots, &absent, options).unwrap();
+    assert!(!absent.parent().unwrap().exists());
+
+    let mut applied = rebuild_meta_from_members(&f.roots, &f.meta, true).unwrap();
+    assert_eq!(applied.regenerated_parity_groups, 6);
+    assert_eq!(
+        applied.estimated_parity_bytes,
+        preview.estimated_parity_bytes
+    );
+    assert!(applied.preserved_backup_dir.take().is_some());
+    applied.dry_run = true;
+    applied.estimated_meta_bytes = preview.estimated_meta_bytes;
+    assert_eq!(preview, applied);
+}
+
+#[test]
+fn forced_rebuild_preserves_wal_stage_and_tail_and_restores_the_original_pool() {
+    let (f, file) = writeback_recovery_fixture(2, STRIPE, 1);
+    let mut expected = vec![11; STRIPE];
+    expected.extend(vec![22; STRIPE]);
+    expected.extend(b"local tail");
+    let pool = open_recovery_pool(&f, &f.meta);
+    pool.write_at(file.id, (2 * STRIPE) as u64, b"local tail")
+        .unwrap();
+    pool.flush_file(file.id).unwrap();
+    let file = pool.stat_id(file.id).unwrap();
+    pool.shutdown().unwrap();
+    assert!(fs::read_dir(f.meta.join("stage")).unwrap().next().is_some());
+    assert!(fs::read_dir(f.meta.join("tails")).unwrap().next().is_some());
+    leave_wal(
+        &f.meta,
+        "CREATE TABLE wal_only (v INTEGER); INSERT INTO wal_only VALUES (42);",
+    );
+    let stage = directory_snapshot(&f.meta.join("stage"));
+    let tails = directory_snapshot(&f.meta.join("tails"));
+
+    let first = rebuild_meta_from_members(&f.roots, &f.meta, true)
+        .unwrap()
+        .preserved_backup_dir
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(first.join("preservation.json"))
+            .unwrap()
+            .trim(),
+        r#"{"mode":"sqlite_snapshot"}"#
+    );
+    assert!(!first.join("meta.db-wal").exists());
+    let second = rebuild_meta_from_members(&f.roots, &f.meta, true)
+        .unwrap()
+        .preserved_backup_dir
+        .unwrap();
+    assert_ne!(first, second);
+    assert!(!second.join("rebuild_backups").exists());
+    assert_eq!(fs::read_dir(first.parent().unwrap()).unwrap().count(), 2);
+
+    fs::write(f.meta.join("meta.db-wal"), b"stale replacement WAL").unwrap();
+    fs::write(f.meta.join("meta.db-shm"), b"stale replacement SHM").unwrap();
+    fs::remove_dir_all(f.meta.join("stage")).unwrap();
+    fs::remove_dir_all(f.meta.join("tails")).unwrap();
+    restore_preserved_meta_backup(&first, &f.meta).unwrap();
+    assert!(!f.meta.join("meta.db-wal").exists());
+    assert!(!f.meta.join("meta.db-shm").exists());
+    for (name, original) in [("stage", stage), ("tails", tails)] {
+        let bytes = |entries: BTreeMap<_, (_, _)>| {
+            entries
+                .into_iter()
+                .map(|(path, (_, bytes))| (path, bytes))
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(
+            bytes(directory_snapshot(&f.meta.join(name))),
+            bytes(original)
+        );
+    }
+    let db = Connection::open(f.meta.join("meta.db")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT v FROM wal_only", [], |row| row.get::<_, u64>(0))
+            .unwrap(),
+        42
+    );
+    drop(db);
+    let pool = open_recovery_pool(&f, &f.meta);
+    check(&pool, "x.db", &file, &expected);
+    pool.shutdown_with_mode(false).unwrap();
+}
+
+#[test]
+fn forced_rebuild_preserves_and_can_restore_corrupt_metadata_as_raw_files() {
+    let f = Fixture::new(1, false, CacheMode::WriteThrough);
+    let pool = f.open();
+    let data = vec![82; 2 * STRIPE];
+    let file = write(&pool, "file.bin", &data);
+    pool.shutdown().unwrap();
+    let originals = [
+        ("meta.db", b"broken database".as_slice()),
+        ("meta.db-wal", b"old WAL"),
+        ("meta.db-shm", b"old SHM"),
+        ("meta.db-journal", b"old journal"),
+    ];
+    for (name, bytes) in originals {
+        fs::write(f.meta.join(name), bytes).unwrap();
+    }
+    let backup = rebuild_meta_from_members(&f.roots, &f.meta, true)
+        .unwrap()
+        .preserved_backup_dir
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(backup.join("preservation.json"))
+            .unwrap()
+            .trim(),
+        r#"{"mode":"raw_corrupt_files"}"#
+    );
+    for (name, bytes) in originals {
+        assert_eq!(fs::read(backup.join(name)).unwrap(), bytes);
+    }
+    let pool = f.open();
+    check(&pool, "file.bin", &file, &data);
+    pool.shutdown_with_mode(false).unwrap();
+    restore_preserved_meta_backup(&backup, &f.meta).unwrap();
+    for (name, bytes) in originals {
+        assert_eq!(fs::read(f.meta.join(name)).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn forced_rebuild_aborts_when_the_backup_directory_cannot_be_created() {
+    let (f, _) = writeback_recovery_fixture(2, STRIPE, 1);
+    leave_wal(&f.meta, "CREATE TABLE wal_only (v INTEGER);");
+    fs::create_dir_all(f.meta.join("tails")).unwrap();
+    fs::write(f.meta.join("tails/keep"), b"original tail").unwrap();
+    fs::write(f.meta.join("rebuild_backups"), b"blocks directory creation").unwrap();
+    // The persistent lock file is part of the target coordination protocol.
+    fs::File::create(f.meta.join(".rebuild.lock")).unwrap();
+    let before = directory_snapshot(&f.meta);
+    assert!(matches!(
+        rebuild_meta_from_members(&f.roots, &f.meta, true),
+        Err(PoolError::InvalidPoolState(_))
+    ));
+    let mut after = directory_snapshot(&f.meta);
+    let mut before = before;
+    // Creating and removing scratch changes the parent directory timestamp.
+    before.remove(Path::new(""));
+    after.remove(Path::new(""));
+    assert_eq!(before, after);
+}
+
+fn open_recovery_pool(f: &Fixture, meta: &std::path::Path) -> PoolEngine {
+    PoolEngine::open_with_options(
+        &f.roots,
+        PoolOpenOptions {
+            meta_dir_override: Some(meta.to_owned()),
+            destage_grace_ms: Some(60_000),
+            auto_tier_enabled_override: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+fn saved_loss(meta: &std::path::Path, id: u64) -> Vec<(u64, u64)> {
+    let db = Connection::open(meta.join("meta.db")).unwrap();
+    let mut stmt = db
+        .prepare("SELECT offset, len FROM lost_ranges WHERE file_id = ?1 ORDER BY offset")
+        .unwrap();
+    stmt.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn dirty_generations(meta: &std::path::Path, id: u64) -> Vec<(u64, u64)> {
+    let db = Connection::open(meta.join("meta.db")).unwrap();
+    let mut stmt = db.prepare("SELECT stripe_idx, write_gen FROM dirty_stripes WHERE file_id = ?1 ORDER BY stripe_idx").unwrap();
+    stmt.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn writeback_recovery_fixture(
+    initial_stripes: usize,
+    offset: usize,
+    stripes: usize,
+) -> (Fixture, FileEntry) {
+    let f = Fixture::new(2, false, CacheMode::WriteBack);
+    let pool = open_recovery_pool(&f, &f.meta);
+    let initial = write(&pool, "x", &vec![11; initial_stripes * STRIPE]);
+    pool.drain_cache().unwrap();
+    pool.rename("x", "x.db", false).unwrap();
+    assert_eq!(
+        pool.write_at(initial.id, offset as u64, &vec![22; stripes * STRIPE])
+            .unwrap(),
+        stripes * STRIPE
+    );
+    pool.flush_file(initial.id).unwrap();
+    let file = pool.stat_id(initial.id).unwrap();
+    assert_eq!(file.tier, FileTier::HotRule);
+    pool.shutdown().unwrap();
+    let dirty = dirty_generations(&f.meta, file.id);
+    assert_eq!(dirty.len(), stripes);
+    for (i, &(idx, gen)) in dirty.iter().enumerate() {
+        assert_eq!(idx as usize, offset / STRIPE + i);
+        assert!(gen > 0);
+    }
+    (f, file)
+}
+
+#[test]
+fn rebuild_retains_staged_overwrite_and_append_with_ssd() {
+    for offset in [STRIPE, 2 * STRIPE] {
+        let (f, file) = writeback_recovery_fixture(2, offset, 1);
+        let mut expected = vec![11; offset];
+        expected.extend(vec![22; STRIPE]);
+        let runs = if offset == STRIPE { 2 } else { 1 };
+        for _ in 0..runs {
+            let report = rebuild_meta_from_members(&f.roots, &f.meta, true).unwrap();
+            assert_eq!(report.lost_bytes, 0);
+            assert_eq!(report.recovered_files, 1);
+            assert_eq!(report.file_reports.len(), 1);
+            let recovered = &report.file_reports[0];
+            assert_eq!(recovered.file_id, file.id);
+            assert_eq!(recovered.path, "x.db");
+            assert_eq!(recovered.status, FileRecoveryStatus::Recovered);
+            assert_eq!(recovered.size, expected.len() as u64);
+            assert_eq!(recovered.lost_bytes, Some(0));
+            assert!(recovered.lost_ranges.is_empty());
+            assert!(recovered.evidence_gen.is_some());
+            assert_eq!(dirty_generations(&f.meta, file.id).len(), 1);
+            let pool = open_recovery_pool(&f, &f.meta);
+            check(&pool, "x.db", &file, &expected);
+            pool.shutdown_with_mode(false).unwrap();
+        }
+    }
+}
+
+#[test]
+fn rebuild_reports_missing_or_stale_stripe_without_ssd() {
+    for (offset, kind) in [
+        (STRIPE, LostRangeKind::StaleUsbAvailable),
+        (2 * STRIPE, LostRangeKind::Missing),
+    ] {
+        let (f, file) = writeback_recovery_fixture(2, offset, 1);
+        let restored = f.dir.path().join("without-ssd");
+        let report = rebuild_meta_from_members(&f.roots, &restored, false).unwrap();
+        assert_eq!(report.partial_files, 1);
+        assert_eq!(report.lost_bytes, STRIPE as u64);
+        assert_eq!(report.lost_ranges.len(), 1);
+        let lost = &report.lost_ranges[0];
+        assert_eq!(
+            (lost.file_id, lost.offset, lost.len, lost.kind),
+            (file.id, offset as u64, STRIPE as u64, kind)
+        );
+        let recovered = &report.file_reports[0];
+        assert_eq!(recovered.status, FileRecoveryStatus::PartialLoss);
+        assert_eq!(recovered.lost_ranges, report.lost_ranges);
+        assert_eq!(recovered.lost_bytes, Some(STRIPE as u64));
+        assert_eq!(
+            recovered.notes.contains(&"stale_usb_available".into()),
+            kind == LostRangeKind::StaleUsbAvailable
+        );
+        let saved = [(offset as u64, STRIPE as u64)];
+        for _ in 0..2 {
+            assert_eq!(saved_loss(&restored, file.id), saved);
+            let pool = open_recovery_pool(&f, &restored);
+            assert_eq!(
+                pool.stat_path("x.db").unwrap().size,
+                (offset + STRIPE) as u64
+            );
+            let mut prefix = vec![0; offset];
+            assert_eq!(pool.read_at(file.id, 0, &mut prefix).unwrap(), offset);
+            assert_eq!(prefix, vec![11; offset]);
+            let mut data = vec![0; STRIPE];
+            assert!(matches!(
+                pool.read_at(file.id, offset as u64, &mut data),
+                Err(PoolError::InvalidPoolState(_))
+            ));
+            if kind == LostRangeKind::StaleUsbAvailable {
+                assert_eq!(
+                    pool.read_stale_at(file.id, offset as u64, &mut data)
+                        .unwrap(),
+                    STRIPE
+                );
+                assert_eq!(data, vec![11; STRIPE]);
+            }
+            assert!(matches!(
+                pool.write_at(file.id, offset as u64, &[8; 100]),
+                Err(PoolError::InvalidPoolState(_))
+            ));
+            assert_eq!(saved_loss(&restored, file.id), saved);
+            pool.shutdown_with_mode(false).unwrap();
+        }
+    }
+}
+
+#[test]
+fn rebuild_distinguishes_stale_only_from_adjacent_missing_bytes() {
+    for stripes in [1, 2] {
+        let (f, file) = writeback_recovery_fixture(1, 0, stripes);
+        let restored = f.dir.path().join("without-ssd");
+        let report = rebuild_meta_from_members(&f.roots, &restored, false).unwrap();
+        let info = &report.file_reports[0];
+        assert_eq!(info.lost_ranges[0].kind, LostRangeKind::StaleUsbAvailable);
+        assert_eq!(info.lost_ranges[0].len, STRIPE as u64);
+        assert_eq!(info.lost_bytes, Some((stripes * STRIPE) as u64));
+        assert_eq!(
+            saved_loss(&restored, file.id),
+            [(0, (stripes * STRIPE) as u64)]
+        );
+        if stripes == 1 {
+            assert_eq!(report.stale_only_files, 1);
+            assert_eq!(info.status, FileRecoveryStatus::StaleOnly);
+        } else {
+            assert_eq!(report.partial_files, 1);
+            assert_eq!(info.status, FileRecoveryStatus::PartialLoss);
+            assert_eq!(info.lost_ranges[1].kind, LostRangeKind::Missing);
+            assert_eq!(info.lost_ranges[1].offset, STRIPE as u64);
+        }
+        let pool = open_recovery_pool(&f, &restored);
+        let mut data = vec![0; STRIPE];
+        assert!(matches!(
+            pool.read_at(file.id, 0, &mut data),
+            Err(PoolError::InvalidPoolState(_))
+        ));
+        assert_eq!(pool.read_stale_at(file.id, 0, &mut data).unwrap(), STRIPE);
+        assert_eq!(data, vec![11; STRIPE]);
+        pool.shutdown_with_mode(false).unwrap();
+    }
+}
+
+#[test]
+fn rebuild_chooses_newer_destage_over_old_staging_file() {
+    let (f, file) = writeback_recovery_fixture(2, STRIPE, 1);
+    let stage_path = stage_file(&f, file.id);
+    let old_stage = fs::read(&stage_path).unwrap();
+    let old_backup: Vec<_> = f
+        .roots
+        .iter()
+        .flat_map(|root| {
+            fs::read_dir(root.join("meta_backups"))
+                .unwrap()
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    let data = fs::read(&path).unwrap();
+                    (path, data)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let old_gen = dirty_generations(&f.meta, file.id)[0].1;
+    let pool = open_recovery_pool(&f, &f.meta);
+    pool.write_at(file.id, STRIPE as u64, &vec![33; STRIPE])
+        .unwrap();
+    pool.flush_file(file.id).unwrap();
+    assert!(dirty_generations(&f.meta, file.id)[0].1 > old_gen);
+    pool.rename("x.db", "destaging", false).unwrap();
+    pool.drain_cache().unwrap();
+    pool.shutdown().unwrap();
+    assert!(dirty_generations(&f.meta, file.id).is_empty());
+    f.discard_backup();
+    for (path, data) in old_backup {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
+    }
+    fs::create_dir_all(stage_path.parent().unwrap()).unwrap();
+    fs::write(stage_path, old_stage).unwrap();
+    let report = rebuild_meta_from_members(&f.roots, &f.meta, true).unwrap();
+    assert_eq!(report.lost_bytes, 0);
+    assert_eq!(report.file_reports[0].status, FileRecoveryStatus::Recovered);
+    assert!(report.file_reports[0].evidence_gen.unwrap() > old_gen);
+    assert!(dirty_generations(&f.meta, file.id).is_empty());
+    let pool = open_recovery_pool(&f, &f.meta);
+    let mut actual = vec![0; 2 * STRIPE];
+    assert_eq!(pool.read_at(file.id, 0, &mut actual).unwrap(), actual.len());
+    assert_eq!(&actual[..STRIPE], vec![11; STRIPE]);
+    assert_eq!(&actual[STRIPE..], vec![33; STRIPE]);
+    pool.shutdown_with_mode(false).unwrap();
+}
+
+fn stage_file(f: &Fixture, id: u64) -> PathBuf {
+    f.meta
+        .join("stage")
+        .join(format!("{:02x}/{id:016x}.stg", id & 0xff))
+}
+
+#[test]
+fn rebuild_distinguishes_truncated_stage_from_missing_old_usb_extent() {
+    let (f, file) = writeback_recovery_fixture(1, 0, 1);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(stage_file(&f, file.id))
+        .unwrap()
+        .set_len(STRIPE as u64 - 1)
+        .unwrap();
+    let loss = rebuild_meta_from_members(&f.roots, &f.meta, true).unwrap();
+    assert_eq!(loss.stale_only_files, 1);
+    assert_eq!(loss.lost_ranges[0].kind, LostRangeKind::StaleUsbAvailable);
+
+    let (f, file) = writeback_recovery_fixture(1, 0, 1);
+    let old_shard = f
+        .roots
+        .iter()
+        .map(|root| shard_path(root, file.id))
+        .find(|path| path.is_file())
+        .unwrap();
+    fs::remove_file(old_shard).unwrap();
+    let report = rebuild_meta_from_members(&f.roots, &f.meta, true).unwrap();
+    assert_eq!(report.recovered_files, 1);
+    assert_eq!(report.skipped_corrupt, 0);
+    assert!(report.lost_ranges.is_empty());
+    let pool = open_recovery_pool(&f, &f.meta);
+    check(&pool, "x.db", &file, &vec![22; STRIPE]);
+    pool.shutdown_with_mode(false).unwrap();
+}
+
+#[test]
+fn rebuild_reads_legacy_pending_rows_without_generations() {
+    let (f, file) = writeback_recovery_fixture(2, STRIPE, 1);
+    let scratch = f.dir.path().join("legacy-backup.db");
+    for root in &f.roots {
+        for entry in fs::read_dir(root.join("meta_backups")).unwrap() {
+            let path = entry.unwrap().path();
+            if !path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".db.zst")
+            {
+                continue;
+            }
+            let data = zstd::stream::decode_all(fs::File::open(&path).unwrap()).unwrap();
+            fs::write(&scratch, data).unwrap();
+            let db = Connection::open(&scratch).unwrap();
+            db.execute("ALTER TABLE dirty_stripes DROP COLUMN write_gen", [])
+                .unwrap();
+            db.execute("ALTER TABLE dirty_stripes DROP COLUMN crc32", [])
+                .unwrap();
+            drop(db);
+            let old_backup =
+                zstd::stream::encode_all(fs::File::open(&scratch).unwrap(), 0).unwrap();
+            fs::write(path, old_backup).unwrap();
+        }
+    }
+    let report = rebuild_meta_from_members(&f.roots, &f.meta, true).unwrap();
+    assert!(report.used_backup_gen.is_some());
+    assert_eq!(report.lost_bytes, 0);
+    assert_eq!(dirty_generations(&f.meta, file.id), [(1, 0)]);
+    assert_eq!(report.unverifiable_files, 1);
+    assert_eq!(report.file_reports[0].status, FileRecoveryStatus::Unverifiable);
+    assert!(report.file_reports[0].notes.iter().any(|note| note == "unverified_legacy_stage"));
+    let pool = open_recovery_pool(&f, &f.meta);
+    let mut expected = vec![11; STRIPE];
+    expected.extend(vec![22; STRIPE]);
+    check(&pool, "x.db", &file, &expected);
+    pool.shutdown_with_mode(false).unwrap();
+}
 
 struct Fixture {
     dir: tempfile::TempDir,
@@ -43,6 +651,7 @@ impl Fixture {
             meta_dir: Some(meta.clone()),
             stripe_size: STRIPE,
             raid_mode,
+            allow_shared_device_for_test: true,
             reserve_percent: 0,
             payload_mask: masked,
             cache_mode: mode,
@@ -267,11 +876,11 @@ fn scan_without_backup(masked: bool) {
     assert_eq!(report.recovered_stripes, 2);
     assert_eq!(report.skipped_corrupt, 0);
     let db = Connection::open(f.meta.join("meta.db")).unwrap();
-    let zero: (u8, u64, u64) = db.query_row(
-        "SELECT codec, disk_offset, stored_len FROM stripe_map WHERE file_id = ?1 AND stripe_idx = 1",
-        [large.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    let zero: (u64, u64) = db.query_row(
+        "SELECT start_stripe, stripe_count FROM zero_ranges WHERE file_id = ?1",
+        [large.id], |r| Ok((r.get(0)?, r.get(1)?)),
     ).unwrap();
-    assert_eq!(zero, (3, 0, 0));
+    assert_eq!(zero, (1, 1));
     drop(db);
 
     let pool = f.open();
@@ -311,6 +920,7 @@ fn keeps_latest_stripes_through_compaction_and_member_evacuation() {
     // A subsequent overwrite leaves two physical generations for the same stripe.
     data[..STRIPE].fill(0x54);
     pool.write_at(original.id, 0, &data[..STRIPE]).unwrap();
+    let latest = pool.stat_id(original.id).unwrap();
     pool.shutdown().unwrap();
 
     f.discard_backup();
@@ -325,7 +935,7 @@ fn keeps_latest_stripes_through_compaction_and_member_evacuation() {
         },
     )
     .unwrap();
-    check(&recovery, "overwritten", &original, &data);
+    check(&recovery, "overwritten", &latest, &data);
     recovery.shutdown_with_mode(false).unwrap();
 
     let destination = f.dir.path().join("other");
@@ -494,6 +1104,24 @@ fn raid0_rebuild_reports_missing_data_and_preserves_sparse_stripes() {
     let original = write(&pool, "partial", &data);
     let sparse = write(&pool, "sparse", &vec![0; 6 * STRIPE]);
     pool.shutdown().unwrap();
+    let missing_indices: Vec<u64> = {
+        let db = Connection::open(f.meta.join("meta.db")).unwrap();
+        let mut stmt = db.prepare(
+            "SELECT stripe_idx FROM stripe_map WHERE file_id = ?1 AND disk_idx = 1 ORDER BY stripe_idx",
+        ).unwrap();
+        stmt.query_map([original.id], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let mut expected: Vec<(u64, u64)> = Vec::new();
+    for &idx in &missing_indices {
+        let offset = idx * STRIPE as u64;
+        match expected.last_mut() {
+            Some((start, len)) if *start + *len == offset => *len += STRIPE as u64,
+            _ => expected.push((offset, STRIPE as u64)),
+        }
+    }
     let restored = f.dir.path().join("restored");
     let members = &f.roots[..1];
     let report = rebuild_meta_from_members(members, &restored, false).unwrap();
@@ -501,7 +1129,14 @@ fn raid0_rebuild_reports_missing_data_and_preserves_sparse_stripes() {
     assert_eq!(report.recovered_files, 1);
     assert_eq!(report.partial_files, 1);
     assert_eq!(report.lost_bytes, 3 * STRIPE as u64);
-    assert_eq!(report.lost_ranges.len(), 3);
+    assert_eq!(
+        report
+            .lost_ranges
+            .iter()
+            .map(|r| (r.offset, r.len))
+            .collect::<Vec<_>>(),
+        expected
+    );
     let pool = PoolEngine::open_with_options(
         members,
         PoolOpenOptions {
@@ -513,10 +1148,13 @@ fn raid0_rebuild_reports_missing_data_and_preserves_sparse_stripes() {
     let mut buf = vec![1; data.len()];
     assert_eq!(pool.read_at(sparse.id, 0, &mut buf).unwrap(), buf.len());
     assert!(buf.iter().all(|&byte| byte == 0));
-    assert_eq!(pool.scrub_with_repair(false).unwrap().errors.len(), 3);
+    assert_eq!(
+        pool.scrub_with_repair(false).unwrap().errors.len(),
+        expected.len()
+    );
     for offset in (0..data.len()).step_by(STRIPE) {
         let result = pool.read_at(original.id, offset as u64, &mut buf[..STRIPE]);
-        if report.lost_ranges.iter().any(|r| r.offset == offset as u64) {
+        if missing_indices.contains(&((offset / STRIPE) as u64)) {
             assert!(matches!(result, Err(PoolError::InvalidPoolState(_))));
         } else {
             assert_eq!(result.unwrap(), STRIPE);
@@ -817,19 +1455,12 @@ fn repairing_first_stripe_does_not_hide_later_stripe_in_same_lost_range() {
     let report = rebuild_meta_from_members(&f.roots, &restored, false).unwrap();
     assert_eq!(report.partial_files, 1);
     assert_eq!(report.lost_bytes, 2 * STRIPE as u64);
-    assert_eq!(report.lost_ranges.len(), 2);
-
-    // Rebuild records individual unreadable stripes; coalesce those adjacent
-    // records to exercise the supported multi-stripe lost-range shape.
-    let db = Connection::open(restored.join("meta.db")).unwrap();
-    db.execute("DELETE FROM lost_ranges WHERE file_id = ?1", [original.id])
-        .unwrap();
-    db.execute(
-        "INSERT INTO lost_ranges (file_id, offset, len) VALUES (?1, ?2, ?3)",
-        rusqlite::params![original.id, STRIPE as u64, 2 * STRIPE as u64],
-    )
-    .unwrap();
-    drop(db);
+    assert_eq!(report.lost_ranges.len(), 1);
+    assert_eq!(report.lost_ranges[0].len, 2 * STRIPE as u64);
+    assert_eq!(
+        saved_loss(&restored, original.id),
+        [(STRIPE as u64, 2 * STRIPE as u64)]
+    );
 
     let pool = PoolEngine::open_with_options(
         &f.roots,
@@ -887,4 +1518,301 @@ fn raid5_rebuild_uses_backup_parity_when_a_member_is_missing() {
     .unwrap();
     check(&pool, "protected", &file, &data);
     pool.shutdown().unwrap();
+}
+
+#[test]
+fn recovery_log_preserves_zero_suffix_all_zero_and_regrown_data() {
+    let f = Fixture::new(1, false, CacheMode::WriteThrough);
+    let pool = f.open();
+    let mut suffix_data = vec![7; 3 * STRIPE];
+    suffix_data[2 * STRIPE..].fill(0);
+    let suffix = write(&pool, "suffix", &suffix_data);
+    let all_zero = write(&pool, "all-zero", &vec![0; 3 * STRIPE]);
+    let regrown = write(&pool, "regrown", &vec![9; 3 * STRIPE]);
+    let old_shard = shard_path(&f.roots[0], regrown.id);
+    let old_data = fs::read(&old_shard).unwrap();
+    pool.set_file_size(regrown.id, STRIPE as u64).unwrap();
+    let regrown = pool.set_file_size(regrown.id, (3 * STRIPE) as u64).unwrap();
+    pool.shutdown().unwrap();
+    // Simulate an offline member retaining superseded frames.
+    fs::write(old_shard, old_data).unwrap();
+
+    f.discard_backup();
+    fs::remove_file(f.meta.join("meta.db")).unwrap();
+    let report = rebuild_meta_from_members(&f.roots, &f.meta, false).unwrap();
+    assert_eq!(report.recovered_files, 3);
+    assert_eq!(report.lost_bytes, 0);
+    assert!(report.file_reports.iter().all(|file|
+        file.status == FileRecoveryStatus::Recovered && file.size == (3 * STRIPE) as u64));
+
+    let pool = f.open();
+    check(&pool, "suffix", &suffix, &suffix_data);
+    check(&pool, "all-zero", &all_zero, &vec![0; 3 * STRIPE]);
+    let mut expected = vec![0; 3 * STRIPE];
+    expected[..STRIPE].fill(9);
+    check(&pool, "regrown", &regrown, &expected);
+    pool.shutdown_with_mode(false).unwrap();
+}
+
+#[test]
+fn recovery_log_delete_survives_a_stale_shard_and_torn_log_suffix() {
+    let f = Fixture::new(1, true, CacheMode::WriteThrough);
+    let pool = f.open();
+    let file = write(&pool, "deleted", &vec![9; STRIPE]);
+    let path = shard_path(&f.roots[0], file.id);
+    let old = fs::read(&path).unwrap();
+    pool.delete_path("deleted").unwrap();
+    pool.shutdown().unwrap();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, old).unwrap();
+    std::io::Write::write_all(
+        &mut fs::OpenOptions::new().append(true).open(f.roots[0].join("data/file_meta.log")).unwrap(),
+        b"USBFREC1",
+    ).unwrap();
+    f.discard_backup();
+    let restored = f.dir.path().join("restored");
+    let report = rebuild_meta_from_members(&f.roots, &restored, false).unwrap();
+    assert!(report.file_reports.is_empty());
+    assert!(report.skipped_corrupt >= 1);
+    let pool = open_recovery_pool(&f, &restored);
+    assert!(matches!(pool.stat_path("deleted"), Err(PoolError::NotFound)));
+    assert!(pool.create_file("new", 0).unwrap().id > file.id);
+    pool.shutdown_with_mode(false).unwrap();
+}
+
+#[test]
+fn rebuild_does_not_invent_loss_bytes_for_legacy_length() {
+    let f = Fixture::new(1, false, CacheMode::WriteThrough);
+    let pool = f.open();
+    let mut data = vec![7; 3 * STRIPE];
+    data[2 * STRIPE..].fill(0);
+    write(&pool, "legacy", &data);
+    pool.shutdown().unwrap();
+    f.discard_backup();
+    fs::remove_file(f.roots[0].join("data/file_meta.log")).unwrap();
+    let report = rebuild_meta_from_members(&f.roots, &f.dir.path().join("restored"), false).unwrap();
+    let file = &report.file_reports[0];
+    assert_eq!(file.size, (2 * STRIPE) as u64);
+    assert_eq!(file.status, FileRecoveryStatus::Unverifiable);
+    assert_eq!(file.lost_bytes, None);
+    assert_eq!(report.unverifiable_files, 1);
+    assert!(report.loss_bytes_unknown);
+    assert!(file.notes.iter().any(|note| note == "length_unverified_without_backup"));
+}
+
+fn physical_stripe(f: &Fixture, id: u64, idx: usize) -> (PathBuf, usize) {
+    let meta = Connection::open(f.meta.join("meta.db")).unwrap();
+    let (disk, offset): (usize, usize) = meta.query_row(
+        "SELECT disk_idx, disk_offset FROM stripe_map WHERE file_id = ?1 AND stripe_idx = ?2",
+        rusqlite::params![id, idx],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    (shard_path(&f.roots[disk], id), offset)
+}
+
+#[test]
+fn p2_crc_valid_compressed_damage_is_reported_as_loss() {
+    for masked in [false, true] {
+        let f = Fixture::new(1, masked, CacheMode::WriteThrough);
+        let pool = f.open();
+        let mask = pool
+            .manifest()
+            .payload_mask_key
+            .as_deref()
+            .map(|key| usbpool_core::PayloadMask::from_hex(key).unwrap());
+        let file = write(&pool, "invalid-lz4", &vec![7; 3 * STRIPE]);
+        pool.shutdown().unwrap();
+        let (path, offset) = physical_stripe(&f, file.id, 1);
+        let mut bytes = fs::read(&path).unwrap();
+        let header_start = offset - 44;
+        let codec = match bytes[header_start + 8] {
+            1 => bytes[header_start + 10],
+            2 => bytes[header_start + 9] & 0x07,
+            version => panic!("unexpected stripe frame version {version}"),
+        };
+        assert_eq!(codec, usbpool_core::StoredCodec::Lz4 as u8);
+        let len = u32::from_le_bytes(bytes[offset - 8..offset - 4].try_into().unwrap()) as usize;
+        let mut payload = vec![0; len];
+        assert!(usbpool_core::compress::decompress_stripe(
+            usbpool_core::StoredCodec::Lz4,
+            &payload,
+            STRIPE,
+            &mut [0; STRIPE],
+        )
+        .is_err());
+        if let Some(mask) = mask {
+            mask.apply(
+                usbpool_core::mask::DOMAIN_STRIPE,
+                file.id,
+                1,
+                0,
+                &mut payload,
+            );
+        }
+        let mut crc = !0u32;
+        for &byte in &payload {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+            }
+        }
+        let crc = !crc;
+        bytes[offset - 4..offset].copy_from_slice(&crc.to_le_bytes());
+        if bytes[header_start + 8] == 2 {
+            let mut hcrc = 0xffffu16;
+            for &byte in bytes[header_start..header_start + 10]
+                .iter()
+                .chain(&bytes[header_start + 12..offset])
+            {
+                hcrc ^= u16::from(byte) << 8;
+                for _ in 0..8 {
+                    let feedback = (hcrc >> 15).wrapping_neg() & 0x755b;
+                    hcrc = (hcrc << 1) ^ feedback;
+                }
+            }
+            bytes[header_start + 10..header_start + 12].copy_from_slice(&hcrc.to_le_bytes());
+        }
+        bytes[offset..offset + len].copy_from_slice(&payload);
+        fs::write(path, bytes).unwrap();
+        f.discard_backup();
+        fs::remove_file(f.meta.join("meta.db")).unwrap();
+
+        let report = rebuild_meta_from_members(&f.roots, &f.meta, false).unwrap();
+        assert_eq!(report.skipped_corrupt, 1);
+        assert_eq!(report.recovered_stripes, 2);
+        assert_eq!(report.lost_ranges.len(), 1);
+        let lost = &report.lost_ranges[0];
+        assert_eq!(
+            (lost.offset, lost.len, lost.kind),
+            (STRIPE as u64, STRIPE as u64, LostRangeKind::Missing)
+        );
+        let db = Connection::open(f.meta.join("meta.db")).unwrap();
+        let ranges: u64 = db
+            .query_row("SELECT count(*) FROM zero_ranges", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(ranges, 0);
+        drop(db);
+        let pool = f.open();
+        for idx in [0, 2] {
+            let mut buf = [0; STRIPE];
+            assert_eq!(
+                pool.read_at(file.id, (idx * STRIPE) as u64, &mut buf)
+                    .unwrap(),
+                STRIPE
+            );
+            assert_eq!(buf, [7; STRIPE]);
+        }
+        assert!(pool.read_at(file.id, STRIPE as u64, &mut [0]).is_err());
+        pool.shutdown_with_mode(false).unwrap();
+    }
+}
+
+#[test]
+fn rebuild_recovers_stripes_after_middle_payload_or_header_damage() {
+    for header in [false, true] {
+        let f = Fixture::new(1, false, CacheMode::WriteThrough);
+        let pool = f.open();
+        let file = write(&pool, "damaged", &vec![7; 3 * STRIPE]);
+        pool.shutdown().unwrap();
+        let (path, offset) = physical_stripe(&f, file.id, 1);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[if header { offset - 8 } else { offset }] ^= 1;
+        fs::write(path, bytes).unwrap();
+        f.discard_backup();
+        fs::remove_file(f.meta.join("meta.db")).unwrap();
+        let report = rebuild_meta_from_members(&f.roots, &f.meta, false).unwrap();
+        assert!(report.skipped_corrupt >= 1);
+        assert_eq!(report.file_reports[0].size, (3 * STRIPE) as u64);
+        assert_eq!(report.file_reports[0].status, FileRecoveryStatus::PartialLoss);
+        assert_eq!(report.lost_ranges.len(), 1);
+        let lost = &report.lost_ranges[0];
+        assert_eq!((lost.offset, lost.len, lost.kind),
+            (STRIPE as u64, STRIPE as u64, LostRangeKind::Missing));
+        let pool = f.open();
+        for idx in [0, 2] {
+            let mut buf = vec![0; STRIPE];
+            assert_eq!(pool.read_at(file.id, (idx * STRIPE) as u64, &mut buf).unwrap(), STRIPE);
+            assert_eq!(buf, vec![7; STRIPE]);
+        }
+        assert!(matches!(pool.read_at(file.id, STRIPE as u64, &mut [0]), Err(PoolError::InvalidPoolState(_))));
+        pool.shutdown_with_mode(false).unwrap();
+    }
+}
+
+#[test]
+fn rebuild_ignores_corrupt_superseded_frame() {
+    let f = Fixture::new(1, false, CacheMode::WriteThrough);
+    let pool = f.open();
+    let file = write(&pool, "overwritten", &vec![7; 3 * STRIPE]);
+    let (path, old_offset) = physical_stripe(&f, file.id, 1);
+    pool.write_at(file.id, STRIPE as u64, &vec![9; STRIPE]).unwrap();
+    let file = pool.stat_id(file.id).unwrap();
+    pool.shutdown().unwrap();
+    let (_, new_offset) = physical_stripe(&f, file.id, 1);
+    assert_ne!(old_offset, new_offset);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[old_offset] ^= 1;
+    fs::write(path, bytes).unwrap();
+    f.discard_backup();
+    let restored = f.dir.path().join("restored");
+    let report = rebuild_meta_from_members(&f.roots, &restored, false).unwrap();
+    assert!(report.skipped_corrupt >= 1);
+    assert_eq!(report.lost_bytes, 0);
+    let pool = open_recovery_pool(&f, &restored);
+    let mut expected = vec![7; 3 * STRIPE];
+    expected[STRIPE..2 * STRIPE].fill(9);
+    check(&pool, "overwritten", &file, &expected);
+    pool.shutdown_with_mode(false).unwrap();
+}
+
+#[test]
+fn rebuild_keeps_verified_raid5_protection_for_corrupt_middle_stripe() {
+    let f = Fixture::with_raid(3, true, CacheMode::WriteThrough, RaidMode::Raid5);
+    let pool = f.open();
+    let data = vec![7; 5 * STRIPE];
+    let file = write(&pool, "protected", &data);
+    pool.shutdown().unwrap();
+    let (path, offset) = physical_stripe(&f, file.id, 2);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[offset] ^= 1;
+    fs::write(path, bytes).unwrap();
+
+    let restored = f.dir.path().join("restored");
+    let report = rebuild_meta_from_members(&f.roots, &restored, false).unwrap();
+    assert!(report.skipped_corrupt >= 1);
+    assert_eq!(report.lost_bytes, 0);
+    let pool = open_recovery_pool(&f, &restored);
+    check(&pool, "protected", &file, &data);
+    pool.shutdown_with_mode(false).unwrap();
+}
+
+#[test]
+fn rebuild_rejects_same_length_stage_bitflip_and_old_stage_snapshot() {
+    for old_stage in [false, true] {
+        let (f, file) = writeback_recovery_fixture(2, STRIPE, 1);
+        let path = stage_file(&f, file.id);
+        if old_stage {
+            let old = fs::read(&path).unwrap();
+            let pool = open_recovery_pool(&f, &f.meta);
+            pool.write_at(file.id, STRIPE as u64, &vec![33; STRIPE]).unwrap();
+            pool.flush_file(file.id).unwrap();
+            pool.shutdown().unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().len(), old.len() as u64);
+            fs::write(&path, old).unwrap();
+        } else {
+            let mut data = fs::read(&path).unwrap();
+            data[STRIPE] ^= 1;
+            fs::write(&path, data).unwrap();
+        }
+
+        let pool = open_recovery_pool(&f, &f.meta);
+        assert!(matches!(pool.read_at(file.id, STRIPE as u64, &mut [0]),
+            Err(PoolError::InvalidPoolState(message)) if message.contains("corrupted SSD stage stripe")));
+        pool.shutdown_with_mode(false).unwrap();
+        let report = rebuild_meta_from_members(&f.roots, &f.meta, true).unwrap();
+        assert!(report.skipped_corrupt >= 1);
+        assert_eq!(report.lost_bytes, STRIPE as u64);
+        assert_eq!(report.lost_ranges[0].kind, LostRangeKind::StaleUsbAvailable);
+        assert!(dirty_generations(&f.meta, file.id).is_empty());
+    }
 }

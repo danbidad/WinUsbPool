@@ -1,11 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{PayloadMask, PoolError, Result};
+use crate::{MemberDeviceIdentity, PayloadMask, PoolError, Result};
 
 pub const FORMAT_VERSION: u32 = 4;
 pub const APP_DATA_DIR: &str = "winusbpool";
@@ -21,6 +21,8 @@ pub const DEFAULT_COMPRESSION_LEVEL: i32 = 3;
 pub const DEFAULT_DESTAGE_GRACE_SECS: u64 = 15;
 pub const DEFAULT_DESTAGE_GRACE_MS: u64 = DEFAULT_DESTAGE_GRACE_SECS * 1000;
 pub const DEFAULT_RESERVE_PERCENT: u8 = 15;
+pub const MIN_PACK_REPLICATION: u8 = 1;
+pub const MAX_PACK_REPLICATION: u8 = 2;
 pub const DEFAULT_USB_SPEED_LIMIT_PERCENT: u8 = 100;
 pub const DEFAULT_USB_SPEED_FULL_GRACE_MS: u64 = 10_000;
 pub const DEFAULT_USB_SPEED_RAMP_MS: u64 = 20_000;
@@ -185,10 +187,14 @@ pub struct PoolInitOptions {
     pub auto_tier: AutoTierConfig,
     pub payload_mask: bool,
     pub pack_replication: u8,
+    /// Allow a protected pool on shared or unidentified devices in tests.
+    pub allow_shared_device_for_test: bool,
+    /// Substitute device identities for test member roots.
+    pub device_identity_overrides: BTreeMap<PathBuf, MemberDeviceIdentity>,
 }
 
 fn default_pack_replication() -> u8 {
-    1
+    MIN_PACK_REPLICATION
 }
 
 impl Default for PoolInitOptions {
@@ -212,12 +218,16 @@ impl Default for PoolInitOptions {
             auto_tier: AutoTierConfig::default(),
             payload_mask: true,
             pack_replication: default_pack_replication(),
+            allow_shared_device_for_test: false,
+            device_identity_overrides: BTreeMap::new(),
         }
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct PoolOpenOptions {
+    /// Substitute device identities for test member roots.
+    pub device_identity_overrides: BTreeMap<PathBuf, MemberDeviceIdentity>,
     pub meta_dir_override: Option<PathBuf>,
     pub compression_override: Option<CompressionCodec>,
     pub cache_mode_override: Option<CacheMode>,
@@ -234,6 +244,8 @@ pub struct PoolOpenOptions {
     pub destage_cooldown_ms_override: Option<u64>,
     pub cold_after_secs_override: Option<u64>,
     pub auto_tier_enabled_override: Option<bool>,
+    /// Use measured write throughput for placement. Defaults to false.
+    pub throughput_placement: Option<bool>,
 }
 
 pub(crate) fn default_retry_delays() -> Vec<Duration> {

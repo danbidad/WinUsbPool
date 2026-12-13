@@ -2,16 +2,267 @@
 
 use std::{
     fs::{self, OpenOptions},
+    path::Path,
     sync::atomic::AtomicBool,
     time::{Duration, UNIX_EPOCH},
 };
 
 #[path = "phase3b/windows_test_support.rs"]
 mod windows_test_support;
-use usbpool_win::backup::{backup_volume_data, restore_volume_data};
+use serde_json::{json, Value};
+use tempfile::tempdir;
+use usbpool_win::{
+    backup::{
+        backup_volume_data, inspect_reviewed_data, restore_volume_data,
+        restore_volume_data_with_policy, verify_backup_contents, BackupManifest,
+        BackupVerificationLevel, CURRENT_MANIFEST_VERSION,
+    },
+    WinError,
+};
 use windows_test_support::{cross_volume_dirs, CROSS_VOLUME_REQUIREMENT};
 
 const GUID: &str = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\";
+
+fn manifest_fixture(data_dir: &Path) -> Value {
+    const PAYLOAD: &[u8] = b"before";
+    const PAYLOAD_SHA256: &str = "6db7d803e74f1ffa7d8f5adc0bf95b3e15bf4c8373fffadf546227cc6c6742cb";
+    fs::create_dir_all(data_dir.join("Photos")).unwrap();
+    fs::write(data_dir.join("Photos/Payload.bin"), PAYLOAD).unwrap();
+    let report = inspect_reviewed_data(data_dir, &AtomicBool::new(false)).unwrap();
+    json!({
+        "source_root": data_dir.with_file_name("source"),
+        "volume_guid": GUID,
+        "label": "manifest-policy",
+        "backup_dir": data_dir.parent().unwrap(),
+        "data_dir": data_dir,
+        "created_at": "2026-12-12",
+        "file_count": report.user_file_count,
+        "dir_count": report.user_dir_count,
+        "total_bytes": report.user_total_bytes,
+        "manifest_version": CURRENT_MANIFEST_VERSION,
+        "required_verification": BackupVerificationLevel::ContentHashes,
+        "source_fingerprint": report.fingerprint,
+        "entries": [
+            {"relative_path": "Photos", "is_dir": true, "size": 0},
+            {
+                "relative_path": "Photos/Payload.bin",
+                "is_dir": false,
+                "size": PAYLOAD.len(),
+                "sha256": PAYLOAD_SHA256,
+            },
+        ],
+    })
+}
+
+#[test]
+fn hash_manifest_versions_verify_and_restore_with_content_hashes() {
+    let temp = tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let manifest_path = temp.path().join("backup_manifest.json");
+    let cancel = AtomicBool::new(false);
+    let latest = manifest_fixture(&data_dir);
+    let hashes = BackupVerificationLevel::ContentHashes;
+    let mut unversioned = latest.clone();
+    let fields = unversioned.as_object_mut().unwrap();
+    fields.remove("manifest_version");
+    fields.remove("required_verification");
+    let fingerprint = fields["source_fingerprint"].as_str().unwrap();
+    fields.insert(
+        "source_fingerprint".into(),
+        json!(format!("full:{fingerprint}")),
+    );
+
+    for (version, value) in [("unversioned", unversioned), ("v2", latest)] {
+        let destination = temp.path().join(version);
+        fs::create_dir(&destination).unwrap();
+        fs::write(&manifest_path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let (manifest, level) =
+            BackupManifest::load_with_verification_level(&manifest_path).unwrap();
+        assert_eq!(level, hashes);
+        assert_eq!(verify_backup_contents(&manifest, &cancel).unwrap(), hashes);
+        assert_eq!(
+            restore_volume_data_with_policy(&manifest, &destination, true, &cancel, |_| {})
+                .unwrap(),
+            hashes
+        );
+        assert_eq!(
+            fs::read(destination.join("Photos/Payload.bin")).unwrap(),
+            b"before"
+        );
+    }
+
+    let (manifest, _) = BackupManifest::load_with_verification_level(&manifest_path).unwrap();
+    fs::write(data_dir.join("Photos/Payload.bin"), b"after!").unwrap();
+    assert!(verify_backup_contents(&manifest, &cancel).is_err());
+    let destination = temp.path().join("invalid");
+    fs::create_dir(&destination).unwrap();
+    assert!(restore_volume_data(&manifest, &destination, &cancel, |_| {}).is_err());
+    assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
+}
+
+#[test]
+fn automatic_restore_rejects_legacy_backup_without_hashes() {
+    let temp = tempdir().unwrap();
+    let mut value = manifest_fixture(&temp.path().join("data"));
+    let fields = value.as_object_mut().unwrap();
+    for key in [
+        "manifest_version",
+        "required_verification",
+        "source_fingerprint",
+        "entries",
+    ] {
+        fields.remove(key);
+    }
+    let manifest_path = temp.path().join("legacy_manifest.json");
+    fs::write(&manifest_path, serde_json::to_vec(&value).unwrap()).unwrap();
+    let (manifest, level) = BackupManifest::load_with_verification_level(&manifest_path).unwrap();
+    let counts = BackupVerificationLevel::CountsOnly;
+    let cancel = AtomicBool::new(false);
+    let destination = temp.path().join("restored");
+    fs::create_dir(&destination).unwrap();
+
+    assert_eq!(level, counts);
+    assert_eq!(verify_backup_contents(&manifest, &cancel).unwrap(), counts);
+    let error = restore_volume_data_with_policy(&manifest, &destination, true, &cancel, |_| {})
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        WinError::CommandFailed(message) if message == "refusing automatic restore of counts-only legacy backup"
+    ));
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+    restore_volume_data(&manifest, &destination, &cancel, |_| {}).unwrap();
+    assert_eq!(
+        fs::read(destination.join("Photos/Payload.bin")).unwrap(),
+        b"before"
+    );
+}
+
+#[test]
+fn damaged_hash_manifests_are_rejected_by_load_verification_and_restore() {
+    let temp = tempdir().unwrap();
+    let manifest_path = temp.path().join("backup_manifest.json");
+    let destination = temp.path().join("restored");
+    fs::create_dir(&destination).unwrap();
+    let original = manifest_fixture(&temp.path().join("data"));
+    let cancel = AtomicBool::new(false);
+    let mut overflowing_entries = original["entries"].clone();
+    let mut large_file = overflowing_entries[1].clone();
+    large_file["relative_path"] = json!("large.bin");
+    large_file["size"] = json!(u64::MAX);
+    overflowing_entries.as_array_mut().unwrap().push(large_file);
+
+    for version in [Some(CURRENT_MANIFEST_VERSION), None] {
+        let mut cases = vec![
+            ("/entries/1/sha256", None, "file hash"),
+            (
+                "/entries/1/sha256",
+                Some(json!("a".repeat(63))),
+                "file hash",
+            ),
+            (
+                "/entries/1/sha256",
+                Some(json!("z".repeat(64))),
+                "file hash",
+            ),
+            ("/source_fingerprint", None, "fingerprint"),
+            ("/source_fingerprint", Some(json!("")), "fingerprint"),
+            (
+                "/source_fingerprint",
+                Some(json!(format!("{}\n", "a".repeat(64)))),
+                "fingerprint",
+            ),
+            (
+                "/source_fingerprint",
+                Some(json!(format!("quick:{}", "a".repeat(64)))),
+                "fingerprint",
+            ),
+            ("/entries", None, "totals"),
+            (
+                "/entries",
+                Some(overflowing_entries.clone()),
+                "byte count overflow",
+            ),
+            ("/total_bytes", Some(json!(7)), "totals"),
+            (
+                "/required_verification",
+                Some(json!("CountsOnly")),
+                if version.is_some() {
+                    "requires ContentHashes"
+                } else {
+                    "cannot declare CountsOnly"
+                },
+            ),
+            ("/entries/0/size", Some(json!(1)), "directory entry"),
+            (
+                "/entries/0/sha256",
+                Some(json!("a".repeat(64))),
+                "directory entry",
+            ),
+            (
+                "/entries/0/relative_path",
+                Some(json!("")),
+                "invalid backup manifest relative path",
+            ),
+            (
+                "/entries/0/relative_path",
+                Some(json!("Photos/../escape")),
+                "invalid backup manifest relative path",
+            ),
+            (
+                "/entries/0/relative_path",
+                Some(json!("Photos/Payload.bin")),
+                "duplicate backup manifest relative path",
+            ),
+            (
+                "/entries/0/relative_path",
+                Some(json!("photos/payload.BIN")),
+                "duplicate backup manifest relative path",
+            ),
+        ];
+        if version.is_some() {
+            cases.extend([
+                (
+                    "/manifest_version",
+                    Some(json!(CURRENT_MANIFEST_VERSION + 1)),
+                    "unsupported backup manifest version",
+                ),
+                ("/required_verification", None, "requires ContentHashes"),
+            ]);
+        }
+        for (field, replacement, error_text) in cases {
+            let mut value = original.clone();
+            if version.is_none() {
+                let fields = value.as_object_mut().unwrap();
+                fields.remove("manifest_version");
+                fields.remove("required_verification");
+            }
+            let (object, key) = field.rsplit_once('/').unwrap();
+            let fields = value.pointer_mut(object).unwrap().as_object_mut().unwrap();
+            match replacement {
+                Some(replacement) => {
+                    fields.insert(key.to_owned(), replacement);
+                }
+                None => {
+                    fields.remove(key);
+                }
+            }
+
+            fs::write(&manifest_path, serde_json::to_vec(&value).unwrap()).unwrap();
+            let manifest: BackupManifest = serde_json::from_value(value).unwrap();
+            for error in [
+                BackupManifest::load_with_verification_level(&manifest_path).unwrap_err(),
+                verify_backup_contents(&manifest, &cancel).unwrap_err(),
+                restore_volume_data(&manifest, &destination, &cancel, |_| {}).unwrap_err(),
+            ] {
+                assert!(
+                    matches!(&error, WinError::CommandFailed(message) if message.contains(error_text)),
+                    "{version:?} {field}: expected {error_text:?}, got {error:?}"
+                );
+            }
+            assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+        }
+    }
+}
 
 #[test]
 fn backup_preserves_file_modified_time_and_readonly_attribute() {

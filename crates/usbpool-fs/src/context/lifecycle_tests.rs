@@ -135,30 +135,23 @@ fn allocation_checks_reuse_available_space_then_report_disk_full() {
     let mut info = FileInfo::default();
     let delta = STRIPE as u64;
 
-    assert!(fs.allocation_space_cache.lock().unwrap().is_none());
+    assert_eq!(fs.pool.reserved_space_bytes(), 0);
     fs.set_file_size(&ctx, delta, true, &mut info).unwrap();
-    let (cached_at, mut free) = fs.allocation_space_cache.lock().unwrap().unwrap();
+    let reserved = fs.pool.reserved_space_bytes();
+    assert!(reserved >= delta);
     for _ in 0..3 {
         fs.set_file_size(&ctx, delta, true, &mut info).unwrap();
-        free -= delta;
-        assert_eq!(
-            *fs.allocation_space_cache.lock().unwrap(),
-            Some((cached_at, free))
-        );
+        assert_eq!(fs.pool.reserved_space_bytes(), reserved);
     }
     assert_eq!(info.file_size, 0, "allocation checks leave EOF unchanged");
-
-    let expired = cached_at - Duration::from_secs(2);
-    *fs.allocation_space_cache.lock().unwrap() = Some((expired, free));
-    fs.set_file_size(&ctx, delta, true, &mut info).unwrap();
-    let refreshed = fs.allocation_space_cache.lock().unwrap().unwrap();
-    assert!(refreshed.0 > expired);
 
     assert!(matches!(
         fs.set_file_size(&ctx, i64::MAX as u64, true, &mut info),
         Err(FspError::NTSTATUS(STATUS_DISK_FULL))
     ));
+    assert_eq!(fs.pool.reserved_space_bytes(), reserved);
     fs.close(ctx);
+    assert_eq!(fs.pool.reserved_space_bytes(), 0);
     fixture.shutdown();
 }
 

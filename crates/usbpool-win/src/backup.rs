@@ -10,6 +10,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
 };
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,7 @@ use crate::{
 };
 
 const MIB: u64 = 1024 * 1024;
+pub const CURRENT_MANIFEST_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReviewMode {
@@ -76,6 +78,60 @@ pub struct InspectProgress {
     pub bytes: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackupPhase {
+    #[default]
+    PreInspect,
+    Copy,
+    VerifyDestination,
+    VerifySource,
+    Completed,
+    Cancelled,
+}
+
+/// I/O counts cover file contents. Metadata and manifest serialization are excluded.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupPhaseMetrics {
+    pub phase: BackupPhase,
+    pub files_processed: u64,
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+    pub elapsed_ms: u64,
+}
+
+/// `files_total` and `bytes_total` are zero until the initial scan completes.
+/// The terminal events report elapsed time for the entire operation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupPhaseProgress {
+    pub phase: BackupPhase,
+    pub files_done: u64,
+    pub files_total: u64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub phase_read_bytes: u64,
+    pub total_source_read_bytes: u64,
+    pub total_dest_read_bytes: u64,
+    pub elapsed_ms: u64,
+    pub cancelled: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackupOptions {
+    /// Set only if the caller guarantees the source is immutable for the entire backup.
+    /// Skips the final source scan. Copy-time hashing and destination verification still run.
+    pub immutable_snapshot: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BackupPhaseReport {
+    pub manifest: BackupManifest,
+    /// Includes time spent publishing the manifest as the `Completed` phase.
+    pub phases: Vec<BackupPhaseMetrics>,
+    pub total_source_read_bytes: u64,
+    pub total_dest_read_bytes: u64,
+    pub total_elapsed_ms: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BackupManifest {
     pub source_root: PathBuf,
@@ -87,6 +143,10 @@ pub struct BackupManifest {
     pub file_count: u64,
     pub dir_count: u64,
     pub total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_verification: Option<BackupVerificationLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -138,45 +198,127 @@ impl BackupManifest {
         }
     }
 
+    /// Compatibility query. Use `validate_verification_level` for verification decisions.
     pub fn verification_level(&self) -> BackupVerificationLevel {
-        if self.source_fingerprint.is_none() {
-            return BackupVerificationLevel::CountsOnly;
+        self.validate_verification_level()
+            .unwrap_or(BackupVerificationLevel::CountsOnly)
+    }
+
+    pub fn validate_verification_level(&self) -> Result<BackupVerificationLevel> {
+        self.validate_verification_level_with_cancel(&AtomicBool::new(false))
+    }
+
+    fn validate_verification_level_with_cancel(
+        &self,
+        cancel: &AtomicBool,
+    ) -> Result<BackupVerificationLevel> {
+        check_cancel(cancel)?;
+        if let Some(version) = self.manifest_version {
+            if version != CURRENT_MANIFEST_VERSION {
+                return Err(WinError::CommandFailed(format!(
+                    "unsupported backup manifest version {version}"
+                )));
+            }
+            if self.required_verification != Some(BackupVerificationLevel::ContentHashes) {
+                return Err(WinError::CommandFailed(format!(
+                    "backup manifest version {version} requires ContentHashes verification"
+                )));
+            }
+        } else if self.required_verification.is_none()
+            && self.source_fingerprint.is_none()
+            && self.entries.is_empty()
+        {
+            return Ok(BackupVerificationLevel::CountsOnly);
+        } else if self.required_verification == Some(BackupVerificationLevel::CountsOnly) {
+            return Err(WinError::CommandFailed(
+                "backup manifest cannot declare CountsOnly verification".into(),
+            ));
         }
+
+        let valid_fingerprint = self
+            .source_fingerprint
+            .as_deref()
+            .is_some_and(|fingerprint| {
+                is_sha256_hex(fingerprint.strip_prefix("full:").unwrap_or(fingerprint))
+            });
+        if !valid_fingerprint {
+            return Err(WinError::CommandFailed(
+                "backup manifest is missing a valid full source fingerprint".into(),
+            ));
+        }
+
+        self.validated_entries_by_path(cancel)?;
         let mut counts = UserDataCounts::default();
         for entry in &self.entries {
+            check_cancel(cancel)?;
             if entry.is_dir {
+                if entry.size != 0 || !entry.sha256.is_empty() {
+                    return Err(WinError::CommandFailed(format!(
+                        "invalid backup manifest directory entry: {}",
+                        entry.relative_path
+                    )));
+                }
                 counts.dirs += 1;
             } else {
-                if entry.sha256.len() != 64 || !entry.sha256.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    return BackupVerificationLevel::CountsOnly;
+                if !is_sha256_hex(&entry.sha256) {
+                    return Err(WinError::CommandFailed(format!(
+                        "invalid backup manifest file hash: {}",
+                        entry.relative_path
+                    )));
                 }
-                let Some(bytes) = counts.bytes.checked_add(entry.size) else {
-                    return BackupVerificationLevel::CountsOnly;
-                };
-                counts.bytes = bytes;
+                counts.bytes = counts.bytes.checked_add(entry.size).ok_or_else(|| {
+                    WinError::CommandFailed("backup manifest byte count overflow".into())
+                })?;
                 counts.files += 1;
             }
         }
-        if counts == self.user_data_counts() {
-            BackupVerificationLevel::ContentHashes
-        } else {
-            BackupVerificationLevel::CountsOnly
+        if counts != self.user_data_counts() {
+            return Err(WinError::CommandFailed(
+                "backup manifest entry counts or total bytes do not match its totals".into(),
+            ));
         }
+        Ok(BackupVerificationLevel::ContentHashes)
     }
 
     pub fn load_with_verification_level(path: &Path) -> Result<(Self, BackupVerificationLevel)> {
         let manifest: Self = serde_json::from_reader(io::BufReader::new(File::open(path)?))?;
-        let level = manifest.verification_level();
+        let level = manifest.validate_verification_level()?;
         Ok((manifest, level))
     }
 
-    fn entries_by_path(&self) -> HashMap<&str, &BackupManifestEntry> {
-        self.entries
-            .iter()
-            .map(|entry| (entry.relative_path.as_str(), entry))
-            .collect()
+    fn validated_entries_by_path(
+        &self,
+        cancel: &AtomicBool,
+    ) -> Result<HashMap<String, &BackupManifestEntry>> {
+        let mut entries = HashMap::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            check_cancel(cancel)?;
+            let path = &entry.relative_path;
+            // Manifest paths use forward slashes between ordinary Windows path components.
+            if path.split('/').any(|part| matches!(part, "" | "." | ".."))
+                || path.bytes().any(|b| {
+                    matches!(
+                        b,
+                        0..=31 | b'<' | b'>' | b':' | b'"' | b'\\' | b'|' | b'?' | b'*'
+                    )
+                })
+            {
+                return Err(WinError::CommandFailed(format!(
+                    "invalid backup manifest relative path: {path:?}"
+                )));
+            }
+            if entries.insert(path.to_ascii_lowercase(), entry).is_some() {
+                return Err(WinError::CommandFailed(format!(
+                    "duplicate backup manifest relative path: {path:?}"
+                )));
+            }
+        }
+        Ok(entries)
     }
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn is_user_entry(name: &OsStr) -> bool {
@@ -456,7 +598,9 @@ fn inspect_file_hash(
     metadata: [u64; 4],
     buffer: &mut [u8],
     cancel: &AtomicBool,
+    mut on_read: impl FnMut(u64) -> Result<()>,
 ) -> Result<FileDigest> {
+    check_cancel(cancel)?;
     let mut file = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
@@ -479,6 +623,7 @@ fn inspect_file_hash(
         if count == 0 {
             break;
         }
+        on_read(count as u64)?;
         digest.update(&buffer[..count]);
     }
     if metadata_key(&file.metadata().map_err(|error| inspect_io(path, error))?) != metadata {
@@ -490,8 +635,23 @@ fn inspect_file_hash(
 fn inspect(
     root: &Path,
     cancel: &AtomicBool,
+    reviewed: Option<&mut Review>,
+    on_progress: impl FnMut(&InspectProgress),
+) -> Result<ExistingDataReport> {
+    inspect_with_read_progress(root, cancel, reviewed, on_progress, |_| Ok(()))
+}
+
+enum ScanProgress {
+    Read(u64),
+    FileDone,
+}
+
+fn inspect_with_read_progress(
+    root: &Path,
+    cancel: &AtomicBool,
     mut reviewed: Option<&mut Review>,
     on_progress: impl FnMut(&InspectProgress),
+    mut on_scan: impl FnMut(ScanProgress) -> Result<()>,
 ) -> Result<ExistingDataReport> {
     let mut samples = Vec::new();
     let mut buffer = reviewed
@@ -514,7 +674,13 @@ fn inspect(
                 let metadata = metadata_key(meta);
                 let digest = match &mut buffer {
                     Some(_) if meta.is_dir() => Some(Sha256::digest([])),
-                    Some(buffer) => Some(inspect_file_hash(&path, metadata, buffer, cancel)?),
+                    Some(buffer) => Some(inspect_file_hash(
+                        &path,
+                        metadata,
+                        buffer,
+                        cancel,
+                        |bytes| on_scan(ScanProgress::Read(bytes)),
+                    )?),
                     None => None,
                 };
                 review.entries.push(ReviewedEntry {
@@ -523,6 +689,9 @@ fn inspect(
                     metadata,
                     digest,
                 });
+            }
+            if !meta.is_dir() {
+                on_scan(ScanProgress::FileDone)?;
             }
             Ok(())
         },
@@ -546,7 +715,12 @@ fn inspect(
 pub(crate) fn clear_user_data(volume_root: &Path, expected_fingerprint: &str) -> Result<()> {
     let _quiet = QuietVolumes::new()?;
     let mut review = Review::new(ReviewMode::for_fingerprint(expected_fingerprint));
-    let report = inspect(volume_root, &AtomicBool::new(false), Some(&mut review), |_| {})?;
+    let report = inspect(
+        volume_root,
+        &AtomicBool::new(false),
+        Some(&mut review),
+        |_| {},
+    )?;
     if !report.matches_fingerprint(expected_fingerprint) || report.has_usbpool_dir {
         return Err(WinError::CommandFailed(
             "The volume data changed or contains pool storage. Inspect it again before continuing."
@@ -676,6 +850,11 @@ fn set_basic_attributes(file: &File, source: u32) -> io::Result<()> {
     })
 }
 
+enum CopyEvent {
+    Read(u64),
+    Progress(BackupProgress),
+}
+
 fn copy_tree(
     source: &Path,
     destination: &Path,
@@ -683,17 +862,19 @@ fn copy_tree(
     manifest: &BackupManifest,
     cancel: &AtomicBool,
     mut on_create: impl FnMut(&Path, bool),
-    mut on_progress: impl FnMut(BackupProgress),
+    mut on_event: impl FnMut(CopyEvent),
 ) -> Result<UserDataCounts> {
     let mut progress = BackupProgress {
         total_files: manifest.file_count,
         total_bytes: manifest.total_bytes,
         ..Default::default()
     };
-    let entries = (manifest.verification_level() == BackupVerificationLevel::ContentHashes)
-        .then(|| manifest.entries_by_path());
+    let entries = match manifest.validate_verification_level_with_cancel(cancel)? {
+        BackupVerificationLevel::ContentHashes => Some(manifest.validated_entries_by_path(cancel)?),
+        BackupVerificationLevel::CountsOnly => None,
+    };
     let mut buffer = vec![0; MIB as usize];
-    on_progress(progress);
+    on_event(CopyEvent::Progress(progress));
     visit(
         source,
         include_root_entry,
@@ -732,12 +913,14 @@ fn copy_tree(
                 if count == 0 {
                     break;
                 }
+                on_event(CopyEvent::Read(count as u64));
+                check_cancel(cancel)?;
                 output.write_all(&buffer[..count])?;
                 if let Some(digest) = &mut digest {
                     digest.update(&buffer[..count]);
                 }
                 progress.copied_bytes += count as u64;
-                on_progress(progress);
+                on_event(CopyEvent::Progress(progress));
             }
             if progress.copied_bytes - before != metadata.len()
                 || metadata_key(&input.metadata()?) != metadata_key(metadata)
@@ -749,13 +932,17 @@ fn copy_tree(
             }
             if let (Some(entries), Some(digest)) = (&entries, digest) {
                 let relative = manifest_path(relative)?;
-                if !entries.get(relative.as_str()).is_some_and(|entry| {
-                    !entry.is_dir
-                        && entry.size == metadata.len()
-                        && entry
-                            .sha256
-                            .eq_ignore_ascii_case(&hex_digest(&digest.finalize()))
-                }) {
+                if !entries
+                    .get(&relative.to_ascii_lowercase())
+                    .is_some_and(|entry| {
+                        entry.relative_path == relative
+                            && !entry.is_dir
+                            && entry.size == metadata.len()
+                            && entry
+                                .sha256
+                                .eq_ignore_ascii_case(&hex_digest(&digest.finalize()))
+                    })
+                {
                     return Err(WinError::CommandFailed(format!(
                         "copied file does not match the manifest: {}",
                         source_path.display()
@@ -766,7 +953,8 @@ fn copy_tree(
             set_basic_attributes(&output, metadata.file_attributes())?;
             output.sync_all()?;
             progress.copied_files += 1;
-            on_progress(progress);
+            on_event(CopyEvent::Progress(progress));
+            check_cancel(cancel)?;
             Ok(())
         },
     )
@@ -809,29 +997,46 @@ fn verify_manifest_entries(
     manifest: &BackupManifest,
     include_root_entry: impl Fn(&OsStr) -> bool,
     cancel: &AtomicBool,
+    mut on_scan: impl FnMut(ScanProgress) -> Result<()>,
 ) -> Result<()> {
-    let mut remaining = manifest.entries_by_path();
+    let mut remaining = manifest.validated_entries_by_path(cancel)?;
     let mut buffer = vec![0; MIB as usize];
     let mismatch = || WinError::CommandFailed("data does not match the manifest".into());
-    let counts = visit(root, include_root_entry, cancel, true, |_| {}, |item, meta| {
-        let path = item.path();
-        let relative = manifest_path(path.strip_prefix(root).expect("entry under root"))?;
-        let entry = remaining.remove(relative.as_str()).ok_or_else(mismatch)?;
-        let size = if meta.is_dir() { 0 } else { meta.len() };
-        if entry.is_dir != meta.is_dir() || entry.size != size {
-            return Err(mismatch());
-        }
-        if !meta.is_dir() {
-            let digest = inspect_file_hash(&path, metadata_key(meta), &mut buffer, cancel)?;
-            if !entry.sha256.eq_ignore_ascii_case(&hex_digest(&digest)) {
-                return Err(WinError::CommandFailed(format!(
-                    "file content does not match the manifest: {}",
-                    path.display()
-                )));
+    let counts = visit(
+        root,
+        include_root_entry,
+        cancel,
+        true,
+        |_| {},
+        |item, meta| {
+            let path = item.path();
+            let relative = manifest_path(path.strip_prefix(root).expect("entry under root"))?;
+            let entry = remaining
+                .remove(&relative.to_ascii_lowercase())
+                .ok_or_else(mismatch)?;
+            let size = if meta.is_dir() { 0 } else { meta.len() };
+            if entry.relative_path != relative
+                || entry.is_dir != meta.is_dir()
+                || entry.size != size
+            {
+                return Err(mismatch());
             }
-        }
-        Ok(())
-    })?;
+            if !meta.is_dir() {
+                let digest =
+                    inspect_file_hash(&path, metadata_key(meta), &mut buffer, cancel, |bytes| {
+                        on_scan(ScanProgress::Read(bytes))
+                    })?;
+                if !entry.sha256.eq_ignore_ascii_case(&hex_digest(&digest)) {
+                    return Err(WinError::CommandFailed(format!(
+                        "file content does not match the manifest: {}",
+                        path.display()
+                    )));
+                }
+                on_scan(ScanProgress::FileDone)?;
+            }
+            Ok(())
+        },
+    )?;
     if !remaining.is_empty() || counts != manifest.user_data_counts() {
         return Err(mismatch());
     }
@@ -841,15 +1046,23 @@ fn verify_manifest_entries(
 fn verify_backup_at(
     source: &Path,
     backup: &BackupManifest,
+    require_content_hashes: bool,
     cancel: &AtomicBool,
 ) -> Result<BackupVerificationLevel> {
-    let level = backup.verification_level();
+    let level = backup.validate_verification_level_with_cancel(cancel)?;
     match level {
         BackupVerificationLevel::ContentHashes => {
-            verify_manifest_entries(source, backup, |_| true, cancel)?;
+            verify_manifest_entries(source, backup, |_| true, cancel, |_| Ok(()))?;
         }
         BackupVerificationLevel::CountsOnly => {
-            if visit(source, |_| true, cancel, true, |_| {}, |_, _| Ok(()))? != backup.user_data_counts() {
+            if require_content_hashes {
+                return Err(WinError::CommandFailed(
+                    "refusing automatic restore of counts-only legacy backup".into(),
+                ));
+            }
+            if visit(source, |_| true, cancel, true, |_| {}, |_, _| Ok(()))?
+                != backup.user_data_counts()
+            {
                 return Err(WinError::CommandFailed(
                     "backup data does not match the manifest".into(),
                 ));
@@ -864,7 +1077,7 @@ pub fn verify_backup_contents(
     cancel: &AtomicBool,
 ) -> Result<BackupVerificationLevel> {
     let _quiet = QuietVolumes::new()?;
-    verify_backup_at(&backup.data_dir, backup, cancel)
+    verify_backup_at(&backup.data_dir, backup, false, cancel)
 }
 
 /// Restore a backup into an existing directory. Each restored entry must be new.
@@ -874,6 +1087,17 @@ pub fn restore_volume_data(
     cancel: &AtomicBool,
     on_progress: impl FnMut(BackupProgress),
 ) -> Result<()> {
+    restore_volume_data_with_policy(backup, destination, false, cancel, on_progress).map(drop)
+}
+
+/// Restore a verified backup, optionally requiring content hashes, and report the level used.
+pub fn restore_volume_data_with_policy(
+    backup: &BackupManifest,
+    destination: &Path,
+    require_content_hashes: bool,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(BackupProgress),
+) -> Result<BackupVerificationLevel> {
     let _quiet = QuietVolumes::new()?;
     check_cancel(cancel)?;
     let source = fs::canonicalize(&backup.data_dir)?;
@@ -885,7 +1109,7 @@ pub fn restore_volume_data(
         ));
     }
     let expected = backup.user_data_counts();
-    let level = verify_backup_at(&source, backup, cancel)?;
+    let level = verify_backup_at(&source, backup, require_content_hashes, cancel)?;
     check_space(expected.bytes, disk_space(&destination)?.1)?;
     let mut existing_entries = HashSet::new();
     if level == BackupVerificationLevel::ContentHashes {
@@ -903,7 +1127,11 @@ pub fn restore_volume_data(
         backup,
         cancel,
         |path, directory| cleanup.created(path, directory),
-        on_progress,
+        |event| {
+            if let CopyEvent::Progress(progress) = event {
+                on_progress(progress);
+            }
+        },
     )?;
     if copied != expected {
         return Err(WinError::CommandFailed(
@@ -916,11 +1144,12 @@ pub fn restore_volume_data(
             backup,
             |name| !existing_entries.contains(name),
             cancel,
+            |_| Ok(()),
         )?;
     }
     check_cancel(cancel)?;
     cleanup.commit();
-    Ok(())
+    Ok(level)
 }
 
 pub fn backup_volume_data<F>(
@@ -929,7 +1158,7 @@ pub fn backup_volume_data<F>(
     label: &str,
     backup_root: &Path,
     cancel: &AtomicBool,
-    on_progress: F,
+    mut on_progress: F,
 ) -> Result<BackupManifest>
 where
     F: FnMut(BackupProgress),
@@ -941,8 +1170,10 @@ where
         backup_root,
         cancel,
         None,
-        on_progress,
+        BackupOptions::default(),
+        BackupCallback::Copy(&mut on_progress),
     )
+    .map(|report| report.manifest)
 }
 
 /// Match the approved review against the source snapshot used to build the backup manifest.
@@ -953,7 +1184,7 @@ pub fn backup_reviewed_volume_data(
     backup_root: &Path,
     cancel: &AtomicBool,
     fingerprint: &str,
-    on_progress: impl FnMut(BackupProgress),
+    mut on_progress: impl FnMut(BackupProgress),
 ) -> Result<BackupManifest> {
     backup_volume_data_inner(
         source_root,
@@ -962,8 +1193,202 @@ pub fn backup_reviewed_volume_data(
         backup_root,
         cancel,
         Some(fingerprint),
-        on_progress,
+        BackupOptions::default(),
+        BackupCallback::Copy(&mut on_progress),
     )
+    .map(|report| report.manifest)
+}
+
+/// Back up a volume and report progress throughout its scans, copy, and verification.
+pub fn backup_volume_data_detailed<F>(
+    source_root: &Path,
+    volume_guid: &str,
+    label: &str,
+    backup_dir: &Path,
+    options: BackupOptions,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<BackupPhaseReport>
+where
+    F: FnMut(BackupPhaseProgress),
+{
+    backup_volume_data_inner(
+        source_root,
+        volume_guid,
+        label,
+        backup_dir,
+        cancel,
+        None,
+        options,
+        BackupCallback::Detailed(&mut on_progress),
+    )
+}
+
+/// Back up a previously reviewed volume with phase progress and metrics.
+pub fn backup_reviewed_volume_data_detailed<F>(
+    source_root: &Path,
+    volume_guid: &str,
+    label: &str,
+    backup_dir: &Path,
+    expected_fingerprint: &str,
+    options: BackupOptions,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<BackupPhaseReport>
+where
+    F: FnMut(BackupPhaseProgress),
+{
+    backup_volume_data_inner(
+        source_root,
+        volume_guid,
+        label,
+        backup_dir,
+        cancel,
+        Some(expected_fingerprint),
+        options,
+        BackupCallback::Detailed(&mut on_progress),
+    )
+}
+
+enum BackupCallback<'a> {
+    Copy(&'a mut dyn FnMut(BackupProgress)),
+    Detailed(&'a mut dyn FnMut(BackupPhaseProgress)),
+}
+
+struct BackupRun<'a> {
+    callback: BackupCallback<'a>,
+    started: Instant,
+    phase_started: Instant,
+    current: BackupPhaseMetrics,
+    phases: Vec<BackupPhaseMetrics>,
+    totals: UserDataCounts,
+    source_read: u64,
+    dest_read: u64,
+}
+
+impl<'a> BackupRun<'a> {
+    fn new(callback: BackupCallback<'a>) -> Self {
+        let started = Instant::now();
+        Self {
+            callback,
+            started,
+            phase_started: started,
+            current: BackupPhaseMetrics::default(),
+            phases: Vec::with_capacity(5),
+            totals: UserDataCounts::default(),
+            source_read: 0,
+            dest_read: 0,
+        }
+    }
+
+    fn emit(&mut self, phase: BackupPhase) -> u64 {
+        let started = match phase {
+            BackupPhase::Completed | BackupPhase::Cancelled => self.started,
+            _ => self.phase_started,
+        };
+        let elapsed_ms = elapsed_ms(started);
+        let BackupCallback::Detailed(callback) = &mut self.callback else {
+            return elapsed_ms;
+        };
+        let (files_done, bytes_done) =
+            if self.current.phase == BackupPhase::Completed || phase == BackupPhase::Completed {
+                (self.totals.files, self.totals.bytes)
+            } else if self.current.phase == BackupPhase::Copy {
+                (self.current.files_processed, self.current.bytes_written)
+            } else {
+                (self.current.files_processed, self.current.bytes_read)
+            };
+        callback(BackupPhaseProgress {
+            phase,
+            files_done,
+            files_total: self.totals.files,
+            bytes_done,
+            bytes_total: self.totals.bytes,
+            phase_read_bytes: self.current.bytes_read,
+            total_source_read_bytes: self.source_read,
+            total_dest_read_bytes: self.dest_read,
+            elapsed_ms,
+            cancelled: phase == BackupPhase::Cancelled,
+        });
+        elapsed_ms
+    }
+
+    fn start_phase(&mut self, phase: BackupPhase, cancel: &AtomicBool) -> Result<()> {
+        check_cancel(cancel)?;
+        self.record_phase();
+        self.current.phase = phase;
+        self.emit(phase);
+        check_cancel(cancel)
+    }
+
+    fn record_phase(&mut self) {
+        self.current.elapsed_ms = elapsed_ms(self.phase_started);
+        self.phases.push(std::mem::take(&mut self.current));
+        self.phase_started = Instant::now();
+    }
+
+    fn read(&mut self, bytes: u64) {
+        self.current.bytes_read += bytes;
+        let total = if self.current.phase == BackupPhase::VerifyDestination {
+            &mut self.dest_read
+        } else {
+            &mut self.source_read
+        };
+        *total = total.saturating_add(bytes);
+    }
+
+    fn scan(&mut self, progress: ScanProgress, cancel: &AtomicBool) -> Result<()> {
+        match progress {
+            ScanProgress::Read(bytes) => self.read(bytes),
+            ScanProgress::FileDone => self.current.files_processed += 1,
+        }
+        self.emit(self.current.phase);
+        check_cancel(cancel)
+    }
+
+    fn copy(&mut self, event: CopyEvent) {
+        match event {
+            CopyEvent::Read(bytes) => self.read(bytes),
+            CopyEvent::Progress(progress) => {
+                let advanced = self.current.files_processed != progress.copied_files
+                    || self.current.bytes_written != progress.copied_bytes;
+                self.current.files_processed = progress.copied_files;
+                self.current.bytes_written = progress.copied_bytes;
+                match &mut self.callback {
+                    BackupCallback::Copy(callback) => callback(progress),
+                    BackupCallback::Detailed(_) if advanced => {
+                        self.emit(BackupPhase::Copy);
+                    }
+                    BackupCallback::Detailed(_) => {}
+                }
+            }
+        }
+    }
+
+    fn complete(mut self, manifest: BackupManifest) -> BackupPhaseReport {
+        self.record_phase();
+        let total_elapsed_ms = self.emit(BackupPhase::Completed);
+        BackupPhaseReport {
+            manifest,
+            phases: self.phases,
+            total_source_read_bytes: self.source_read,
+            total_dest_read_bytes: self.dest_read,
+            total_elapsed_ms,
+        }
+    }
+
+    fn error(&mut self, error: WinError, cancel: &AtomicBool) -> WinError {
+        if matches!(error, WinError::Cancelled) || cancel.load(Ordering::Relaxed) {
+            self.emit(BackupPhase::Cancelled);
+            WinError::Cancelled
+        } else {
+            error
+        }
+    }
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis().try_into().unwrap_or(u64::MAX)
 }
 
 fn backup_volume_data_inner(
@@ -973,9 +1398,46 @@ fn backup_volume_data_inner(
     backup_root: &Path,
     cancel: &AtomicBool,
     fingerprint: Option<&str>,
-    on_progress: impl FnMut(BackupProgress),
+    options: BackupOptions,
+    callback: BackupCallback<'_>,
+) -> Result<BackupPhaseReport> {
+    let mut run = BackupRun::new(callback);
+    run.emit(BackupPhase::PreInspect);
+    let _quiet = check_cancel(cancel)
+        .and_then(|()| QuietVolumes::new())
+        .map_err(|error| run.error(error, cancel))?;
+    let mut cleanup = CopyCleanup::default();
+    let result = perform_backup(
+        source_root,
+        volume_guid,
+        label,
+        backup_root,
+        cancel,
+        fingerprint,
+        options,
+        &mut run,
+        &mut cleanup,
+    );
+    match result {
+        Ok(manifest) => {
+            cleanup.commit();
+            Ok(run.complete(manifest))
+        }
+        Err(error) => Err(run.error(error, cancel)),
+    }
+}
+
+fn perform_backup(
+    source_root: &Path,
+    volume_guid: &str,
+    label: &str,
+    backup_root: &Path,
+    cancel: &AtomicBool,
+    fingerprint: Option<&str>,
+    options: BackupOptions,
+    run: &mut BackupRun<'_>,
+    cleanup: &mut CopyCleanup,
 ) -> Result<BackupManifest> {
-    let _quiet = QuietVolumes::new()?;
     check_cancel(cancel)?;
     let source = fs::canonicalize(source_root)?;
     let ancestor = existing_ancestor(backup_root)?;
@@ -999,7 +1461,17 @@ fn backup_volume_data_inner(
         ));
     }
     let mut reviewed = Review::new(ReviewMode::Full);
-    let source_report = inspect(&source, cancel, Some(&mut reviewed), |_| {})?;
+    let source_report = inspect_with_read_progress(
+        &source,
+        cancel,
+        Some(&mut reviewed),
+        |_| {},
+        |progress| run.scan(progress, cancel),
+    )?;
+    let expected = source_report.user_data_counts();
+    run.totals = expected;
+    run.emit(BackupPhase::PreInspect);
+    check_cancel(cancel)?;
     if let Some(fingerprint) = fingerprint {
         let matches = if ReviewMode::for_fingerprint(fingerprint) == ReviewMode::Quick {
             reviewed.fingerprint(ReviewMode::Quick, cancel)? == fingerprint
@@ -1012,7 +1484,6 @@ fn backup_volume_data_inner(
             ));
         }
     }
-    let expected = source_report.user_data_counts();
     check_space(expected.bytes, disk_space(&canonical_ancestor)?.1)?;
     let mut entries = Vec::with_capacity(reviewed.entries.len());
     for entry in reviewed.entries {
@@ -1039,6 +1510,7 @@ fn backup_volume_data_inner(
     fs::create_dir_all(&backup_root)?;
     let mut backup_dir = backup_root.join(&basename);
     for suffix in 1.. {
+        check_cancel(cancel)?;
         match fs::create_dir(&backup_dir) {
             Ok(()) => break,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -1049,59 +1521,100 @@ fn backup_volume_data_inner(
     }
 
     let data_dir = backup_dir.join("data");
-    let mut cleanup = CopyCleanup::default();
     cleanup.created(&backup_dir, true);
-    let result = (|| {
-        fs::create_dir(&data_dir)?;
-        cleanup.created(&data_dir, true);
-        let manifest = BackupManifest {
-            source_root: source.clone(),
-            volume_guid: volume_guid.into(),
-            label: label.into(),
-            backup_dir: backup_dir.clone(),
-            data_dir,
-            created_at,
-            file_count: expected.files,
-            dir_count: expected.dirs,
-            total_bytes: expected.bytes,
-            source_fingerprint: Some(source_report.fingerprint.clone()),
-            entries,
-        };
-        let copied = copy_tree(
+    fs::create_dir(&data_dir)?;
+    cleanup.created(&data_dir, true);
+    let manifest = BackupManifest {
+        source_root: source.clone(),
+        volume_guid: volume_guid.into(),
+        label: label.into(),
+        backup_dir: backup_dir.clone(),
+        data_dir,
+        created_at,
+        file_count: expected.files,
+        dir_count: expected.dirs,
+        total_bytes: expected.bytes,
+        manifest_version: Some(CURRENT_MANIFEST_VERSION),
+        required_verification: Some(BackupVerificationLevel::ContentHashes),
+        source_fingerprint: Some(source_report.fingerprint.clone()),
+        entries,
+    };
+    run.start_phase(BackupPhase::Copy, cancel)?;
+    let copied = copy_tree(
+        &source,
+        &manifest.data_dir,
+        is_user_entry,
+        &manifest,
+        cancel,
+        |path, directory| cleanup.created(path, directory),
+        |event| run.copy(event),
+    )?;
+    if copied != expected {
+        return Err(WinError::CommandFailed(
+            "backup file count or byte count did not match the source".into(),
+        ));
+    }
+    run.start_phase(BackupPhase::VerifyDestination, cancel)?;
+    verify_manifest_entries(
+        &manifest.data_dir,
+        &manifest,
+        |_| true,
+        cancel,
+        |progress| run.scan(progress, cancel),
+    )?;
+    if !options.immutable_snapshot {
+        run.start_phase(BackupPhase::VerifySource, cancel)?;
+        let rechecked = inspect_with_read_progress(
             &source,
-            &manifest.data_dir,
-            is_user_entry,
-            &manifest,
             cancel,
-            |path, directory| cleanup.created(path, directory),
-            on_progress,
+            Some(&mut Review::new(ReviewMode::Full)),
+            |_| {},
+            |progress| run.scan(progress, cancel),
         )?;
-        if copied != expected {
-            return Err(WinError::CommandFailed(
-                "backup file count or byte count did not match the source".into(),
-            ));
-        }
-        verify_manifest_entries(&manifest.data_dir, &manifest, |_| true, cancel)?;
-        if inspect_reviewed_data(&source, cancel)?.fingerprint != source_report.fingerprint {
+        if rechecked.fingerprint != source_report.fingerprint {
             return Err(WinError::CommandFailed(
                 "source files changed during backup".into(),
             ));
         }
-        check_cancel(cancel)?;
-        let manifest_path = backup_dir.join("backup_manifest.json");
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&manifest_path)?;
-        cleanup.created(&manifest_path, false);
-        serde_json::to_writer_pretty(&mut file, &manifest)?;
-        file.sync_all()?;
-        Ok(manifest)
-    })();
-    if result.is_ok() {
-        cleanup.commit();
     }
-    result
+    check_cancel(cancel)?;
+    // Include publication time in the completion metrics, and emit only after the manifest is durable.
+    run.record_phase();
+    run.current.phase = BackupPhase::Completed;
+    let manifest_path = backup_dir.join("backup_manifest.json");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&manifest_path)?;
+    cleanup.created(&manifest_path, false);
+    let mut writer = io::BufWriter::new(ManifestWriter {
+        file: &mut file,
+        cancel,
+    });
+    serde_json::to_writer_pretty(&mut writer, &manifest)?;
+    writer.flush()?;
+    drop(writer);
+    check_cancel(cancel)?;
+    file.sync_all()?;
+    check_cancel(cancel)?;
+    Ok(manifest)
+}
+
+struct ManifestWriter<'a> {
+    file: &'a mut File,
+    cancel: &'a AtomicBool,
+}
+
+impl Write for ManifestWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        check_cancel(self.cancel).map_err(io::Error::other)?;
+        self.file.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        check_cancel(self.cancel).map_err(io::Error::other)?;
+        self.file.flush()
+    }
 }
 
 #[cfg(test)]

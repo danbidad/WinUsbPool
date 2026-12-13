@@ -1,12 +1,14 @@
 use std::borrow::Cow;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use lru::LruCache;
 
 use crate::mask::{PayloadMask, DOMAIN_TAIL};
-use crate::meta::remove_if_present;
+use crate::meta::{remove_if_present, LocalTailMeta};
+use crate::pack::crc32_update;
+use crate::Result;
 
 pub(crate) struct TailEntry {
     pub data: Vec<u8>,
@@ -120,20 +122,103 @@ pub(crate) fn path(root: &Path, id: u64) -> PathBuf {
         .join(format!("{id:016x}.tail"))
 }
 
-pub(crate) fn read(
+pub(crate) fn tail_checksum(
+    pool_id: &str,
+    file_id: u64,
+    file_offset: u64,
+    tail_len: u64,
+    write_gen: u64,
+    data: &[u8],
+) -> u32 {
+    let crc = crc32_update(!0, pool_id.as_bytes());
+    let crc = crc32_update(crc, &file_id.to_le_bytes());
+    let crc = crc32_update(crc, &file_offset.to_le_bytes());
+    let crc = crc32_update(crc, &tail_len.to_le_bytes());
+    let crc = crc32_update(crc, &write_gen.to_le_bytes());
+    !crc32_update(crc, data)
+}
+
+#[derive(Default)]
+pub(crate) struct TailReadBytes {
+    pub file_read: u64,
+    pub verified: u64,
+}
+
+fn read_exact_full(
     root: &Path,
     mask: Option<&PayloadMask>,
     id: u64,
-    offset: u64,
-    buf: &mut [u8],
-) -> io::Result<()> {
+    expected_len: usize,
+    file_read: &mut u64,
+) -> io::Result<Vec<u8>> {
     let mut file = File::open(path(root, id))?;
-    file.seek(SeekFrom::Start(offset))?;
-    file.read_exact(buf)?;
-    if let Some(mask) = mask {
-        mask.apply(DOMAIN_TAIL, id, 0, offset, buf);
+    if file.metadata()?.len() != expected_len as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("local tail length mismatch for file {id}"),
+        ));
     }
-    Ok(())
+    let mut data = vec![0; expected_len];
+    let mut reader = (&mut file).take(expected_len as u64);
+    let result = reader.read_exact(&mut data);
+    *file_read = expected_len as u64 - reader.limit();
+    result?;
+    if let Some(mask) = mask {
+        mask.apply(DOMAIN_TAIL, id, 0, 0, &mut data);
+    }
+    Ok(data)
+}
+
+pub(crate) fn read_verified(
+    root: &Path,
+    mask: Option<&PayloadMask>,
+    pool_id: &str,
+    id: u64,
+    expected_offset: u64,
+    expected_len: usize,
+    meta: Option<LocalTailMeta>,
+) -> Result<(Vec<u8>, bool)> {
+    read_verified_counted(
+        root, mask, pool_id, id, expected_offset, expected_len, meta,
+        &mut TailReadBytes::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_verified_counted(
+    root: &Path,
+    mask: Option<&PayloadMask>,
+    pool_id: &str,
+    id: u64,
+    expected_offset: u64,
+    expected_len: usize,
+    meta: Option<LocalTailMeta>,
+    bytes: &mut TailReadBytes,
+) -> Result<(Vec<u8>, bool)> {
+    let data = read_exact_full(root, mask, id, expected_len, &mut bytes.file_read)?;
+    let mut verified = false;
+    if let Some(record) = meta {
+        if record.file_offset != expected_offset || record.tail_len != expected_len as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("local tail metadata mismatch for file {id}"),
+            ).into());
+        }
+        if let Some(expected) = record.crc32 {
+            bytes.verified = data.len() as u64;
+            let actual = tail_checksum(
+                pool_id, id, record.file_offset, record.tail_len, record.write_gen, &data,
+            );
+            if actual != expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("local tail CRC32 mismatch for file {id}"),
+                ).into());
+            }
+            verified = true;
+        }
+    }
+    Ok((data, verified))
 }
 
 pub(crate) fn replace(

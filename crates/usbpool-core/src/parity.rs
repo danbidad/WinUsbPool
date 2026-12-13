@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::mask::PayloadMask;
@@ -209,6 +212,60 @@ pub(crate) fn relocate(
     Ok(())
 }
 
+pub(crate) fn relocate_parity_disk(
+    tx: &Transaction<'_>,
+    group_id: u64,
+    old_disk: u32,
+    new_disk: u32,
+    new_offset: u64,
+) -> Result<()> {
+    let updated = tx.execute(
+        "UPDATE parity_groups SET parity_disk = ?1, parity_offset = ?2
+         WHERE group_id = ?3 AND parity_disk = ?4 AND NOT EXISTS (
+             SELECT 1 FROM parity_group_stripes WHERE group_id = ?3 AND disk_idx = ?1
+         )",
+        params![new_disk, new_offset, group_id, old_disk],
+    )?;
+    if updated != 1 {
+        return Err(PoolError::InvalidPoolState(format!(
+            "cannot relocate parity group {group_id} from member {old_disk} to member {new_disk}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn relocate_stripe_in_tx(
+    tx: &Transaction<'_>,
+    group_id: u64,
+    file_id: u64,
+    stripe_idx: u64,
+    old_disk: usize,
+    new_disk: usize,
+    new_offset: u64,
+) -> Result<()> {
+    let updated = tx.execute(
+        "UPDATE parity_group_stripes AS stripe SET disk_idx = ?1, disk_offset = ?2
+         WHERE stripe.group_id = ?3 AND stripe.seq = (
+             SELECT min(seq) FROM parity_group_stripes
+             WHERE group_id = ?3 AND file_id = ?4 AND stripe_idx = ?5 AND disk_idx = ?6
+             HAVING count(*) = 1
+         ) AND NOT EXISTS (
+             SELECT 1 FROM parity_groups WHERE group_id = ?3 AND parity_disk = ?1
+         ) AND NOT EXISTS (
+             SELECT 1 FROM parity_group_stripes AS sibling
+             WHERE sibling.group_id = ?3 AND sibling.seq <> stripe.seq AND sibling.disk_idx = ?1
+         )",
+        params![new_disk, new_offset, group_id, file_id, stripe_idx, old_disk],
+    )?;
+    if updated != 1 {
+        return Err(PoolError::InvalidPoolState(format!(
+            "cannot relocate file {file_id} stripe {stripe_idx} in parity group {group_id} \
+             from member {old_disk} to member {new_disk}"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn find(
     conn: &Connection,
     key: StripeKey,
@@ -258,8 +315,50 @@ pub(crate) fn all_groups(conn: &Connection) -> Result<Vec<Group>> {
 
 pub(crate) fn live_bytes(conn: &Connection, disk: u32) -> Result<u64> {
     Ok(conn.query_row(
-        "SELECT coalesce(sum(stripe_size + ?2), 0) FROM parity_groups WHERE parity_disk = ?1",
+        "SELECT coalesce(sum(parity_len + ?2), 0) FROM parity_groups WHERE parity_disk = ?1",
         params![disk, HEADER_LEN],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn committed_end(conn: &Connection, disk: u32) -> Result<u64> {
+    Ok(conn.query_row(
+        "SELECT coalesce(max(parity_offset + parity_len + ?2), 0)
+         FROM parity_groups WHERE parity_disk = ?1",
+        params![disk, HEADER_LEN],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn total_live_bytes(conn: &Connection) -> Result<u64> {
+    Ok(conn.query_row(
+        "SELECT coalesce(sum(parity_len + ?1), 0) FROM parity_groups",
+        [HEADER_LEN],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn pending_reclaim_bytes(
+    conn: &Connection,
+    roots: &BTreeMap<usize, PathBuf>,
+) -> Result<u64> {
+    if !roots.is_empty() {
+        let mut pending = 0u64;
+        for (&disk, root) in roots {
+            let path = root.join("data").join("parity.par");
+            let len = crate::meta::usage_file_len(&path)?
+                .saturating_add(crate::meta::usage_file_len(&path.with_extension("par.compact"))?);
+            pending = pending.saturating_add(len.saturating_sub(live_bytes(conn, disk as u32)?));
+        }
+        return Ok(pending);
+    }
+    // Offsets show dead gaps before live frames even without the member paths.
+    Ok(conn.query_row(
+        "SELECT coalesce(sum(tail_end - live), 0) FROM (
+            SELECT max(parity_offset + parity_len + ?1) AS tail_end, sum(parity_len + ?1) AS live
+            FROM parity_groups GROUP BY parity_disk
+        )",
+        [HEADER_LEN],
         |row| row.get(0),
     )?)
 }
@@ -268,6 +367,16 @@ pub(crate) fn all_groups_for_disk(conn: &Connection, disk: u32) -> Result<Vec<Gr
     let mut query = conn.prepare(
         "SELECT group_id, parity_disk, parity_offset, stripe_size, crc32 FROM parity_groups
          WHERE parity_disk = ?1 ORDER BY parity_offset",
+    )?;
+    let rows = query.query_map([disk], group_row)?;
+    rows.map(|row| load_stripes(conn, row?)).collect()
+}
+
+pub(crate) fn groups_with_data_on_disk(conn: &Connection, disk: u32) -> Result<Vec<Group>> {
+    let mut query = conn.prepare(
+        "SELECT group_id, parity_disk, parity_offset, stripe_size, crc32 FROM parity_groups
+         WHERE group_id IN (SELECT group_id FROM parity_group_stripes WHERE disk_idx = ?1)
+         ORDER BY group_id",
     )?;
     let rows = query.query_map([disk], group_row)?;
     rows.map(|row| load_stripes(conn, row?)).collect()
@@ -350,4 +459,86 @@ pub(crate) fn clear_compaction(conn: &Connection, disk: u32) -> Result<()> {
         [disk],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn member_relocation_updates_group_locations_transactionally() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE nodes (id INTEGER PRIMARY KEY); INSERT INTO nodes VALUES (1);")
+            .unwrap();
+        ensure_schema(&conn).unwrap();
+        let first = StripeExtent {
+            disk_idx: 1,
+            disk_offset: 256,
+            stored_len: 100,
+            codec: StoredCodec::Lz4,
+        };
+        let second = StripeExtent { disk_idx: 2, ..first };
+        let original = Group {
+            id: 10,
+            disk: 0,
+            offset: 128,
+            size: 4096,
+            crc: 123,
+            stripes: vec![((1, 0), first), ((1, 1), second)],
+        };
+        let tx = conn.transaction().unwrap();
+        insert(&tx, &original).unwrap();
+        tx.commit().unwrap();
+
+        let tx = conn.transaction().unwrap();
+        for result in [
+            relocate_parity_disk(&tx, 10, 0, 1, 512),
+            relocate_parity_disk(&tx, 10, 2, 3, 512),
+            relocate_stripe_in_tx(&tx, 10, 1, 0, 1, 0, 1024),
+            relocate_stripe_in_tx(&tx, 10, 1, 0, 1, 2, 1024),
+            relocate_stripe_in_tx(&tx, 10, 1, 0, 2, 4, 1024),
+        ] {
+            assert!(matches!(result, Err(PoolError::InvalidPoolState(_))));
+        }
+        assert!(all_groups_for_disk(&tx, 0).unwrap()[0] == original);
+
+        relocate_parity_disk(&tx, 10, 0, 3, 512).unwrap();
+        relocate_stripe_in_tx(&tx, 10, 1, 0, 1, 4, 1024).unwrap();
+        assert!(all_groups_for_disk(&tx, 0).unwrap().is_empty());
+        let moved_stripe = StripeExtent { disk_idx: 4, disk_offset: 1024, ..first };
+        let expected = Group {
+            disk: 3,
+            offset: 512,
+            stripes: vec![((1, 0), moved_stripe), ((1, 1), second)],
+            ..original.clone()
+        };
+        assert!(all_groups_for_disk(&tx, 3).unwrap()[0] == expected);
+        tx.rollback().unwrap();
+        assert!(all_groups_for_disk(&conn, 0).unwrap()[0] == original);
+        assert!(all_groups_for_disk(&conn, 3).unwrap().is_empty());
+
+        let tx = conn.transaction().unwrap();
+        relocate_parity_disk(&tx, 10, 0, 3, 512).unwrap();
+        relocate_stripe_in_tx(&tx, 10, 1, 0, 1, 4, 1024).unwrap();
+        tx.commit().unwrap();
+        assert!(all_groups_for_disk(&conn, 0).unwrap().is_empty());
+        assert!(all_groups_for_disk(&conn, 3).unwrap()[0] == expected);
+        assert!(find(&conn, (1, 0), first).unwrap().is_none());
+        assert!(find(&conn, (1, 0), moved_stripe).unwrap().unwrap() == expected);
+    }
+
+    #[test]
+    fn parity_live_bytes_sum_frames_across_members() {
+        let conn = Connection::open_in_memory().unwrap();
+        ensure_schema(&conn).unwrap();
+        assert_eq!(total_live_bytes(&conn).unwrap(), 0);
+        conn.execute_batch(
+            "INSERT INTO parity_groups VALUES (1, 0, 100, 4096, 4096, 1, 0);
+             INSERT INTO parity_groups VALUES (2, 1, 0, 8192, 8192, 2, 0);",
+        ).unwrap();
+        assert_eq!(live_bytes(&conn, 0).unwrap(), 4128);
+        assert_eq!(live_bytes(&conn, 1).unwrap(), 8224);
+        assert_eq!(total_live_bytes(&conn).unwrap(), 12352);
+        assert_eq!(pending_reclaim_bytes(&conn, &BTreeMap::new()).unwrap(), 100);
+    }
 }
