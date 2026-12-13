@@ -6,7 +6,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use usbpool_core::{PoolEngine, PoolError, PoolManifest, PoolOpenOptions};
+use usbpool_core::{PoolEngine, PoolError, PoolManifest, PoolOpenOptions, ShutdownOptions};
 use usbpool_fs::{MountOptions, MountedPool};
 use usbpool_win::volumes::{
     inspect_member_usb_topology_with_volumes, list_volumes, usb3_member_roots_with_volumes,
@@ -47,9 +47,11 @@ pub(crate) fn open_pool(
     disks: &[PathBuf],
     mut options: PoolOpenOptions,
     degraded: bool,
+    read_only: bool,
 ) -> usbpool_core::Result<PoolEngine> {
     let volumes = list_volumes(true).unwrap_or_default();
     options.usb3_member_roots = usb3_member_roots_with_volumes(disks, &volumes);
+    let options = options.with_read_only(read_only);
     let engine = if degraded {
         PoolEngine::open_degraded(disks, options)?
     } else {
@@ -74,9 +76,11 @@ pub(crate) fn run(
     disks: &[PathBuf],
     mount_options: MountOptions,
     open_options: PoolOpenOptions,
+    read_only: bool,
     interval_secs: u64,
     fast_unmount: bool,
     drain_hot_on_unmount: bool,
+    require_usb_backup: bool,
 ) -> Result<()> {
     let (events, wait) = mpsc::channel();
     let stop = events.clone();
@@ -85,7 +89,7 @@ pub(crate) fn run(
     })?;
 
     let drive = mount_options.mount_point.clone();
-    let pool = Arc::new(open_pool(disks, open_options, false)?);
+    let pool = Arc::new(open_pool(disks, open_options, false, read_only)?);
     let mounted = MountedPool::mount(Arc::clone(&pool), mount_options)
         .map_err(|error| io::Error::other(format!("mount {drive}: {error:?}")))?;
     let started = Instant::now();
@@ -110,13 +114,17 @@ pub(crate) fn run(
         }
     }
 
-    if fast_unmount {
-        mounted
-            .unmount_with_mode(false)
-            .map_err(|error| io::Error::other(format!("unmount {drive}: {error:?}")))?;
+    let pool = mounted.detach_host();
+    if fast_unmount || pool.is_read_only() {
+        shutdown_and_warn(&pool, false, require_usb_backup)?;
     } else {
-        let pool = mounted.detach_host();
-        drain_and_shutdown(&pool, events, &wait, drain_hot_on_unmount)?;
+        drain_and_shutdown(
+            &pool,
+            events,
+            &wait,
+            drain_hot_on_unmount,
+            require_usb_backup,
+        )?;
     }
     println!("Total I/O");
     print_stats(&pool, &pool.stats(), Some((&initial, started.elapsed())));
@@ -129,6 +137,7 @@ fn drain_and_shutdown(
     events: mpsc::Sender<Event>,
     wait: &mpsc::Receiver<Event>,
     drain_hot: bool,
+    require_usb_backup: bool,
 ) -> Result<()> {
     let stats = pool.stats();
     let files = if drain_hot {
@@ -152,14 +161,14 @@ fn drain_and_shutdown(
         loop {
             match wait.recv_timeout(Duration::from_secs(1)) {
                 Ok(Event::Drained(result)) => {
-                    let shutdown = pool.shutdown_with_mode(result.is_ok());
+                    let shutdown = shutdown_and_warn(pool, result.is_ok(), require_usb_backup);
                     result?;
                     return Ok(shutdown?);
                 }
                 Ok(Event::Interrupt) => {
                     println!("Fast unmount requested. Persisting pending writes before shutdown.");
                     // Fast shutdown wakes the drain before waiting for its mutation lock.
-                    let shutdown = pool.shutdown_with_mode(false);
+                    let shutdown = shutdown_and_warn(pool, false, require_usb_backup);
                     drain
                         .join()
                         .map_err(|_| io::Error::other("cache drain panicked"))?;
@@ -190,6 +199,17 @@ fn drain_and_shutdown(
             }
         }
     })
+}
+
+fn shutdown_and_warn(pool: &PoolEngine, drain: bool, require_usb_backup: bool) -> Result<()> {
+    let report = pool.shutdown_with_options(ShutdownOptions {
+        drain,
+        require_usb_backup,
+    })?;
+    if let Some(warning) = report.backup_warning() {
+        eprintln!("usbpool: {warning}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

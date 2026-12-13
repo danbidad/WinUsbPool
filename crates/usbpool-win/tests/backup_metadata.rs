@@ -2,6 +2,10 @@
 
 use std::{
     fs::{self, OpenOptions},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{FileTimesExt, MetadataExt, OpenOptionsExt},
+    },
     path::Path,
     sync::atomic::AtomicBool,
     time::{Duration, UNIX_EPOCH},
@@ -14,10 +18,15 @@ use tempfile::tempdir;
 use usbpool_win::{
     backup::{
         backup_volume_data, inspect_reviewed_data, restore_volume_data,
-        restore_volume_data_with_policy, verify_backup_contents, BackupManifest,
-        BackupVerificationLevel, CURRENT_MANIFEST_VERSION,
+        restore_volume_data_with_policy, restore_volume_data_with_report, verify_backup_contents,
+        BackupManifest, BackupVerificationLevel, CURRENT_MANIFEST_VERSION,
     },
     WinError,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    SetFileAttributesW, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_WRITE_ATTRIBUTES,
 };
 use windows_test_support::{cross_volume_dirs, CROSS_VOLUME_REQUIREMENT};
 
@@ -80,11 +89,23 @@ fn hash_manifest_versions_verify_and_restore_with_content_hashes() {
             BackupManifest::load_with_verification_level(&manifest_path).unwrap();
         assert_eq!(level, hashes);
         assert_eq!(verify_backup_contents(&manifest, &cancel).unwrap(), hashes);
-        assert_eq!(
-            restore_volume_data_with_policy(&manifest, &destination, true, &cancel, |_| {})
-                .unwrap(),
-            hashes
-        );
+        for entry in &manifest.entries {
+            assert_eq!(entry.attributes, None);
+            assert_eq!(entry.created_ns, None);
+            assert_eq!(entry.modified_ns, None);
+            assert_eq!(entry.accessed_ns, None);
+        }
+        let serialized = serde_json::to_value(&manifest).unwrap();
+        for entry in serialized["entries"].as_array().unwrap() {
+            for field in ["attributes", "created_ns", "modified_ns", "accessed_ns"] {
+                assert!(entry.get(field).is_none());
+            }
+        }
+        let report =
+            restore_volume_data_with_report(&manifest, &destination, true, &cancel, |_| {})
+                .unwrap();
+        assert_eq!(report.verification_level, hashes);
+        assert!(report.metadata_warnings.is_empty(), "{report:?}");
         assert_eq!(
             fs::read(destination.join("Photos/Payload.bin")).unwrap(),
             b"before"
@@ -98,6 +119,172 @@ fn hash_manifest_versions_verify_and_restore_with_content_hashes() {
     fs::create_dir(&destination).unwrap();
     assert!(restore_volume_data(&manifest, &destination, &cancel, |_| {}).is_err());
     assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
+}
+
+#[test]
+fn backup_and_restore_preserve_directory_and_file_metadata() {
+    let temp = cross_volume_dirs().expect(CROSS_VOLUME_REQUIREMENT);
+    let source = temp.source.path().join("source");
+    let destination = temp.source.path().join("restored");
+    let backup_root = temp.backup.path().join("backups");
+    fs::create_dir_all(source.join("hidden/nested")).unwrap();
+    fs::create_dir(source.join("hidden/empty")).unwrap();
+    fs::create_dir(&destination).unwrap();
+    let contents = b"contents of an old file";
+    fs::write(source.join("hidden/nested/old.bin"), contents).unwrap();
+    let fixtures = [
+        ("hidden/nested/old.bin", FILE_ATTRIBUTE_ARCHIVE),
+        ("hidden/nested", FILE_ATTRIBUTE_SYSTEM),
+        ("hidden/empty", FILE_ATTRIBUTE_HIDDEN),
+        ("hidden", FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM),
+    ];
+    let mut expected = Vec::new();
+    for (index, (relative, attributes)) in fixtures.into_iter().enumerate() {
+        let path = source.join(relative);
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        assert_ne!(
+            unsafe { SetFileAttributesW(wide.as_ptr(), attributes) },
+            0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+        let seconds = 1_000_000_000 + index as u64 * 300_000;
+        let [created, modified, accessed] = [seconds, seconds + 100_000, seconds + 200_000]
+            .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds));
+        let file = OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&path)
+            .unwrap();
+        file.set_times(
+            fs::FileTimes::new()
+                .set_created(created)
+                .set_modified(modified)
+                .set_accessed(accessed),
+        )
+        .unwrap();
+        expected.push((relative, attributes, [created, modified, accessed]));
+    }
+
+    let cancel = AtomicBool::new(false);
+    let manifest = backup_volume_data(
+        &source,
+        GUID,
+        "tree-metadata",
+        &backup_root,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    let manifest = BackupManifest::load_with_verification_level(
+        &manifest.backup_dir.join("backup_manifest.json"),
+    )
+    .unwrap()
+    .0;
+    assert_eq!(manifest.entries.len(), expected.len());
+    for (relative, attributes, times) in &expected {
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|entry| &entry.relative_path == relative)
+            .unwrap();
+        assert_eq!(entry.attributes, Some(*attributes), "{relative}");
+        assert_eq!(
+            [entry.created_ns, entry.modified_ns, entry.accessed_ns],
+            times.map(|time| Some(time.duration_since(UNIX_EPOCH).unwrap().as_nanos() as i64)),
+            "{relative}"
+        );
+    }
+
+    let report =
+        restore_volume_data_with_report(&manifest, &destination, true, &cancel, |_| {}).unwrap();
+    assert_eq!(
+        report.verification_level,
+        BackupVerificationLevel::ContentHashes
+    );
+    assert!(report.metadata_warnings.is_empty(), "{report:?}");
+    for (relative, attributes, times) in expected.into_iter().rev() {
+        let meta = fs::metadata(destination.join(relative)).unwrap();
+        let mask = FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+        assert_eq!(meta.file_attributes() & mask, attributes, "{relative}");
+        assert_eq!(
+            [
+                meta.created().unwrap(),
+                meta.modified().unwrap(),
+                meta.accessed().unwrap()
+            ],
+            times,
+            "{relative}"
+        );
+    }
+    assert_eq!(
+        fs::read_dir(destination.join("hidden/empty"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert_eq!(
+        fs::read(destination.join("hidden/nested/old.bin")).unwrap(),
+        contents
+    );
+}
+
+#[test]
+fn unsupported_metadata_is_reported_after_successful_content_verification() {
+    let temp = tempdir().unwrap();
+    let data_dir = temp.path().join("data");
+    let mut value = manifest_fixture(&data_dir);
+    value["entries"][1]["attributes"] = json!(FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_HIDDEN);
+    value["entries"][1]["created_ns"] = json!(1); // Finer than Windows FILETIME precision.
+    value["entries"][1]["modified_ns"] = json!(1_000_000_000_000_000_000_i64);
+    let manifest: BackupManifest = serde_json::from_value(value).unwrap();
+    let destination = temp.path().join("restored");
+    fs::create_dir(&destination).unwrap();
+    let cancel = AtomicBool::new(false);
+    let report =
+        restore_volume_data_with_report(&manifest, &destination, true, &cancel, |_| {}).unwrap();
+    assert_eq!(
+        report.verification_level,
+        BackupVerificationLevel::ContentHashes
+    );
+    let restored_file = destination.join("Photos/Payload.bin");
+    let meta = fs::metadata(&restored_file).unwrap();
+    assert_eq!(
+        meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN,
+        FILE_ATTRIBUTE_HIDDEN
+    );
+    assert_eq!(
+        meta.modified().unwrap(),
+        UNIX_EPOCH + Duration::from_secs(1_000_000_000)
+    );
+    assert_eq!(fs::read(&restored_file).unwrap(), b"before");
+    assert_eq!(report.metadata_warnings.len(), 2, "{report:?}");
+    for (field, reason) in [
+        ("attributes", "unsupported attribute bits"),
+        ("created_ns", "100 ns"),
+    ] {
+        assert!(
+            report.metadata_warnings.iter().any(|warning| {
+                warning.path.ends_with("Photos/Payload.bin")
+                    && warning.field == field
+                    && warning.reason.contains(reason)
+            }),
+            "{report:?}"
+        );
+    }
+
+    fs::write(data_dir.join("Photos/Payload.bin"), b"after!").unwrap();
+    let untouched = temp.path().join("untouched");
+    fs::create_dir(&untouched).unwrap();
+    let error =
+        restore_volume_data_with_report(&manifest, &untouched, true, &cancel, |_| {}).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("file content does not match the manifest"),
+        "{error:?}"
+    );
+    assert_eq!(fs::read_dir(untouched).unwrap().count(), 0);
 }
 
 #[test]

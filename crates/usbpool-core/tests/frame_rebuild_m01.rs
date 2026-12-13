@@ -136,7 +136,7 @@ fn frame_generation(root: &Path, file_id: u64, stripe_idx: u64, payload_offset: 
     let bytes = fs::read(shard_path(root, file_id)).unwrap();
     let header_start = payload_offset as usize - FRAME_HEADER;
     let header = &bytes[header_start..header_start + FRAME_HEADER];
-    assert_eq!(&header[..8], b"USBSTRP1");
+    assert!(&header[..8] == b"USBSTRP1" || (&header[..2] == b"U3" && header[8] == 3));
     assert_eq!(
         u64::from_le_bytes(header[12..20].try_into().unwrap()),
         file_id
@@ -158,7 +158,8 @@ fn shard_frame_count(root: &Path, file_id: u64) -> usize {
     let mut count = 0;
     while offset < bytes.len() {
         assert!(offset + FRAME_HEADER <= bytes.len());
-        assert_eq!(&bytes[offset..offset + 8], b"USBSTRP1");
+        let magic = &bytes[offset..offset + 8];
+        assert!(magic == b"USBSTRP1" || (magic.starts_with(b"U3") && bytes[offset + 8] == 3));
         let len = u32::from_le_bytes(bytes[offset + 36..offset + 40].try_into().unwrap()) as usize;
         offset += FRAME_HEADER + len;
         count += 1;
@@ -185,6 +186,8 @@ fn offline_member_removal_rebuilds_from_a_pre_move_backup_without_lost_bytes() {
         "the removed member held file data"
     );
     fixture.roots.remove(0);
+    // Exercise the moved frames using the pre-move index even though removal now publishes a newer snapshot.
+    fixture.keep_only_backup(backup_gen);
 
     fs::remove_file(fixture.meta.join("meta.db")).unwrap();
     let rebuilt_meta = fixture.dir.path().join("rebuilt-meta");

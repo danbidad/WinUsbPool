@@ -1,6 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
-use usbpool_core::PoolEngine;
+use usbpool_core::{PoolEngine, ShutdownOptions, ShutdownReport};
 use winfsp::host::{DebugMode, FileSystemHost, FileSystemParams, VolumeParams};
 use winfsp::{FspError, Result};
 
@@ -112,9 +112,7 @@ impl MountedPool {
             let prefix = network_volume_prefix(label, &manifest.pool_id);
             volume.prefix(&prefix);
         }
-        if pool.is_degraded() {
-            volume.read_only_volume(true);
-        }
+        volume.read_only_volume(pool.is_read_only());
         let debug = if opts.debug {
             DebugMode::all()
         } else {
@@ -138,9 +136,15 @@ impl MountedPool {
     }
 
     pub fn unmount_with_mode(self, drain: bool) -> Result<()> {
-        self.detach_host()
-            .shutdown_with_mode(drain)
-            .map_err(pool_error)
+        self.unmount_with_options(ShutdownOptions {
+            drain,
+            ..Default::default()
+        })
+        .map(|_| ())
+    }
+
+    pub fn unmount_with_options(self, options: ShutdownOptions) -> Result<ShutdownReport> {
+        shutdown_and_warn(&self.detach_host(), options).map_err(pool_error)
     }
 
     /// Remove the WinFsp mount and hand pool shutdown over to the caller.
@@ -164,9 +168,22 @@ impl MountedPool {
 impl Drop for MountedPool {
     fn drop(&mut self) {
         if self.stop_host() {
-            let _ = self.pool.shutdown_with_mode(true);
+            if let Err(error) = shutdown_and_warn(&self.pool, ShutdownOptions::default()) {
+                eprintln!("usbpool: shutdown after unmount: {error}");
+            }
         }
     }
+}
+
+fn shutdown_and_warn(
+    pool: &PoolEngine,
+    options: ShutdownOptions,
+) -> usbpool_core::Result<ShutdownReport> {
+    let report = pool.shutdown_with_options(options)?;
+    if let Some(warning) = report.backup_warning() {
+        eprintln!("usbpool: {warning}");
+    }
+    Ok(report)
 }
 
 #[cfg(test)]

@@ -182,16 +182,16 @@ fn streaming_rebuild_handles_ten_times_as_many_records_and_resynchronizes() {
 fn completed_future_version_is_rejected_in_active_and_closed_segments() {
     let fixture = Fixture::new();
     let root = &fixture.roots[1];
-    let future = frame(2, 3, 2, 1, &[]);
+    let future = frame(3, 3, 2, 1, &[]);
     for path in [log(root), segment(root, 1)] {
         fs::write(&path, &future).unwrap();
         let opened = PoolEngine::open(&fixture.roots);
         assert!(matches!(opened, Err(PoolError::InvalidConfig(message))
-            if message == "unsupported recovery log version 2"));
+            if message == "unsupported recovery log version 3"));
         let rebuilt = fixture.temp.path().join("future-rebuild");
         let recovered = rebuild_meta_from_members(&fixture.roots, &rebuilt, false);
         assert!(matches!(recovered, Err(PoolError::InvalidConfig(message))
-            if message == "unsupported recovery log version 2"));
+            if message == "unsupported recovery log version 3"));
         assert_eq!(fs::read(&path).unwrap(), future);
         fs::remove_file(path).unwrap();
     }

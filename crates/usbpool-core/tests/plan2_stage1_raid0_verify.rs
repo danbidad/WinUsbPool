@@ -179,7 +179,7 @@ fn legacy_raw_shards_remain_readable_and_are_counted_separately() {
         Connection::open(fixture.meta.join("meta.db"))
             .unwrap()
             .execute(
-                "UPDATE stripe_map SET disk_offset = ?1 WHERE file_id = ?2",
+                "UPDATE stripe_map SET disk_offset = ?1, write_gen = 0 WHERE file_id = ?2",
                 rusqlite::params![offset, id],
             )
             .unwrap();
@@ -233,7 +233,7 @@ fn corrupted_magic_or_v2_header_checksum_is_rejected() {
         let shard = fixture.shard(id);
         let mut bytes = fs::read(&shard).unwrap();
         assert_eq!(&bytes[..8], b"USBSHDR1");
-        assert_eq!(bytes[header + 8], 2);
+        assert_eq!(bytes[header + 8], 3);
         bytes[header + field] ^= 1;
         fs::write(shard, bytes).unwrap();
         let pool = fixture.open();

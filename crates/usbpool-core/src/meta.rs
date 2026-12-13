@@ -45,6 +45,12 @@ pub(crate) fn check_schema_version(conn: &Connection) -> Result<i32> {
     Ok(version)
 }
 
+pub(crate) fn read_pool_id(conn: &Connection) -> rusqlite::Result<String> {
+    conn.query_row("SELECT pool_id FROM meta_state WHERE id = 1", [], |row| {
+        row.get(0)
+    })
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InspectedMetaDir {
     pub pool_id: String,
@@ -91,6 +97,7 @@ pub enum FileTier {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct StripeExtent {
+    pub write_gen: u64,
     // Persisted member ID, independent of worker position.
     pub disk_idx: usize,
     pub disk_offset: u64,
@@ -436,6 +443,7 @@ impl MetaUsageCounters {
 
 pub struct MetaStore {
     pub(crate) conn: Connection,
+    _snapshot: Option<MetadataSnapshot>,
     nodes: HashMap<u64, FileEntry>,
     children: HashMap<u64, HashMap<String, u64>>,
     dir_listing_cache: Mutex<DirListingCache>,
@@ -443,11 +451,14 @@ pub struct MetaStore {
     usage: RefCell<MetaUsageCounters>,
     pack_entries: HashMap<u64, SmallPackEntry>,
     local_tails: HashMap<u64, LocalTailMeta>,
+    pub(crate) explicit_zero_coverage: bool,
     extents: BTreeMap<StripeKey, StripeExtent>,
-    live_bytes: BTreeMap<(u64, usize), u64>,
+    live_bytes: BTreeMap<(u64, usize), (u64, u64)>,
     zero_ranges: HashMap<u64, Vec<(u64, u64)>>,
     legacy_zero_stripes: HashMap<u64, Vec<u64>>,
     lost_ranges: BTreeMap<u64, Vec<(u64, u64)>>,
+    // Live ranges can shrink before the corresponding buffered writes are durable.
+    live_lost_ranges: BTreeMap<u64, Vec<(u64, u64)>>,
     stripe_size: u64,
     next_file_id: u64,
     generation: i64,
@@ -460,11 +471,11 @@ pub struct MetaStore {
 
 // SQLite may create or update shared memory even when a WAL database is opened
 // read-only. Read the DB and recovery journals through disposable files instead.
-struct InitMetadataSnapshot(PathBuf);
+pub(crate) struct MetadataSnapshot(pub(crate) PathBuf);
 
-impl InitMetadataSnapshot {
-    fn copy(db: &Path) -> std::io::Result<Self> {
-        let path = std::env::temp_dir().join(format!("usbpool-init-{}.db", uuid::Uuid::new_v4()));
+impl MetadataSnapshot {
+    pub(crate) fn copy(db: &Path) -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(format!("usbpool-meta-{}.db", uuid::Uuid::new_v4()));
         let mut dest = Self::new_file(&path)?;
         let snapshot = Self(path);
         let copied = fs::File::open(db).and_then(|mut source| std::io::copy(&mut source, &mut dest));
@@ -501,7 +512,7 @@ impl InitMetadataSnapshot {
     }
 }
 
-impl Drop for InitMetadataSnapshot {
+impl Drop for MetadataSnapshot {
     fn drop(&mut self) {
         for suffix in ["-wal", "-journal", "-shm", ""] {
             let _ = remove_if_present(&Self::sidecar(&self.0, suffix));
@@ -515,18 +526,14 @@ impl MetaStore {
         prior_pools: &BTreeSet<String>,
         has_cache_data: bool,
     ) -> bool {
-        let Ok(snapshot) = InitMetadataSnapshot::copy(db) else {
+        let Ok(snapshot) = MetadataSnapshot::copy(db) else {
             return false;
         };
         let Ok(conn) = Connection::open_with_flags(&snapshot.0, OpenFlags::SQLITE_OPEN_READ_ONLY)
         else {
             return false;
         };
-        let pool: rusqlite::Result<String> = conn.query_row(
-            "SELECT pool_id FROM meta_state WHERE id = 1",
-            [],
-            |row| row.get(0),
-        );
+        let pool = read_pool_id(&conn);
         pool.is_ok_and(|id| prior_pools.contains(&id))
             || (!has_cache_data
                 && conn
@@ -569,7 +576,8 @@ impl MetaStore {
                 generation INTEGER NOT NULL,
                 pool_id TEXT NOT NULL,
                 next_member_id INTEGER NOT NULL,
-                settings TEXT NOT NULL
+                settings TEXT NOT NULL,
+                explicit_zero_coverage INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE members (
                 member_id INTEGER PRIMARY KEY,
@@ -582,7 +590,9 @@ impl MetaStore {
             );
             CREATE TABLE pending_remove (
                 member_id INTEGER PRIMARY KEY,
-                root BLOB NOT NULL
+                root BLOB NOT NULL,
+                backup_gen INTEGER,
+                backup_verified_members TEXT NOT NULL DEFAULT '[]'
             );
             CREATE TABLE pending_relocation (
                 file_id INTEGER NOT NULL,
@@ -608,6 +618,7 @@ impl MetaStore {
                 disk_offset INTEGER NOT NULL CHECK(disk_offset >= 0),
                 stored_len INTEGER NOT NULL CHECK(stored_len >= 0),
                 codec INTEGER NOT NULL CHECK(codec IN (0, 1, 2, 3)),
+                write_gen INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (file_id, stripe_idx)
             );
             CREATE TABLE pending_compaction (
@@ -630,7 +641,7 @@ impl MetaStore {
         tx.execute_batch(SCRUB_SCHEMA)?;
         tx.execute_batch(LOCAL_TAIL_SCHEMA)?;
         tx.execute(
-            "INSERT INTO meta_state VALUES (1, 2, 1, ?1, ?2, ?3)",
+            "INSERT INTO meta_state VALUES (1, 2, 1, ?1, ?2, ?3, 1)",
             params![manifest.pool_id, count, serde_json::to_string(manifest)?],
         )?;
         for id in 0..count {
@@ -662,11 +673,10 @@ impl MetaStore {
     }
 
     pub(crate) fn inspect_members(root: &Path) -> Result<(String, Vec<MemberRecord>)> {
-        let conn =
-            Connection::open_with_flags(root.join(DB_NAME), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let pool_id = conn.query_row("SELECT pool_id FROM meta_state WHERE id = 1", [], |row| {
-            row.get(0)
-        })?;
+        // Discovery also runs before an explicitly read-only mount.
+        let snapshot = MetadataSnapshot::copy(&root.join(DB_NAME))?;
+        let conn = Connection::open_with_flags(&snapshot.0, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let pool_id = read_pool_id(&conn)?;
         Ok((pool_id, read_members(&conn)?))
     }
 
@@ -742,11 +752,12 @@ impl MetaStore {
     }
 
     pub(crate) fn forget_member(&mut self, id: u32, root: &Path) -> Result<()> {
+        self.ensure_retirement_backup_columns()?;
         self.commit(self.next_file_id, |tx| {
             tx.execute("DELETE FROM members WHERE member_id = ?1", [id])?;
             tx.execute("DELETE FROM pending_reclaim WHERE disk_idx = ?1", [id])?;
             tx.execute(
-                "INSERT INTO pending_remove VALUES (?1, ?2)",
+                "INSERT INTO pending_remove (member_id, root) VALUES (?1, ?2)",
                 params![id, encode_path(root)],
             )?;
             Ok(())
@@ -767,6 +778,49 @@ impl MetaStore {
         let mut stmt = conn.prepare("SELECT member_id, root FROM pending_remove")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, read_path(r.get(1)?)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn ensure_retirement_backup_columns(&self) -> Result<()> {
+        for (column, definition) in [
+            ("backup_gen", "INTEGER"),
+            ("backup_verified_members", "TEXT NOT NULL DEFAULT '[]'"),
+        ] {
+            let exists: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pending_remove') WHERE name = ?1)",
+                [column],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                self.conn.execute(
+                    &format!("ALTER TABLE pending_remove ADD COLUMN {column} {definition}"),
+                    [],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retirement_backup(&self, id: u32) -> Result<(Option<u64>, Vec<u32>)> {
+        self.ensure_retirement_backup_columns()?;
+        let (generation, members): (_, String) = self.conn.query_row(
+            "SELECT backup_gen, backup_verified_members FROM pending_remove WHERE member_id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((generation, serde_json::from_str(&members)?))
+    }
+
+    pub(crate) fn record_retirement_backup(
+        &self,
+        id: u32,
+        generation: u64,
+        members: &[u32],
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pending_remove SET backup_gen = ?2, backup_verified_members = ?3 WHERE member_id = ?1",
+            params![id, generation, serde_json::to_string(members)?],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn finish_retirement(&self, id: u32) -> Result<()> {
@@ -862,11 +916,11 @@ impl MetaStore {
                 crate::parity::relocate_stripe_in_tx(
                     tx, group, key.0, key.1, old.disk_idx, new.disk_idx, new.disk_offset,
                 )?;
-                if (old.stored_len, old.codec) != (new.stored_len, new.codec) {
+                if (old.stored_len, old.codec, old.write_gen) != (new.stored_len, new.codec, new.write_gen) {
                     tx.execute(
-                        "UPDATE parity_group_stripes SET stored_len = ?1, codec = ?2
+                        "UPDATE parity_group_stripes SET stored_len = ?1, codec = ?2, write_gen = ?7
                          WHERE group_id = ?3 AND file_id = ?4 AND stripe_idx = ?5 AND disk_idx = ?6",
-                        params![new.stored_len, new.codec as u8, group, key.0, key.1, new.disk_idx],
+                        params![new.stored_len, new.codec as u8, group, key.0, key.1, new.disk_idx, new.write_gen],
                     )?;
                 }
             }
@@ -910,8 +964,26 @@ impl MetaStore {
     }
 
     pub(crate) fn open(root: &Path, pool_id: &str) -> Result<Self> {
-        let conn =
-            Connection::open_with_flags(root.join(DB_NAME), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let conn = Self::open_checked(&root.join(DB_NAME), pool_id)?;
+        Self::load(conn)
+    }
+
+    pub(crate) fn open_read_only(root: &Path, pool_id: &str) -> Result<Self> {
+        // SQLite opens WAL shared memory independently of the main DB access flags.
+        // Stage and tail paths still point at the original metadata directory.
+        let snapshot = MetadataSnapshot::copy(&root.join(DB_NAME))?;
+        {
+            let conn = Self::open_checked(&snapshot.0, pool_id)?;
+            Self::ensure_schema(&conn)?;
+        }
+        let conn = Connection::open_with_flags(&snapshot.0, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut meta = Self::load_index(conn)?;
+        meta._snapshot = Some(snapshot);
+        Ok(meta)
+    }
+
+    fn open_checked(path: &Path, pool_id: &str) -> Result<Connection> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         // Reject a future version in a committed WAL without checkpointing it on close.
         use rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
         conn.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
@@ -923,7 +995,7 @@ impl MetaStore {
             return Err(PoolError::InvalidPoolState(check));
         }
         configure(&conn)?;
-        Self::load(conn)
+        Ok(conn)
     }
 
     pub(crate) fn inspect_stats(
@@ -994,8 +1066,19 @@ impl MetaStore {
 
     fn load(conn: Connection) -> Result<Self> {
         let user_version = check_schema_version(&conn)?;
-        packs::ensure_pack_schema(&conn)?;
-        crate::parity::ensure_schema(&conn)?;
+        Self::ensure_schema(&conn)?;
+        let store = Self::load_index(conn)?;
+        if user_version != CURRENT_META_SCHEMA_VERSION {
+            store.conn.pragma_update(None, "user_version", CURRENT_META_SCHEMA_VERSION)?;
+        }
+        Ok(store)
+    }
+
+    fn ensure_schema(conn: &Connection) -> Result<()> {
+        ensure_integer_column(conn, "meta_state", "explicit_zero_coverage")?;
+        ensure_integer_column(conn, "stripe_map", "write_gen")?;
+        packs::ensure_pack_schema(conn)?;
+        crate::parity::ensure_schema(conn)?;
         conn.execute_batch(ZERO_RANGE_SCHEMA)?;
         conn.execute_batch(LOCAL_TAIL_SCHEMA)?;
         let has_last_write_gen = {
@@ -1053,15 +1136,19 @@ impl MetaStore {
                 PRIMARY KEY (file_id, offset)
             );",
         )?;
-        if !dirty_stripes_have_crc32(&conn)? {
+        if !dirty_stripes_have_crc32(conn)? {
             conn.execute("ALTER TABLE dirty_stripes ADD COLUMN crc32 INTEGER", [])?;
         }
-        if !dirty_stripes_have_write_gen(&conn)? {
+        if !dirty_stripes_have_write_gen(conn)? {
             conn.execute(
                 "ALTER TABLE dirty_stripes ADD COLUMN write_gen INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
+        Ok(())
+    }
+
+    fn load_index(conn: Connection) -> Result<Self> {
         let settings: String =
             conn.query_row("SELECT settings FROM meta_state WHERE id = 1", [], |row| {
                 row.get(0)
@@ -1085,6 +1172,10 @@ impl MetaStore {
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        let explicit_zero_coverage = conn.query_row(
+            "SELECT explicit_zero_coverage FROM meta_state WHERE id = 1",
+            [], |row| row.get(0),
+        )?;
         let pack_entries = packs::load_entries(&conn)?;
         let local_tails = {
             let mut stmt = conn.prepare(
@@ -1102,6 +1193,7 @@ impl MetaStore {
         };
         let mut store = Self {
             conn,
+            _snapshot: None,
             nodes: HashMap::new(),
             children: HashMap::new(),
             dir_listing_cache: Mutex::new(DirListingCache::new()),
@@ -1109,11 +1201,13 @@ impl MetaStore {
             usage: RefCell::new(MetaUsageCounters::default()),
             pack_entries,
             local_tails,
+            explicit_zero_coverage,
             extents: BTreeMap::new(),
             live_bytes: BTreeMap::new(),
             zero_ranges: HashMap::new(),
             legacy_zero_stripes: HashMap::new(),
             lost_ranges,
+            live_lost_ranges: BTreeMap::new(),
             stripe_size,
             next_file_id,
             generation,
@@ -1208,13 +1302,14 @@ impl MetaStore {
         }
         {
             let mut stmt = store.conn.prepare(
-                "SELECT file_id, stripe_idx, disk_idx, disk_offset, stored_len, codec FROM stripe_map",
+                "SELECT file_id, stripe_idx, disk_idx, disk_offset, stored_len, codec, write_gen FROM stripe_map",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 store.extents.insert(
                     (row.get(0)?, row.get(1)?),
                     StripeExtent {
+                        write_gen: row.get(6)?,
                         disk_idx: row.get(2)?,
                         disk_offset: row.get(3)?,
                         stored_len: row.get(4)?,
@@ -1260,9 +1355,10 @@ impl MetaStore {
             }
             if extent.stored_len != 0 {
                 let bytes = store.live_bytes.entry((id, extent.disk_idx)).or_default();
-                *bytes = bytes
+                bytes.0 = bytes.0
                     .checked_add(extent.stored_len as u64)
                     .ok_or_else(invalid_tree)?;
+                bytes.1 += 1;
             }
         }
         usage.zero_range_stripes = store.zero_ranges.values().map(|ranges| zero_stripes(ranges)).sum::<u64>()
@@ -1271,11 +1367,6 @@ impl MetaStore {
         usage.cached_pack_usage = Some(packs::packed_usage_breakdown(&store.conn)?);
         let tail_bytes = store.unpacked_tail_bytes(stripe_size, |_| true)?;
         store.usage.get_mut().cached_unpacked_tail_bytes = Some(tail_bytes);
-        if user_version != CURRENT_META_SCHEMA_VERSION {
-            store
-                .conn
-                .pragma_update(None, "user_version", CURRENT_META_SCHEMA_VERSION)?;
-        }
         Ok(store)
     }
 
@@ -1802,6 +1893,7 @@ impl MetaStore {
         self.pack_entries.remove(&entry.id);
         self.local_tails.remove(&entry.id);
         self.lost_ranges.remove(&entry.id);
+        self.live_lost_ranges.remove(&entry.id);
         if let Some(ranges) = self.zero_ranges.remove(&entry.id) {
             let legacy = self.legacy_zero_stripes.get(&entry.id).map_or(0, Vec::len) as u64;
             self.usage.get_mut().zero_range_stripes -= zero_stripes(&ranges) - legacy;
@@ -1981,27 +2073,14 @@ impl MetaStore {
             })
             .collect();
         let mut changed_ranges = BTreeMap::new();
-        for key in staged
-            .iter()
-            .map(|&(key, _)| key)
-            .chain(extents.iter().map(|(key, _)| *key))
+        for (id, idx) in staged.iter().map(|&(key, _)| key)
+            .chain(extents.iter().map(|&(key, _)| key))
         {
-            let (id, idx) = key;
-            if !self.lost_ranges(id).is_empty() {
-                let start = idx * self.stripe_size;
-                let ranges = changed_ranges
-                    .entry(id)
-                    .or_insert_with(|| self.lost_ranges(id).to_vec());
-                subtract_range(ranges, start, start + self.stripe_size);
-            }
+            let start = idx * self.stripe_size;
+            self.publish_loss_clears(&mut changed_ranges, id, start, start + self.stripe_size);
         }
         for &(id, tail) in persisted_tails {
-            if !self.lost_ranges(id).is_empty() {
-                let ranges = changed_ranges
-                    .entry(id)
-                    .or_insert_with(|| self.lost_ranges(id).to_vec());
-                subtract_range(ranges, tail.file_offset, tail.file_offset + tail.tail_len);
-            }
+            self.publish_loss_clears(&mut changed_ranges, id, tail.file_offset, tail.file_offset + tail.tail_len);
         }
         let replaced_files: BTreeSet<_> = extents
             .iter()
@@ -2342,6 +2421,7 @@ impl MetaStore {
             self.remove_extents_in((id, first)..(id, end));
         }
         self.update_zero_ranges(id, zeros);
+        self.clear_lost_range(id, first * stripe, end * stripe);
         self.update_lost_ranges(id, lost);
         self.update_live(entry.clone());
         self.invalidate_sql_usage(changes);
@@ -2352,7 +2432,50 @@ impl MetaStore {
         self.lost_ranges.get(&file_id).map_or(&[], Vec::as_slice)
     }
 
+    pub(crate) fn live_lost_ranges(&self, id: u64) -> &[(u64, u64)] {
+        self.live_lost_ranges.get(&id).map_or_else(|| self.lost_ranges(id), Vec::as_slice)
+    }
+
+    pub(crate) fn clear_lost_range(&mut self, id: u64, start: u64, end: u64) {
+        let live = self.live_lost_ranges(id);
+        if start < end && live.iter().any(|&(offset, len)| start < offset + len && offset < end) {
+            let ranges = self.live_lost_ranges.entry(id)
+                .or_insert_with(|| self.lost_ranges[&id].clone());
+            subtract_range(ranges, start, end);
+        }
+    }
+
+    // Publish only the clears backed by the data committed in this transaction.
+    fn publish_loss_clears(
+        &self,
+        updates: &mut BTreeMap<u64, Vec<(u64, u64)>>,
+        id: u64,
+        start: u64,
+        end: u64,
+    ) {
+        let Some(live) = self.live_lost_ranges.get(&id) else {
+            return;
+        };
+        let mut cursor = start;
+        let ranges = updates.entry(id).or_insert_with(|| self.lost_ranges(id).to_vec());
+        for &(offset, len) in live {
+            if offset >= end {
+                break;
+            }
+            if offset > cursor {
+                subtract_range(ranges, cursor, offset);
+            }
+            cursor = cursor.max(offset + len);
+        }
+        if cursor < end {
+            subtract_range(ranges, cursor, end);
+        }
+    }
+
     fn update_lost_ranges(&mut self, id: u64, ranges: Vec<(u64, u64)>) {
+        if self.live_lost_ranges.get(&id) == Some(&ranges) {
+            self.live_lost_ranges.remove(&id);
+        }
         if ranges.is_empty() {
             self.lost_ranges.remove(&id);
         } else {
@@ -2409,9 +2532,9 @@ impl MetaStore {
         self.commit_full(|tx| {
             put_extents(tx, &extents)?;
             tx.execute(
-                "UPDATE parity_group_stripes SET disk_offset = ?1, stored_len = ?2, codec = ?3
+                "UPDATE parity_group_stripes SET disk_offset = ?1, stored_len = ?2, codec = ?3, write_gen = ?8
                  WHERE group_id = ?4 AND file_id = ?5 AND stripe_idx = ?6 AND disk_offset = ?7",
-                params![new.disk_offset, new.stored_len, new.codec as u8, group, key.0, key.1, old.disk_offset],
+                params![new.disk_offset, new.stored_len, new.codec as u8, group, key.0, key.1, old.disk_offset, new.write_gen],
             )?;
             tx.execute("DELETE FROM pending_cleanup WHERE file_id = ?1", [key.0])?;
             Ok(())
@@ -2440,8 +2563,9 @@ impl MetaStore {
             usage.add_extent(self.stripe_size, extent);
             usage.meta_stats_rev += 1;
             if extent.stored_len != 0 {
-                *self.live_bytes.entry((key.0, extent.disk_idx)).or_default() +=
-                    extent.stored_len as u64;
+                let (payload, frames) = self.live_bytes.entry((key.0, extent.disk_idx)).or_default();
+                *payload += extent.stored_len as u64;
+                *frames += 1;
             }
         }
     }
@@ -2467,21 +2591,62 @@ impl MetaStore {
         self.usage.get_mut().remove_extent(self.stripe_size, extent);
         if extent.stored_len != 0 {
             let key = (id, extent.disk_idx);
-            let bytes = self.live_bytes.get_mut(&key).unwrap();
-            *bytes -= extent.stored_len as u64;
-            if *bytes == 0 {
+            let (payload, frames) = self.live_bytes.get_mut(&key).unwrap();
+            *payload -= extent.stored_len as u64;
+            *frames -= 1;
+            if *frames == 0 {
                 self.live_bytes.remove(&key);
             }
         }
     }
 
     pub(crate) fn live_disk_bytes(&self, id: u64, disk: usize) -> u64 {
-        self.live_bytes.get(&(id, disk)).copied().unwrap_or(0)
+        self.live_bytes.get(&(id, disk)).map_or(0, |&(payload, _)| payload)
+    }
+
+    pub(crate) fn estimated_live_frame_bytes(&self, id: u64, disk: usize) -> u64 {
+        let (payload, frames) = self.live_bytes.get(&(id, disk)).copied().unwrap_or_default();
+        payload.saturating_add(frames.saturating_mul(STRIPE_HEADER_LEN as u64))
+    }
+
+    pub(crate) fn stripe_has_loss(&self, id: u64, idx: u64) -> bool {
+        let start = idx * self.stripe_size;
+        let ranges = self.live_lost_ranges(id);
+        let index = ranges.partition_point(|&(offset, len)| offset + len <= start);
+        ranges.get(index).is_some_and(|&(offset, len)| {
+            offset <= start && offset + len >= start + self.stripe_size
+        })
+    }
+
+    pub(crate) fn unexplained_coverage(&self, id: u64) -> Result<Vec<(u64, u64)>> {
+        if !self.explicit_zero_coverage {
+            return Ok(Vec::new());
+        }
+        coverage_gaps(&self.conn, id, self.stripe_size)
+    }
+
+    pub(crate) fn report_unexplained_coverage(&self) -> Result<()> {
+        if !self.explicit_zero_coverage {
+            return Ok(());
+        }
+        let mut files = 0;
+        let mut first = None;
+        for entry in self.nodes.values().filter(|entry| entry.kind == NodeKind::File && entry.size >= self.stripe_size) {
+            if let Some(&(start, end)) = self.unexplained_coverage(entry.id)?.first() {
+                files += 1;
+                first.get_or_insert((entry.id, start, end));
+            }
+        }
+        if let Some((id, start, end)) = first {
+            eprintln!("Unexplained stripe mapping gaps in {files} files; rebuild candidates (file {id}, stripes {start}..{end})");
+        }
+        Ok(())
     }
 
     pub(crate) fn extent(&self, key: StripeKey) -> Option<StripeExtent> {
         self.extents.get(&key).copied().or_else(|| {
             self.is_zero_stripe(key).then_some(StripeExtent {
+                write_gen: 0,
                 disk_idx: 0,
                 disk_offset: 0,
                 stored_len: 0,
@@ -2579,7 +2744,7 @@ impl MetaStore {
              WHERE group_id > ?1 AND group_id <= ?2 ORDER BY group_id LIMIT ?3",
         )?;
         let mut stripes = self.conn.prepare_cached(
-            "SELECT file_id, stripe_idx, disk_idx, disk_offset, stored_len, codec
+            "SELECT file_id, stripe_idx, disk_idx, disk_offset, stored_len, codec, write_gen
              FROM parity_group_stripes WHERE group_id = ?1 ORDER BY seq",
         )?;
         let groups = groups.query_map(
@@ -2608,6 +2773,7 @@ impl MetaStore {
                     Ok((
                         (row.get(0)?, row.get(1)?),
                         StripeExtent {
+                            write_gen: row.get(6)?,
                             disk_idx: row.get(2)?,
                             disk_offset: row.get(3)?,
                             stored_len: row.get(4)?,
@@ -2715,7 +2881,7 @@ impl MetaStore {
         id: u64,
         disk: usize,
         extents: &[(StripeKey, StripeExtent)],
-        parity_moves: &[(u64, u64, u64)],
+        parity_moves: &[(u64, u64, u64, u64)],
     ) -> Result<()> {
         self.commit_full(|tx| {
             tx.execute(
@@ -2866,7 +3032,7 @@ impl MetaStore {
         entry: FileEntry,
         shrink: Option<(u64, u64)>,
     ) -> Result<()> {
-        self.publish_shrink_with_tail(entry, shrink, None)
+        self.publish_shrink_with_tail(entry.clone(), shrink, None, entry.size)
     }
 
     pub(crate) fn publish_shrink_with_tail(
@@ -2874,9 +3040,10 @@ impl MetaStore {
         entry: FileEntry,
         shrink: Option<(u64, u64)>,
         tail: Option<LocalTailMeta>,
+        new_size: u64,
     ) -> Result<()> {
         let mut ranges = self.lost_ranges(entry.id).to_vec();
-        subtract_range(&mut ranges, entry.size, u64::MAX);
+        subtract_range(&mut ranges, new_size, u64::MAX);
         let changed = ranges != self.lost_ranges(entry.id);
         let mut zeros = shrink.map(|_| {
             let mut update = self.zero_range_update(entry.id);
@@ -2924,6 +3091,9 @@ impl MetaStore {
         self.pack_entries.remove(&entry.id);
         self.local_tails.remove(&entry.id);
         self.local_tails.extend(tail.map(|tail| (entry.id, tail)));
+        if let Some(live) = self.live_lost_ranges.get_mut(&entry.id) {
+            subtract_range(live, new_size, u64::MAX);
+        }
         self.update_lost_ranges(entry.id, ranges);
         if let Some((full, _)) = shrink {
             self.remove_extents(entry.id, full);
@@ -3108,10 +3278,7 @@ fn read_members(conn: &Connection) -> Result<Vec<MemberRecord>> {
 }
 
 fn check_pool_id(conn: &Connection, pool_id: &str) -> Result<()> {
-    let stored: String =
-        conn.query_row("SELECT pool_id FROM meta_state WHERE id = 1", [], |row| {
-            row.get(0)
-        })?;
+    let stored = read_pool_id(conn)?;
     if stored != pool_id {
         return Err(PoolError::MemberMismatch(
             "metadata belongs to another pool".into(),
@@ -3137,9 +3304,64 @@ fn invalid_tree() -> PoolError {
     PoolError::InvalidPoolState("invalid metadata tree or state".into())
 }
 
+/// Return uncovered half-open stripe intervals in the durable index.
+pub(crate) fn coverage_gaps(conn: &Connection, id: u64, stripe_size: u64) -> Result<Vec<(u64, u64)>> {
+    let size: u64 = conn.query_row("SELECT size FROM nodes WHERE id = ?1", [id], |row| row.get(0))?;
+    let full = size / stripe_size;
+    if full == 0 {
+        return Ok(Vec::new());
+    }
+    let mut spans = conn.prepare_cached(
+        "SELECT stripe_idx, stripe_idx + 1 FROM stripe_map WHERE file_id = ?1
+         UNION ALL SELECT stripe_idx, stripe_idx + 1 FROM dirty_stripes WHERE file_id = ?1
+         UNION ALL SELECT start_stripe, start_stripe + stripe_count FROM zero_ranges WHERE file_id = ?1
+         UNION ALL SELECT offset / ?2 + (offset % ?2 != 0), (offset + len) / ?2
+                   FROM lost_ranges WHERE file_id = ?1
+         ORDER BY 1",
+    )?;
+    let mut gaps = Vec::new();
+    let mut covered = 0;
+    for span in spans.query_map(params![id, stripe_size], |row| {
+        Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?))
+    })? {
+        let (start, end) = span?;
+        if start >= end {
+            continue;
+        }
+        let start = start.min(full);
+        if start > covered {
+            gaps.push((covered, start));
+        }
+        covered = covered.max(end.min(full));
+        if covered == full {
+            break;
+        }
+    }
+    if covered < full {
+        gaps.push((covered, full));
+    }
+    Ok(gaps)
+}
+
+pub(crate) fn ensure_integer_column(conn: &Connection, table: &str, column: &str) -> Result<()> {
+    let exists = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        params![table, column],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn put_extents(tx: &Transaction<'_>, extents: &[(StripeKey, StripeExtent)]) -> Result<()> {
     let mut stmt =
-        tx.prepare("INSERT OR REPLACE INTO stripe_map VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
+        tx.prepare("INSERT OR REPLACE INTO stripe_map (file_id, stripe_idx, disk_idx, disk_offset, stored_len, codec, write_gen)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?;
     for &((id, stripe), extent) in extents {
         stmt.execute(params![
             id,
@@ -3147,7 +3369,8 @@ pub(crate) fn put_extents(tx: &Transaction<'_>, extents: &[(StripeKey, StripeExt
             extent.disk_idx,
             extent.disk_offset,
             extent.stored_len,
-            extent.codec as u8
+            extent.codec as u8,
+            extent.write_gen,
         ])?;
     }
     Ok(())
@@ -3737,6 +3960,7 @@ mod inspect_meta_dir_tests {
 
     fn scrub_test_extent() -> StripeExtent {
         StripeExtent {
+            write_gen: 0,
             disk_idx: 0,
             disk_offset: 10,
             stored_len: 4096,
@@ -4221,6 +4445,7 @@ mod inspect_meta_dir_tests {
         for idx in 0..256 {
             file.size += stripe;
             let raw = StripeExtent {
+                write_gen: 0,
                 disk_idx: 0,
                 disk_offset: idx * stripe,
                 stored_len: stripe as usize,
@@ -4274,7 +4499,7 @@ mod inspect_meta_dir_tests {
         meta.commit_zero_preallocation(&file, 0, 2).unwrap();
         meta.conn
             .execute(
-                "INSERT INTO stripe_map VALUES (?1, 2, 0, 0, 0, ?2)",
+                "INSERT INTO stripe_map (file_id, stripe_idx, disk_idx, disk_offset, stored_len, codec) VALUES (?1, 2, 0, 0, 0, ?2)",
                 params![file.id, StoredCodec::Zero as u8],
             )
             .unwrap();

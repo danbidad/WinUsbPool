@@ -38,11 +38,13 @@ const PIPE_PREFIX: &str = r"\\.\pipe\";
 const PIPE_NOWAIT: u32 = 1;
 const PIPE_REJECT_REMOTE_CLIENTS: u32 = 8;
 const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+const PIPE_BUFFER_BYTES: usize = 64 * 1024;
 const CONNECT_TIMEOUT_MS: u32 = 5_000;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const LONG_RESPONSE_TIMEOUT: Duration = Duration::from_secs(300);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_LINE_BYTES: usize = 1024 * 1024;
+pub const MAX_JOB_LIST_BYTES: usize = MAX_LINE_BYTES * 3 / 4;
 
 // The locked windows-sys features omit Pipes and Security::Authorization.
 #[link(name = "kernel32")]
@@ -132,6 +134,8 @@ pub enum DaemonRequest {
         meta_dir: PathBuf,
         degraded: bool,
         #[serde(default)]
+        read_only: bool,
+        #[serde(default)]
         network_mode: bool,
     },
     Unmount {
@@ -154,17 +158,53 @@ pub enum DaemonRequest {
     CancelJob {
         job_id: String,
     },
+    // The legacy unit variant sends "ListJobs". The paginated form uses the
+    // same wire name with an object payload.
+    #[serde(untagged)]
+    ListJobsPage(ListJobsPageRequest),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ListJobsPageRequest {
+    ListJobs {
+        #[serde(default)]
+        after_job_id: Option<u64>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DaemonResponse {
-    Pong { pid: u32 },
-    Mounts { mounts: Vec<DaemonMountInfo> },
-    Ok { message: String },
-    Error { message: String },
-    JobAccepted { job: DaemonJobInfo },
-    Job { job: DaemonJobInfo },
-    Jobs { jobs: Vec<DaemonJobInfo> },
+    Pong {
+        pid: u32,
+    },
+    Mounts {
+        mounts: Vec<DaemonMountInfo>,
+    },
+    Ok {
+        message: String,
+    },
+    Error {
+        message: String,
+    },
+    JobAccepted {
+        job: DaemonJobInfo,
+        #[serde(default)]
+        effective_drain: bool,
+        #[serde(default)]
+        joined_existing: bool,
+    },
+    Job {
+        job: DaemonJobInfo,
+    },
+    Jobs {
+        jobs: Vec<DaemonJobInfo>,
+        #[serde(default)]
+        next_after_job_id: Option<u64>,
+        #[serde(default)]
+        has_more: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,8 +357,8 @@ fn create_instance(
             PIPE_ACCESS_DUPLEX | flags,
             PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
-            64 * 1024,
-            64 * 1024,
+            PIPE_BUFFER_BYTES as u32,
+            PIPE_BUFFER_BYTES as u32,
             CONNECT_TIMEOUT_MS,
             security,
         )
@@ -563,6 +603,8 @@ impl<F: Fn() -> bool> Read for Connection<'_, F> {
 
 impl<F: Fn() -> bool> Write for Connection<'_, F> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        // A nowait write larger than the pipe quota can make no progress.
+        let buffer = &buffer[..buffer.len().min(PIPE_BUFFER_BYTES)];
         loop {
             self.check()?;
             match self.pipe.write(buffer) {
@@ -590,6 +632,7 @@ mod tests {
         for wire in [
             r#""Ping""#,
             r#""ListMounts""#,
+            r#""ListJobs""#,
             r#"{"Unmount":{"pool_id":"archive","drain":true}}"#,
             r#"{"Shutdown":{"drain":false}}"#,
         ] {
@@ -621,13 +664,52 @@ mod tests {
         let response: DaemonResponse = serde_json::from_str(wire).unwrap();
         assert!(matches!(
             &response,
-            DaemonResponse::JobAccepted { job } if job.request_id.is_none() && job.message.is_empty()
+            DaemonResponse::JobAccepted { job, effective_drain: false, joined_existing: false }
+                if job.request_id.is_none() && job.message.is_empty()
         ));
-        assert_eq!(serde_json::to_string(&response).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_str::<DaemonResponse>(&serde_json::to_string(&response).unwrap())
+                .unwrap(),
+            response
+        );
     }
 
     #[test]
-    fn mount_request_defaults_to_disk_and_accepts_network_mode() {
+    fn job_list_accepts_legacy_and_paginated_wire_messages() {
+        for (wire, after_job_id, limit) in [
+            (r#"{"ListJobs":{}}"#, None, None),
+            (
+                r#"{"ListJobs":{"after_job_id":23,"limit":5}}"#,
+                Some(23),
+                Some(5),
+            ),
+        ] {
+            let request = DaemonRequest::ListJobsPage(ListJobsPageRequest::ListJobs {
+                after_job_id,
+                limit,
+            });
+            assert_eq!(
+                serde_json::from_str::<DaemonRequest>(wire).unwrap(),
+                request
+            );
+            assert_eq!(
+                serde_json::from_str::<DaemonRequest>(&serde_json::to_string(&request).unwrap())
+                    .unwrap(),
+                request
+            );
+        }
+        assert_eq!(
+            serde_json::from_str::<DaemonResponse>(r#"{"Jobs":{"jobs":[]}}"#).unwrap(),
+            DaemonResponse::Jobs {
+                jobs: Vec::new(),
+                next_after_job_id: None,
+                has_more: false,
+            }
+        );
+    }
+
+    #[test]
+    fn mount_request_defaults_to_writable_disk_and_accepts_both_flags() {
         let mut json = serde_json::json!({
             "Mount": {
                 "pool_id": "archive",
@@ -642,16 +724,20 @@ mod tests {
             legacy,
             DaemonRequest::Mount {
                 network_mode: false,
+                read_only: false,
                 ..
             }
         ));
 
         json["Mount"]["network_mode"] = true.into();
+        json["Mount"]["read_only"] = true.into();
         let request: DaemonRequest = serde_json::from_value(json.clone()).unwrap();
         assert!(matches!(
             request,
             DaemonRequest::Mount {
                 network_mode: true,
+                read_only: true,
+                degraded: false,
                 ..
             }
         ));

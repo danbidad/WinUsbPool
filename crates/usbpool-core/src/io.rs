@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 use lru::LruCache;
 
+use crate::device_id::{data_directory_identity, DataDirectoryIdentity};
+use crate::pool::{read_manifest, MANIFEST_NAME};
 use crate::config::{
     default_retry_delays, DEFAULT_USB_SPEED_COOL_DELAY_MS, DEFAULT_USB_SPEED_FULL_GRACE_MS,
     DEFAULT_USB_SPEED_LIMIT_PERCENT, DEFAULT_USB_SPEED_RAMP_MS,
@@ -325,7 +327,10 @@ impl UsbSpeedLimiter {
 
 #[derive(Default)]
 struct RetryControl {
+    #[cfg(test)]
+    before_retry: Option<Box<dyn Fn() + Send + Sync>>,
     closing: Mutex<bool>,
+    identity_faults: Mutex<BTreeSet<usize>>,
     changed: Condvar,
 }
 
@@ -392,6 +397,7 @@ enum Command {
     Flush(u64),
     FlushAll,
     PrepareCompact(u64, Vec<CompactRange>, Arc<AtomicBool>),
+    OpenCompact(u64, mpsc::Sender<CompactFiles>),
     InstallCompact(u64, u64),
     DiscardCompact(u64),
     PackRead(u64),
@@ -428,6 +434,7 @@ impl Command {
                 | Self::ParityRead(..)
                 | Self::ParityWriteCompact(..)
                 | Self::PrepareCompact(..)
+                | Self::OpenCompact(..)
                 | Self::Flush(..)
                 | Self::FlushAll
         )
@@ -459,6 +466,7 @@ impl Command {
         !matches!(
             self,
             Self::PrepareCompact(..)
+                | Self::OpenCompact(..)
                 | Self::InstallCompact(..)
                 | Self::DiscardCompact(..)
                 | Self::ParityAppend(..)
@@ -564,6 +572,7 @@ impl FsDiskBackend {
             missing_members,
             vec![false; members.len()],
             UsbSpeedLimitConfig::default(),
+            None,
         )
     }
 
@@ -574,6 +583,7 @@ impl FsDiskBackend {
         missing_members: BTreeSet<u32>,
         usb3_members: Vec<bool>,
         speed_limit: UsbSpeedLimitConfig,
+        pool_id: Option<&str>,
     ) -> Result<Self> {
         if members.is_empty() {
             return Err(PoolError::InvalidConfig("no members".into()));
@@ -634,9 +644,14 @@ impl FsDiskBackend {
             let read_test_hook = Arc::clone(&backend.read_test_hook);
             #[cfg(test)]
             let speed_limit_test_hook = Arc::clone(&backend.speed_limit_test_hook);
+            let identity = MemberIdentity::capture(root, id as u32, pool_id)?;
             let mut worker = Worker {
                 root: root.clone(),
                 data_root: root.join("data"),
+                frame_pool: identity.as_ref().map(|identity| crate::shard_frame::pool_fingerprint(&identity.pool_id)),
+                identity,
+                identity_fault: None,
+                reconnect_pending: false,
                 files: LruCache::new(HANDLE_CACHE_SIZE),
                 dirty: HashSet::new(),
                 degraded,
@@ -755,6 +770,11 @@ impl FsDiskBackend {
         self.worker_indices
             .get(&id)
             .is_some_and(|&index| self.writable[index])
+            && !self.member_identity_faulted(id)
+    }
+
+    pub(crate) fn member_identity_faulted(&self, id: usize) -> bool {
+        self.retry_control.identity_faults.lock().unwrap().contains(&id)
     }
 
     fn writable_index(&self, id: usize) -> Result<usize> {
@@ -933,6 +953,25 @@ impl FsDiskBackend {
             Command::InstallCompact(id, expected),
         )])?
         .finish(|_| {})
+    }
+
+    /// Offline maintenance owns the shard exclusively. Copy on the caller's
+    /// thread so the copy loop can borrow its cancellation token directly.
+    pub(crate) fn prepare_compact_offline(
+        &self,
+        id: u64,
+        disk: usize,
+        ranges: &[CompactRange],
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        check_compact_ranges(ranges)?;
+        let index = self.writable_index(disk)?;
+        let (send, receive) = mpsc::channel();
+        self.dispatch([(index, Command::OpenCompact(id, send))])?
+            .finish(|_| {})?;
+        receive.recv().map_err(|_| worker_stopped())?
+            .copy(ranges, &self.stats.disks[index], cancel)
+            .map_err(|error| member_io(disk, error))
     }
 
     pub(crate) fn use_pending_compaction(&self, id: u64, disk: usize, expected: u64) -> Result<()> {
@@ -1201,9 +1240,62 @@ struct CachedShard {
     writable: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct MemberIdentity {
+    pool_id: String,
+    member_id: u32,
+    data: DataDirectoryIdentity,
+}
+
+impl MemberIdentity {
+    fn capture(root: &Path, id: u32, pool_id: Option<&str>) -> Result<Option<Self>> {
+        let manifest = match File::open(root.join(MANIFEST_NAME)) {
+            Ok(file) => read_manifest(file)?,
+            Err(error) if pool_id.is_none() && error.kind() == ErrorKind::NotFound => {
+                // The low-level backend also serves standalone, manifest-free callers.
+                return Ok(None);
+            }
+            Err(error) => return Err(member_io(id as usize, error)),
+        };
+        if manifest.member_id != id || pool_id.is_some_and(|pool| pool != manifest.pool_id) {
+            return Err(PoolError::MemberMismatch(format!(
+                "expected pool_id {pool_id:?}, member_id {id}; observed pool_id {:?}, member_id {}",
+                manifest.pool_id, manifest.member_id
+            )));
+        }
+        Ok(Some(Self {
+            pool_id: manifest.pool_id,
+            member_id: manifest.member_id,
+            data: data_directory_identity(&root.join("data"))
+                .map_err(|error| member_io(id as usize, error))?,
+        }))
+    }
+
+    fn observe(root: &Path, data_root: &Path) -> Result<Self> {
+        // File::open requests only read access and shares read/write on Windows.
+        let manifest = read_manifest(File::open(root.join(MANIFEST_NAME))?)?;
+        Ok(Self {
+            pool_id: manifest.pool_id,
+            member_id: manifest.member_id,
+            data: data_directory_identity(data_root)?,
+        })
+    }
+}
+
+fn identity_failure(id: usize, message: &str) -> PoolError {
+    PoolError::MemberDisconnected {
+        member_index: id,
+        source: io::Error::new(ErrorKind::InvalidData, message.to_owned()),
+    }
+}
+
 struct Worker {
     root: PathBuf,
     data_root: PathBuf,
+    identity: Option<MemberIdentity>,
+    frame_pool: Option<crate::shard_frame::PoolFingerprint>,
+    identity_fault: Option<String>,
+    reconnect_pending: bool,
     files: LruCache<u64, CachedShard>,
     dirty: HashSet<u64>,
     degraded: bool,
@@ -1259,11 +1351,17 @@ impl Worker {
         control: &RetryControl,
         delays: &[Duration],
     ) -> Result<Vec<ReadChunk>> {
-        let mut result = self
-            .run(command, stats, false)
-            .map_err(|error| self.map_error(id, error));
+        if let Some(reason) = &self.identity_fault {
+            return Err(identity_failure(id, reason));
+        }
+        let mut result = if self.reconnect_pending {
+            Err(member_io(id, ErrorKind::NotConnected.into()))
+        } else {
+            self.run(command, stats, false).map_err(|error| self.map_error(id, error))
+        };
         let mut delays = delays.iter();
         while matches!(result, Err(PoolError::MemberDisconnected { .. })) {
+            self.reconnect_pending = self.identity.is_some();
             self.files.clear();
             // Reopen handles on recovery and preserve the IDs awaiting sync.
             let dirty = std::mem::take(&mut self.dirty);
@@ -1278,11 +1376,38 @@ impl Worker {
                 }
                 break;
             }
-            if fs::metadata(&self.data_root).is_ok_and(|meta| meta.is_dir()) {
-                result = self
-                    .run(command, stats, true)
-                    .map_err(|error| self.map_error(id, error));
+            #[cfg(test)]
+            if let Some(hook) = &control.before_retry {
+                hook();
             }
+            if !fs::metadata(&self.data_root).is_ok_and(|meta| meta.is_dir()) {
+                continue;
+            }
+            if let Some(expected) = &self.identity {
+                let observed = MemberIdentity::observe(&self.root, &self.data_root);
+                match observed {
+                    Ok(ref identity) if identity == expected => {}
+                    Err(PoolError::Io(ref error))
+                        if error.kind() == ErrorKind::NotConnected
+                            || crate::error::is_device_disconnect(error) =>
+                    {
+                        continue;
+                    }
+                    observed => {
+                        let reason = format!(
+                            "member identity changed after disconnect: expected {expected:?}, observed {observed:?}"
+                        );
+                        self.identity_fault = Some(reason.clone());
+                        control.identity_faults.lock().unwrap().insert(id);
+                        control.mark_faulted(faulted);
+                        return Err(identity_failure(id, &reason));
+                    }
+                }
+            }
+            self.reconnect_pending = false;
+            result = self
+                .run(command, stats, true)
+                .map_err(|error| self.map_error(id, error));
         }
         result
     }
@@ -1460,8 +1585,11 @@ impl Worker {
                 let _ = send.send(scan_pack_files(&self.root)?);
             }
             Command::PrepareCompact(id, ranges, cancel) => {
-                let id = *id;
-                self.prepare_compact(id, ranges, stats, cancel)?
+                check_compact_ranges(ranges)?;
+                self.open_compact(*id)?.copy(ranges, stats, cancel)?
+            }
+            Command::OpenCompact(id, send) => {
+                let _ = send.send(self.open_compact(*id)?);
             }
             Command::InstallCompact(id, expected) => self.install_compact(*id, *expected)?,
             Command::DiscardCompact(id) => {
@@ -1569,6 +1697,7 @@ impl Worker {
         required_end: u64,
     ) -> io::Result<Vec<ReadChunk>> {
         self.check_data_root()?;
+        let frame_pool = self.frame_pool;
         let file = match self.file(id, false, false) {
             Ok(file) => Some(file),
             Err(err) if err.kind() == ErrorKind::NotFound => None,
@@ -1607,6 +1736,9 @@ impl Worker {
                 if exact && filled != data.len() {
                     return Err(invalid_extent());
                 }
+                if let Some(pool) = frame_pool.filter(|_| exact) {
+                    crate::shard_frame::check_frame_pool(&data, id, pool)?;
+                }
             }
             chunks.push(ReadChunk {
                 buf_offset: op.buf_offset,
@@ -1615,71 +1747,13 @@ impl Worker {
         }
         Ok(chunks)
     }
-    fn prepare_compact(
-        &mut self,
-        id: u64,
-        ranges: &[CompactRange],
-        stats: &DiskStats,
-        cancel: &AtomicBool,
-    ) -> io::Result<()> {
-        let header_len = crate::shard_frame::STRIPE_HEADER_LEN;
-        if ranges.iter().any(|range| {
-            let framed = range.payload_crc.is_some() || range.write_gen.is_some();
-            (framed && range.len < header_len as u64)
-                || (range.write_gen.is_some() && range.payload_crc.is_none())
-        }) {
-            return Err(invalid_extent());
-        }
+    fn open_compact(&self, id: u64) -> io::Result<CompactFiles> {
         self.check_data_root()?;
         let path = path_in_data(&self.data_root, id);
         let temp = path.with_extension("shd.compact");
-        let mut source = File::open(&path)?;
-        let mut target = File::create(&temp)?;
-        let mut buffer = vec![0; 256 * 1024];
-        // The CRC covers the stored payload, so changing the generation leaves it valid.
-        for range in ranges {
-            let mut prefix = if range.payload_crc.is_some() {
-                header_len
-            } else {
-                0
-            };
-            source.seek(SeekFrom::Start(range.offset))?;
-            let mut remaining = range.len;
-            let mut crc = !0;
-            while remaining != 0 {
-                if cancel.load(Ordering::Acquire) {
-                    return Err(ErrorKind::Interrupted.into());
-                }
-                let count = remaining.min(buffer.len() as u64) as usize;
-                if count < prefix {
-                    return Err(invalid_extent());
-                }
-                let chunk = &mut buffer[..count];
-                source.read_exact(chunk)?;
-                if prefix != 0 {
-                    if let Some(gen) = range.write_gen {
-                        crate::shard_frame::set_header_write_gen(&mut chunk[..prefix], gen);
-                    }
-                }
-                target.write_all(chunk)?;
-                if range.payload_crc.is_some() {
-                    crc = crate::pack::crc32_update(crc, &chunk[prefix..]);
-                }
-                prefix = 0;
-                stats.bytes_read.fetch_add(count as u64, Ordering::Relaxed);
-                stats
-                    .bytes_written
-                    .fetch_add(count as u64, Ordering::Relaxed);
-                stats.read_ops.fetch_add(1, Ordering::Relaxed);
-                stats.write_ops.fetch_add(1, Ordering::Relaxed);
-                remaining -= count as u64;
-            }
-            if range.payload_crc.is_some_and(|expected| expected != !crc) {
-                return Err(io::Error::new(ErrorKind::InvalidData, "stripe CRC32 mismatch"));
-            }
-        }
-        target.sync_all()?;
-        sync_parent(&temp)
+        let source = File::open(&path)?;
+        let target = File::create(&temp)?;
+        Ok(CompactFiles { source, target, temp })
     }
 
     fn install_compact(&mut self, id: u64, expected: u64) -> io::Result<()> {
@@ -1700,6 +1774,92 @@ impl Worker {
         sync_parent(&path)?;
         self.compact_reads.remove(&id);
         Ok(())
+    }
+}
+
+struct CompactFiles {
+    source: File,
+    target: File,
+    temp: PathBuf,
+}
+
+fn check_compact_ranges(ranges: &[CompactRange]) -> io::Result<()> {
+    let header_len = crate::shard_frame::STRIPE_HEADER_LEN as u64;
+    if ranges.iter().any(|range| {
+        let framed = range.payload_crc.is_some() || range.write_gen.is_some();
+        (framed && range.len < header_len)
+            || (range.write_gen.is_some() && range.payload_crc.is_none())
+    }) {
+        return Err(invalid_extent());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static COMPACT_CHUNK_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
+}
+
+impl CompactFiles {
+    fn copy(
+        mut self,
+        ranges: &[CompactRange],
+        stats: &DiskStats,
+        cancel: &AtomicBool,
+    ) -> io::Result<()> {
+        let header_len = crate::shard_frame::STRIPE_HEADER_LEN;
+        let mut buffer = vec![0; 256 * 1024];
+        // The CRC covers the stored payload, so changing the generation leaves it valid.
+        for range in ranges {
+            let mut prefix = if range.payload_crc.is_some() {
+                header_len
+            } else {
+                0
+            };
+            self.source.seek(SeekFrom::Start(range.offset))?;
+            let mut remaining = range.len;
+            let mut crc = !0;
+            while remaining != 0 {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                let count = remaining.min(buffer.len() as u64) as usize;
+                if count < prefix {
+                    return Err(invalid_extent());
+                }
+                let chunk = &mut buffer[..count];
+                self.source.read_exact(chunk)?;
+                if prefix != 0 {
+                    if let Some(gen) = range.write_gen {
+                        crate::shard_frame::set_header_write_gen(&mut chunk[..prefix], gen);
+                    }
+                }
+                self.target.write_all(chunk)?;
+                if range.payload_crc.is_some() {
+                    crc = crate::pack::crc32_update(crc, &chunk[prefix..]);
+                }
+                prefix = 0;
+                stats.bytes_read.fetch_add(count as u64, Ordering::Relaxed);
+                stats
+                    .bytes_written
+                    .fetch_add(count as u64, Ordering::Relaxed);
+                stats.read_ops.fetch_add(1, Ordering::Relaxed);
+                stats.write_ops.fetch_add(1, Ordering::Relaxed);
+                remaining -= count as u64;
+                #[cfg(test)]
+                COMPACT_CHUNK_HOOK.with_borrow_mut(|hook| {
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                });
+            }
+            if range.payload_crc.is_some_and(|expected| expected != !crc) {
+                return Err(io::Error::new(ErrorKind::InvalidData, "stripe CRC32 mismatch"));
+            }
+        }
+        self.target.sync_all()?;
+        sync_parent(&self.temp)
     }
 }
 
@@ -1977,6 +2137,10 @@ mod tests {
         let mut worker = Worker {
             root: dir.path().to_path_buf(),
             data_root: dir.path().join("data"),
+            identity: None,
+            frame_pool: None,
+            identity_fault: None,
+            reconnect_pending: false,
             files: LruCache::unbounded(),
             dirty: HashSet::new(),
             degraded: false,
@@ -2016,6 +2180,106 @@ mod tests {
         }
         assert!(faulted.load(Ordering::Acquire));
         assert!(worker.root.is_dir());
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReconnectedMember {
+        Original,
+        OtherMember,
+        ReplacedData,
+    }
+
+    fn check_reconnected_member(replacement: ReconnectedMember) {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [dir.path().join("original"), dir.path().join("other")];
+        let manifest = crate::PoolEngine::init(
+            &roots,
+            crate::PoolInitOptions {
+                meta_dir: Some(dir.path().join("meta")),
+                ..Default::default()
+            },
+        ).unwrap();
+        let root = &roots[0];
+        let id = read_manifest(File::open(root.join(MANIFEST_NAME)).unwrap()).unwrap().member_id;
+        let observed_other = read_manifest(File::open(roots[1].join(MANIFEST_NAME)).unwrap()).unwrap();
+        assert_ne!(observed_other.member_id, id);
+        let root_data = root.join("data");
+        let parked = dir.path().join("parked");
+        let identity = MemberIdentity::capture(root, id, Some(&manifest.pool_id)).unwrap();
+        let mut worker = Worker {
+            root: root.clone(),
+            data_root: root_data.clone(),
+            identity,
+            identity_fault: None,
+            frame_pool: None,
+            reconnect_pending: false,
+            files: LruCache::unbounded(),
+            dirty: HashSet::new(),
+            degraded: false,
+            compact_reads: HashSet::new(),
+            compact_parity: false,
+        };
+        // Real reconnects reopen the manifest while the old lock handle is still held.
+        let _lock = (!matches!(replacement, ReconnectedMember::OtherMember))
+            .then(|| crate::pool::hold_manifest(&root.join(MANIFEST_NAME)).unwrap());
+        fs::rename(&root_data, &parked).unwrap();
+        let file = 47;
+        let target = shard_path(root, file);
+        let control = RetryControl {
+            before_retry: Some(Box::new({
+                let root = root.clone();
+                let target = target.clone();
+                let other = roots[1].clone();
+                move || {
+                    match replacement {
+                        ReconnectedMember::Original => fs::rename(&parked, &root_data).unwrap(),
+                        ReconnectedMember::OtherMember => {
+                            fs::rename(&root, parked.with_extension("member")).unwrap();
+                            fs::rename(&other, &root).unwrap();
+                        }
+                        ReconnectedMember::ReplacedData => fs::create_dir(&root_data).unwrap(),
+                    }
+                    fs::create_dir_all(target.parent().unwrap()).unwrap();
+                    fs::write(&target, [5]).unwrap();
+                }
+            })),
+            ..Default::default()
+        };
+        let op = DiskWriteOp { disk_idx: id as usize, shard_offset: 0, buf_offset: 0, len: 1 };
+        let write = Command::Write(file, vec![op], Arc::new(vec![9]));
+        let faulted = AtomicBool::new(false);
+        let stats = DiskStats::default();
+        let id = id as usize;
+        let result = worker.run_with_retry(id, &write, &stats, &faulted, &control, &[Duration::ZERO]);
+        if matches!(replacement, ReconnectedMember::Original) {
+            result.unwrap();
+            assert!(!faulted.load(Ordering::Acquire));
+            assert_eq!(stats.bytes_written.load(Ordering::Relaxed), 1);
+            assert_eq!(fs::read(target).unwrap(), [9]);
+        } else {
+            let message = result.err().expect("wrong member must fail").to_string();
+            assert!(message.contains("expected MemberIdentity"), "{message}");
+            assert!(message.contains("observed Ok(MemberIdentity"), "{message}");
+            assert!(faulted.load(Ordering::Acquire));
+            assert_eq!(stats.bytes_written.load(Ordering::Relaxed), 0);
+            assert!(worker.run_with_retry(id, &Command::Delete(file), &stats, &faulted, &control, &[]).is_err());
+            assert_eq!(fs::read(target).unwrap(), [5]);
+        }
+    }
+
+    #[test]
+    fn retry_accepts_the_original_member() {
+        check_reconnected_member(ReconnectedMember::Original);
+    }
+
+    #[test]
+    fn retry_faults_on_a_different_member_without_writing() {
+        check_reconnected_member(ReconnectedMember::OtherMember);
+    }
+
+    #[test]
+    fn retry_faults_on_a_replaced_data_directory_without_writing() {
+        check_reconnected_member(ReconnectedMember::ReplacedData);
     }
 
     #[test]

@@ -10,8 +10,8 @@ use tempfile::TempDir;
 use usbpool_core::meta_backup::backup_meta_online_to_members;
 use usbpool_core::placement::{CapacityPlacement, MemberPlacementHint};
 use usbpool_core::{
-    rebuild_meta_from_members, AutoTierConfig, CacheMode, CompressionCodec, PoolEngine,
-    PoolInitOptions, PoolOpenOptions,
+    rebuild_meta_from_members, AutoTierConfig, CacheMode, CompressionCodec, MemberTarget,
+    PoolEngine, PoolInitOptions, PoolOpenOptions, ShutdownOptions,
 };
 
 const STRIPE: usize = 4096;
@@ -448,7 +448,16 @@ fn cumulative_delta_restores_post_snapshot_tree_and_file_data() {
     assert!(has_record("Delete", delete_me.id));
     assert!(has_record("SetAttrs", keep.id));
 
-    pool.shutdown_with_mode(false).unwrap();
+    let shutdown = pool
+        .shutdown_with_options(ShutdownOptions {
+            drain: false,
+            require_usb_backup: false,
+        })
+        .unwrap();
+    assert_eq!(shutdown.snapshot_replicas, 2);
+    assert_eq!(shutdown.delta_replicas, 2);
+    assert_eq!(shutdown.backup_generation, Some(expected_end));
+    assert!(shutdown.member_errors.is_empty());
     fs::remove_file(fixture.meta.join("meta.db")).unwrap();
     let report = rebuild_meta_from_members(&fixture.roots, &fixture.meta, false).unwrap();
     assert_eq!(report.used_backup_gen, Some(base));
@@ -478,4 +487,218 @@ fn cumulative_delta_restores_post_snapshot_tree_and_file_data() {
     assert!(restored.stat_path("delete-me").is_err());
     assert!(restored.stat_id(replace_target.id).is_err());
     restored.shutdown_with_mode(false).unwrap();
+}
+
+#[test]
+fn corrupt_and_missing_snapshot_are_recreated_from_local_metadata() {
+    let fixture = Fixture::new(2, CacheMode::WriteThrough);
+    let pool = fixture.open();
+    let folder = pool.create_dir("folder", 0).unwrap();
+    pool.shutdown().unwrap();
+    let generation = snapshot_generations(&fixture.roots[0])[0];
+    let paths = fixture
+        .roots
+        .iter()
+        .map(|root| {
+            root.join("meta_backups")
+                .join(format!("meta_{generation:016x}.db.zst"))
+        })
+        .collect::<Vec<_>>();
+    let mut damaged = fs::read(&paths[0]).unwrap();
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 0x80;
+    fs::write(&paths[0], &damaged).unwrap();
+    fs::remove_file(&paths[1]).unwrap();
+
+    let pool = fixture.open();
+    assert_eq!(pool.stats().metadata_backup_replicas, 0);
+    let report = pool
+        .shutdown_with_options(ShutdownOptions {
+            drain: false,
+            require_usb_backup: false,
+        })
+        .unwrap();
+    assert_eq!(report.snapshot_replicas, 2);
+    assert!(report.portable_ready);
+    assert_ne!(fs::read(&paths[1]).unwrap(), damaged);
+
+    let destination = fixture.dir.path().join("restored-snapshot");
+    let rebuilt = rebuild_meta_from_members(&fixture.roots[1..], &destination, false).unwrap();
+    assert_eq!(rebuilt.used_backup_gen, Some(generation));
+    let restored = PoolEngine::open_with_options(
+        &fixture.roots[1..],
+        PoolOpenOptions {
+            meta_dir_override: Some(destination),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(restored.stat_path("folder").unwrap().id, folder.id);
+    restored.shutdown().unwrap();
+}
+
+#[test]
+fn legacy_snapshot_with_a_mismatched_filename_generation_is_rejected() {
+    let fixture = Fixture::new(2, CacheMode::WriteThrough);
+    let pool = fixture.open();
+    pool.create_dir("saved", 0).unwrap();
+    pool.shutdown().unwrap();
+    let generation = snapshot_generations(&fixture.roots[0])[0];
+    let dir = fixture.roots[0].join("meta_backups");
+    fs::rename(
+        dir.join(format!("meta_{generation:016x}.db.zst")),
+        dir.join(format!("meta_{:016x}.db.zst", generation + 100)),
+    )
+    .unwrap();
+    let rebuilt =
+        rebuild_meta_from_members(&fixture.roots, &fixture.dir.path().join("restored"), false)
+            .unwrap();
+    assert_eq!(rebuilt.skipped_corrupt, 1);
+    assert_eq!(rebuilt.used_backup_gen, Some(generation));
+    let pool = fixture.open();
+    assert_eq!(pool.stats().metadata_backup_replicas, 1);
+    pool.shutdown().unwrap();
+}
+
+#[test]
+fn consecutive_retirements_preserve_files_and_resume_partial_backup() {
+    let fixture = Fixture::new(3, CacheMode::WriteThrough);
+    let pool = fixture.open();
+    let folder = pool.create_dir("folder", 0).unwrap().id;
+    let empty = pool.create_file("folder/empty", 0).unwrap().id;
+    let zeros = pool.create_file("zeros", 0).unwrap().id;
+    pool.set_file_size(zeros, (3 * STRIPE) as u64).unwrap();
+    let data = pool.create_file("data", 0).unwrap().id;
+    let payload = vec![77; STRIPE];
+    pool.write_at(data, 0, &payload).unwrap();
+    pool.shutdown().unwrap();
+
+    let blocked = fixture.roots[2].join("meta_backups");
+    assert!(!blocked.exists());
+    fs::write(&blocked, b"blocked").unwrap();
+    let remove =
+        || PoolEngine::remove_member(&fixture.meta, &fixture.roots, MemberTarget::Id(0), |_| {});
+    assert!(remove().is_err());
+    assert!(fixture.roots[0].join("data").is_dir());
+    assert!(fixture.roots[0].join("meta_backups").is_dir());
+    let (backup_gen, verified): (u64, String) = Connection::open(fixture.meta.join("meta.db"))
+        .unwrap()
+        .query_row(
+            "SELECT backup_gen, backup_verified_members FROM pending_remove WHERE member_id = 0",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(verified, "[1]");
+    let saved = fixture.roots[1]
+        .join("meta_backups")
+        .join(format!("meta_{backup_gen:016x}.db.zst"));
+    let untouched = fs::read(&saved).unwrap();
+    fs::remove_file(blocked).unwrap();
+    remove().unwrap();
+    assert_eq!(fs::read(saved).unwrap(), untouched);
+    assert!(!fixture.roots[0].join("data").exists());
+    PoolEngine::remove_member(
+        &fixture.meta,
+        &fixture.roots[1..],
+        MemberTarget::Id(1),
+        |_| {},
+    )
+    .unwrap();
+
+    let destination = fixture.dir.path().join("restored-retire");
+    let rebuilt = rebuild_meta_from_members(&fixture.roots[2..], &destination, false).unwrap();
+    assert!(rebuilt.used_backup_gen.unwrap() > backup_gen);
+    let restored = PoolEngine::open_with_options(
+        &fixture.roots[2..],
+        PoolOpenOptions {
+            meta_dir_override: Some(destination),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(restored.stat_path("folder").unwrap().id, folder);
+    for (path, id, expected) in [
+        ("folder/empty", empty, vec![]),
+        ("zeros", zeros, vec![0; 3 * STRIPE]),
+        ("data", data, payload),
+    ] {
+        let entry = restored.stat_path(path).unwrap();
+        assert_eq!(entry.id, id);
+        assert_eq!(entry.size, expected.len() as u64);
+        let mut actual = vec![0xff; expected.len() + 1];
+        assert_eq!(
+            restored.read_at(id, 0, &mut actual).unwrap(),
+            expected.len()
+        );
+        assert_eq!(actual[..expected.len()], expected);
+    }
+    restored.shutdown().unwrap();
+}
+
+#[test]
+fn shutdown_reports_partial_and_total_backup_failure_and_clears_warning() {
+    let fixture = Fixture::new(2, CacheMode::WriteThrough);
+    let blocked = fixture
+        .roots
+        .iter()
+        .map(|root| root.join("meta_backups"))
+        .collect::<Vec<_>>();
+    for path in &blocked {
+        fs::write(path, b"blocked").unwrap();
+    }
+    let pool = fixture.open();
+    pool.create_dir("latest", 0).unwrap();
+    let report = pool
+        .shutdown_with_options(ShutdownOptions::default())
+        .unwrap();
+    assert!(report.local_synced);
+    assert!(!report.portable_ready);
+    assert_eq!(report.backup_generation, None);
+    assert_eq!(report.snapshot_replicas, 0);
+    assert_eq!(report.delta_replicas, 0);
+    assert_eq!(
+        report
+            .member_errors
+            .iter()
+            .map(|error| error.member_id)
+            .collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+    assert!(report
+        .member_errors
+        .iter()
+        .all(|error| !error.reason.is_empty()));
+    assert!(pool.stats().last_stats_error.is_some());
+
+    let options = ShutdownOptions {
+        drain: false,
+        require_usb_backup: true,
+    };
+    let pool = fixture.open();
+    assert!(pool.shutdown_with_options(options).is_err());
+    assert!(pool.stats().last_stats_error.is_some());
+
+    fs::remove_file(&blocked[0]).unwrap();
+    let pool = fixture.open();
+    let report = pool.shutdown_with_options(options).unwrap();
+    assert!(report.local_synced && report.portable_ready);
+    assert!(report.backup_generation.is_some());
+    assert_eq!(report.snapshot_replicas, 1);
+    assert_eq!(report.member_errors.len(), 1);
+    assert_eq!(report.member_errors[0].member_id, 1);
+    assert!(pool.stats().last_stats_error.is_some());
+
+    let pool = fixture.open();
+    assert!(pool.stats().last_stats_error.is_some());
+    fs::remove_file(&blocked[1]).unwrap();
+    pool.set_metadata_backup_intervals(Duration::from_millis(15), Duration::from_millis(15));
+    until(
+        || pool.stats().metadata_backup_replicas == 2,
+        "missing member backup was not retried",
+    );
+    assert!(pool.stats().last_stats_error.is_none());
+    let report = pool.shutdown_with_options(options).unwrap();
+    assert!(report.portable_ready);
+    assert!(report.member_errors.is_empty());
 }

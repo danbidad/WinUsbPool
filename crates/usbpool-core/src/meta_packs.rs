@@ -33,7 +33,7 @@ impl SmallPackRecord {
 pub(crate) fn pack_physical_signature(pack: &SmallPackRecord) -> String {
     let replica = pack.replica_disk_idx.map(i64::from).unwrap_or(-1);
     format!(
-        "v1:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+        "v2:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
         pack.pack_id,
         pack.disk_idx,
         replica,
@@ -56,6 +56,13 @@ pub(crate) struct SmallPackEntry {
     pub offset_in_pack: usize,
     pub len: usize,
     pub write_gen: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PackCandidate {
+    pub id: u64,
+    parent_id: i64,
+    modified_ns: i64,
 }
 
 pub(super) fn ensure_pack_schema(conn: &Connection) -> Result<()> {
@@ -102,7 +109,12 @@ pub(super) fn ensure_pack_schema(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_small_pack_entries_pack ON small_pack_entries(pack_id);
         CREATE INDEX IF NOT EXISTS idx_small_packs_disk ON small_packs(disk_idx);
-        CREATE INDEX IF NOT EXISTS idx_pack_candidate_nodes ON nodes(size, modified_ns, parent_id, last_write_ns)
+        DROP INDEX IF EXISTS idx_pack_candidate_nodes;
+        CREATE INDEX IF NOT EXISTS idx_pack_candidates_by_age
+            ON nodes(modified_ns, parent_id, id, last_write_ns, size)
+            WHERE kind = 0 AND tier = 0 AND size > 0;
+        CREATE INDEX IF NOT EXISTS idx_pack_candidates_by_parent
+            ON nodes(parent_id, modified_ns, id, last_write_ns, size)
             WHERE kind = 0 AND tier = 0 AND size > 0;",
     )?;
     let present: bool = tx.query_row(
@@ -131,6 +143,17 @@ pub(super) fn ensure_pack_schema(conn: &Connection) -> Result<()> {
     if !present {
         tx.execute("ALTER TABLE small_pack_entries ADD COLUMN file_offset INTEGER NOT NULL DEFAULT 0", [])?;
     }
+    // An entry can change without affecting the pack's physical signature.
+    tx.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS invalidate_pack_scrub_after_entry_update
+         AFTER UPDATE OF pack_id, file_id, file_offset, offset_in_pack, len, write_gen
+         ON small_pack_entries
+         WHEN (NEW.pack_id, NEW.file_id, NEW.file_offset, NEW.offset_in_pack, NEW.len, NEW.write_gen)
+           IS NOT (OLD.pack_id, OLD.file_id, OLD.file_offset, OLD.offset_in_pack, OLD.len, OLD.write_gen)
+         BEGIN
+             DELETE FROM pack_scrub_state WHERE pack_id IN (OLD.pack_id, NEW.pack_id);
+         END;",
+    )?;
     tx.commit()?;
     Ok(())
 }
@@ -138,7 +161,7 @@ pub(super) fn ensure_pack_schema(conn: &Connection) -> Result<()> {
 const PACK_COLUMNS: &str =
     "pack_id, disk_idx, stored_len, raw_len, codec, live_bytes, live_count, created_ns, replica_disk_idx, total_count, total_bytes";
 const ENTRY_COLUMNS: &str = "file_id, pack_id, offset_in_pack, len, write_gen, file_offset";
-const ELIGIBLE: &str = "kind = 0 AND tier = 0 AND (size % ?1) > 0
+const ELIGIBLE: &str = "kind = 0 AND tier = 0 AND size > 0 AND (size % ?1) > 0
     AND NOT EXISTS (SELECT 1 FROM small_pack_entries WHERE file_id = nodes.id)";
 
 pub(super) fn load_entries(conn: &Connection) -> Result<HashMap<u64, SmallPackEntry>> {
@@ -215,14 +238,12 @@ impl MetaStore {
         let mut changes = UsageSqlChanges { pack: true, ..Default::default() };
         let mut committed = Vec::new();
         let mut packed_entries = Vec::new();
-        let mut changed_ranges: BTreeMap<_, _> = entries.iter()
-            .filter(|(_, node, from_ram)| *from_ram && !self.lost_ranges(node.id).is_empty())
-            .map(|(entry, node, _)| {
-                let mut ranges = self.lost_ranges(node.id).to_vec();
-                subtract_range(&mut ranges, entry.file_offset, node.size);
-                (node.id, ranges)
-            })
-            .collect();
+        let mut changed_ranges = BTreeMap::new();
+        for (entry, node, from_ram) in entries {
+            if *from_ram {
+                self.publish_loss_clears(&mut changed_ranges, node.id, entry.file_offset, node.size);
+            }
+        }
         self.commit_full(|tx| {
             insert_pack(tx, pack)?;
             let mut live_bytes = 0usize;
@@ -300,24 +321,44 @@ impl MetaStore {
         Ok(removed)
     }
 
-    pub(crate) fn list_pack_candidates(
+    pub(crate) fn pack_candidates_page(
         &self,
         stripe_size: u64,
         cutoff_ns: i64,
         limit: usize,
-    ) -> Result<Vec<u64>> {
-        let order = if cutoff_ns == i64::MAX {
-            "modified_ns, parent_id, id"
+        after: Option<PackCandidate>,
+    ) -> Result<Vec<PackCandidate>> {
+        let by_age = cutoff_ns == i64::MAX;
+        let (order, index) = if by_age {
+            ("modified_ns, parent_id, id", "idx_pack_candidates_by_age")
         } else {
-            "parent_id, modified_ns, id"
+            ("parent_id, modified_ns, id", "idx_pack_candidates_by_parent")
+        };
+        let cursor = if after.is_some() {
+            format!("AND ({order}) > (?4, ?5, ?6)")
+        } else {
+            String::new()
         };
         let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT id FROM nodes WHERE {ELIGIBLE}
-             AND modified_ns <= ?2 AND last_write_ns <= ?2
+            "SELECT id, parent_id, modified_ns FROM nodes INDEXED BY {index} WHERE {ELIGIBLE}
+             AND modified_ns <= ?2 AND last_write_ns <= ?2 {cursor}
              ORDER BY {order} LIMIT ?3"
         ))?;
-        let rows = stmt.query_map(params![stripe_size, cutoff_ns, limit], |row| row.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut rows = if let Some(after) = after {
+            let (first, second) = if by_age {
+                (after.modified_ns, after.parent_id)
+            } else {
+                (after.parent_id, after.modified_ns)
+            };
+            stmt.query(params![stripe_size, cutoff_ns, limit, first, second, after.id])?
+        } else {
+            stmt.query(params![stripe_size, cutoff_ns, limit])?
+        };
+        let mut page = Vec::with_capacity(limit);
+        while let Some(row) = rows.next()? {
+            page.push(PackCandidate { id: row.get(0)?, parent_id: row.get(1)?, modified_ns: row.get(2)? });
+        }
+        Ok(page)
     }
 
     pub(crate) fn unpacked_tail_bytes(
@@ -338,13 +379,21 @@ impl MetaStore {
         Ok(bytes)
     }
 
-    pub(crate) fn count_unpacked_small_files(&self, stripe_size: u64) -> Result<(u64, u64)> {
-        Ok(self
-            .conn
-            .prepare_cached(&format!(
-                "SELECT COUNT(*), COALESCE(SUM(size % ?1), 0) FROM nodes WHERE {ELIGIBLE}"
-            ))?
-            .query_row([stripe_size], |row| Ok((row.get(0)?, row.get(1)?)))?)
+    pub(crate) fn has_pack_backlog(&self, stripe: u64, files: u64, bytes: u64) -> Result<bool> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT size % ?1 FROM nodes WHERE {ELIGIBLE} LIMIT ?2"
+        ))?;
+        let mut rows = stmt.query(params![stripe, files])?;
+        let mut count = 0;
+        let mut total = 0;
+        while let Some(row) = rows.next()? {
+            count += 1;
+            total += row.get::<_, u64>(0)?;
+            if count >= files || total >= bytes {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn packs(
@@ -645,19 +694,9 @@ impl MetaStore {
         meta_dir: &Path,
         roots: &[(u32, PathBuf)],
         mask: Option<&crate::PayloadMask>,
-    ) -> Result<()> {
-        let generation = self.generation() as u64;
-        if generation > self.last_backup_gen()? {
-            self.sync()?;
-            if crate::meta_backup::backup_meta_to_members(
-                &self.conn, meta_dir, roots, generation, mask,
-            )? {
-                self.set_last_backup_gen(generation)?;
-            } else {
-                eprintln!("usbpool: no member accepted metadata backup generation {generation}");
-            }
-        }
-        Ok(())
+    ) -> Result<crate::meta_backup::SnapshotPublishReport> {
+        self.sync()?;
+        crate::meta_backup::backup_meta_report(&self.conn, meta_dir, roots, mask)
     }
 
     pub(crate) fn node_path(&self, id: u64) -> Result<String> {

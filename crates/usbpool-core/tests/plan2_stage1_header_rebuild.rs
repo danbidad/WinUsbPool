@@ -99,8 +99,9 @@ impl Fixture {
 }
 
 fn convert_to_v1(header: &mut [u8]) {
-    assert_eq!(&header[..8], b"USBSTRP1");
-    assert_eq!(header[8], 2);
+    assert_eq!(&header[..2], b"U3");
+    assert_eq!(header[8], 3);
+    header[..8].copy_from_slice(b"USBSTRP1");
     let flags = header[9];
     header[8..12].copy_from_slice(&[1, 0, flags & 7, (flags >> 3) & 1]);
 }
@@ -118,7 +119,7 @@ fn assert_latest(fixture: &Fixture, meta: &Path, id: u64) {
 }
 
 #[test]
-fn superseded_v2_frame_with_flipped_generation_cannot_win_rebuild() {
+fn superseded_v3_frame_with_flipped_generation_cannot_win_rebuild() {
     let fixture = Fixture::new();
     let (id, path, first, latest) = fixture.history();
     let mut bytes = fs::read(&path).unwrap();
@@ -135,15 +136,16 @@ fn superseded_v2_frame_with_flipped_generation_cannot_win_rebuild() {
 }
 
 #[test]
-fn scrub_rejects_a_bit_flip_in_each_protected_v2_field() {
+fn scrub_rejects_a_bit_flip_in_each_protected_v3_field() {
     let fixture = Fixture::new();
     let (id, path, _, latest) = fixture.history();
     let bytes = fs::read(&path).unwrap();
-    assert_eq!(bytes[latest + 8], 2);
+    assert_eq!(bytes[latest + 8], 3);
     let pool = fixture.open(&fixture.meta);
     for (field, offset, bit) in [
         ("write_gen", WRITE_GEN, 64),
         ("file_id", 12, 1),
+        ("pool_fingerprint", 2, 1),
         ("stripe_idx", 20, 1),
         ("stored_len", 36, 1),
         ("codec", 9, 1),

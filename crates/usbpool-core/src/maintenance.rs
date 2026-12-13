@@ -29,6 +29,28 @@ use crate::{MemberState, PoolEngine, PoolError, RaidMode, Result, StoredCodec};
 
 const BATCH_SIZE: usize = 16;
 
+#[cfg(test)]
+enum MaintenanceHook<'a> {
+    RelocationRead(&'a mut Vec<u8>),
+    Planning(usize),
+    CompactionCommitted,
+}
+
+#[cfg(test)]
+thread_local! {
+    static MAINTENANCE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(MaintenanceHook<'_>)>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn maintenance_hook(event: MaintenanceHook<'_>) {
+    MAINTENANCE_HOOK.with_borrow_mut(|hook| {
+        if let Some(hook) = hook {
+            hook(event);
+        }
+    });
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TransferProgress {
     pub moved_stripes: u64,
@@ -146,7 +168,7 @@ impl PoolEngine {
         }
         report.movable = report.reasons.is_empty();
         if report.movable {
-            let (stripes, packs) = plan_rebalance(&pool, &volume.members)?;
+            let (stripes, packs) = plan_rebalance(&pool, &volume.members, &AtomicBool::new(false))?;
             report.required_bytes = planned_rebalance_bytes(&pool, &stripes, &packs)?;
         }
         Ok(report)
@@ -161,7 +183,7 @@ impl PoolEngine {
         let (id, _) = evacuation_target(&pool, &target)?;
         let remaining = evacuation_members(&pool, id);
         let volume = maintenance_space(&pool, &remaining)?;
-        Ok(plan_evacuation(&pool, id, &volume, None)?.report)
+        Ok(plan_evacuation(&pool, id, &volume, None, &AtomicBool::new(false))?.report)
     }
 
     /// Simulate replacement capacity and placement before enrolling the new disk.
@@ -175,7 +197,7 @@ impl PoolEngine {
         let (id, _) = evacuation_target(&pool, &target)?;
         let (remaining, preferred, _) = replacement_members(&pool, id, &disk)?;
         let volume = maintenance_space(&pool, &remaining)?;
-        Ok(plan_evacuation(&pool, id, &volume, Some(preferred))?.report)
+        Ok(plan_evacuation(&pool, id, &volume, Some(preferred), &AtomicBool::new(false))?.report)
     }
 
     pub fn replace_member(
@@ -260,7 +282,7 @@ impl PoolEngine {
         validate_replacement_devices(&pool, &remaining, preferred, allow_shared_device_for_test)?;
         if !registered {
             let volume = maintenance_space(&pool, &remaining)?;
-            check_evacuation(&plan_evacuation(&pool, id, &volume, Some(preferred))?.report)?;
+            check_evacuation(&plan_evacuation(&pool, id, &volume, Some(preferred), cancel)?.report)?;
             check_cancel(cancel)?;
             Self::register_maintenance_member(&mut pool, &disk, force)?;
         }
@@ -905,16 +927,18 @@ fn plan_evacuation(
     target: u32,
     volume: &VolumeSpace,
     preferred: Option<u32>,
+    cancel: &AtomicBool,
 ) -> Result<EvacuationPlan> {
+    check_cancel(cancel)?;
     let mut groups = parity::groups_with_data_on_disk(&pool.meta.conn, target)?;
     let data_group_count = groups.len();
     groups.extend(parity::all_groups_for_disk(&pool.meta.conn, target)?);
     let mut stripes = BTreeMap::new();
-    for (key, source) in pool
-        .meta
-        .all_extents()
-        .filter(|(_, e)| e.disk_idx == target as usize)
-    {
+    for (index, (key, source)) in pool.meta.all_extents().enumerate() {
+        check_plan_cancel(cancel, index)?;
+        if source.disk_idx != target as usize {
+            continue;
+        }
         stripes.insert(
             (key, source.disk_offset),
             EvacuationStripe {
@@ -926,6 +950,7 @@ fn plan_evacuation(
         );
     }
     for (index, group) in groups.iter().enumerate().take(data_group_count) {
+        check_plan_cancel(cancel, index)?;
         for &(key, source) in group
             .stripes
             .iter()
@@ -970,7 +995,8 @@ fn plan_evacuation(
             .push("unavailable source contains data without a surviving copy".into());
     }
     let mut items = Vec::new();
-    for stripe in stripes.into_values() {
+    for (index, stripe) in stripes.into_values().enumerate() {
+        check_plan_cancel(cancel, index)?;
         let excluded: BTreeSet<_> = stripe
             .groups
             .iter()
@@ -984,7 +1010,8 @@ fn plan_evacuation(
         };
         items.push((EvacuationItem::Stripe(stripe), excluded, bytes));
     }
-    for pack in packs {
+    for (index, pack) in packs.into_iter().enumerate() {
+        check_plan_cancel(cancel, index)?;
         let sibling = if pack.disk_idx == target {
             pack.replica_disk_idx
         } else {
@@ -997,6 +1024,7 @@ fn plan_evacuation(
         ));
     }
     for (index, group) in groups.iter().enumerate().skip(data_group_count) {
+        check_plan_cancel(cancel, index - data_group_count)?;
         let bytes = (group.size + parity::HEADER_LEN) as u64;
         items.push((
             EvacuationItem::Parity(index),
@@ -1031,11 +1059,13 @@ fn plan_evacuation(
             std::cmp::Reverse(*bytes),
         )
     });
+    check_cancel(cancel)?;
     let mut assignments = BTreeMap::new();
     let mut hints = BTreeMap::new();
     let mut existing_shards = BTreeMap::new();
     let mut blocked_groups = BTreeSet::new();
-    for index in order {
+    for (step, index) in order.into_iter().enumerate() {
+        check_plan_cancel(cancel, step)?;
         let (item, excluded, bytes) = &items[index];
         let mut choices = Vec::new();
         for (member, domain) in &members {
@@ -1117,11 +1147,14 @@ fn plan_evacuation(
         ));
     }
     report.movable = report.reasons.is_empty();
-    let moves = items
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, (item, _, _))| assignments.get(&index).map(|&dest| (item, dest)))
-        .collect();
+    let mut moves = Vec::with_capacity(assignments.len());
+    for (index, (item, _, _)) in items.into_iter().enumerate() {
+        check_plan_cancel(cancel, index)?;
+        if let Some(&dest) = assignments.get(&index) {
+            moves.push((item, dest));
+        }
+    }
+    check_cancel(cancel)?;
     Ok(EvacuationPlan {
         report,
         groups,
@@ -1209,7 +1242,7 @@ fn evacuate_member_to(
         pool.manifest.raid_mode,
         pool.manifest.stripe_size as u64,
     )?;
-    let plan = plan_evacuation(pool, target, &volume, preferred)?;
+    let plan = plan_evacuation(pool, target, &volume, preferred, cancel)?;
     check_evacuation(&plan.report)?;
     let mask = pool
         .manifest
@@ -1468,10 +1501,11 @@ fn copy_evacuation_stripe(
             extent.codec = StoredCodec::Raw;
             extent.stored_len = payload.len();
             // A historical frame is never advertised as a new logical write.
-            let header = shard_frame::encode_stripe_header(
+            let header = shard_frame::encode_pool_stripe_header(
+                shard_frame::pool_fingerprint(&pool.manifest.pool_id),
                 file,
                 index,
-                1,
+                stripe.source.write_gen.max(1),
                 extent.codec,
                 mask.is_some(),
                 &payload,
@@ -1479,10 +1513,14 @@ fn copy_evacuation_stripe(
             (Some(header), payload)
         }
     };
-    if stripe.live && !dirty {
-        if let Some(header) = &mut header {
-            shard_frame::set_header_write_gen(header, pool.meta.allocate_write_gens(1)?);
-        }
+    if let Some(header) = &mut header {
+        extent.write_gen = if stripe.live && !dirty {
+            let write_gen = pool.meta.allocate_write_gens(1)?;
+            shard_frame::set_header_write_gen(header, write_gen);
+            write_gen
+        } else {
+            shard_frame::header_write_gen(header)
+        };
     }
     let (_, root, _) = pool
         .members
@@ -1506,49 +1544,90 @@ fn copy_evacuation_stripe(
             )));
         }
     }
-    let hint_len = bytes.len();
     if let Some(header) = header {
         bytes.extend_from_slice(&header);
     }
     extent.disk_offset = offset + bytes.len() as u64;
     bytes.extend_from_slice(&payload);
-    pool.meta.begin_relocation(&[(file, extent.disk_idx)])?;
     let len = bytes.len();
-    backend.write_owned(
-        file,
-        &[DiskWriteOp {
+    write_relocation_batch(
+        pool,
+        backend,
+        &BTreeMap::from([(file, vec![DiskWriteOp {
             disk_idx: extent.disk_idx,
             shard_offset: offset,
             buf_offset: 0,
             len,
-        }],
-        Arc::new(bytes.clone()),
+        }])]),
+        bytes,
     )?;
-    backend.flush_file(file)?;
-    let verify = (|| -> std::io::Result<()> {
-        let mut shard = fs::File::open(shard_path(root, file))?;
-        shard.seek(SeekFrom::Start(offset))?;
-        let mut reread = vec![0; len];
-        shard.read_exact(&mut reread)?;
-        if reread != bytes {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "stripe reread differs",
-            ));
-        }
-        if header.is_some() {
-            shard_frame::verify_extent_frame(
-                &reread[hint_len..],
-                file,
-                index,
-                extent,
-                mask.is_some(),
-            )?;
-        }
-        Ok(())
-    })();
-    verify.map_err(|err| member_io(extent.disk_idx, err))?;
     Ok(extent)
+}
+
+fn write_relocation_batch(
+    pool: &mut LockedPool,
+    backend: &FsDiskBackend,
+    writes: &BTreeMap<u64, Vec<DiskWriteOp>>,
+    data: Vec<u8>,
+) -> Result<()> {
+    let mut starts = BTreeMap::new();
+    for (&file, ops) in writes {
+        for op in ops {
+            starts.entry((file, op.disk_idx)).or_insert(op.shard_offset);
+        }
+    }
+    pool.meta.begin_relocation(&starts.keys().copied().collect::<Vec<_>>())?;
+    let data = Arc::new(data);
+    let verified = (|| {
+        backend.write_batch(
+            writes.iter().map(|(&file, ops)| (file, ops.as_slice())),
+            Arc::clone(&data),
+        )?;
+        backend.flush_all()?;
+        let mut actual = Vec::new();
+        for (&file, ops) in writes {
+            for op in ops {
+                let index = backend.member_ids().binary_search(&op.disk_idx).unwrap();
+                let path = shard_path(&pool.members[index].1, file);
+                let verify = (|| -> std::io::Result<()> {
+                    let mut shard = fs::File::open(path)?;
+                    shard.seek(SeekFrom::Start(op.shard_offset))?;
+                    actual.resize(op.len, 0);
+                    shard.read_exact(&mut actual)?;
+                    #[cfg(test)]
+                    maintenance_hook(MaintenanceHook::RelocationRead(&mut actual));
+                    if actual.len() != op.len {
+                        return Err(std::io::ErrorKind::UnexpectedEof.into());
+                    }
+                    if actual != data[op.buf_offset..op.buf_offset + op.len] {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData, "stripe reread differs",
+                        ));
+                    }
+                    Ok(())
+                })();
+                verify.map_err(|error| member_io(op.disk_idx, error))?;
+            }
+        }
+        Ok::<_, PoolError>(())
+    })();
+    if let Err(error) = verified {
+        let cleanup = (|| {
+            for ((file, disk), offset) in starts {
+                backend.truncate_shard(file, disk, offset)?;
+            }
+            backend.flush_all()?;
+            pool.meta.clear_relocations()
+        })();
+        if let Err(cleanup) = cleanup {
+            // Retain the journal for recovery when rollback cannot finish.
+            return Err(PoolError::InvalidPoolState(format!(
+                "{error}; relocation rollback failed: {cleanup}"
+            )));
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn copy_evacuation_parity(
@@ -1587,7 +1666,35 @@ fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
+fn check_plan_cancel(cancel: &AtomicBool, index: usize) -> Result<()> {
+    if index.is_multiple_of(256) {
+        #[cfg(test)]
+        maintenance_hook(MaintenanceHook::Planning(index));
+        check_cancel(cancel)?;
+    }
+    Ok(())
+}
+
 fn cleanup_retired(pool: &LockedPool, id: u32, root: &Path) -> Result<()> {
+    let roots: Vec<_> = pool
+        .members
+        .iter()
+        .filter(|(member_id, _, state)| *member_id != id && *state == MemberState::Active)
+        .map(|(id, root, _)| (*id, root.clone()))
+        .collect();
+    let mask = pool
+        .manifest
+        .payload_mask_key
+        .as_deref()
+        .map(PayloadMask::from_hex)
+        .transpose()?;
+    crate::meta_backup::backup_before_retirement(
+        &pool.meta,
+        &pool.meta_dir,
+        &roots,
+        id,
+        mask.as_ref(),
+    )?;
     if root.as_os_str().is_empty() {
         return pool.meta.finish_retirement(id);
     }
@@ -1651,7 +1758,7 @@ fn rebalance_with_space(
     mut on_progress: impl FnMut(TransferProgress),
 ) -> Result<RebalanceSummary> {
     check_cancel(cancel)?;
-    let (plan, pack_plan) = plan_rebalance(pool, space)?;
+    let (plan, pack_plan) = plan_rebalance(pool, space, cancel)?;
     let mut progress = TransferProgress {
         total_stripes: plan.len() as u64,
         total_bytes: plan
@@ -1693,7 +1800,12 @@ fn rebalance_with_space(
     })
 }
 
-fn plan_rebalance(pool: &LockedPool, space: &[MemberSpace]) -> Result<(Vec<Move>, Vec<PackMove>)> {
+fn plan_rebalance(
+    pool: &LockedPool,
+    space: &[MemberSpace],
+    cancel: &AtomicBool,
+) -> Result<(Vec<Move>, Vec<PackMove>)> {
+    check_cancel(cancel)?;
     let active: Vec<_> = space
         .iter()
         .filter(|m| m.state == MemberState::Active)
@@ -1724,7 +1836,8 @@ fn plan_rebalance(pool: &LockedPool, space: &[MemberSpace]) -> Result<(Vec<Move>
     }
     let mut plan = Vec::new();
     let mut overhead = MoveOverhead::default();
-    for (key, source) in pool.meta.all_extents() {
+    for (index, (key, source)) in pool.meta.all_extents().enumerate() {
+        check_plan_cancel(cancel, index)?;
         let len = move_frame_len(source);
         let Some(budget) = sources
             .get_mut(&source.disk_idx)
@@ -1751,7 +1864,8 @@ fn plan_rebalance(pool: &LockedPool, space: &[MemberSpace]) -> Result<(Vec<Move>
         }
     }
     let mut pack_plan = Vec::new();
-    for source in pool.meta.all_small_packs()? {
+    for (index, source) in pool.meta.all_small_packs()?.into_iter().enumerate() {
+        check_plan_cancel(cancel, index)?;
         let len = source.physical_len();
         let Some(budget) = sources
             .get_mut(&(source.disk_idx as usize))
@@ -1773,6 +1887,7 @@ fn plan_rebalance(pool: &LockedPool, space: &[MemberSpace]) -> Result<(Vec<Move>
             });
         }
     }
+    check_cancel(cancel)?;
     Ok((plan, pack_plan))
 }
 
@@ -1915,13 +2030,14 @@ fn execute_moves(
                     .read_into(&mut data)?;
                 if header_len != 0 {
                     let payload_start = frame_start + header_len;
-                    shard_frame::verify_payload(
-                        &data[frame_start..payload_start],
-                        &data[payload_start..],
+                    shard_frame::verify_extent_frame(
+                        &data[frame_start..],
+                        file, stripe, source, pool.manifest.payload_mask_key.is_some(),
                     )
                     .map_err(|error| member_io(source.disk_idx, error))?;
+                    extent.write_gen = shard_frame::header_write_gen(&data[frame_start..payload_start]);
                     if !dirty.contains(&(file, stripe)) {
-                        framed.push(frame_start..payload_start);
+                        framed.push((extents.len(), frame_start..payload_start));
                     }
                 }
                 extent.disk_offset = *offset + (hint.len() + header_len) as u64;
@@ -1942,18 +2058,14 @@ fn execute_moves(
         let bytes = batch.iter().map(|movement| movement.source.stored_len as u64).sum::<u64>();
         if !framed.is_empty() {
             let first = pool.meta.allocate_write_gens(framed.len())?;
-            for (index, header) in framed.into_iter().enumerate() {
-                shard_frame::set_header_write_gen(&mut data[header], first + index as u64);
+            for (index, (extent_index, header)) in framed.into_iter().enumerate() {
+                let write_gen = first + index as u64;
+                shard_frame::set_header_write_gen(&mut data[header], write_gen);
+                extents[extent_index].1.write_gen = write_gen;
             }
         }
-        if !ends.is_empty() {
-            pool.meta
-                .begin_relocation(&ends.into_keys().collect::<Vec<_>>())?;
-            backend.write_batch(
-                writes.iter().map(|(&file, ops)| (file, ops.as_slice())),
-                Arc::new(data),
-            )?;
-            backend.flush_all()?;
+        if !writes.is_empty() {
+            write_relocation_batch(pool, backend, &writes, data)?;
         }
         pool.meta
             .commit_relocation(&extents, &stale.into_iter().collect::<Vec<_>>())?;
@@ -2011,8 +2123,12 @@ fn copy_pack(
 ) -> Result<()> {
     let pack = movement.source;
     let entries = meta.list_pack_entries(pack.pack_id)?;
-    let validate = |bytes| {
-        pack::verify_pack_bytes(pack, bytes, mask, |toc| verify_pack_entries(toc, &entries))
+    let validate = |bytes| -> Result<()> {
+        let decoded = pack::verify_pack_bytes(pack, bytes, mask)?;
+        for &entry in &entries {
+            pack::verify_pack_entry(&decoded.toc, entry)?;
+        }
+        Ok(())
     };
     let source_error = |error| {
         pack_move_error(
@@ -2054,28 +2170,6 @@ fn copy_pack(
         ));
     }
 
-    Ok(())
-}
-
-fn verify_pack_entries(toc: &[pack::TocEntry<'_>], entries: &[SmallPackEntry]) -> Result<()> {
-    for entry in entries {
-        // A validated TOC has strictly increasing data offsets.
-        let matches = toc
-            .binary_search_by_key(&entry.offset_in_pack, |item| item.data_offset)
-            .ok()
-            .is_some_and(|index| {
-                let item = &toc[index];
-                item.file_id == entry.file_id
-                    && item.data_len == entry.len
-                    && item.write_gen == entry.write_gen
-            });
-        if !matches {
-            return Err(PoolError::InvalidPoolState(format!(
-                "TOC does not match the active entry for file {}",
-                entry.file_id
-            )));
-        }
-    }
     Ok(())
 }
 
@@ -2133,9 +2227,18 @@ fn reclaim_sources(
                     compaction_plan(&pool.members[index].1, file, disk, before, |key, _| {
                         (!dirty.contains(&key)).then(|| gens.next().unwrap())
                     })?;
+                check_cancel(cancel)?;
                 pool.meta.begin_compaction(file, disk)?;
-                backend.prepare_compact(file, disk, plan.ranges, Arc::new(AtomicBool::new(false)))?;
+                let copied = backend.prepare_compact_offline(file, disk, &plan.ranges, cancel);
+                if cancel.load(Ordering::Acquire) {
+                    backend.discard_compact(file, disk)?;
+                    pool.meta.clear_compaction(file, disk)?;
+                    return Err(PoolError::Cancelled);
+                }
+                copied?;
                 pool.meta.prepare_compaction(file, disk, &plan.extents, &[])?;
+                #[cfg(test)]
+                maintenance_hook(MaintenanceHook::CompactionCommitted);
                 backend.install_compact(file, disk, plan.len)?;
                 pool.meta.clear_compaction(file, disk)?;
             }
@@ -2229,6 +2332,146 @@ mod tests {
     }
 
     #[test]
+    fn relocation_rejects_short_and_mismatched_destination_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (meta, roots) = init(dir.path(), 2);
+        let pool = PoolEngine::open(&roots).unwrap();
+        let bytes = vec![0xa2; 8 * STRIPE];
+        let id = write(&pool, "relocate", &bytes);
+        pool.shutdown().unwrap();
+        let mut offline = lock_pool(&roots, Some(&meta)).unwrap();
+        let backend = maintenance_backend(&mut offline).unwrap();
+        let key = (id, 0);
+        let source = offline.meta.extent(key).unwrap();
+        let destination = 1 - source.disk_idx;
+        let path = shard_path(&roots[destination], id);
+        let original_destination = fs::read(&path).ok();
+        let original_source = fs::read(shard_path(&roots[source.disk_idx], id)).unwrap();
+        for short in [false, true] {
+            MAINTENANCE_HOOK.with_borrow_mut(|hook| *hook = Some(Box::new(move |event| {
+                if let MaintenanceHook::RelocationRead(bytes) = event {
+                    if short {
+                        bytes.pop();
+                    } else {
+                        bytes[0] ^= 1;
+                    }
+                }
+            })));
+            let mut progress = TransferProgress::default();
+            let result = execute_moves(
+                &mut offline, &backend, &[Move { key, source, destination }], true,
+                &mut progress, &mut |_| panic!("failed relocation reported progress"),
+                &AtomicBool::new(false),
+            );
+            MAINTENANCE_HOOK.with_borrow_mut(|hook| *hook = None);
+            let expected = if short { std::io::ErrorKind::UnexpectedEof } else { std::io::ErrorKind::InvalidData };
+            assert!(matches!(result, Err(PoolError::Io(error)) if error.kind() == expected));
+            assert_eq!((progress.moved_stripes, progress.moved_bytes), (0, 0));
+            assert_eq!(offline.meta.extent(key), Some(source));
+            assert!(offline.meta.relocations().unwrap().is_empty());
+            assert!(offline.meta.reclaims().unwrap().is_empty());
+            assert_eq!(fs::read(&path).ok(), original_destination);
+            assert_eq!(fs::read(shard_path(&roots[source.disk_idx], id)).unwrap(), original_source);
+        }
+        drop(backend);
+        drop(offline);
+        let pool = PoolEngine::open(&roots).unwrap();
+        read(&pool, id, &bytes);
+        pool.shutdown().unwrap();
+    }
+
+    #[test]
+    fn maintenance_cancellation_preserves_plans_and_compaction_commit_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [dir.path().join("member0"), dir.path().join("member1")];
+        let meta = dir.path().join("ssd");
+        PoolEngine::init(&roots, PoolInitOptions {
+            meta_dir: Some(meta.clone()),
+            stripe_size: STRIPE,
+            compression: crate::CompressionCodec::None,
+            reserve_percent: 0,
+            ..Default::default()
+        }).unwrap();
+        let pool = PoolEngine::open(&roots).unwrap();
+        let bytes = vec![0xa7; STRIPE * 320];
+        let id = write(&pool, "compact", &bytes);
+        pool.shutdown().unwrap();
+        let mut offline = lock_pool(&roots, Some(&meta)).unwrap();
+        let backend = maintenance_backend(&mut offline).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let initial: Vec<_> = offline.meta.all_extents().collect();
+        assert!(initial.len() > 256);
+        let members = [capacity(0, &roots[0], 5_000_000, 4_000_000), capacity(1, &roots[1], 8_000_000, 0)];
+        let volume = maintenance_space(&offline, &evacuation_members(&offline, 0)).unwrap();
+        for evacuation in [false, true] {
+            let signal = cancel.clone();
+            MAINTENANCE_HOOK.with_borrow_mut(|hook| *hook = Some(Box::new(move |event| {
+                if let MaintenanceHook::Planning(256) = event {
+                    signal.store(true, Ordering::Release);
+                }
+            })));
+            let result = if evacuation {
+                plan_evacuation(&offline, 0, &volume, None, &cancel).map(|_| ())
+            } else {
+                plan_rebalance(&offline, &members, &cancel).map(|_| ())
+            };
+            MAINTENANCE_HOOK.with_borrow_mut(|hook| *hook = None);
+            assert!(matches!(result, Err(PoolError::Cancelled)));
+            assert_eq!(offline.meta.all_extents().collect::<Vec<_>>(), initial);
+            assert!(offline.meta.relocations().unwrap().is_empty());
+            cancel.store(false, Ordering::Release);
+        }
+        let (key, source) = initial[0];
+        let disk = source.disk_idx;
+        execute_moves(
+            &mut offline, &backend, &[Move { key, source, destination: 1 - disk }], true,
+            &mut TransferProgress::default(), &mut |_| {}, &cancel,
+        ).unwrap();
+        let path = shard_path(&roots[disk], id);
+        let temp = path.with_extension("shd.compact");
+        let original = fs::read(&path).unwrap();
+        assert!(original.len() > 256 * 1024);
+        let extents: Vec<_> = offline.meta.all_extents().collect();
+        let signal = cancel.clone();
+        let partial = temp.clone();
+        crate::io::COMPACT_CHUNK_HOOK.with_borrow_mut(|hook| *hook = Some(Box::new(move || {
+            assert!(fs::metadata(&partial).unwrap().len() > 0);
+            signal.store(true, Ordering::Release);
+        })));
+        let result = reclaim_sources(&mut offline, &backend, &cancel);
+        crate::io::COMPACT_CHUNK_HOOK.with_borrow_mut(|hook| *hook = None);
+        assert!(matches!(result, Err(PoolError::Cancelled)));
+        assert!(!temp.exists());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(offline.meta.all_extents().collect::<Vec<_>>(), extents);
+        assert_eq!(offline.meta.reclaims().unwrap(), [(id, disk)]);
+        assert!(offline.meta.compactions().unwrap().is_empty());
+
+        cancel.store(false, Ordering::Release);
+        let signal = cancel.clone();
+        MAINTENANCE_HOOK.with_borrow_mut(|hook| *hook = Some(Box::new(move |event| {
+            if let MaintenanceHook::CompactionCommitted = event {
+                signal.store(true, Ordering::Release);
+            }
+        })));
+        let result = reclaim_sources(&mut offline, &backend, &cancel);
+        MAINTENANCE_HOOK.with_borrow_mut(|hook| *hook = None);
+        assert!(matches!(result, Err(PoolError::Cancelled)));
+        assert!(!temp.exists());
+        assert!(fs::metadata(&path).unwrap().len() < original.len() as u64);
+        assert!(offline.meta.reclaims().unwrap().is_empty());
+        assert!(offline.meta.compactions().unwrap().is_empty());
+        drop(backend);
+        drop(offline);
+        let pool = PoolEngine::open(&roots).unwrap();
+        let mut actual = vec![0; bytes.len()];
+        assert_eq!(pool.read_at(id, 0, &mut actual).unwrap(), bytes.len());
+        assert_eq!(pack::crc32(&actual), pack::crc32(&bytes));
+        assert_eq!(actual, bytes);
+        pool.shutdown().unwrap();
+    }
+
+    #[test]
     fn destination_reread_failure_preserves_pack_location_and_cleans_the_copy() {
         let dir = tempfile::tempdir().unwrap();
         let (meta_dir, roots) = init(dir.path(), 2);
@@ -2276,6 +2519,39 @@ mod tests {
             assert_eq!(fs::read(&source_path).unwrap(), original);
             assert!(!dest_path.exists());
         }
+        backend.shutdown().unwrap();
+    }
+
+    #[test]
+    fn pack_move_rejects_a_v2_file_offset_mismatch_before_copying() {
+        let dir = tempfile::tempdir().unwrap();
+        let (meta_dir, roots) = init(dir.path(), 2);
+        let pool = PoolEngine::open(&roots).unwrap();
+        let file = write(&pool, "small", &[0x55; STRIPE / 2]);
+        pool.shutdown().unwrap();
+
+        let mut locked = lock_pool(&roots, Some(&meta_dir)).unwrap();
+        let backend = maintenance_backend(&mut locked).unwrap();
+        let mask = PayloadMask::from_hex(locked.manifest.payload_mask_key.as_deref().unwrap())
+            .unwrap();
+        let pack_id = locked.meta.get_small_pack_entry(file).unwrap().unwrap().pack_id;
+        let source = locked.meta.small_pack(pack_id).unwrap();
+        let destination = 1 - source.disk_idx;
+        let movement = PackMove { source, destination };
+        locked.meta.conn.execute(
+            "UPDATE small_pack_entries SET file_offset = file_offset + 1 WHERE file_id = ?1",
+            [file],
+        ).unwrap();
+
+        let error = execute_pack_move(&mut locked.meta, &backend, &movement, Some(&mask), || {
+            panic!("mismatched source should be rejected before the copy")
+        }).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("source verification failed"), "{message}");
+        assert!(message.contains("TOC does not match"), "{message}");
+        assert!(!pack::pack_path(&roots[destination as usize], pack_id).exists());
+        assert_eq!(locked.meta.small_pack(pack_id).unwrap().disk_idx, source.disk_idx);
+        assert!(locked.meta.pending_pack_cleanups().unwrap().is_empty());
         backend.shutdown().unwrap();
     }
 

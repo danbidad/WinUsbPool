@@ -27,6 +27,38 @@ pub struct DeviceFaultDomainReport {
     pub protection_fault_domain_satisfied: bool,
 }
 
+/// Identity of the actual data directory, independent of its path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DataDirectoryIdentity {
+    volume: u64,
+    directory: u64,
+}
+
+pub(crate) fn data_directory_identity(path: &Path) -> std::io::Result<DataDirectoryIdentity> {
+    #[cfg(windows)]
+    {
+        windows::directory_identity(path)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let info = std::fs::metadata(path)?;
+        if !info.is_dir() {
+            return Err(std::io::ErrorKind::NotADirectory.into());
+        }
+        Ok(DataDirectoryIdentity {
+            volume: info.dev(),
+            directory: info.ino(),
+        })
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = path;
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
 /// Probe the member's backing storage. Unknown identifiers are returned as `None`.
 pub fn probe_member_identity(root: &Path) -> MemberDeviceIdentity {
     #[cfg(windows)]
@@ -139,10 +171,11 @@ fn shared_groups(groups: impl Iterator<Item = Vec<usize>>) -> Vec<Vec<usize>> {
 
 #[cfg(windows)]
 mod windows {
-    use super::MemberDeviceIdentity;
+    use super::{DataDirectoryIdentity, MemberDeviceIdentity};
     use std::ffi::c_void;
     use std::fs;
-    use std::io::ErrorKind;
+    use std::io::{self, ErrorKind};
+    use std::os::windows::fs::OpenOptionsExt;
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -150,7 +183,9 @@ mod windows {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, FILE_DEVICE_DISK, FILE_SHARE_DELETE,
+        GetFileInformationByHandle, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_DEVICE_DISK,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -196,6 +231,26 @@ mod windows {
                 unsafe { SetThreadErrorMode(previous, null_mut()) };
             }
         }
+    }
+
+    pub(super) fn directory_identity(path: &Path) -> io::Result<DataDirectoryIdentity> {
+        let _quiet = QuietVolumes::new();
+        let handle = fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(ErrorKind::NotADirectory.into());
+        }
+        Ok(DataDirectoryIdentity {
+            volume: u64::from(info.dwVolumeSerialNumber),
+            directory: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        })
     }
 
     pub(super) fn probe(root: &Path) -> MemberDeviceIdentity {

@@ -9,7 +9,7 @@ use usbpool_core::{
 const ORIGINAL: &[u8] = b"original file contents";
 const STRIPE: usize = 4096;
 const REUSED: &[u8] = &[0x7d; STRIPE];
-const SET_STATE: u8 = 1;
+const SET_STATE: u8 = 5;
 const DELETE: u8 = 3;
 const RENAME: u8 = 4;
 

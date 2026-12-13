@@ -11,6 +11,7 @@ use usbpool_core::io::shard_path;
 use usbpool_core::mask::DOMAIN_TAIL;
 use usbpool_core::{MemberTarget, PayloadMask, PoolEngine, PoolInitOptions, PoolOpenOptions};
 use usbpool_fs::{MountOptions, MountedPool};
+use windows_sys::Win32::Foundation::ERROR_WRITE_PROTECT;
 use windows_sys::Win32::Storage::FileSystem::{GetLogicalDrives, FILE_FLAG_NO_BUFFERING};
 
 #[test]
@@ -194,6 +195,18 @@ fn mount_and_remount_a_real_drive() {
     }
     mounted.unmount_with_mode(false).unwrap();
     assert_eq!(logical_drives() & drive_bit(letter), 0);
+
+    let original_db = fs::read(meta.join("meta.db")).unwrap();
+    let (mounted, pool) = mount_with_access(&members, &drive, true);
+    assert!(pool.is_read_only());
+    assert!(!pool.is_degraded());
+    assert_eq!(fs::read(root.join("Fast.bin")).unwrap(), fast_data);
+    let write_error = fs::write(root.join("blocked.bin"), b"blocked").unwrap_err();
+    assert_eq!(write_error.raw_os_error(), Some(ERROR_WRITE_PROTECT as i32));
+    drop(mounted);
+    assert_eq!(logical_drives() & drive_bit(letter), 0);
+    assert!(pool.stat_path("/Fast.bin").is_err());
+    assert_eq!(fs::read(meta.join("meta.db")).unwrap(), original_db);
     scratch.close().unwrap();
 }
 
@@ -280,13 +293,22 @@ fn measure_mounted_write(root: &Path) {
 }
 
 fn mount(members: &[PathBuf], drive: &str) -> (MountedPool, Arc<PoolEngine>) {
+    mount_with_access(members, drive, false)
+}
+
+fn mount_with_access(
+    members: &[PathBuf],
+    drive: &str,
+    read_only: bool,
+) -> (MountedPool, Arc<PoolEngine>) {
     let pool = Arc::new(
         PoolEngine::open_with_options(
             members,
             PoolOpenOptions {
                 destage_grace_ms: Some(60_000),
                 ..PoolOpenOptions::default()
-            },
+            }
+            .with_read_only(read_only),
         )
         .unwrap(),
     );

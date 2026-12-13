@@ -176,6 +176,7 @@ fn s04_verifiers_reject_a_frame_shorter_than_the_fixed_header() {
         7,
         0,
         crate::meta::StripeExtent {
+            write_gen: 0,
             disk_idx: 0,
             disk_offset: shard_frame::STRIPE_HEADER_LEN as u64 + 3,
             stored_len: 3,

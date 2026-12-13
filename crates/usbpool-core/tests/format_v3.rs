@@ -520,10 +520,11 @@ fn reopen_resolves_both_compaction_journal_phases() {
     pool.shutdown().unwrap();
 
     let bytes = fs::read(&shard).unwrap();
-    fs::write(&temp, &bytes[offset..][..len]).unwrap();
+    let header_len = 44;
+    fs::write(&temp, &bytes[offset - header_len..offset + len]).unwrap();
     let mut db = fixture.db();
     let tx = db.transaction().unwrap();
-    tx.execute("UPDATE stripe_map SET disk_offset=0 WHERE file_id=?1", [id])
+    tx.execute("UPDATE stripe_map SET disk_offset=?2 WHERE file_id=?1", rusqlite::params![id, header_len])
         .unwrap();
     tx.execute("INSERT INTO pending_compaction VALUES (?1, 0, 1)", [id])
         .unwrap();
@@ -531,7 +532,7 @@ fn reopen_resolves_both_compaction_journal_phases() {
     drop(db);
     let pool = fixture.open(PoolOpenOptions::default());
     assert!(!temp.exists());
-    assert_eq!(file_bytes(&shard), len as u64);
+    assert_eq!(file_bytes(&shard), (header_len + len) as u64);
     read(&pool, id, 0, &current);
     pool.shutdown().unwrap();
     assert_eq!(

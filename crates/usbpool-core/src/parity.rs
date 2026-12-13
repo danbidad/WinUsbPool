@@ -95,6 +95,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
             seq INTEGER NOT NULL, file_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
             stripe_idx INTEGER NOT NULL, disk_idx INTEGER NOT NULL,
             disk_offset INTEGER NOT NULL, stored_len INTEGER NOT NULL, codec INTEGER NOT NULL,
+            write_gen INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (group_id, seq)
         );
         CREATE INDEX IF NOT EXISTS idx_parity_stripes_key ON parity_group_stripes(file_id, stripe_idx);
@@ -104,7 +105,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
             DELETE FROM parity_groups WHERE group_id = OLD.group_id;
         END;",
     )?;
-    Ok(())
+    crate::meta::ensure_integer_column(conn, "parity_group_stripes", "write_gen")
 }
 
 pub(crate) fn insert(tx: &Transaction<'_>, group: &Group) -> Result<()> {
@@ -113,7 +114,8 @@ pub(crate) fn insert(tx: &Transaction<'_>, group: &Group) -> Result<()> {
         params![group.id, group.disk, group.offset, group.size, group.crc],
     )?;
     let mut insert =
-        tx.prepare("INSERT INTO parity_group_stripes VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?;
+        tx.prepare("INSERT INTO parity_group_stripes (group_id, seq, file_id, stripe_idx, disk_idx, disk_offset, stored_len, codec, write_gen)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")?;
     for (seq, &((file, stripe), extent)) in group.stripes.iter().enumerate() {
         insert.execute(params![
             group.id,
@@ -124,6 +126,7 @@ pub(crate) fn insert(tx: &Transaction<'_>, group: &Group) -> Result<()> {
             extent.disk_offset,
             extent.stored_len,
             extent.codec as u8,
+            extent.write_gen,
         ])?;
     }
     Ok(())
@@ -159,7 +162,7 @@ pub(crate) fn protected_extents(
     disk: usize,
 ) -> Result<Vec<(StripeKey, StripeExtent)>> {
     let mut query = conn.prepare_cached(
-        "SELECT DISTINCT stripe_idx, disk_offset, stored_len, codec FROM parity_group_stripes
+        "SELECT DISTINCT stripe_idx, disk_offset, stored_len, codec, write_gen FROM parity_group_stripes
          WHERE file_id = ?1 AND disk_idx = ?2 ORDER BY disk_offset, stripe_idx",
     )?;
     let rows = query.query_map(params![file, disk], |row| {
@@ -168,6 +171,7 @@ pub(crate) fn protected_extents(
         Ok((
             (file, row.get(0)?),
             StripeExtent {
+                write_gen: row.get(4)?,
                 disk_idx: disk,
                 disk_offset: row.get(1)?,
                 stored_len: row.get(2)?,
@@ -182,7 +186,7 @@ pub(crate) fn relocate(
     tx: &Transaction<'_>,
     file: u64,
     disk: usize,
-    moves: &[(u64, u64, u64)],
+    moves: &[(u64, u64, u64, u64)],
 ) -> Result<()> {
     if moves.is_empty() {
         return Ok(());
@@ -192,22 +196,20 @@ pub(crate) fn relocate(
          WHERE file_id = ?1 AND stripe_idx = ?2 AND disk_idx = ?3 AND disk_offset = ?4",
     )?;
     let mut updates = Vec::new();
-    for &(stripe, from, to) in moves {
-        if from != to {
-            let rows = select.query_map(params![file, stripe, disk, from], |row| {
-                Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?))
-            })?;
-            for row in rows {
-                let (group, seq) = row?;
-                updates.push((group, seq, to));
-            }
+    for &(stripe, from, to, write_gen) in moves {
+        let rows = select.query_map(params![file, stripe, disk, from], |row| {
+            Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?))
+        })?;
+        for row in rows {
+            let (group, seq) = row?;
+            updates.push((group, seq, to, write_gen));
         }
     }
     let mut update = tx.prepare(
-        "UPDATE parity_group_stripes SET disk_offset = ?3 WHERE group_id = ?1 AND seq = ?2",
+        "UPDATE parity_group_stripes SET disk_offset = ?3, write_gen = ?4 WHERE group_id = ?1 AND seq = ?2",
     )?;
-    for (group, seq, to) in updates {
-        update.execute(params![group, seq, to])?;
+    for (group, seq, to, write_gen) in updates {
+        update.execute(params![group, seq, to, write_gen])?;
     }
     Ok(())
 }
@@ -277,6 +279,7 @@ pub(crate) fn find(
          FROM parity_group_stripes s JOIN parity_groups g USING (group_id)
          WHERE s.file_id = ?1 AND s.stripe_idx = ?2 AND s.disk_idx = ?3
            AND s.disk_offset = ?4 AND s.stored_len = ?5 AND s.codec = ?6
+           AND s.write_gen = ?7
            AND g.parity_len = g.stripe_size AND g.write_gen = g.group_id",
         )?
         .query_row(
@@ -286,7 +289,8 @@ pub(crate) fn find(
                 extent.disk_idx,
                 extent.disk_offset,
                 extent.stored_len,
-                extent.codec as u8
+                extent.codec as u8,
+                extent.write_gen,
             ],
             group_row,
         )
@@ -306,11 +310,75 @@ fn group_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Group> {
 }
 
 pub(crate) fn all_groups(conn: &Connection) -> Result<Vec<Group>> {
-    let mut query = conn.prepare(
-        "SELECT group_id, parity_disk, parity_offset, stripe_size, crc32 FROM parity_groups ORDER BY group_id"
-    )?;
-    let rows = query.query_map([], group_row)?;
-    rows.map(|row| load_stripes(conn, row?)).collect()
+    query_groups(conn, "", [])
+}
+
+pub(crate) fn next_scrub_parity_page(
+    conn: &Connection,
+    after: u64,
+    last: u64,
+    limit: usize,
+) -> Result<Vec<Group>> {
+    query_groups(
+        conn,
+        "WHERE g.group_id IN (
+            SELECT group_id FROM parity_groups WHERE group_id > ?1 AND group_id <= ?2
+            ORDER BY group_id LIMIT ?3
+        )",
+        params![after, last, i64::try_from(limit).unwrap_or(i64::MAX)],
+    )
+}
+
+pub(crate) fn load_groups_by_ids(conn: &Connection, ids: &[u64]) -> Result<BTreeMap<u64, Group>> {
+    let mut result = BTreeMap::new();
+    for chunk in ids.chunks(900) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let groups = query_groups(
+            conn,
+            &format!("WHERE g.group_id IN ({placeholders})"),
+            rusqlite::params_from_iter(chunk),
+        )?;
+        result.extend(groups.into_iter().map(|group| (group.id, group)));
+    }
+    Ok(result)
+}
+
+fn query_groups(
+    conn: &Connection,
+    filter: &str,
+    bindings: impl rusqlite::Params,
+) -> Result<Vec<Group>> {
+    let sql = format!(
+        "SELECT g.group_id, g.parity_disk, g.parity_offset, g.stripe_size, g.crc32,
+                s.file_id, s.stripe_idx, s.disk_idx, s.disk_offset, s.stored_len, s.codec, s.write_gen
+         FROM parity_groups g LEFT JOIN parity_group_stripes s USING (group_id)
+         {filter} ORDER BY g.group_id, s.seq"
+    );
+    let mut statement = conn.prepare_cached(&sql)?;
+    let mut rows = statement.query(bindings)?;
+    let mut groups: Vec<Group> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: u64 = row.get(0)?;
+        if groups.last().is_none_or(|group| group.id != id) {
+            groups.push(group_row(row)?);
+        }
+        // Keep empty groups visible so callers retain their existing error handling.
+        if let Some(file) = row.get::<_, Option<u64>>(5)? {
+            let codec = StoredCodec::try_from(row.get::<_, u8>(10)?)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            groups.last_mut().unwrap().stripes.push((
+                (file, row.get(6)?),
+                StripeExtent {
+                    disk_idx: row.get(7)?,
+                    disk_offset: row.get(8)?,
+                    stored_len: row.get(9)?,
+                    codec,
+                    write_gen: row.get(11)?,
+                },
+            ));
+        }
+    }
+    Ok(groups)
 }
 
 pub(crate) fn live_bytes(conn: &Connection, disk: u32) -> Result<u64> {
@@ -364,27 +432,22 @@ pub(crate) fn pending_reclaim_bytes(
 }
 
 pub(crate) fn all_groups_for_disk(conn: &Connection, disk: u32) -> Result<Vec<Group>> {
-    let mut query = conn.prepare(
-        "SELECT group_id, parity_disk, parity_offset, stripe_size, crc32 FROM parity_groups
-         WHERE parity_disk = ?1 ORDER BY parity_offset",
-    )?;
-    let rows = query.query_map([disk], group_row)?;
-    rows.map(|row| load_stripes(conn, row?)).collect()
+    let mut groups = query_groups(conn, "WHERE g.parity_disk = ?1", [disk])?;
+    groups.sort_by_key(|group| group.offset);
+    Ok(groups)
 }
 
 pub(crate) fn groups_with_data_on_disk(conn: &Connection, disk: u32) -> Result<Vec<Group>> {
-    let mut query = conn.prepare(
-        "SELECT group_id, parity_disk, parity_offset, stripe_size, crc32 FROM parity_groups
-         WHERE group_id IN (SELECT group_id FROM parity_group_stripes WHERE disk_idx = ?1)
-         ORDER BY group_id",
-    )?;
-    let rows = query.query_map([disk], group_row)?;
-    rows.map(|row| load_stripes(conn, row?)).collect()
+    query_groups(
+        conn,
+        "WHERE g.group_id IN (SELECT group_id FROM parity_group_stripes WHERE disk_idx = ?1)",
+        [disk],
+    )
 }
 
 fn load_stripes(conn: &Connection, mut group: Group) -> Result<Group> {
     let mut query = conn.prepare_cached(
-        "SELECT file_id, stripe_idx, disk_idx, disk_offset, stored_len, codec
+        "SELECT file_id, stripe_idx, disk_idx, disk_offset, stored_len, codec, write_gen
          FROM parity_group_stripes WHERE group_id = ?1 ORDER BY seq",
     )?;
     let rows = query.query_map([group.id], |row| {
@@ -393,6 +456,7 @@ fn load_stripes(conn: &Connection, mut group: Group) -> Result<Group> {
         Ok((
             (row.get(0)?, row.get(1)?),
             StripeExtent {
+                write_gen: row.get(6)?,
                 disk_idx: row.get(2)?,
                 disk_offset: row.get(3)?,
                 stored_len: row.get(4)?,
@@ -472,6 +536,7 @@ mod tests {
             .unwrap();
         ensure_schema(&conn).unwrap();
         let first = StripeExtent {
+            write_gen: 0,
             disk_idx: 1,
             disk_offset: 256,
             stored_len: 100,

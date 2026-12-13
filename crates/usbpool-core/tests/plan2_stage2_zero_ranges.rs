@@ -223,7 +223,7 @@ fn legacy_zeros_remain_exact_after_overwrite_resize_reopen_and_rebuild() {
     db.execute("INSERT INTO zero_ranges VALUES (?1, 2, 1)", [id])
         .unwrap();
     db.execute(
-        "INSERT INTO stripe_map VALUES (?1, 1, 0, 0, 0, ?2)",
+        "INSERT INTO stripe_map (file_id, stripe_idx, disk_idx, disk_offset, stored_len, codec) VALUES (?1, 1, 0, 0, 0, ?2)",
         params![id, StoredCodec::Zero as u8],
     )
     .unwrap();

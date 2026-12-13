@@ -325,3 +325,81 @@ fn p04_large_write_through_usb_write_releases_state_for_unrelated_io() {
     read(&pool, target, &data);
     pool.shutdown().unwrap();
 }
+
+#[test]
+fn plan3_read_ahead_does_not_survive_overwrite() {
+    let (_dir, pool) = open(RaidMode::Raid0);
+    let id = pool.create_file("ahead", 0).unwrap().id;
+    pool.write_at(id, 0, &[0; 3 * STRIPE]).unwrap();
+
+    let (pause, entered, resume) = pause();
+    *pool.shared.maintenance_test_hook.lock().unwrap() = Some(Arc::new(move |event| {
+        if event == MaintenanceTestEvent::BeforeWriteCompression(id) {
+            pause();
+        }
+    }));
+    thread::scope(|scope| {
+        let writer = scope.spawn(|| pool.write_at(id, (2 * STRIPE) as u64, &[77; STRIPE]));
+        entered.recv_timeout(TIMEOUT).unwrap();
+        let mut bytes = [1; STRIPE];
+        assert_eq!(pool.read_at(id, 0, &mut bytes).unwrap(), STRIPE);
+        assert_eq!(pool.read_at(id, STRIPE as u64, &mut bytes).unwrap(), STRIPE);
+        let ahead_while_writing = pool.shared.lock_open().unwrap().reads.peek(&id)
+            .is_some_and(|read| read.ahead.is_some());
+        resume.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        assert!(!ahead_while_writing);
+        assert_eq!(pool.read_at(id, (2 * STRIPE) as u64, &mut bytes).unwrap(), STRIPE);
+        assert_eq!(bytes, [77; STRIPE]);
+    });
+    pool.shutdown().unwrap();
+}
+
+#[test]
+fn plan3_compaction_updates_live_generation_and_preserves_historical_operands() {
+    for mode in [RaidMode::Raid0, RaidMode::Raid5] {
+        let (_dir, pool) = open(mode);
+        let id = pool.create_file("compact", 0).unwrap().id;
+        pool.write_at(id, 0, &[11; 2 * STRIPE]).unwrap();
+        for value in [22u8, 33, 44, 55] {
+            pool.write_at(id, 0, &[value; STRIPE]).unwrap();
+        }
+        pool.flush_file(id).unwrap();
+        let mut state = pool.shared.lock_open().unwrap();
+        state.remove_ram_clean_range(id, 0);
+        for &disk in pool.shared.backend.member_ids() {
+            let before: Vec<_> = state.meta().extents(id)
+                .filter(|(_, extent)| extent.disk_idx == disk).collect();
+            let protected = pool.shared.protected_extents(state.meta(), id, disk).unwrap();
+            if before.is_empty() && protected.is_empty() {
+                continue;
+            }
+            let dirty_keys: BTreeSet<_> = before.iter()
+                .filter_map(|(key, _)| state.dirty.contains_key(key).then_some(*key))
+                .collect();
+            let historical: Vec<_> = protected.iter().filter_map(|(key, extent)| {
+                (!before.contains(&(*key, *extent))).then_some((*key, extent.write_gen))
+            }).collect();
+            state = pool.shared.compact_shard_force(state, id, disk, protected).unwrap();
+            for (key, old) in before {
+                let new = state.meta().extent(key).unwrap();
+                if dirty_keys.contains(&key) {
+                    assert_eq!(new.write_gen, old.write_gen);
+                } else {
+                    assert!(
+                        new.write_gen > old.write_gen,
+                        "mode={mode:?} disk={disk} key={key:?} old={old:?} new={new:?} dirty={dirty_keys:?}"
+                    );
+                }
+            }
+            let after = pool.shared.protected_extents(state.meta(), id, disk).unwrap();
+            for (key, generation) in historical {
+                assert!(after.iter().any(|(candidate, e)| *candidate == key && e.write_gen == generation));
+            }
+        }
+        drop(state);
+        read(&pool, id, &[[55; STRIPE], [11; STRIPE]].concat());
+        assert!(pool.scrub_with_repair(false).unwrap().errors.is_empty());
+        pool.shutdown().unwrap();
+    }
+}

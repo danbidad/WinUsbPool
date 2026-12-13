@@ -1,4 +1,5 @@
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     ffi::OsStr,
     fs::{self, File, FileTimes, OpenOptions, Permissions},
@@ -9,6 +10,7 @@ use std::{
         io::AsRawHandle,
     },
     path::{Path, PathBuf},
+    ptr,
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
@@ -16,22 +18,30 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::{
-    Foundation::SYSTEMTIME,
+    Foundation::{FILETIME, SYSTEMTIME},
     Storage::FileSystem::{
-        FileBasicInfo, SetFileInformationByHandle, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN,
-        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        FileBasicInfo, SetFileAttributesW, SetFileInformationByHandle, SetFileTime,
+        FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
+        FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        FILE_WRITE_ATTRIBUTES,
     },
     System::SystemInformation::GetLocalTime,
 };
 
 use crate::{
     volumes::{canonical_guid, containing_volume_guid, disk_space, mount_point_volume_guid},
-    win::{existing_ancestor, ok, QuietVolumes},
+    win::{existing_ancestor, ok, wide, QuietVolumes},
     Result, WinError,
 };
 
 const MIB: u64 = 1024 * 1024;
+const PRESERVED_ATTRIBUTES: u32 = FILE_ATTRIBUTE_ARCHIVE
+    | FILE_ATTRIBUTE_HIDDEN
+    | FILE_ATTRIBUTE_READONLY
+    | FILE_ATTRIBUTE_SYSTEM;
+const UNIX_EPOCH_FILETIME: i128 = 116_444_736_000_000_000;
+const TIME_FIELDS: [&str; 3] = ["created_ns", "modified_ns", "accessed_ns"];
 pub const CURRENT_MANIFEST_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -166,6 +176,28 @@ pub struct BackupManifestEntry {
     pub size: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<u32>,
+    /// Windows creation time in nanoseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_ns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_ns: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessed_ns: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreReport {
+    pub verification_level: BackupVerificationLevel,
+    pub metadata_warnings: Vec<RestoreMetadataWarning>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreMetadataWarning {
+    pub path: PathBuf,
+    pub field: String,
+    pub reason: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -520,6 +552,7 @@ struct ReviewedEntry {
     relative: PathBuf,
     directory: bool,
     metadata: [u64; 4],
+    last_access_time: u64,
     digest: Option<FileDigest>,
 }
 
@@ -591,6 +624,26 @@ fn metadata_key(meta: &fs::Metadata) -> [u64; 4] {
         meta.last_write_time(),
         u64::from(meta.file_attributes()),
     ]
+}
+
+fn filetime_to_unix_ns(ticks: u64) -> Option<i64> {
+    ((i128::from(ticks) - UNIX_EPOCH_FILETIME) * 100)
+        .try_into()
+        .ok()
+}
+
+fn unix_ns_to_filetime(ns: i64) -> io::Result<FILETIME> {
+    if ns % 100 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Windows FILETIME requires 100 ns precision",
+        ));
+    }
+    let ticks = (i128::from(ns) / 100 + UNIX_EPOCH_FILETIME) as u64;
+    Ok(FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    })
 }
 
 fn inspect_file_hash(
@@ -687,6 +740,7 @@ fn inspect_with_read_progress(
                     relative: relative.to_owned(),
                     directory: meta.is_dir(),
                     metadata,
+                    last_access_time: meta.last_access_time(),
                     digest,
                 });
             }
@@ -825,18 +879,8 @@ fn make_writable(path: &Path, mut permissions: Permissions) -> io::Result<()> {
 }
 
 fn set_basic_attributes(file: &File, source: u32) -> io::Result<()> {
-    let attributes = source
-        & (FILE_ATTRIBUTE_ARCHIVE
-            | FILE_ATTRIBUTE_HIDDEN
-            | FILE_ATTRIBUTE_READONLY
-            | FILE_ATTRIBUTE_SYSTEM);
-    let attributes = if attributes == 0 {
-        FILE_ATTRIBUTE_NORMAL
-    } else {
-        attributes
-    };
     let info = FILE_BASIC_INFO {
-        FileAttributes: attributes,
+        FileAttributes: windows_attributes(source & PRESERVED_ATTRIBUTES),
         ..FILE_BASIC_INFO::default()
     };
     // Zero time fields leave the timestamps set on the same handle intact.
@@ -850,6 +894,154 @@ fn set_basic_attributes(file: &File, source: u32) -> io::Result<()> {
     })
 }
 
+fn windows_attributes(attributes: u32) -> u32 {
+    if attributes == 0 {
+        FILE_ATTRIBUTE_NORMAL
+    } else {
+        attributes
+    }
+}
+
+struct RestoreMetadata {
+    path: PathBuf,
+    is_dir: bool,
+    times: [Option<i64>; 3],
+    attributes: Option<u32>,
+}
+
+impl RestoreMetadata {
+    fn for_entry(
+        path: &Path,
+        source: &fs::Metadata,
+        entry: Option<&BackupManifestEntry>,
+    ) -> Option<Self> {
+        let (mut times, mut attributes) = entry
+            .map(|entry| {
+                (
+                    [entry.created_ns, entry.modified_ns, entry.accessed_ns],
+                    entry.attributes,
+                )
+            })
+            .unwrap_or_default();
+        if attributes.is_none() && times == [None; 3] {
+            // Older backups preserved these two fields on the copied file itself.
+            if source.is_dir() {
+                return None;
+            }
+            times[1] = filetime_to_unix_ns(source.last_write_time());
+            attributes = Some(source.file_attributes() & PRESERVED_ATTRIBUTES);
+        }
+        Some(Self {
+            path: path.to_owned(),
+            is_dir: source.is_dir(),
+            times,
+            attributes,
+        })
+    }
+
+    fn apply(&self, warnings: &mut Vec<RestoreMetadataWarning>) {
+        let mut warn = |field: &str, reason: String| {
+            warnings.push(RestoreMetadataWarning {
+                path: self.path.clone(),
+                field: field.into(),
+                reason,
+            });
+        };
+        let mut applied_times = [None; 3];
+        if self.times.iter().any(Option::is_some) {
+            let handle = OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&self.path);
+            for (index, ns) in self.times.iter().copied().enumerate() {
+                let Some(ns) = ns else { continue };
+                let result = handle
+                    .as_ref()
+                    .map_err(ToString::to_string)
+                    .and_then(|file| {
+                        let time = unix_ns_to_filetime(ns).map_err(|error| error.to_string())?;
+                        let mut fields = [ptr::null(); 3];
+                        fields[index] = &time;
+                        ok(unsafe {
+                            // Windows takes creation, access, then last write time.
+                            SetFileTime(file.as_raw_handle(), fields[0], fields[2], fields[1])
+                        })
+                        .map_err(|error| error.to_string())
+                    });
+                match result {
+                    Ok(()) => applied_times[index] = Some(ns),
+                    Err(reason) => warn(TIME_FIELDS[index], reason),
+                }
+            }
+        }
+        // Apply the attributes after timestamps so read-only is set last.
+        let applied_attributes = self.attributes.and_then(|attributes| {
+            let unsupported = attributes & !PRESERVED_ATTRIBUTES;
+            if unsupported != 0 {
+                warn(
+                    "attributes",
+                    format!("unsupported attribute bits: {unsupported:#x}"),
+                );
+            }
+            let attributes = attributes & PRESERVED_ATTRIBUTES;
+            let path = wide(&self.path);
+            match ok(unsafe { SetFileAttributesW(path.as_ptr(), windows_attributes(attributes)) }) {
+                Ok(()) => Some(attributes),
+                Err(error) => {
+                    warn("attributes", error.to_string());
+                    None
+                }
+            }
+        });
+        // Some filesystems accept setters but round timestamps or ignore individual bits.
+        let actual = fs::symlink_metadata(&self.path);
+        for (index, expected) in applied_times.into_iter().enumerate() {
+            if let Some(expected) = expected {
+                match &actual {
+                    Ok(meta) => {
+                        let actual_ns = filetime_to_unix_ns(
+                            [
+                                meta.creation_time(),
+                                meta.last_write_time(),
+                                meta.last_access_time(),
+                            ][index],
+                        );
+                        if actual_ns != Some(expected) {
+                            warn(
+                                TIME_FIELDS[index],
+                                format!(
+                                    "target did not retain {expected} ns (read back {actual_ns:?})"
+                                ),
+                            );
+                        }
+                    }
+                    Err(error) => warn(
+                        TIME_FIELDS[index],
+                        format!("could not read back timestamp: {error}"),
+                    ),
+                }
+            }
+        }
+        if let Some(expected) = applied_attributes {
+            match actual {
+                Ok(meta) => {
+                    let actual = meta.file_attributes() & PRESERVED_ATTRIBUTES;
+                    if actual != expected {
+                        warn(
+                            "attributes",
+                            format!("target did not retain {expected:#x} (read back {actual:#x})"),
+                        );
+                    }
+                }
+                Err(error) => warn(
+                    "attributes",
+                    format!("could not read back attributes: {error}"),
+                ),
+            }
+        }
+    }
+}
+
 enum CopyEvent {
     Read(u64),
     Progress(BackupProgress),
@@ -861,7 +1053,8 @@ fn copy_tree(
     include_root_entry: impl Fn(&OsStr) -> bool,
     manifest: &BackupManifest,
     cancel: &AtomicBool,
-    mut on_create: impl FnMut(&Path, bool),
+    cleanup: &mut CopyCleanup,
+    mut restore_metadata: Option<&mut Vec<RestoreMetadata>>,
     mut on_event: impl FnMut(CopyEvent),
 ) -> Result<UserDataCounts> {
     let mut progress = BackupProgress {
@@ -885,9 +1078,24 @@ fn copy_tree(
             let source_path = item.path();
             let relative = source_path.strip_prefix(source).expect("entry under root");
             let target = destination.join(relative);
+            let entry = if let Some(entries) = &entries {
+                let relative = manifest_path(relative)?;
+                entries
+                    .get(&relative.to_ascii_lowercase())
+                    .copied()
+                    .filter(|entry| entry.relative_path == relative)
+            } else {
+                None
+            };
+            let mut created = || {
+                cleanup.created(&target, metadata.is_dir());
+                if let Some(pending) = &mut restore_metadata {
+                    pending.extend(RestoreMetadata::for_entry(&target, metadata, entry));
+                }
+            };
             if metadata.is_dir() {
                 fs::create_dir(&target)?;
-                on_create(&target, true);
+                created();
                 return Ok(());
             }
             let mut input = OpenOptions::new()
@@ -904,7 +1112,7 @@ fn copy_tree(
                 .write(true)
                 .create_new(true)
                 .open(&target)?;
-            on_create(&target, false);
+            created();
             let mut digest = entries.as_ref().map(|_| Sha256::new());
             let before = progress.copied_bytes;
             loop {
@@ -930,27 +1138,24 @@ fn copy_tree(
                     source_path.display()
                 )));
             }
-            if let (Some(entries), Some(digest)) = (&entries, digest) {
-                let relative = manifest_path(relative)?;
-                if !entries
-                    .get(&relative.to_ascii_lowercase())
-                    .is_some_and(|entry| {
-                        entry.relative_path == relative
-                            && !entry.is_dir
-                            && entry.size == metadata.len()
-                            && entry
-                                .sha256
-                                .eq_ignore_ascii_case(&hex_digest(&digest.finalize()))
-                    })
-                {
+            if let Some(digest) = digest {
+                if !entry.is_some_and(|entry| {
+                    !entry.is_dir
+                        && entry.size == metadata.len()
+                        && entry
+                            .sha256
+                            .eq_ignore_ascii_case(&hex_digest(&digest.finalize()))
+                }) {
                     return Err(WinError::CommandFailed(format!(
                         "copied file does not match the manifest: {}",
                         source_path.display()
                     )));
                 }
             }
-            output.set_times(FileTimes::new().set_modified(metadata.modified()?))?;
-            set_basic_attributes(&output, metadata.file_attributes())?;
+            if restore_metadata.is_none() {
+                output.set_times(FileTimes::new().set_modified(metadata.modified()?))?;
+                set_basic_attributes(&output, metadata.file_attributes())?;
+            }
             output.sync_all()?;
             progress.copied_files += 1;
             on_event(CopyEvent::Progress(progress));
@@ -1096,8 +1301,26 @@ pub fn restore_volume_data_with_policy(
     destination: &Path,
     require_content_hashes: bool,
     cancel: &AtomicBool,
-    mut on_progress: impl FnMut(BackupProgress),
+    on_progress: impl FnMut(BackupProgress),
 ) -> Result<BackupVerificationLevel> {
+    restore_volume_data_with_report(
+        backup,
+        destination,
+        require_content_hashes,
+        cancel,
+        on_progress,
+    )
+    .map(|report| report.verification_level)
+}
+
+/// Restore data and report metadata that could not be preserved after content verification.
+pub fn restore_volume_data_with_report(
+    backup: &BackupManifest,
+    destination: &Path,
+    require_content_hashes: bool,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(BackupProgress),
+) -> Result<RestoreReport> {
     let _quiet = QuietVolumes::new()?;
     check_cancel(cancel)?;
     let source = fs::canonicalize(&backup.data_dir)?;
@@ -1120,13 +1343,15 @@ pub fn restore_volume_data_with_policy(
         }
     }
     let mut cleanup = CopyCleanup::default();
+    let mut pending_metadata = Vec::new();
     let copied = copy_tree(
         &source,
         &destination,
         |_| true,
         backup,
         cancel,
-        |path, directory| cleanup.created(path, directory),
+        &mut cleanup,
+        Some(&mut pending_metadata),
         |event| {
             if let CopyEvent::Progress(progress) = event {
                 on_progress(progress);
@@ -1148,8 +1373,20 @@ pub fn restore_volume_data_with_policy(
         )?;
     }
     check_cancel(cancel)?;
+    let mut metadata_warnings = Vec::new();
+    // Finish file metadata first, then restore each directory after its descendants.
+    pending_metadata
+        .sort_by_cached_key(|entry| Reverse((!entry.is_dir, entry.path.components().count())));
+    for entry in pending_metadata {
+        check_cancel(cancel)?;
+        entry.apply(&mut metadata_warnings);
+    }
+    check_cancel(cancel)?;
     cleanup.commit();
-    Ok(level)
+    Ok(RestoreReport {
+        verification_level: level,
+        metadata_warnings,
+    })
 }
 
 pub fn backup_volume_data<F>(
@@ -1501,6 +1738,10 @@ fn perform_backup(
             is_dir: entry.directory,
             size,
             sha256,
+            attributes: Some(entry.metadata[3] as u32 & PRESERVED_ATTRIBUTES),
+            created_ns: filetime_to_unix_ns(entry.metadata[1]),
+            modified_ns: filetime_to_unix_ns(entry.metadata[2]),
+            accessed_ns: filetime_to_unix_ns(entry.last_access_time),
         });
     }
     entries.sort_unstable_by(|a, b| a.relative_path.cmp(&b.relative_path));
@@ -1546,7 +1787,8 @@ fn perform_backup(
         is_user_entry,
         &manifest,
         cancel,
-        |path, directory| cleanup.created(path, directory),
+        cleanup,
+        None,
         |event| run.copy(event),
     )?;
     if copied != expected {

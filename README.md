@@ -5,7 +5,7 @@
 WinUsbPool은 용량과 속도가 서로 다른 USB 메모리·USB SSD를 하나의 풀로 구성하고, 로컬 SSD 캐시와 압축·패킹·자동 티어링을 결합해 실제 사용 성능을 끌어올리는 Windows용 가상 파일시스템입니다. 32 GB, 64 GB, 128 GB처럼 크기가 다른 장치도 함께 사용할 수 있으며, USB 한 개만으로도 풀을 만들 수 있습니다.
 
 > [!WARNING]
-> **이 소프트웨어는 아직 초기 버전(0.3.0)입니다. 풀은 백업이 아닙니다.**
+> **이 소프트웨어는 아직 초기 버전(0.4.0)입니다. 풀은 백업이 아닙니다.**
 > RAID 0 구성에서는 멤버 하나만 분리되거나 손상돼도 풀 전체 데이터를 잃을 수 있습니다. 중요한 데이터는 반드시 별도의 물리 디스크나 클라우드에 백업하세요. GUI의 풀 생성·멤버 추가·포맷 기능은 선택한 USB의 기존 데이터를 삭제할 수 있습니다.
 
 ## 주요 특징
@@ -18,7 +18,7 @@ WinUsbPool은 용량과 속도가 서로 다른 USB 메모리·USB SSD를 하나
 - **로컬 디스크 / 네트워크 드라이브 마운트** — 기본은 로컬 드라이브 문자 마운트입니다. 네트워크 드라이브 모드를 선택하면 WinFsp 네트워크 볼륨으로 노출되어 Defender 실시간 검사로 인한 쓰기 지연을 줄일 수 있습니다.
 - **USB 수명 보호** — 기본 15% Over-Provisioning 예약(CLI 기준), Zstd/LZ4 압축, 순차 Append 중심 기록, 쓰기 유예, USB 속도 제한·쿨다운을 지원합니다.
 - **동적 멤버 관리** — 풀이 오프라인일 때 USB 추가, 데이터 대피 후 제거, 용량 재분배를 수행할 수 있습니다.
-- **복구·검증 도구** — 멤버에 보관되는 메타데이터 백업/저널로 `rebuild`, 중복본·패리티 기반 `scrub`, 멤버 누락 시 읽기 전용 `degraded` 마운트를 제공합니다.
+- **복구·검증 도구** — 멤버에 보관되는 메타데이터 백업/저널(v2 헤더·푸터 검증)로 `rebuild`, 중복본·패리티·로컬 캐시(`--include-local-cache`) 기반 `scrub`, 쓰기를 차단하는 읽기 전용 마운트(`--read-only`, `--degraded`)와 종료 백업 필수 옵션(`--require-usb-backup`)을 제공합니다.
 - **GUI와 CLI** — Windows 트레이 GUI에서 풀 생성·마운트·상태 확인·유지보수를 할 수 있고, 같은 기능을 상당 부분 CLI로 자동화할 수 있습니다.
 - **유저 모드 파일시스템** — 별도 커널 드라이버를 직접 개발하지 않고 [WinFsp](https://winfsp.dev/) 위에서 동작합니다. 드라이브로 마운트되지만 실제 데이터는 각 USB의 파일과 로컬 메타데이터로 저장됩니다. 블록 장치 수준의 하드웨어 RAID가 아니라 파일 단위로 조각을 배치하는 소프트웨어 풀입니다.
 
@@ -158,10 +158,20 @@ usbpool.exe rebalance --meta D:\WinUsbPool\WorkPool
 usbpool.exe scrub --meta D:\WinUsbPool\WorkPool
 ```
 
-멤버가 빠진 상태에서 데이터를 읽어야 한다면 읽기 전용 복구 모드(`degraded`)를 사용할 수 있습니다.
+멤버가 빠진 상태에서 데이터를 읽어야 한다면 읽기 전용 복구 모드(`degraded`)를 사용할 수 있습니다. 모든 멤버가 연결된 상태에서도 원본을 건드리지 않고 안전하게 읽으려면 `--read-only`를 사용하세요.
 
 ```powershell
+# 멤버 누락 시 읽기 전용 복구 마운트
 usbpool.exe mount --meta D:\WinUsbPool\WorkPool --drive Z: --degraded
+
+# 모든 멤버가 연결된 상태에서 원본 보존용 읽기 전용 마운트
+usbpool.exe mount --meta D:\WinUsbPool\WorkPool --drive Z: --read-only
+
+# 정상 언마운트 시 USB 메타데이터 백업 실패를 오류로 처리
+usbpool.exe mount --meta D:\WinUsbPool\WorkPool --drive Z: --require-usb-backup
+
+# USB 멤버 외에 로컬 SSD stage/tail 캐시까지 함께 검사
+usbpool.exe scrub --meta D:\WinUsbPool\WorkPool --include-local-cache
 ```
 
 이 모드는 누락된 멤버의 데이터까지 복구해 주지 않습니다. 읽을 수 있는 데이터를 대피시키는 용도로 사용하세요.
@@ -206,7 +216,7 @@ usbpool.exe mount --meta D:\WinUsbPool\WorkPool --drive Z: --degraded
 
 - 기본 **payload masking은 암호화가 아닙니다.** 현재 매니페스트에 마스킹 키가 함께 기록되므로 USB를 분실했을 때의 기밀성을 보장하지 않습니다. 민감한 데이터는 별도의 검증된 암호화 수단으로 보호하세요.
 - `protect apply`는 백엔드 폴더를 Defender와 Windows Search 검사/색인에서 제외하고 NTFS 압축을 해제합니다. 제외 경로는 보안 검사 범위에서 빠지므로 필요한 경로에만 적용하세요.
-- MSI의 WinFsp 자동 설치를 건너뛰려면 `msiexec /i WinUsbPool_0.3.0_x64_en-US.msi MSIINSTALLWINFSP=0`을 사용할 수 있습니다. 이 경우 WinFsp를 직접 설치해야 합니다.
+- MSI의 WinFsp 자동 설치를 건너뛰려면 `msiexec /i WinUsbPool_0.4.0_x64_en-US.msi MSIINSTALLWINFSP=0`을 사용할 수 있습니다. 이 경우 WinFsp를 직접 설치해야 합니다.
 
 ### GUI 사용 기한
 

@@ -96,6 +96,13 @@ fn wrong_crc_and_torn_future_frames_are_skipped_without_losing_valid_records() {
     let pool = fixture.open();
     assert_file_bytes(&pool, "valid.bin", id, &expected);
     pool.shutdown_with_mode(false).unwrap();
+    // Fast shutdown can regenerate missing snapshots. Test recovery from the logs alone.
+    for root in &fixture.roots {
+        let backups = root.join("meta_backups");
+        if backups.exists() {
+            fs::remove_dir_all(backups).unwrap();
+        }
+    }
     let rebuilt = fixture.temp.path().join("rebuilt");
     let report = rebuild_meta_from_members(&fixture.roots, &rebuilt, false).unwrap();
     assert!(report.skipped_corrupt >= 3 * fixture.roots.len() as u64);

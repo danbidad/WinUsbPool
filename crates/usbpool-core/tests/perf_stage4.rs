@@ -172,7 +172,7 @@ fn p3_rebuild_handles_new_and_legacy_backups_without_covering_loss() {
             for (file, stripes) in [(id, &[0, 1, 3][..]), (all_zero, &[0, 1][..])] {
                 for idx in stripes {
                     db.execute(
-                        "INSERT INTO stripe_map VALUES (?1, ?2, 0, 0, 0, ?3)",
+                        "INSERT INTO stripe_map (file_id, stripe_idx, disk_idx, disk_offset, stored_len, codec) VALUES (?1, ?2, 0, 0, 0, ?3)",
                         rusqlite::params![file, idx, StoredCodec::Zero as u8],
                     )
                     .unwrap();

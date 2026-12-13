@@ -160,6 +160,9 @@ enum Command {
         resume: bool,
         #[arg(long)]
         verify_only: bool,
+        /// Include local SSD stage and tail data in the check.
+        #[arg(long)]
+        include_local_cache: bool,
         #[arg(long)]
         stale_after_secs: Option<u64>,
         #[arg(long)]
@@ -223,9 +226,15 @@ enum Command {
         no_auto_tier: bool,
         #[arg(long)]
         fast_unmount: bool,
+        /// Fail unmount if the latest metadata generation is unavailable on USB.
+        #[arg(long)]
+        require_usb_backup: bool,
         /// Allow read-only access when active members are missing.
         #[arg(long)]
         degraded: bool,
+        /// Open for recovery with no changes to the members or metadata.
+        #[arg(long)]
+        read_only: bool,
         /// Drain Hot files to USB as part of a normal unmount.
         #[arg(long)]
         drain_hot_on_unmount: bool,
@@ -239,6 +248,9 @@ enum Command {
     Daemon {
         #[arg(long, default_value = usbpool_win::ipc::DEFAULT_PIPE_NAME)]
         pipe: String,
+        /// Require the latest USB metadata backup when closing daemon-managed mounts.
+        #[arg(long)]
+        require_usb_backup: bool,
     },
     /// Check whether the daemon responds.
     #[cfg(windows)]
@@ -714,7 +726,10 @@ fn run(cli: Cli) -> Result<()> {
             usbpool_win::admin::execute_admin_helper(&request, &response)?;
         }
         #[cfg(windows)]
-        Command::Daemon { pipe } => daemon::run(&pipe)?,
+        Command::Daemon {
+            pipe,
+            require_usb_backup,
+        } => daemon::run(&pipe, require_usb_backup)?,
         #[cfg(windows)]
         Command::DaemonPing { pipe } => {
             daemon::client(&pipe, usbpool_win::ipc::DaemonRequest::Ping)?
@@ -756,7 +771,7 @@ fn run(cli: Cli) -> Result<()> {
                 usbpool_win::ipc::DaemonRequest::Shutdown { drain: !fast },
             )?;
         }
-        Command::Scrub { pool, incremental, resume, verify_only, stale_after_secs, full_interval_secs } => {
+        Command::Scrub { pool, incremental, resume, verify_only, include_local_cache, stale_after_secs, full_interval_secs } => {
             let cancel = std::sync::Arc::new(AtomicBool::new(false));
             #[cfg(windows)]
             {
@@ -779,6 +794,7 @@ fn run(cli: Cli) -> Result<()> {
             );
             let report = engine.scrub_cancellable(
                 ScrubOptions {
+                    include_local_cache,
                     repair: !verify_only,
                     mode: if incremental { ScrubMode::Incremental } else { ScrubMode::Full },
                     stale_after: stale_after_secs.map(Duration::from_secs),
@@ -815,6 +831,16 @@ fn run(cli: Cli) -> Result<()> {
                 "Packs checked: {}, corrupt: {}, repaired: {}",
                 report.packs_checked, report.packs_corrupt, report.packs_repaired
             );
+            if include_local_cache {
+                println!(
+                    "Local SSD stage checked: {}, tails checked: {}, corrupt: {}, unverified: {}",
+                    report.local_stage_checked, report.local_tail_checked,
+                    report.local_corrupt, report.local_unverified,
+                );
+                if !report.local_corrupt_files.is_empty() {
+                    println!("Local SSD corrupt file IDs: {:?}", report.local_corrupt_files);
+                }
+            }
             for error in &report.errors {
                 println!("{error}");
             }
@@ -844,7 +870,9 @@ fn run(cli: Cli) -> Result<()> {
             cold_after_min,
             no_auto_tier,
             fast_unmount,
+            require_usb_backup,
             degraded,
+            read_only,
             drain_hot_on_unmount,
             stats_interval,
             debug,
@@ -877,9 +905,11 @@ fn run(cli: Cli) -> Result<()> {
                     &disks,
                     mount_options,
                     open_options,
+                    read_only,
                     stats_interval,
                     fast_unmount,
                     drain_hot_on_unmount,
+                    require_usb_backup,
                 )?;
             } else {
                 let disks = member_paths(open_options.meta_dir_override.as_deref(), &disks, &[])?;
@@ -887,9 +917,11 @@ fn run(cli: Cli) -> Result<()> {
                     &disks,
                     mount_options,
                     open_options,
+                    read_only,
                     stats_interval,
                     fast_unmount,
                     drain_hot_on_unmount,
+                    require_usb_backup,
                 )?;
             }
         }

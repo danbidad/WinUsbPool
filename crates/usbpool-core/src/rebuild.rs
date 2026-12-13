@@ -2,23 +2,25 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lru::LruCache;
 use rusqlite::{ffi, params, Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::io::{append_parity_frame, rename_durable, shard_path, sync_parent};
 use crate::mask::{PayloadMask, DOMAIN_META_BACKUP, DOMAIN_STRIPE};
 use crate::meta::{
-    add_zero_range, check_schema_version, insert, name_key, path_parts, put_extents, put_lost_ranges,
-    put_zero_ranges, read_dirty_entries, read_zero_ranges, remove_if_present, subtract_range,
-    subtract_zero_range, truncate_zero_ranges, valid_name, validate_schema_version, MetaStore,
-    StripeExtent, DB_NAME,
+    add_zero_range, check_schema_version, insert, name_key, path_parts, put_extents,
+    put_lost_ranges, put_zero_ranges, read_dirty_entries, read_pool_id, read_zero_ranges,
+    remove_if_present, subtract_range, subtract_zero_range, truncate_zero_ranges, valid_name,
+    validate_schema_version, LocalTailMeta, MetaStore, MetadataSnapshot, StripeExtent, DB_NAME,
 };
 use crate::meta_backup::{
-    backup_generation, delta_generations, read_delta, MetaDeltaOp, MetaDeltaRecord,
+    backup_generation, delta_generations, stream_delta, DeltaFormat, DeltaReadError, MetaDeltaOp,
+    MetaDeltaRecord,
 };
 use crate::pack;
 use crate::parity::{self, Group};
@@ -27,12 +29,17 @@ use crate::pool::{
     load_rebuild_members, prospective_canonical_path, read_manifest, reserved, resolve_meta_dir,
     ManifestRoot, MANIFEST_NAME,
 };
-use crate::recovery_log::{scan_recovery_log_streaming, FileState, Operation, Record, RenameState};
+use crate::recovery_log::{
+    scan_recovery_log_streaming, DirectoryState, FileState, Operation, Record, RenameState,
+    StateChunk, StateMetadata,
+};
 use crate::shard_frame::{
-    scan_shard_file_with_config, verify_extent_frame, CountedReader, FileHint, ScannedStripe,
+    check_frame_pool, pool_fingerprint, scan_shard_file_with_config, verify_extent_frame,
+    CountedReader, FileHint, PoolFingerprint, ScannedStripe,
     STRIPE_HEADER_LEN,
 };
 use crate::stage::StripeKey;
+use crate::tail::{self, TailReadBytes, TailVerifyOutcome};
 use crate::{
     FileEntry, FileTier, NodeKind, PoolError, PoolManifest, RaidMode, Result, StoredCodec,
 };
@@ -95,6 +102,10 @@ pub struct RebuildReport {
     pub recovered_packs: u64,
     pub recovered_stripes: u64,
     pub skipped_corrupt: u64,
+    pub skipped_foreign_deltas: Vec<PathBuf>,
+    pub unverified_legacy_deltas: Vec<PathBuf>,
+    pub warnings: Vec<String>,
+    pub local_tail_io_errors: u64,
     pub unreadable_member_files: u64,
     pub unreadable_members: Vec<u32>,
 }
@@ -191,14 +202,6 @@ fn rebuild_with_io_stats(
         dry_run: options.dry_run,
         ..Default::default()
     };
-    let mut scan = Scan::default();
-    for (_, root) in &members {
-        report.skipped_corrupt += scan_recovery_log_streaming(root, mask, |record| {
-            scan.max_gen = scan.max_gen.max(record.write_gen);
-            scan.recovery_records.entry(record.write_gen).or_insert(record);
-        })?;
-    }
-
     let absolute = absolute_directory_path(meta_dir)?;
     let prospective = prospective_canonical_path(&absolute)?;
     check_meta_dir_overlap(&prospective, &roots)?;
@@ -219,18 +222,24 @@ fn rebuild_with_io_stats(
     } else {
         meta_dir.clone()
     };
-    check_rebuild_target_version(&meta_dir, &scratch_parent)?;
+    let original = check_rebuild_target(
+        &target,
+        (options.force || options.dry_run).then_some(settings.pool_id.as_str()),
+        settings.stripe_size,
+    )?;
     if !options.force && !options.dry_run && target.try_exists()? {
         return Err(PoolError::AlreadyExists);
     }
+    let mut scan = Scan::default();
+    scan_recovery_records(&mut scan, &members, mask, &mut report)?;
     settings.meta_dir = meta_dir.clone();
     let scratch = if options.dry_run {
         Scratch::create(&scratch_parent, "usbpool-rebuild-dryrun-")?
     } else {
         Scratch::create(&meta_dir, ".rebuild-")?
     };
-    let mut meta = restore_backup(&scratch.0, &members, &settings, mask, &mut report, &measure)?;
-    let delta = restore_delta(&mut meta, &members, &settings, mask.as_ref(), &mut report)?;
+    let (mut meta, snapshot_sha256) = restore_backup(&scratch.0, &members, &settings, mask, &mut report, &measure)?;
+    let delta = restore_delta(&mut meta, &members, &settings, mask.as_ref(), snapshot_sha256, &mut report)?;
     scan_members(&mut scan, &members, &settings, mask, &mut report, io_stats)?;
     merge(
         &mut meta,
@@ -238,6 +247,7 @@ fn rebuild_with_io_stats(
         &settings,
         scan,
         &delta,
+        &original.tails,
         mask,
         &mut report,
         &measure,
@@ -259,8 +269,12 @@ fn rebuild_with_io_stats(
         return Err(PoolError::AlreadyExists);
     }
     if options.force {
-        report.preserved_backup_dir =
-            preserve_original(&meta_dir, report.estimated_meta_bytes, &measure)?;
+        report.preserved_backup_dir = preserve_original(
+            &meta_dir,
+            original.pool_id,
+            report.estimated_meta_bytes,
+            &measure,
+        )?;
     }
     let mut displaced = Scratch::create(&meta_dir, ".rebuild-sidecars-")?;
     replace_artifacts(&meta_dir, &mut displaced, &DB_FILES[1..], None, || {
@@ -302,24 +316,68 @@ const META_ARTIFACTS: [&str; 6] = [
     "stage",
     "tails",
 ];
+const PRESERVATION_MANIFEST: &str = "preservation.json";
 const BACKUP_BUFFER: usize = 64 * 1024;
 const MAX_DECODED_BACKUP: u64 = 64 * 1024 * 1024 * 1024;
 
-fn check_rebuild_target_version(meta_dir: &Path, scratch_parent: &Path) -> Result<()> {
-    let target = meta_dir.join(DB_NAME);
-    if !target.try_exists()? {
-        return Ok(());
+#[derive(Default)]
+struct RebuildTarget {
+    pool_id: Option<String>,
+    tails: HashMap<u64, Option<LocalTailMeta>>,
+}
+
+fn check_rebuild_target(
+    target: &Path,
+    expected_pool_id: Option<&str>,
+    stripe_size: usize,
+) -> Result<RebuildTarget> {
+    let Some(info) = artifact(target)? else {
+        return Ok(RebuildTarget::default());
+    };
+    if !info.is_file() {
+        return Err(PoolError::InvalidPoolState(format!(
+            "metadata DB is not a file: {}",
+            target.display()
+        )));
     }
-    if meta_dir.join("meta.db-wal").try_exists()? || meta_dir.join("meta.db-journal").try_exists()? {
-        // Consult committed WAL frames or roll back a hot journal on a private copy.
-        let source = Scratch::create(scratch_parent, ".rebuild-version-")?;
-        copy_artifacts(meta_dir, &source.0, &DB_FILES)?;
-        let conn = Connection::open(source.0.join(DB_NAME))?;
-        return match check_schema_version(&conn) {
-            Ok(_) => Ok(()),
-            Err(PoolError::Sqlite(err)) if corrupt_sqlite(&err) => Ok(()),
-            Err(err) => Err(err),
+    let meta_dir = target.parent().unwrap();
+    if expected_pool_id.is_some()
+        || meta_dir.join("meta.db-wal").try_exists()?
+        || meta_dir.join("meta.db-journal").try_exists()?
+    {
+        // SQLite can recover a hot journal and consult committed WAL frames on this copy.
+        let snapshot = MetadataSnapshot::copy(target)?;
+        let conn = Connection::open_with_flags(&snapshot.0, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let pool_id = if let Some(expected) = expected_pool_id {
+            match read_pool_id(&conn) {
+                Ok(observed) if observed != expected => {
+                    return Err(PoolError::MemberMismatch(format!(
+                        "metadata DB at {} belongs to pool_id {observed}, expected pool_id {expected}",
+                        target.display()
+                    )));
+                }
+                Ok(observed) => Some(observed),
+                Err(err) if corrupt_sqlite(&err) || info.len() == 0 => None,
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            None
         };
+        match check_schema_version(&conn) {
+            Ok(_) => (),
+            Err(PoolError::Sqlite(err)) if corrupt_sqlite(&err) => (),
+            Err(err) => return Err(err),
+        }
+        let tails = if pool_id.is_some() {
+            match read_target_tails(&conn, stripe_size) {
+                Ok(tails) => tails,
+                Err(ref error) if corrupt_sqlite(error) => HashMap::new(),
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            HashMap::new()
+        };
+        return Ok(RebuildTarget { pool_id, tails });
     }
 
     // Without a journal, the SQLite header contains the effective user_version.
@@ -327,21 +385,62 @@ fn check_rebuild_target_version(meta_dir: &Path, scratch_parent: &Path) -> Resul
     let mut header = [0; 100];
     match File::open(target)?.read_exact(&mut header) {
         Ok(()) if header.starts_with(b"SQLite format 3\0") => {
-            validate_schema_version(i32::from_be_bytes(pack::field(&header, 60)))
+            validate_schema_version(i32::from_be_bytes(pack::field(&header, 60)))?;
         }
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
-        Err(err) => Err(err.into()),
+        Ok(()) => (),
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => (),
+        Err(err) => return Err(err.into()),
     }
+    Ok(RebuildTarget::default())
 }
 
+fn read_target_tails(
+    conn: &Connection,
+    stripe_size: usize,
+) -> rusqlite::Result<HashMap<u64, Option<LocalTailMeta>>> {
+    let has_tail_index: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'local_tails')",
+        [],
+        |row| row.get(0),
+    )?;
+    let sql = if has_tail_index {
+        "SELECT n.id, t.file_offset, t.tail_len, t.write_gen, t.crc32
+         FROM nodes n LEFT JOIN local_tails t ON n.id = t.file_id
+         WHERE n.kind = 0 AND n.size % ?1 != 0"
+    } else {
+        "SELECT id, NULL, NULL, NULL, NULL FROM nodes WHERE kind = 0 AND size % ?1 != 0"
+    };
+    let mut query = conn.prepare(sql)?;
+    let rows = query.query_map([stripe_size], |row| {
+        let meta = read_tail_meta(row, 1)?;
+        Ok((row.get(0)?, meta))
+    })?;
+    rows.collect()
+}
+
+fn read_tail_meta(row: &rusqlite::Row<'_>, start: usize) -> rusqlite::Result<Option<LocalTailMeta>> {
+    let Some(file_offset) = row.get(start)? else {
+        return Ok(None);
+    };
+    Ok(Some(LocalTailMeta {
+        file_offset,
+        tail_len: row.get(start + 1)?,
+        write_gen: row.get(start + 2)?,
+        crc32: row.get(start + 3)?,
+    }))
+}
+
+
 fn lock_rebuild_target(meta_dir: &Path) -> io::Result<File> {
+    // A persistent lock alongside the target keeps its file set unchanged on failure.
+    let mut name = meta_dir.file_name().unwrap_or_default().to_os_string();
+    name.push(".usbpool-rebuild.lock");
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(meta_dir.join(".rebuild.lock"))?;
+        .open(meta_dir.with_file_name(name))?;
     lock.try_lock()?;
     Ok(lock)
 }
@@ -352,6 +451,7 @@ struct MaskedReader<R: Read> {
     gen: u64,
     offset: u64,
     source_error: bool,
+    hash: PreservationSha256,
 }
 
 impl<R: Read> Read for MaskedReader<R> {
@@ -359,6 +459,7 @@ impl<R: Read> Read for MaskedReader<R> {
         let n = self.inner.read(buf).inspect_err(|err| {
             self.source_error = err.kind() != io::ErrorKind::Interrupted;
         })?;
+        self.hash.update(&buf[..n]);
         if let Some(mask) = self.mask {
             mask.apply(DOMAIN_META_BACKUP, self.gen, 0, self.offset, &mut buf[..n]);
         }
@@ -390,18 +491,19 @@ fn is_regular_backup_file(path: &Path) -> bool {
 }
 
 fn decode_backup(
-    source: File,
+    source: impl Read,
     db: &Path,
     mask: Option<PayloadMask>,
     gen: u64,
     limit: u64,
-) -> Result<MemberBackup<()>> {
+) -> Result<MemberBackup<[u8; 32]>> {
     let source = MaskedReader {
         inner: BufReader::with_capacity(BACKUP_BUFFER, source),
         mask,
         gen,
         offset: 0,
         source_error: false,
+        hash: PreservationSha256::new(),
     };
     let mut decoder = zstd::stream::read::Decoder::new(source)?;
     decoder.window_log_max(27)?;
@@ -427,7 +529,45 @@ fn decode_backup(
         file.write_all(&buf[..n])?;
     }
     file.sync_all()?;
-    Ok(MemberBackup::Valid(()))
+    Ok(MemberBackup::Valid(decoder.finish().into_inner().hash.finish()))
+}
+
+pub(crate) fn verify_snapshot_database(
+    source: impl Read,
+    meta_dir: &Path,
+    mask: Option<PayloadMask>,
+    generation: u64,
+    pool_id: &str,
+    retired_member: Option<u32>,
+) -> Result<[u8; 32]> {
+    let scratch = Scratch::create(meta_dir, "verify-snapshot-")?;
+    let (_, available) = disk_space(&scratch.0)?;
+    let decoded = decode_backup(
+        source,
+        &scratch.0.join(DB_NAME),
+        mask,
+        generation,
+        available.min(MAX_DECODED_BACKUP),
+    )?;
+    let MemberBackup::Valid(hash) = decoded else {
+        return Err(PoolError::InvalidPoolState(
+            "unable to decode metadata snapshot".into(),
+        ));
+    };
+    let meta = MetaStore::open(&scratch.0, pool_id)?;
+    if meta.generation() as u64 != generation {
+        return Err(PoolError::InvalidPoolState(
+            "metadata snapshot generation mismatch".into(),
+        ));
+    }
+    if let Some(id) = retired_member {
+        if meta.members()?.iter().any(|member| member.member_id == id) {
+            return Err(PoolError::InvalidPoolState(format!(
+                "metadata snapshot still includes retired member {id}"
+            )));
+        }
+    }
+    Ok(hash)
 }
 
 fn restore_backup(
@@ -437,7 +577,7 @@ fn restore_backup(
     mask: Option<PayloadMask>,
     report: &mut RebuildReport,
     measure: &impl Fn(&Path) -> io::Result<(u64, u64)>,
-) -> Result<MetaStore> {
+) -> Result<(MetaStore, Option<[u8; 32]>)> {
     let mut backups = Vec::new();
     for (member, root) in members {
         for path in member_backup_paths(root)? {
@@ -453,7 +593,7 @@ fn restore_backup(
     backups.sort_unstable_by(|a, b| (b.0, &b.2).cmp(&(a.0, &a.2)));
     let db = scratch.join(DB_NAME);
     for (gen, member_id, path) in backups {
-        let restored = (|| -> Result<MemberBackup<MetaStore>> {
+        let restored = (|| -> Result<MemberBackup<(MetaStore, [u8; 32])>> {
             if gen >= i64::MAX as u64 {
                 return Ok(MemberBackup::Corrupt);
             }
@@ -464,13 +604,14 @@ fn restore_backup(
                 return Ok(MemberBackup::Unreadable);
             };
             let (_, avail) = measure(scratch)?;
-            match decode_backup(source, &db, mask, gen, avail.min(MAX_DECODED_BACKUP))? {
+            let hash = match decode_backup(source, &db, mask, gen, avail.min(MAX_DECODED_BACKUP))? {
                 MemberBackup::Unreadable => return Ok(MemberBackup::Unreadable),
                 MemberBackup::Corrupt => return Ok(MemberBackup::Corrupt),
-                MemberBackup::Valid(()) => {}
-            }
+                MemberBackup::Valid(hash) => hash,
+            };
             match MetaStore::open(scratch, &settings.pool_id) {
-                Ok(meta) => Ok(MemberBackup::Valid(meta)),
+                Ok(meta) if meta.generation() as u64 == gen => Ok(MemberBackup::Valid((meta, hash))),
+                Ok(_) => Ok(MemberBackup::Corrupt),
                 Err(PoolError::Sqlite(err))
                     if err.sqlite_error_code() == Some(ErrorCode::DiskFull) =>
                 {
@@ -480,9 +621,9 @@ fn restore_backup(
                 Err(err) => Err(err),
             }
         })();
-        if let Ok(MemberBackup::Valid(meta)) = restored {
+        if let Ok(MemberBackup::Valid((meta, hash))) = restored {
             report.used_backup_gen = Some(gen);
-            return Ok(meta);
+            return Ok((meta, Some(hash)));
         }
         let cleanup = DB_FILES
             .into_iter()
@@ -495,7 +636,7 @@ fn restore_backup(
             MemberBackup::Valid(_) => unreachable!(),
         }
     }
-    MetaStore::initialize(scratch, settings, 0)
+    Ok((MetaStore::initialize(scratch, settings, 0)?, None))
 }
 
 fn corrupt_sqlite(err: &rusqlite::Error) -> bool {
@@ -639,8 +780,118 @@ fn sqlite_snapshot(source: &Path, dest: &Path) -> rusqlite::Result<()> {
     dest.close().map_err(|(_, err)| err)
 }
 
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PreservationMode {
+    SqliteSnapshot,
+    RawCorruptFiles,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PreservationManifest {
+    #[serde(default = "legacy_preservation_version")]
+    version: u32,
+    mode: PreservationMode,
+    pool_id: Option<String>,
+    artifacts: Option<Vec<PreservedArtifact>>,
+}
+
+fn legacy_preservation_version() -> u32 {
+    1
+}
+
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ArtifactKind {
+    File,
+    Directory,
+}
+
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PreservedArtifact {
+    rel_path: String,
+    kind: ArtifactKind,
+    size: u64,
+    sha256: String,
+}
+
+fn preserved_artifacts(root: &Path) -> io::Result<Vec<PreservedArtifact>> {
+    fn visit(
+        root: &Path,
+        path: &Path,
+        buffer: &mut [u8],
+        artifacts: &mut Vec<PreservedArtifact>,
+    ) -> io::Result<()> {
+        let info = artifact(path)?.ok_or(io::ErrorKind::NotFound)?;
+        // Use portable separators. Manifest paths are compared as strings and never opened.
+        let rel_path = path
+            .strip_prefix(root)
+            .unwrap()
+            .components()
+            .map(|part| match part {
+                Component::Normal(name) => name.to_str().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 artifact name")
+                }),
+                _ => unreachable!("artifact outside preservation directory"),
+            })
+            .collect::<io::Result<Vec<_>>>()?
+            .join("/");
+        let mut hash = PreservationSha256::new();
+        let (kind, size) = if info.is_dir() {
+            for child in fs::read_dir(path)? {
+                visit(root, &child?.path(), buffer, artifacts)?;
+            }
+            (ArtifactKind::Directory, 0)
+        } else {
+            let mut file = File::open(path)?;
+            let mut size = 0;
+            loop {
+                let read = file.read(buffer)?;
+                if read == 0 {
+                    break;
+                }
+                hash.update(&buffer[..read]);
+                size += read as u64;
+            }
+            (ArtifactKind::File, size)
+        };
+        let sha256 = hash
+            .finish()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        artifacts.push(PreservedArtifact {
+            rel_path,
+            kind,
+            size,
+            sha256,
+        });
+        Ok(())
+    }
+
+    let mut artifacts = Vec::new();
+    let mut buffer = vec![0; BACKUP_BUFFER];
+    for name in META_ARTIFACTS {
+        let path = root.join(name);
+        if let Some(info) = artifact(&path)? {
+            if info.is_dir() != matches!(name, "stage" | "tails") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected metadata artifact type: {name}"),
+                ));
+            }
+            visit(root, &path, &mut buffer, &mut artifacts)?;
+        }
+    }
+    artifacts.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(artifacts)
+}
+
 fn preserve_original(
     meta_dir: &Path,
+    pool_id: Option<String>,
     rebuilt_size: u64,
     measure: &impl Fn(&Path) -> io::Result<(u64, u64)>,
 ) -> Result<Option<PathBuf>> {
@@ -677,8 +928,8 @@ fn preserve_original(
         }
     }
     let staging = Scratch::create(&backups, ".tmp-")?;
-    let mut mode = "raw_corrupt_files";
-    if meta_dir.join(DB_NAME).try_exists()? {
+    let mut mode = PreservationMode::RawCorruptFiles;
+    if artifact(&meta_dir.join(DB_NAME))?.is_some_and(|info| info.len() > 0) {
         // Read-only SQLite can create or update WAL sidecars. Work against a
         // private copy of the offline file set to leave the source byte-exact.
         let source = Scratch::create(&staging.0, ".sqlite-source-")?;
@@ -692,7 +943,7 @@ fn preserve_original(
                     .write(true)
                     .open(snapshot)?
                     .sync_all()?;
-                mode = "sqlite_snapshot";
+                mode = PreservationMode::SqliteSnapshot;
             }
             Err(err) if corrupt_sqlite(&err) => {
                 for name in DB_FILES {
@@ -707,14 +958,21 @@ fn preserve_original(
             Err(err) => return Err(err.into()),
         }
     }
-    let names = if mode == "sqlite_snapshot" {
+    let names = if mode == PreservationMode::SqliteSnapshot {
         &META_ARTIFACTS[4..]
     } else {
         &META_ARTIFACTS[..]
     };
     copy_artifacts(meta_dir, &staging.0, names)?;
-    let mut manifest = File::create(staging.0.join("preservation.json"))?;
-    write!(manifest, "{{\"mode\":\"{mode}\"}}\n")?;
+    let record = PreservationManifest {
+        version: 2,
+        mode,
+        pool_id,
+        artifacts: Some(preserved_artifacts(&staging.0)?),
+    };
+    let mut manifest = File::create(staging.0.join(PRESERVATION_MANIFEST))?;
+    serde_json::to_writer(&mut manifest, &record)?;
+    writeln!(manifest)?;
     manifest.sync_all()?;
     drop(manifest);
     sync_parent(&staging.0.join(DB_NAME))?;
@@ -792,12 +1050,76 @@ fn replace_artifacts(
 pub fn restore_preserved_meta_backup(preserved_dir: &Path, meta_dir: &Path) -> Result<()> {
     let preserved_dir = fs::canonicalize(preserved_dir)?;
     let meta_dir = fs::canonicalize(meta_dir)?;
-    if preserved_dir == meta_dir || !preserved_dir.join("preservation.json").is_file() {
+    let manifest_path = preserved_dir.join(PRESERVATION_MANIFEST);
+    if preserved_dir == meta_dir || !artifact(&manifest_path)?.is_some_and(|info| info.is_file()) {
         return Err(PoolError::InvalidPath);
     }
+    let manifest: PreservationManifest =
+        serde_json::from_reader(BufReader::new(File::open(manifest_path)?))?;
+    let mut expected = match (manifest.version, manifest.artifacts) {
+        (1, None) if manifest.pool_id.is_none() => None,
+        (2, Some(artifacts)) => Some(artifacts),
+        _ => {
+            return Err(PoolError::InvalidPoolState(format!(
+                "invalid preservation manifest for version {}",
+                manifest.version
+            )));
+        }
+    };
     let _target_lock = lock_rebuild_target(&meta_dir)?;
     let replacement = Scratch::create(&meta_dir, ".rebuild-restore-")?;
     copy_artifacts(&preserved_dir, &replacement.0, &META_ARTIFACTS)?;
+    if let Some(expected) = &mut expected {
+        let actual = preserved_artifacts(&replacement.0)?;
+        expected.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        for entry in expected.iter() {
+            if actual
+                .binary_search_by(|candidate| candidate.rel_path.cmp(&entry.rel_path))
+                .is_err()
+            {
+                return Err(PoolError::InvalidPoolState(format!(
+                    "preserved artifact is missing: {}",
+                    entry.rel_path
+                )));
+            }
+        }
+        if expected.len() != actual.len()
+            || expected
+                .windows(2)
+                .any(|pair| pair[0].rel_path == pair[1].rel_path)
+        {
+            return Err(PoolError::InvalidPoolState(
+                "preserved artifact list does not match the manifest".into(),
+            ));
+        }
+        for (expected, actual) in expected.iter().zip(&actual) {
+            if expected != actual {
+                return Err(PoolError::InvalidPoolState(format!(
+                    "preserved artifact does not match the manifest: {}",
+                    expected.rel_path
+                )));
+            }
+        }
+        for entry in fs::read_dir(&preserved_dir)? {
+            let name = entry?.file_name();
+            if name != PRESERVATION_MANIFEST
+                && !META_ARTIFACTS.iter().any(|artifact| name == *artifact)
+            {
+                return Err(PoolError::InvalidPoolState(format!(
+                    "unexpected artifact in preserved backup: {}",
+                    name.to_string_lossy()
+                )));
+            }
+        }
+    }
+    if fs::read_dir(&replacement.0)?.next().transpose()?.is_none() {
+        return Err(PoolError::InvalidPoolState(
+            "preserved backup has no artifacts".into(),
+        ));
+    }
+    if manifest.mode == PreservationMode::SqliteSnapshot {
+        validate_preserved_snapshot(&replacement.0, manifest.pool_id.as_deref())?;
+    }
     let mut displaced = Scratch::create(&meta_dir, ".rebuild-previous-")?;
     replace_artifacts(
         &meta_dir,
@@ -807,6 +1129,149 @@ pub fn restore_preserved_meta_backup(preserved_dir: &Path, meta_dir: &Path) -> R
         || sync_parent(&meta_dir.join(DB_NAME)),
     )?;
     Ok(())
+}
+
+fn validate_preserved_snapshot(root: &Path, pool_id: Option<&str>) -> Result<()> {
+    let db = root.join(DB_NAME);
+    if !artifact(&db)?.is_some_and(|info| info.is_file() && info.len() > 0) {
+        return Err(PoolError::InvalidPoolState(
+            "preserved SQLite snapshot requires meta.db".into(),
+        ));
+    }
+    for name in &DB_FILES[1..] {
+        if artifact(&root.join(name))?.is_some() {
+            return Err(PoolError::InvalidPoolState(format!(
+                "unexpected sidecar in preserved SQLite snapshot: {name}"
+            )));
+        }
+    }
+    let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let status: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+    if status != "ok" {
+        return Err(PoolError::InvalidPoolState(format!(
+            "preserved SQLite snapshot failed integrity_check: {status}"
+        )));
+    }
+    if let Some(expected) = pool_id {
+        let observed = read_pool_id(&conn)?;
+        if observed != expected {
+            return Err(PoolError::InvalidPoolState(format!(
+                "preserved SQLite snapshot has pool_id {observed}, expected {expected}"
+            )));
+        }
+    }
+    conn.close().map_err(|(_, err)| err)?;
+    // Read-only SQLite may create sidecars while checking a database in WAL mode.
+    for name in &DB_FILES[1..] {
+        remove_if_present(&root.join(name))?;
+    }
+    Ok(())
+}
+
+// The core crypto module's SHA-256 is private to its authentication code.
+pub(crate) struct PreservationSha256 {
+    state: [u32; 8],
+    pending: [u8; 64],
+    len: u64,
+}
+
+impl PreservationSha256 {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
+            pending: [0; 64],
+            len: 0,
+        }
+    }
+
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
+        let used = (self.len % 64) as usize;
+        self.len = self.len.wrapping_add(data.len() as u64);
+        if used != 0 {
+            let count = data.len().min(64 - used);
+            self.pending[used..used + count].copy_from_slice(&data[..count]);
+            if used + count < 64 {
+                return;
+            }
+            Self::compress(&mut self.state, &self.pending);
+            data = &data[count..];
+        }
+        let (blocks, remainder) = data.as_chunks();
+        for block in blocks {
+            Self::compress(&mut self.state, block);
+        }
+        self.pending[..remainder.len()].copy_from_slice(remainder);
+    }
+
+    pub(crate) fn finish(mut self) -> [u8; 32] {
+        let bit_len = self.len.wrapping_mul(8);
+        let used = (self.len % 64) as usize;
+        let mut padding = [0; 64];
+        padding[0] = 0x80;
+        let count = if used < 56 { 56 - used } else { 120 - used };
+        self.update(&padding[..count]);
+        self.update(&bit_len.to_be_bytes());
+        let mut output = [0; 32];
+        for (word, bytes) in self.state.into_iter().zip(output.as_chunks_mut::<4>().0) {
+            *bytes = word.to_be_bytes();
+        }
+        output
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+            0xc67178f2,
+        ];
+        let mut schedule = [0_u32; 64];
+        for (word, bytes) in schedule.iter_mut().zip(block.as_chunks().0) {
+            *word = u32::from_be_bytes(*bytes);
+        }
+        for i in 16..64 {
+            let x = schedule[i - 15];
+            let y = schedule[i - 2];
+            let sigma0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+            let sigma1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+            schedule[i] = schedule[i - 16]
+                .wrapping_add(sigma0)
+                .wrapping_add(schedule[i - 7])
+                .wrapping_add(sigma1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for (constant, word) in K.into_iter().zip(schedule) {
+            let choose = (e & f) ^ (!e & g);
+            let sum_e = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let first = h
+                .wrapping_add(sum_e)
+                .wrapping_add(choose)
+                .wrapping_add(constant)
+                .wrapping_add(word);
+            let majority = (a & b) ^ (a & c) ^ (b & c);
+            let sum_a = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(first);
+            d = c;
+            c = b;
+            b = a;
+            a = first.wrapping_add(sum_a.wrapping_add(majority));
+        }
+        for (word, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *word = word.wrapping_add(value);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -844,43 +1309,15 @@ fn delta_target_error(stage: &'static str, source: impl Into<PoolError>) -> Pool
     }
 }
 
-fn read_delta_candidate(
-    path: &Path,
-    start: u64,
-    end: u64,
-    mask: Option<&PayloadMask>,
-) -> Result<MemberBackup<Vec<MetaDeltaRecord>>> {
-    if !is_regular_backup_file(path) {
-        return Ok(MemberBackup::Unreadable);
-    }
-    match read_delta(path, start, end, mask) {
-        Ok(records) => Ok(MemberBackup::Valid(records)),
-        // read_delta reads the file into memory before decoding. File I/O can
-        // carry an OS error, while zstd and UTF-8 checks on the in-memory data
-        // produce synthetic Other, UnexpectedEof or InvalidData errors.
-        Err(PoolError::Io(err))
-            if err.raw_os_error().is_none()
-                && matches!(
-                    err.kind(),
-                    io::ErrorKind::Other | io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
-                ) =>
-        {
-            Ok(MemberBackup::Corrupt)
-        }
-        Err(PoolError::Io(_)) => Ok(MemberBackup::Unreadable),
-        Err(PoolError::InvalidPoolState(_) | PoolError::Json(_)) => Ok(MemberBackup::Corrupt),
-        Err(err) => Err(err),
-    }
-}
-
 fn restore_delta(
     meta: &mut MetaStore,
     members: &[ManifestRoot],
     settings: &PoolManifest,
     mask: Option<&PayloadMask>,
+    snapshot_sha256: Option<[u8; 32]>,
     report: &mut RebuildReport,
 ) -> Result<DeltaReplay> {
-    let Some(base) = report.used_backup_gen else {
+    let (Some(base), Some(hash)) = (report.used_backup_gen, snapshot_sha256) else {
         return Ok(DeltaReplay::default());
     };
     let mut journals = Vec::new();
@@ -903,48 +1340,42 @@ fn restore_delta(
     let _test_lock = tests::DELTA_TARGET_SETUP
         .with(|setup| setup.take().and_then(|setup| setup(&mut meta.conn)));
     for (end, start, member_id, path) in journals {
-        let records = match read_delta_candidate(&path, start, end, mask)? {
-            MemberBackup::Valid(records) => records,
-            MemberBackup::Unreadable => {
-                report.record_unreadable_member_file(member_id);
-                continue;
+        let tx = meta.conn.transaction().map_err(|err| delta_target_error("begin", err))?;
+        let mut replay = DeltaReplay::default();
+        let result = stream_delta(&path, (start, end), &settings.pool_id, (base, hash), mask, |record| {
+            if record.generation > base {
+                replay.apply(&tx, record, settings.stripe_size as u64)?;
             }
-            MemberBackup::Corrupt => {
-                report.skipped_corrupt += 1;
-                continue;
+            Ok(())
+        });
+        match result {
+            Ok(format) => {
+                tx.execute("UPDATE meta_state SET generation = ?1 WHERE id = 1", [end])
+                    .map_err(|err| delta_target_error("apply", err))?;
+                tx.commit().map_err(|err| delta_target_error("commit", err))?;
+                if matches!(format, DeltaFormat::Legacy) {
+                    report.unverified_legacy_deltas.push(path);
+                }
+                return Ok(replay);
             }
-        };
-        if let Some(replay) = apply_delta(meta, settings, base, end, records)? {
-            return Ok(replay);
+            Err(error) => {
+                // SQLITE_FULL can roll the transaction back as part of the failed write.
+                if !tx.is_autocommit() {
+                    tx.rollback().map_err(|err| delta_target_error("rollback", err))?;
+                }
+                match error {
+                    DeltaReadError::Foreign => report.skipped_foreign_deltas.push(path),
+                    DeltaReadError::Unreadable => report.record_unreadable_member_file(member_id),
+                    DeltaReadError::Corrupt
+                    | DeltaReadError::Record(PoolError::InvalidPoolState(_) | PoolError::Json(_)) => {
+                        report.skipped_corrupt += 1;
+                    }
+                    DeltaReadError::Record(error) => return Err(delta_target_error("apply", error)),
+                }
+            }
         }
-        report.skipped_corrupt += 1;
     }
     Ok(DeltaReplay::default())
-}
-
-fn apply_delta(
-    meta: &mut MetaStore,
-    settings: &PoolManifest,
-    base: u64,
-    end: u64,
-    records: Vec<MetaDeltaRecord>,
-) -> Result<Option<DeltaReplay>> {
-    let tx = meta.conn.transaction().map_err(|err| delta_target_error("begin", err))?;
-    let mut replay = DeltaReplay::default();
-    for record in records.into_iter().filter(|record| record.generation > base) {
-        match replay.apply(&tx, record, settings.stripe_size as u64) {
-            Ok(()) => {}
-            Err(PoolError::InvalidPoolState(_) | PoolError::Json(_)) => {
-                tx.rollback().map_err(|err| delta_target_error("rollback", err))?;
-                return Ok(None);
-            }
-            Err(err) => return Err(delta_target_error("apply", err)),
-        }
-    }
-    tx.execute("UPDATE meta_state SET generation = ?1 WHERE id = 1", [end])
-        .map_err(|err| delta_target_error("apply", err))?;
-    tx.commit().map_err(|err| delta_target_error("commit", err))?;
-    Ok(Some(replay))
 }
 
 impl DeltaReplay {
@@ -1138,7 +1569,7 @@ struct ShardFile {
 }
 
 // Identity of a fully verified on-member frame. Member locks remain held through merge.
-type VerifiedExtent = (u64, u64, usize, u64, usize, u8);
+type VerifiedExtent = (u64, u64, usize, u64, usize, u8, u64);
 
 fn extent_identity((file, idx): StripeKey, extent: StripeExtent) -> VerifiedExtent {
     (
@@ -1148,6 +1579,7 @@ fn extent_identity((file, idx): StripeKey, extent: StripeExtent) -> VerifiedExte
         extent.disk_offset,
         extent.stored_len,
         extent.codec as u8,
+        extent.write_gen,
     )
 }
 
@@ -1158,7 +1590,62 @@ struct Scan {
     shards: BTreeMap<u64, ShardFile>,
     max_gen: u64,
     recovery_records: BTreeMap<u64, Record>,
+    max_recovery_id: u64,
     verified_extents: HashSet<VerifiedExtent>,
+}
+
+#[derive(Default)]
+struct ChunkedState {
+    chunks: BTreeMap<u32, StateChunk>,
+    invalid: bool,
+}
+
+fn scan_recovery_records(
+    scan: &mut Scan,
+    members: &[ManifestRoot],
+    mask: Option<PayloadMask>,
+    report: &mut RebuildReport,
+) -> Result<()> {
+    let mut states = BTreeMap::<(u64, u64), ChunkedState>::new();
+    for (_, root) in members {
+        let mut seen = HashSet::new();
+        report.skipped_corrupt += scan_recovery_log_streaming(root, mask, |record| {
+            let generation = record.write_gen;
+            scan.max_gen = scan.max_gen.max(generation);
+            scan.max_recovery_id = scan.max_recovery_id.max(record.file_id);
+            if let Operation::SetStateChunk(chunk) = record.op {
+                let state = states.entry((record.file_id, generation)).or_default();
+                // Identical replicas are expected across members. A repeated
+                // index on the same member or conflicting replicas invalidate the state.
+                if !seen.insert((record.file_id, generation, chunk.index)) {
+                    state.invalid = true;
+                }
+                match state.chunks.entry(chunk.index) {
+                    std::collections::btree_map::Entry::Vacant(entry) => { entry.insert(chunk); }
+                    std::collections::btree_map::Entry::Occupied(entry) => {
+                        state.invalid |= *entry.get() != chunk;
+                    }
+                }
+            } else {
+                scan.recovery_records.entry(generation).or_insert(record);
+            }
+        })?;
+    }
+    for ((file_id, write_gen), state) in states {
+        if scan.recovery_records.contains_key(&write_gen) {
+            scan.recovery_records.remove(&write_gen);
+        } else if !state.invalid {
+            if let Some(op) = StateChunk::assemble(state.chunks) {
+                scan.recovery_records.insert(write_gen, Record { file_id, write_gen, op });
+                continue;
+            }
+        }
+        report.skipped_corrupt += 1;
+        report.warnings.push(format!(
+            "incomplete or conflicting recovery state for file {file_id}, generation {write_gen}"
+        ));
+    }
+    Ok(())
 }
 
 fn scan_members(
@@ -1169,6 +1656,7 @@ fn scan_members(
     report: &mut RebuildReport,
     stats: &mut RebuildIoStats,
 ) -> Result<()> {
+    let frame_pool = pool_fingerprint(&settings.pool_id);
     for (member, root) in members {
         let disk = member.member_id;
         for path in files_under(&root.join("packs"), true)? {
@@ -1258,7 +1746,7 @@ fn scan_members(
                 report.skipped_corrupt += 1;
                 continue;
             };
-            let shard = scan_shard_file_with_config(&path, id, settings.stripe_size, mask)?;
+            let shard = scan_shard_file_with_config(&path, id, settings.stripe_size, mask, Some(frame_pool))?;
             stats.file_opens += 1;
             stats.usb_bytes_read += shard.bytes_read;
             stats.read_calls += shard.read_calls;
@@ -1304,7 +1792,7 @@ fn scan_members(
                     continue;
                 }
                 scan.verified_extents.insert((id, stripe.stripe_idx, disk as usize,
-                    stripe.payload_offset, length, stripe.codec as u8));
+                    stripe.payload_offset, length, stripe.codec as u8, stripe.write_gen));
                 if stripe.header_verified {
                     scan.max_gen = scan.max_gen.max(stripe.write_gen);
                 }
@@ -1338,7 +1826,7 @@ fn resolve_shard_candidates(
         }
     }
     let mut current = tx.prepare(
-        "SELECT disk_idx, disk_offset, stored_len, codec FROM stripe_map
+        "SELECT disk_idx, disk_offset, stored_len, codec, write_gen FROM stripe_map
          WHERE file_id = ?1 AND stripe_idx = ?2",
     )?;
     let mut conflicts = HashSet::new();
@@ -1378,17 +1866,16 @@ fn resolve_shard_candidates(
                             row.get::<_, u64>(1)?,
                             row.get::<_, usize>(2)?,
                             row.get::<_, u8>(3)?,
+                            row.get::<_, u64>(4)?,
                         ))
                     })
                     .optional()?;
                 candidates.iter().position(|(disk, stripe)| {
-                    location
-                        == Some((
-                            *disk,
-                            stripe.payload_offset,
-                            stripe.stored_len as usize,
-                            stripe.codec as u8,
-                        ))
+                    location.is_some_and(|location| {
+                        (location.0, location.1, location.2, location.3)
+                            == (*disk, stripe.payload_offset, stripe.stored_len as usize, stripe.codec as u8)
+                            && (location.4 == 0 || location.4 == stripe.write_gen)
+                    })
                 })
             } else {
                 None
@@ -1500,6 +1987,7 @@ fn reject_inconsistent_legacy_headers(member: &[(u32, ScannedStripe)], rejected:
 #[derive(Default)]
 struct LoggedFile<'a> {
     state: Option<(u64, &'a FileState)>,
+    metadata: Option<StateMetadata>,
     shrinks: Vec<(u64, u64)>,
     truncate: Option<(u64, u64)>,
     deleted: bool,
@@ -1524,7 +2012,7 @@ fn replay_recovery_log<'a>(
     let (backup_next_gen, backup_next_id) = backup;
     let mut seed_states = HashMap::new();
     for (&gen, record) in records.range(backup_next_gen..) {
-        if let Operation::SetState(state) = &record.op {
+        if let Operation::SetState(state) | Operation::SetStateV2(state, _) = &record.op {
             seed_states.entry(record.file_id).or_insert((gen, state));
         }
     }
@@ -1552,9 +2040,12 @@ fn replay_recovery_log<'a>(
                     }
                 }
             }
-            Operation::SetState(state) => {
+            Operation::SetState(state) | Operation::SetStateV2(state, _) => {
                 if journaled.is_none_or(|file| gen >= file.next_write_gen) {
                     file.state = Some((gen, state));
+                    if let Operation::SetStateV2(_, metadata) = record.op {
+                        file.metadata = Some(metadata);
+                    }
                     let end = state.logical_size.div_ceil(stripe_size);
                     // SetState contains the complete zero index at this generation.
                     // A missing newer write must not inherit a hole from the snapshot.
@@ -1604,7 +2095,8 @@ fn replay_recovery_log<'a>(
                     }
                 }
             }
-            Operation::Rename(_) => {}
+            Operation::Rename(_) | Operation::DirCreate(_) | Operation::DirDelete => {}
+            Operation::SetStateChunk(_) => unreachable!("chunks are assembled before replay"),
         }
         if !apply_recovery_path(tx, tree, &mut files, delta, record)? {
             pending_paths.push(record);
@@ -1632,7 +2124,10 @@ fn replay_recovery_log<'a>(
         }
         let path = match &record.op {
             Operation::Rename(rename) => tree.path_at(rename.parent_id, &rename.name),
-            Operation::SetState(state) => state.path.clone(),
+            Operation::SetState(state) | Operation::SetStateV2(state, _) => state.path.clone(),
+            Operation::DirCreate(state) => tree.path_at(state.parent_id, &state.name),
+            Operation::DirDelete => tree.nodes.get(&id)
+                .map(|node| tree.path_at(node.parent, &node.name)).unwrap_or_default(),
             _ => unreachable!(),
         };
         tree.path_conflicts.insert(id, path);
@@ -1664,7 +2159,24 @@ fn apply_recovery_path(
                 removed.state = None;
             }
         }
-        Operation::SetState(state) if gen >= delta_gen && !state.path.is_empty() => {
+        Operation::DirCreate(state) if gen >= delta_gen => {
+            if !tree.place_directory(tx, id, state)? {
+                return Ok(false);
+            }
+        }
+        Operation::DirDelete if gen >= delta_gen => {
+            if let Some(node) = tree.nodes.get(&id) {
+                if node.kind != NodeKind::Directory
+                    || tree.children.keys().any(|&(parent, _)| parent == id)
+                {
+                    return Ok(false);
+                }
+                tree.remove_node(tx, id)?;
+            }
+            files.get_mut(&id).unwrap().deleted = true;
+        }
+        Operation::SetState(state) | Operation::SetStateV2(state, _)
+            if gen >= delta_gen && !state.path.is_empty() => {
             if tree.ancestors(id).any(|ancestor| {
                 delta.directory_moves.get(&ancestor).is_some_and(|&newest| newest > gen)
             }) {
@@ -1817,6 +2329,7 @@ fn merge(
     settings: &PoolManifest,
     mut scan: Scan,
     delta: &DeltaReplay,
+    target_tails: &HashMap<u64, Option<LocalTailMeta>>,
     mask: Option<PayloadMask>,
     report: &mut RebuildReport,
     measure: &impl Fn(&Path) -> io::Result<(u64, u64)>,
@@ -1862,7 +2375,9 @@ fn merge(
         .filter(|id| !roots.contains_key(id))
         .collect();
     }
-    let next_gen = (scan.max_gen + 1).max(backup_next_gen).max(delta.next_write_gen);
+    let local_gen = target_tails.values().flatten().map(|meta| meta.write_gen)
+        .filter(|&gen| valid_sequence(gen)).max().unwrap_or(0);
+    let next_gen = (scan.max_gen.max(local_gen) + 1).max(backup_next_gen).max(delta.next_write_gen);
     tx.execute(
         "UPDATE pack_state SET next_write_gen = max(?1, (SELECT coalesce(max(group_id), 0) + 1 FROM parity_groups))
          WHERE id = 1",
@@ -1954,12 +2469,13 @@ fn merge(
             // Ignore historical frames superseded by an indexed hole or truncate.
             let mut current = tx.prepare(
                 "SELECT 1 FROM stripe_map WHERE file_id = ?1 AND stripe_idx = ?2
-                 AND disk_idx = ?3 AND disk_offset = ?4 AND stored_len = ?5 AND codec = ?6",
+                 AND disk_idx = ?3 AND disk_offset = ?4 AND stored_len = ?5 AND codec = ?6
+                 AND (write_gen = 0 OR write_gen = ?7)",
             )?;
             let mut keep = BTreeMap::new();
             for (idx, (disk, stripe)) in std::mem::take(&mut file.stripes) {
                 if stripe.write_gen >= backup_next_gen || file.verified_replacements.contains(&idx) || current.exists(params![
-                    id, idx, disk, stripe.payload_offset, stripe.stored_len, stripe.codec as u8
+                    id, idx, disk, stripe.payload_offset, stripe.stored_len, stripe.codec as u8, stripe.write_gen
                 ])? {
                     keep.insert(idx, (disk, stripe));
                 }
@@ -2126,6 +2642,7 @@ fn merge(
                     disk_offset: stripe.payload_offset,
                     stored_len: stripe.stored_len as usize,
                     codec: stripe.codec,
+                    write_gen: stripe.write_gen,
                 },
             ));
         }
@@ -2144,6 +2661,25 @@ fn merge(
             params![id, size],
         )?;
         report.recovered_stripes += extents.len() as u64;
+    }
+
+    for (&id, file) in &log {
+        let Some((gen, state)) = file.state.filter(|_| !file.deleted) else {
+            continue;
+        };
+        if let Some(metadata) = file.metadata {
+            tx.execute(
+                "UPDATE nodes SET attributes = ?2, created_ns = ?3, accessed_ns = ?4
+                 WHERE id = ?1 AND kind = 0",
+                params![id, metadata.attributes, metadata.created_ns, metadata.accessed_ns],
+            )?;
+        }
+        if evidence.get(&id).is_none_or(|&newest| gen >= newest) {
+            tx.execute(
+                "UPDATE nodes SET modified_ns = ?2 WHERE id = ?1 AND kind = 0",
+                params![id, state.modified_ns],
+            )?;
+        }
     }
 
     // Discard references to missing members and packs from the old snapshot.
@@ -2168,8 +2704,21 @@ fn merge(
             tx.execute("DELETE FROM members WHERE member_id = ?1", [id])?;
         }
     }
-    clean_local_state(&tx, settings, &known_lengths, report)?;
+    let local_tail_issues = clean_local_state(&tx, settings, mask, target_tails, &known_lengths, report)?;
     record_missing_dirty(&tx, stripe_size, missing_dirty)?;
+    for id in query_ids(&tx, "SELECT id FROM nodes WHERE kind = 0")? {
+        let gaps = crate::meta::coverage_gaps(&tx, id, stripe_size)?;
+        if !gaps.is_empty() {
+            let mut query = tx.prepare_cached("SELECT offset, len FROM lost_ranges WHERE file_id = ?1")?;
+            let mut ranges = query.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (start, end) in gaps {
+                ranges.push((start * stripe_size, (end - start) * stripe_size));
+            }
+            let size = tx.query_row("SELECT size FROM nodes WHERE id = ?1", [id], |row| row.get(0))?;
+            put_lost_ranges(&tx, id, &normalize_ranges(ranges.into_iter(), size))?;
+        }
+    }
     tree.relocate_invalid_names(&tx)?;
     tx.execute_batch(
         "UPDATE small_packs SET
@@ -2180,7 +2729,7 @@ fn merge(
     tx.execute(
         "UPDATE meta_state SET next_file_id = max(next_file_id, ?3, (SELECT max(id)+1 FROM nodes)),
             next_member_id = (SELECT max(member_id)+1 FROM members),
-            settings = ?1, generation = max(generation, ?2) + 1 WHERE id = 1",
+            settings = ?1, generation = max(generation, ?2) + 1, explicit_zero_coverage = 1 WHERE id = 1",
         params![serde_json::to_string(settings)?, gen, tree.next_directory],
     )?;
     tx.execute(
@@ -2189,7 +2738,8 @@ fn merge(
             last_backup_gen = ?1 WHERE id = 1",
         [gen],
     )?;
-    summarize_recovery(&tx, stripe_size, &evidence, &legacy_stage, &known_lengths, &generation_conflicts, &mut tree, report)?;
+    summarize_recovery(&tx, stripe_size, &evidence, &legacy_stage, &local_tail_issues, &known_lengths,
+        &generation_conflicts, &mut tree, report)?;
     tx.commit()?;
     Ok(())
 }
@@ -2275,12 +2825,20 @@ fn record_missing_dirty(
     Ok(())
 }
 
+enum LocalTailIssue {
+    UnverifiedLegacy,
+    Corrupt(String),
+    IoError(io::Error),
+}
+
 fn clean_local_state(
     tx: &Transaction<'_>,
     settings: &PoolManifest,
+    mask: Option<PayloadMask>,
+    target_tails: &HashMap<u64, Option<LocalTailMeta>>,
     known_lengths: &HashSet<u64>,
     report: &mut RebuildReport,
-) -> Result<()> {
+) -> Result<HashMap<u64, LocalTailIssue>> {
     let stripe_size = settings.stripe_size as u64;
     tx.execute(
         "DELETE FROM small_pack_entries WHERE NOT EXISTS (
@@ -2295,8 +2853,9 @@ fn clean_local_state(
             (SELECT count(*) FROM lost_ranges WHERE file_id = nodes.id) +
             EXISTS(SELECT 1 FROM zero_ranges WHERE file_id = nodes.id)
             , EXISTS(SELECT 1 FROM small_pack_entries WHERE file_id = nodes.id
-                AND file_offset = size - size % ?1 AND len = size % ?1)
-         FROM nodes WHERE kind = 0 AND size > 0",
+                AND small_pack_entries.file_offset = size - size % ?1 AND len = size % ?1),
+            t.file_offset, t.tail_len, t.write_gen, t.crc32
+         FROM nodes LEFT JOIN local_tails t ON nodes.id = t.file_id WHERE kind = 0 AND size > 0",
     )?;
     let files = stmt
         .query_map([stripe_size], |row| {
@@ -2305,18 +2864,58 @@ fn clean_local_state(
                 row.get::<_, u64>(1)?,
                 row.get::<_, u64>(2)?,
                 row.get::<_, bool>(3)?,
+                read_tail_meta(row, 4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, size, stripe_count, packed_tail) in files {
+    let mut issues = HashMap::new();
+    for (id, size, stripe_count, packed_tail, snapshot_tail) in files {
         let full_stripes = size / stripe_size;
         let tail_len = size % stripe_size;
-        let tail_ok =
-            tail_len == 0 || packed_tail || available_len(&crate::tail::path(&settings.meta_dir, id))? >= tail_len;
-        if stripe_count == 0 && !packed_tail && (full_stripes > 0 || !tail_ok) && !known_lengths.contains(&id) {
+        let offset = size - tail_len;
+        let local_tail = target_tails.get(&id).copied().unwrap_or(snapshot_tail);
+        let tail_ok = if tail_len == 0 || packed_tail {
+            tx.execute("DELETE FROM local_tails WHERE file_id = ?1", [id])?;
+            true
+        } else {
+            if local_tail != snapshot_tail {
+                if let Some(meta) = local_tail {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO local_tails (file_id, file_offset, tail_len, write_gen, crc32)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![id, meta.file_offset, meta.tail_len, meta.write_gen, meta.crc32],
+                    )?;
+                } else {
+                    tx.execute("DELETE FROM local_tails WHERE file_id = ?1", [id])?;
+                }
+            }
+            match tail::verify_local_tail(
+                &settings.meta_dir, mask.as_ref(), &settings.pool_id, id, offset, tail_len as usize,
+                local_tail, &mut TailReadBytes::default(),
+            ) {
+                TailVerifyOutcome::Valid(_) => true,
+                TailVerifyOutcome::UnverifiedLegacy(_) => {
+                    issues.insert(id, LocalTailIssue::UnverifiedLegacy);
+                    true
+                }
+                TailVerifyOutcome::Corrupt(reason) => {
+                    report.skipped_corrupt += 1;
+                    issues.insert(id, LocalTailIssue::Corrupt(reason));
+                    false
+                }
+                TailVerifyOutcome::IoError(error) if error.kind() == io::ErrorKind::NotFound => false,
+                TailVerifyOutcome::IoError(error) => {
+                    report.local_tail_io_errors += 1;
+                    issues.insert(id, LocalTailIssue::IoError(error));
+                    false
+                }
+            }
+        };
+        let known_length = known_lengths.contains(&id) || issues.contains_key(&id);
+        if stripe_count == 0 && !packed_tail && (full_stripes > 0 || !tail_ok) && !known_length {
             tx.execute("DELETE FROM nodes WHERE id = ?1", [id])?;
             report.unrecoverable_files += 1;
-        } else if !tail_ok && (full_stripes > 0 || known_lengths.contains(&id)) {
+        } else if !tail_ok && (full_stripes > 0 || known_length) {
             tx.execute(
                 "INSERT OR REPLACE INTO lost_ranges (file_id, offset, len) VALUES (?1, ?2, ?3)",
                 params![id, full_stripes * stripe_size, tail_len],
@@ -2331,7 +2930,7 @@ fn clean_local_state(
          DELETE FROM pending_compaction; DELETE FROM pending_cleanup;
          DELETE FROM pending_pack_cleanup; DELETE FROM pending_parity_compaction; DELETE FROM ssd_undo;",
     )?;
-    Ok(())
+    Ok(issues)
 }
 
 fn restore_protection(
@@ -2347,7 +2946,7 @@ fn restore_protection(
     io_stats: &mut RebuildIoStats,
 ) -> Result<()> {
     let mut query = tx.prepare(
-        "SELECT file_id, stripe_idx, disk_idx, disk_offset, stored_len, codec FROM stripe_map
+        "SELECT file_id, stripe_idx, disk_idx, disk_offset, stored_len, codec, write_gen FROM stripe_map
          WHERE codec != ?1 ORDER BY file_id, stripe_idx",
     )?;
     let rows = query.query_map([StoredCodec::Zero as u8], |row| {
@@ -2356,6 +2955,7 @@ fn restore_protection(
         Ok((
             (row.get(0)?, row.get(1)?),
             StripeExtent {
+                write_gen: row.get(6)?,
                 disk_idx: row.get(2)?,
                 disk_offset: row.get(3)?,
                 stored_len: row.get(4)?,
@@ -2374,7 +2974,7 @@ fn restore_protection(
     } else {
         Vec::new()
     };
-    let mut reader = ShardReaderCache::new(roots, size, mask, io_stats);
+    let mut reader = ShardReaderCache::new(roots, size, mask, Some(pool_fingerprint(&settings.pool_id)), io_stats);
     let checks = extents.iter().map(|(&key, &extent)| (key, extent))
         .chain(groups.iter().flat_map(|group| group.stripes.iter().copied()));
     let mut pending = Vec::new();
@@ -2627,6 +3227,7 @@ struct ShardReaderCache<'a> {
     missing: HashSet<ShardKey>,
     size: usize,
     mask: Option<PayloadMask>,
+    frame_pool: Option<PoolFingerprint>,
     stats: &'a mut RebuildIoStats,
 }
 
@@ -2635,6 +3236,7 @@ impl<'a> ShardReaderCache<'a> {
         roots: &'a BTreeMap<u32, &'a PathBuf>,
         size: usize,
         mask: Option<PayloadMask>,
+    frame_pool: Option<PoolFingerprint>,
         stats: &'a mut RebuildIoStats,
     ) -> Self {
         let limit = NonZeroUsize::new(SHARD_READ_CACHE_LIMIT).unwrap();
@@ -2645,6 +3247,7 @@ impl<'a> ShardReaderCache<'a> {
             missing: HashSet::new(),
             size,
             mask,
+            frame_pool,
             stats,
         }
     }
@@ -2727,6 +3330,9 @@ impl<'a> ShardReaderCache<'a> {
         if frame.len() as u64 != end - start {
             return Err(invalid());
         }
+        if let Some(pool) = self.frame_pool {
+            check_frame_pool(frame, file, pool)?;
+        }
         verify_extent_frame(frame, file, idx, extent, self.mask.is_some())?;
         let mut payload = frame[STRIPE_HEADER_LEN..].to_vec();
         if let Some(mask) = self.mask {
@@ -2801,6 +3407,7 @@ fn summarize_recovery(
     stripe_size: u64,
     evidence: &BTreeMap<u64, u64>,
     legacy_stage: &HashSet<u64>,
+    local_tail_issues: &HashMap<u64, LocalTailIssue>,
     known_lengths: &HashSet<u64>,
     generation_conflicts: &HashSet<u64>,
     tree: &mut RecoveryTree,
@@ -2900,6 +3507,13 @@ fn summarize_recovery(
         if legacy_stage.contains(&id) {
             notes.push("unverified_legacy_stage".into());
         }
+        let tail_issue = local_tail_issues.get(&id);
+        match tail_issue {
+            Some(LocalTailIssue::UnverifiedLegacy) => notes.push("unverified_legacy_tail".into()),
+            Some(LocalTailIssue::Corrupt(reason)) => notes.push(reason.clone()),
+            Some(LocalTailIssue::IoError(error)) => notes.push(format!("local_tail_io_error: {error}")),
+            None => {}
+        }
         let unknown_length = report.used_backup_gen.is_none() && !known_lengths.contains(&id)
             && !has_pack.exists([id])?;
         if unknown_length {
@@ -2916,7 +3530,8 @@ fn summarize_recovery(
             report.loss_bytes_unknown = true;
             notes.push("path_conflict".into());
         }
-        let status = if path_conflict || generation_conflict || unknown_length || (lost_ranges.is_empty() && legacy_stage.contains(&id)) {
+        let status = if path_conflict || generation_conflict || unknown_length || (lost_ranges.is_empty()
+            && (legacy_stage.contains(&id) || matches!(tail_issue, Some(LocalTailIssue::UnverifiedLegacy)))) {
             report.unverifiable_files += 1;
             FileRecoveryStatus::Unverifiable
         } else if lost_ranges.is_empty() {
@@ -3000,17 +3615,19 @@ impl RecoveryTree {
                 .packed
                 .keys()
                 .chain(scan.shards.keys())
-                .chain(scan.recovery_records.values().map(|record| &record.file_id))
+                .chain([&scan.max_recovery_id, &1])
                 .copied()
                 .max()
                 .unwrap_or(1)
                 + 1,
         };
         for record in scan.recovery_records.values() {
-            if let Operation::Rename(rename) = &record.op {
-                let reserved = rename.parent_id.max(rename.replaced_id.unwrap_or(0));
-                tree.next_directory = tree.next_directory.max(reserved + 1);
-            }
+            let reserved = match &record.op {
+                Operation::Rename(rename) => rename.parent_id.max(rename.replaced_id.unwrap_or(0)),
+                Operation::DirCreate(state) => state.parent_id,
+                _ => continue,
+            };
+            tree.next_directory = tree.next_directory.max(reserved + 1);
         }
         let next_file_id = tx.query_row(
             "SELECT next_file_id FROM meta_state WHERE id = 1",
@@ -3125,6 +3742,41 @@ impl RecoveryTree {
             }
         }
         self.move_node(tx, id, parent, &rename.name, rename.modified_ns)?;
+        if rename.kind == 1 {
+            tx.execute("UPDATE nodes SET modified_ns = ?2 WHERE id = ?1", params![id, rename.modified_ns])?;
+        }
+        Ok(true)
+    }
+
+    fn place_directory(
+        &mut self,
+        tx: &Transaction<'_>,
+        id: u64,
+        state: &DirectoryState,
+    ) -> Result<bool> {
+        let metadata = state.metadata;
+        if let Some(node) = self.nodes.get(&id) {
+            if node.kind != NodeKind::Directory || node.parent != state.parent_id || node.name != state.name {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE nodes SET attributes = ?2, created_ns = ?3, modified_ns = ?4, accessed_ns = ?5
+                 WHERE id = ?1",
+                params![id, metadata.attributes, metadata.created_ns, metadata.modified_ns, metadata.accessed_ns],
+            )?;
+            return Ok(true);
+        }
+        if self.nodes.get(&state.parent_id).is_none_or(|node| node.kind != NodeKind::Directory)
+            || self.children.contains_key(&(state.parent_id, name_key(&state.name)))
+        {
+            return Ok(false);
+        }
+        let mut entry = recovered_entry(id, state.parent_id, &state.name, NodeKind::Directory, 0, metadata.modified_ns);
+        entry.attributes = metadata.attributes;
+        entry.created_ns = metadata.created_ns;
+        entry.accessed_ns = metadata.accessed_ns;
+        insert(tx, &entry)?;
+        self.add_node(id, state.parent_id, state.name.clone(), NodeKind::Directory);
         Ok(true)
     }
 
@@ -3332,6 +3984,77 @@ mod tests {
 
     const STRIPE: usize = 4096;
 
+    #[test]
+    fn only_complete_recovery_chunks_can_replace_the_previous_zero_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [dir.path().join("member")];
+        PoolEngine::init(&roots, PoolInitOptions {
+            meta_dir: Some(dir.path().join("source")),
+            stripe_size: STRIPE,
+            cache_mode: CacheMode::WriteThrough,
+            payload_mask: false,
+            reserve_percent: 0,
+            ..Default::default()
+        }).unwrap();
+        let pool = PoolEngine::open(&roots).unwrap();
+        let id = pool.create_file("data", 0).unwrap().id;
+        pool.write_at(id, 0, &[7; STRIPE]).unwrap();
+        pool.flush_file(id).unwrap();
+        pool.shutdown_with_mode(false).unwrap();
+
+        let log = roots[0].join("data/file_meta.log");
+        let prior = fs::read(&log).unwrap();
+        let generation = 10_000;
+        let frames = Record {
+            file_id: id,
+            write_gen: generation,
+            op: Operation::SetStateV2(
+                FileState {
+                    logical_size: (3 * STRIPE) as u64,
+                    modified_ns: 11,
+                    path: "data".into(),
+                    zero_ranges: (0..1_048_576).map(|idx| (idx * 2, 1)).collect(),
+                },
+                StateMetadata { attributes: 0, created_ns: 10, modified_ns: 11, accessed_ns: 12 },
+            ),
+        }.encode_frames(None).unwrap();
+        assert_eq!(frames.len(), 5);
+
+        for (label, indices) in [
+            ("complete", &[0, 1, 2, 3, 4][..]),
+            ("missing-middle", &[0, 1, 3, 4]),
+            ("missing-last", &[0, 1, 2, 3]),
+            ("duplicate", &[0, 1, 2, 2, 3, 4]),
+        ] {
+            let mut bytes = prior.clone();
+            for &idx in indices {
+                bytes.extend_from_slice(&frames[idx]);
+            }
+            fs::write(&log, bytes).unwrap();
+            let rebuilt = dir.path().join(label);
+            let report = rebuild_meta_from_members(&roots, &rebuilt, false).unwrap();
+            let db = Connection::open(rebuilt.join(DB_NAME)).unwrap();
+            let size: usize = db.query_row("SELECT size FROM nodes WHERE id = ?1", [id], |row| row.get(0)).unwrap();
+            let zeros = read_zero_ranges(&db, id).unwrap();
+            let mapped: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM stripe_map WHERE file_id = ?1 AND stripe_idx = 0)",
+                [id], |row| row.get(0),
+            ).unwrap();
+            if label == "complete" {
+                assert_eq!(zeros, [(0, 1), (2, 1)]);
+                assert!(!mapped);
+                assert_eq!(size, 3 * STRIPE);
+                assert!(report.warnings.is_empty());
+            } else {
+                assert!(zeros.is_empty());
+                assert!(mapped);
+                assert_eq!(size, STRIPE);
+                assert_eq!(report.warnings.len(), 1);
+                assert!(report.warnings[0].contains(&generation.to_string()));
+            }
+        }
+    }
+
     fn limit_delta_pages(conn: &mut Connection) -> Option<Connection> {
         let pages: u64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0)).unwrap();
         conn.pragma_update(None, "max_page_count", pages).unwrap();
@@ -3384,7 +4107,7 @@ mod tests {
         let (members, _) = load_rebuild_members(&roots).unwrap();
         let scratch = Scratch::create(dir.path(), "delta-test-").unwrap();
         let mut report = RebuildReport::default();
-        let mut meta = restore_backup(&scratch.0, &members, &settings, None, &mut report, &disk_space)
+        let (mut meta, snapshot_sha256) = restore_backup(&scratch.0, &members, &settings, None, &mut report, &disk_space)
             .unwrap();
         let base = report.used_backup_gen.unwrap();
         let end = base + 1;
@@ -3416,7 +4139,7 @@ mod tests {
         .unwrap();
 
         let lock = setup(&mut meta.conn);
-        let err = restore_delta(&mut meta, &members, &settings, None, &mut report)
+        let err = restore_delta(&mut meta, &members, &settings, None, snapshot_sha256, &mut report)
             .err()
             .expect("target SQLite error must abort delta recovery");
         drop(lock);
@@ -3664,6 +4387,7 @@ mod tests {
             extents.push((
                 (2, idx),
                 StripeExtent {
+                    write_gen: 0,
                     disk_idx: 7,
                     disk_offset,
                     stored_len: STRIPE,
@@ -3676,7 +4400,7 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
         let roots = BTreeMap::from([(7, &root)]);
         let mut stats = RebuildIoStats::default();
-        let mut reader = ShardReaderCache::new(&roots, STRIPE, None, &mut stats);
+        let mut reader = ShardReaderCache::new(&roots, STRIPE, None, None, &mut stats);
         for &(key, extent) in &extents {
             let plain = reader.read_member_stripe(key, extent, &plan).unwrap();
             assert_eq!(plain, vec![key.1 as u8; STRIPE]);
@@ -3691,7 +4415,7 @@ mod tests {
 
         fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
         let mut stats = RebuildIoStats::default();
-        let mut reader = ShardReaderCache::new(&roots, STRIPE, None, &mut stats);
+        let mut reader = ShardReaderCache::new(&roots, STRIPE, None, None, &mut stats);
         let (key, extent) = extents[298];
         assert!(reader.read_member_stripe(key, extent, &plan).is_ok());
         let (key, extent) = extents[299];

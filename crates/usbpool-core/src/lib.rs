@@ -42,9 +42,11 @@ pub use error::{PoolError, Result};
 pub use layout::{LayoutEngine, Raid0Layout};
 pub use mask::PayloadMask;
 pub use meta::{inspect_meta_dir, FileEntry, FileTier, InspectedMetaDir, NodeKind};
+pub use meta_backup::MemberBackupError;
 pub use pool::{
-    MemberSpace, PackProtectionStatus, PackReReplicationReport, PoolEngine, PoolInfo, ScrubMode,
-    ScrubOptions, ScrubReport, SpaceReservationGuard, VolumeSpace,
+    MemberSpace, PackProtectionStatus, PackReReplicationReport, PoolEngine, PoolInfo, PoolOpenAccess,
+    ScrubMode,
+    ScrubOptions, ScrubReport, ShutdownOptions, ShutdownReport, SpaceReservationGuard, VolumeSpace,
 };
 pub use stats::{
     CodecCompressionStatsSnapshot, CompressionStatsSnapshot, DiskStatsSnapshot, PoolStatsSnapshot,

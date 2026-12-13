@@ -24,6 +24,11 @@ fn open_pool_for_roots(temp: &Path, roots: &[PathBuf], pack_replication: u8) -> 
     )
     .unwrap();
     let pool = PoolEngine::open(roots).unwrap();
+    stop_pack_worker(&pool);
+    pool
+}
+
+fn stop_pack_worker(pool: &PoolEngine) {
     // Drive maintenance explicitly so these tests can gate a precise I/O call.
     pool.shared.state.lock().unwrap().stop = true;
     pool.shared.changed.notify_all();
@@ -36,7 +41,6 @@ fn open_pool_for_roots(temp: &Path, roots: &[PathBuf], pack_replication: u8) -> 
         .join()
         .unwrap();
     pool.shared.state.lock().unwrap().stop = false;
-    pool
 }
 
 fn open_replicated_pool(temp: &Path) -> (PoolEngine, [PathBuf; 2]) {
@@ -54,7 +58,10 @@ fn pack_now(pool: &PoolEngine, ids: &[u64]) -> bool {
     for &id in ids {
         pool.flush_file(id).unwrap();
     }
-    let mut state = pool.shared.state.lock().unwrap();
+    pack_aged(pool, pool.shared.state.lock().unwrap(), ids)
+}
+
+fn pack_aged<'a>(pool: &'a PoolEngine, mut state: MutexGuard<'a, State>, ids: &[u64]) -> bool {
     let aged: Vec<_> = ids
         .iter()
         .map(|&id| {
@@ -78,6 +85,138 @@ fn file_data(pool: &PoolEngine, id: u64, size: usize) -> Vec<u8> {
     let mut data = vec![0; size];
     assert_eq!(pool.read_at(id, 0, &mut data).unwrap(), size);
     data
+}
+
+#[test]
+fn pack_toc_rejects_same_length_offset_swap_in_read_gc_and_scrub() {
+    let temp = tempfile::tempdir().unwrap();
+    let (pool, roots) = open_pool(temp.path());
+    let a = write_file(&pool, "a", b"AAAA");
+    let b = write_file(&pool, "b", b"BBBB");
+    let c = write_file(&pool, "c", b"CCCC");
+    let d = write_file(&pool, "d", b"DDDD");
+    assert!(pack_now(&pool, &[a, b, c, d]));
+    pool.rename("b", "renamed", false).unwrap();
+    assert_eq!(file_data(&pool, b, 4), b"BBBB");
+    let report = pool.scrub_with_repair(false).unwrap();
+    assert!(report.errors.is_empty(), "{report:?}");
+    assert_eq!(report.packs_checked, 1);
+    pool.shutdown().unwrap();
+    drop(pool);
+
+    let db = rusqlite::Connection::open(temp.path().join("ssd/meta.db")).unwrap();
+    let (pack_id, original_offset, wrong_offset): (u64, u64, u64) = db.query_row(
+        "SELECT a.pack_id, a.offset_in_pack, b.offset_in_pack
+         FROM small_pack_entries a JOIN small_pack_entries b USING(pack_id)
+         WHERE a.file_id = ?1 AND b.file_id = ?2 AND a.len = b.len",
+        [a, b],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).unwrap();
+    assert_ne!(original_offset, wrong_offset);
+    assert_eq!(db.execute(
+        "UPDATE small_pack_entries SET offset_in_pack = ?2 WHERE file_id = ?1",
+        rusqlite::params![a, wrong_offset],
+    ).unwrap(), 1);
+    drop(db);
+
+    let pool = PoolEngine::open(&roots).unwrap();
+    stop_pack_worker(&pool);
+    // Reading the renamed file warms the same cache used by the damaged entry.
+    assert_eq!(file_data(&pool, b, 4), b"BBBB");
+    let mut buf = [0; 4];
+    let error = pool.read_at(a, 0, &mut buf).unwrap_err();
+    assert!(error.to_string().contains("TOC does not match"), "{error}");
+    assert_eq!(buf, [0; 4]);
+
+    // The previous full scrub recorded this pack as healthy before the DB edit.
+    let options = crate::ScrubOptions {
+        mode: crate::ScrubMode::Incremental,
+        repair: false,
+        ..Default::default()
+    };
+    let report = pool.scrub_cancellable(options, &AtomicBool::new(false)).unwrap();
+    assert_eq!((report.skipped_unchanged_packs, report.packs_corrupt), (0, 1));
+
+    pool.delete_path("c").unwrap();
+    pool.delete_path("d").unwrap();
+    let state = pool.shared.state.lock().unwrap();
+    assert_eq!(state.meta().list_gc_candidate_packs().unwrap()[0].pack_id, pack_id);
+    let error = pool.shared.gc_small_packs(state).unwrap_err();
+    assert!(error.to_string().contains("TOC does not match"), "{error}");
+    {
+        let state = pool.shared.state.lock().unwrap();
+        assert_eq!(state.meta().all_small_packs().unwrap().len(), 1);
+        assert_eq!(state.meta().get_small_pack_entry(a).unwrap().unwrap().pack_id, pack_id);
+    }
+    let report = pool.scrub_with_repair(true).unwrap();
+    assert_eq!((report.packs_checked, report.packs_corrupt, report.packs_repaired), (1, 1, 0));
+    assert_eq!(report.errors.len(), 1);
+    assert!(report.errors[0].contains("TOC does not match"), "{report:?}");
+    assert_eq!(file_data(&pool, b, 4), b"BBBB");
+    pool.shutdown().unwrap();
+}
+
+#[test]
+fn pack_candidate_cursor_advances_past_an_entire_excluded_page() {
+    let temp = tempfile::tempdir().unwrap();
+    let (pool, roots) = open_pool(temp.path());
+    let ids: Vec<_> = (0..5).map(|i| write_file(&pool, &format!("file{i}"), b"tail")).collect();
+    for &id in &ids {
+        pool.flush_file(id).unwrap();
+    }
+    pool.shutdown_with_mode(false).unwrap();
+    drop(pool);
+    let db = rusqlite::Connection::open(temp.path().join("ssd/meta.db")).unwrap();
+    db.execute("INSERT INTO lost_ranges (file_id, offset, len) VALUES (?1, 0, 4)", [ids[0]])
+        .unwrap();
+    drop(db);
+
+    let pool = PoolEngine::open(&roots).unwrap();
+    stop_pack_worker(&pool);
+    pool.shared.pack_candidate_page_size.store(2, Ordering::Relaxed);
+    let packed = {
+        let mut state = pool.shared.state.lock().unwrap();
+        state.packing_files.insert(ids[1]);
+        pack_aged(&pool, state, &ids)
+    };
+    assert!(packed);
+    {
+        let mut state = pool.shared.state.lock().unwrap();
+        for (i, &id) in ids.iter().enumerate() {
+            assert_eq!(state.meta().get_small_pack_entry(id).unwrap().is_some(), i >= 2);
+            state.packing_files.remove(&id);
+        }
+    }
+    pool.shutdown_with_mode(false).unwrap();
+}
+
+#[test]
+fn pack_batch_queries_only_one_page_and_clones_only_the_selected_tails() {
+    let temp = tempfile::tempdir().unwrap();
+    let (pool, _) = open_pool(temp.path());
+    let tail = vec![0x42; 128 * 1024];
+    let ids: Vec<_> = (0..512).map(|i| write_file(&pool, &format!("file{i}"), &tail)).collect();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&events);
+    *pool.shared.pack_test_hook.lock().unwrap() = Some(Arc::new(move |event| {
+        if matches!(event, PackTestEvent::CandidateRows(_) | PackTestEvent::CandidateClones(_)) {
+            captured.lock().unwrap().push(event);
+        }
+    }));
+    assert!(pack_now(&pool, &ids));
+    *pool.shared.pack_test_hook.lock().unwrap() = None;
+    assert_eq!(*events.lock().unwrap(), [
+        PackTestEvent::CandidateRows(PACK_CANDIDATE_PAGE_SIZE),
+        PackTestEvent::CandidateClones(31),
+    ]);
+    {
+        let state = pool.shared.state.lock().unwrap();
+        let packs = state.meta().all_small_packs().unwrap();
+        assert_eq!(packs.len(), 1);
+        assert_eq!(packs[0].live_count, 31);
+        assert_eq!(packs[0].live_bytes, 31 * tail.len() as u64);
+    }
+    pool.shutdown_with_mode(false).unwrap();
 }
 
 fn while_pack_write_is_paused(

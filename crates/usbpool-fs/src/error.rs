@@ -19,7 +19,10 @@ pub(crate) fn pool_error(error: PoolError) -> FspError {
         PoolError::OutOfSpace(_) => STATUS_DISK_FULL,
         PoolError::InvalidConfig(_) => STATUS_INVALID_PARAMETER,
         PoolError::InvalidPoolState(ref message)
-            if message == "pool is read-only in degraded mode" =>
+            if matches!(
+                message.as_str(),
+                "pool is read-only in degraded mode" | "pool was opened read-only"
+            ) =>
         {
             STATUS_MEDIA_WRITE_PROTECTED
         }

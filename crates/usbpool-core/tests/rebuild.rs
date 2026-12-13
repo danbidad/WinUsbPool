@@ -41,6 +41,17 @@ fn directory_snapshot(root: &Path) -> BTreeMap<PathBuf, (std::time::SystemTime, 
     entries
 }
 
+fn directory_bytes(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    directory_snapshot(root)
+        .into_iter()
+        .map(|(path, (_, bytes))| (path, bytes))
+        .collect()
+}
+
+fn preservation_manifest(root: &Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(root.join("preservation.json")).unwrap()).unwrap()
+}
+
 fn leave_wal(meta: &Path, sql: &str) {
     let conn = Connection::open(meta.join("meta.db")).unwrap();
     conn.set_db_config(
@@ -204,12 +215,11 @@ fn forced_rebuild_preserves_wal_stage_and_tail_and_restores_the_original_pool() 
         .unwrap()
         .preserved_backup_dir
         .unwrap();
-    assert_eq!(
-        fs::read_to_string(first.join("preservation.json"))
-            .unwrap()
-            .trim(),
-        r#"{"mode":"sqlite_snapshot"}"#
-    );
+    let manifest = preservation_manifest(&first);
+    assert_eq!(manifest["version"], 2);
+    assert_eq!(manifest["mode"], "sqlite_snapshot");
+    let pool_id = usbpool_core::inspect_meta_dir(&f.meta).unwrap().pool_id;
+    assert_eq!(manifest["pool_id"], pool_id);
     assert!(!first.join("meta.db-wal").exists());
     let second = rebuild_meta_from_members(&f.roots, &f.meta, true)
         .unwrap()
@@ -270,21 +280,168 @@ fn forced_rebuild_preserves_and_can_restore_corrupt_metadata_as_raw_files() {
         .unwrap()
         .preserved_backup_dir
         .unwrap();
-    assert_eq!(
-        fs::read_to_string(backup.join("preservation.json"))
-            .unwrap()
-            .trim(),
-        r#"{"mode":"raw_corrupt_files"}"#
-    );
+    let manifest = preservation_manifest(&backup);
+    assert_eq!(manifest["version"], 2);
+    assert_eq!(manifest["mode"], "raw_corrupt_files");
+    assert!(manifest["pool_id"].is_null());
     for (name, bytes) in originals {
         assert_eq!(fs::read(backup.join(name)).unwrap(), bytes);
     }
     let pool = f.open();
     check(&pool, "file.bin", &file, &data);
     pool.shutdown_with_mode(false).unwrap();
+    let missing = backup.join("meta.db-wal");
+    fs::remove_file(&missing).unwrap();
+    let before = directory_bytes(&f.meta);
+    assert!(restore_preserved_meta_backup(&backup, &f.meta).is_err());
+    assert_eq!(directory_bytes(&f.meta), before);
+    fs::write(missing, b"old WAL").unwrap();
     restore_preserved_meta_backup(&backup, &f.meta).unwrap();
     for (name, bytes) in originals {
         assert_eq!(fs::read(f.meta.join(name)).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn restore_rejects_incomplete_or_damaged_v2_backups_without_changing_target() {
+    let f = Fixture::new(1, false, CacheMode::WriteThrough);
+    f.open().shutdown().unwrap();
+    fs::create_dir_all(f.meta.join("stage/nested")).unwrap();
+    fs::write(f.meta.join("stage/nested/cache"), b"abc").unwrap();
+    let backup = rebuild_meta_from_members(&f.roots, &f.meta, true)
+        .unwrap()
+        .preserved_backup_dir
+        .unwrap();
+    let manifest = preservation_manifest(&backup);
+    assert!(manifest["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry
+            == &serde_json::json!({
+                "rel_path": "stage/nested/cache", "kind": "file", "size": 3,
+                "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            })));
+
+    // Use a separate target with no pre-existing rebuild lock.
+    let target = Fixture::new(1, false, CacheMode::WriteThrough);
+    target.open().shutdown().unwrap();
+    fs::create_dir_all(target.meta.join("stage")).unwrap();
+    fs::write(target.meta.join("stage/keep"), b"destination cache").unwrap();
+    fs::write(target.meta.join("meta.db-wal"), b"destination WAL").unwrap();
+    let assert_rejected = || {
+        let before = directory_bytes(&target.meta);
+        assert!(restore_preserved_meta_backup(&backup, &target.meta).is_err());
+        assert_eq!(directory_bytes(&target.meta), before);
+    };
+    for name in ["meta.db", "stage/nested/cache"] {
+        let path = backup.join(name);
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_rejected();
+        fs::write(path, bytes).unwrap();
+    }
+    let cache = backup.join("stage/nested/cache");
+    for damage in [b"ab".as_slice(), b"abd"] {
+        fs::write(&cache, damage).unwrap();
+        assert_rejected();
+    }
+    fs::write(&cache, b"abc").unwrap();
+    let manifest_path = backup.join("preservation.json");
+    fs::write(&manifest_path, b"{\"version\":2,\"mode\":").unwrap();
+    assert_rejected();
+    let mut wrong_pool_id = manifest;
+    wrong_pool_id["pool_id"] = serde_json::json!("foreign-metadata-id");
+    fs::write(manifest_path, serde_json::to_vec(&wrong_pool_id).unwrap()).unwrap();
+    assert_rejected();
+}
+
+#[test]
+fn legacy_snapshot_requires_an_intact_database_before_restore() {
+    let f = Fixture::new(1, false, CacheMode::WriteThrough);
+    f.open().shutdown().unwrap();
+    let backup = f.dir.path().join("legacy-backup");
+    fs::create_dir(&backup).unwrap();
+    fs::write(
+        backup.join("preservation.json"),
+        r#"{"mode":"sqlite_snapshot"}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(backup.join("tails")).unwrap();
+    fs::write(backup.join("tails/marker"), b"legacy tail").unwrap();
+    let before = directory_bytes(&f.meta);
+    assert!(restore_preserved_meta_backup(&backup, &f.meta).is_err());
+    assert_eq!(directory_bytes(&f.meta), before);
+    fs::write(backup.join("meta.db"), b"broken SQLite").unwrap();
+    assert!(restore_preserved_meta_backup(&backup, &f.meta).is_err());
+    assert_eq!(directory_bytes(&f.meta), before);
+    fs::copy(f.meta.join("meta.db"), backup.join("meta.db")).unwrap();
+    restore_preserved_meta_backup(&backup, &f.meta).unwrap();
+    assert_eq!(
+        fs::read(f.meta.join("tails/marker")).unwrap(),
+        b"legacy tail"
+    );
+}
+
+#[test]
+fn force_and_preview_reject_a_foreign_pool_without_changing_the_target() {
+    let a = Fixture::new(1, false, CacheMode::WriteThrough);
+    let b = Fixture::new(1, false, CacheMode::WriteThrough);
+    a.open().shutdown().unwrap();
+    b.open().shutdown().unwrap();
+    let expected = usbpool_core::inspect_meta_dir(&a.meta).unwrap().pool_id;
+    let foreign = usbpool_core::inspect_meta_dir(&b.meta).unwrap().pool_id;
+    fs::create_dir_all(b.meta.join("tails")).unwrap();
+    fs::write(b.meta.join("tails/keep"), b"foreign cache").unwrap();
+
+    let assert_conflict = |observed: &str| {
+        let before = directory_snapshot(&b.meta);
+        for (force, dry_run) in [(true, false), (false, true), (true, true)] {
+            let err =
+                rebuild_meta_with_options(&a.roots, &b.meta, RebuildOptions { force, dry_run })
+                    .unwrap_err();
+            assert!(matches!(err, PoolError::MemberMismatch(message)
+                if message.contains(&expected)
+                    && message.contains(observed)
+                    && message.contains(&*b.meta.join("meta.db").to_string_lossy())));
+            assert_eq!(directory_snapshot(&b.meta), before);
+        }
+    };
+    assert_conflict(&foreign);
+    let wal_id = "pool-id-committed-in-wal";
+    leave_wal(
+        &b.meta,
+        &format!("UPDATE meta_state SET pool_id = '{wal_id}';"),
+    );
+    assert_conflict(wal_id);
+}
+
+#[test]
+fn force_and_preview_allow_an_empty_target_or_an_unreadable_pool_id_in_a_corrupt_db() {
+    let f = Fixture::new(1, false, CacheMode::WriteThrough);
+    f.open().shutdown().unwrap();
+    for corrupt in [false, true] {
+        let target = f.dir.path().join(if corrupt { "corrupt" } else { "empty" });
+        if corrupt {
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("meta.db"), b"not a SQLite database").unwrap();
+        }
+        let before = corrupt.then(|| directory_snapshot(&target));
+        let preview = rebuild_meta_with_options(
+            &f.roots,
+            &target,
+            RebuildOptions {
+                force: false,
+                dry_run: true,
+            },
+        )
+        .unwrap();
+        assert!(preview.dry_run);
+        assert_eq!(target.exists(), corrupt);
+        assert_eq!(corrupt.then(|| directory_snapshot(&target)), before);
+        let applied = rebuild_meta_from_members(&f.roots, &target, true).unwrap();
+        assert!(target.join("meta.db").is_file());
+        assert_eq!(applied.preserved_backup_dir.is_some(), corrupt);
     }
 }
 
@@ -295,8 +452,6 @@ fn forced_rebuild_aborts_when_the_backup_directory_cannot_be_created() {
     fs::create_dir_all(f.meta.join("tails")).unwrap();
     fs::write(f.meta.join("tails/keep"), b"original tail").unwrap();
     fs::write(f.meta.join("rebuild_backups"), b"blocks directory creation").unwrap();
-    // The persistent lock file is part of the target coordination protocol.
-    fs::File::create(f.meta.join(".rebuild.lock")).unwrap();
     let before = directory_snapshot(&f.meta);
     assert!(matches!(
         rebuild_meta_from_members(&f.roots, &f.meta, true),
@@ -946,7 +1101,7 @@ fn keeps_latest_stripes_through_compaction_and_member_evacuation() {
     let moved = fs::read(shard_path(&f.roots[0], original.id)).unwrap();
     assert_eq!(&moved[..8], b"USBSHDR1");
     let hint_len = u32::from_le_bytes(moved[12..16].try_into().unwrap()) as usize;
-    assert_eq!(&moved[hint_len..hint_len + 8], b"USBSTRP1");
+    assert_eq!(&moved[hint_len..hint_len + 2], b"U3");
 
     f.discard_backup();
     fs::remove_file(f.meta.join("meta.db")).unwrap();
@@ -1627,7 +1782,7 @@ fn p2_crc_valid_compressed_damage_is_reported_as_loss() {
         let header_start = offset - 44;
         let codec = match bytes[header_start + 8] {
             1 => bytes[header_start + 10],
-            2 => bytes[header_start + 9] & 0x07,
+            2 | 3 => bytes[header_start + 9] & 0x07,
             version => panic!("unexpected stripe frame version {version}"),
         };
         assert_eq!(codec, usbpool_core::StoredCodec::Lz4 as u8);
@@ -1658,7 +1813,7 @@ fn p2_crc_valid_compressed_damage_is_reported_as_loss() {
         }
         let crc = !crc;
         bytes[offset - 4..offset].copy_from_slice(&crc.to_le_bytes());
-        if bytes[header_start + 8] == 2 {
+        if matches!(bytes[header_start + 8], 2 | 3) {
             let mut hcrc = 0xffffu16;
             for &byte in bytes[header_start..header_start + 10]
                 .iter()

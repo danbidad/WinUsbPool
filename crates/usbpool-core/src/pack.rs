@@ -5,7 +5,7 @@ use lru::LruCache;
 
 use crate::compress::{self, StoredCodec};
 use crate::mask::{PayloadMask, DOMAIN_PACK};
-use crate::meta::SmallPackRecord;
+use crate::meta::{SmallPackEntry, SmallPackRecord};
 use crate::{CompressionCodec, PoolError, Result};
 
 const MAGIC: &[u8; 8] = b"USBPACK1";
@@ -31,6 +31,78 @@ pub struct TocEntry<'a> {
     pub data_offset: usize,
     pub data_len: usize,
     pub path: &'a str,
+}
+
+#[derive(Debug)]
+pub(crate) struct PackTocIndex {
+    // parse_toc validates strictly increasing data offsets.
+    entries: Vec<PackTocEntry>,
+    has_file_offset: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct PackTocEntry {
+    file_id: u64,
+    write_gen: u64,
+    file_offset: u64,
+    pub offset_in_pack: usize,
+    pub len: usize,
+    pub path: Box<str>,
+}
+
+impl PackTocIndex {
+    pub fn totals(&self) -> (u64, u64) {
+        (self.entries.len() as u64, self.entries.iter().map(|entry| entry.len as u64).sum())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct DecodedPack {
+    pub raw: Arc<Vec<u8>>,
+    pub toc: PackTocIndex,
+    cache_size: usize,
+}
+
+impl DecodedPack {
+    pub fn new(raw: Arc<Vec<u8>>) -> Result<Self> {
+        let toc = PackTocIndex {
+            entries: parse_toc(&raw)?
+                .into_iter()
+                .map(|entry| PackTocEntry {
+                    file_id: entry.file_id,
+                    write_gen: entry.write_gen,
+                    file_offset: entry.file_offset,
+                    offset_in_pack: entry.data_offset,
+                    len: entry.data_len,
+                    path: entry.path.into(),
+                })
+                .collect(),
+            has_file_offset: field::<4>(&raw, 0) == u32::MAX.to_le_bytes(),
+        };
+        let cache_size = raw.capacity()
+            + toc.entries.capacity() * std::mem::size_of::<PackTocEntry>()
+            + toc.entries.iter().map(|entry| entry.path.len()).sum::<usize>();
+        Ok(Self { raw, toc, cache_size })
+    }
+}
+
+pub(crate) fn verify_pack_entry(
+    toc: &PackTocIndex,
+    entry: SmallPackEntry,
+) -> Result<&PackTocEntry> {
+    toc.entries
+        .binary_search_by_key(&entry.offset_in_pack, |item| item.offset_in_pack)
+        .ok()
+        .map(|index| &toc.entries[index])
+        .filter(|item| {
+            item.file_id == entry.file_id
+                && item.write_gen == entry.write_gen
+                && item.len == entry.len
+                && (!toc.has_file_offset || item.file_offset == entry.file_offset)
+        })
+        .ok_or_else(|| invalid(&format!(
+            "pack {} TOC does not match the active entry for file {}", entry.pack_id, entry.file_id
+        )))
 }
 
 pub(crate) struct PackFile {
@@ -196,8 +268,7 @@ pub(crate) fn verify_pack_bytes(
     record: SmallPackRecord,
     bytes: Vec<u8>,
     mask: Option<&PayloadMask>,
-    check_toc: impl FnOnce(&[TocEntry<'_>]) -> Result<()>,
-) -> Result<Arc<Vec<u8>>> {
+) -> Result<DecodedPack> {
     if bytes.len() as u64 != record.physical_len() || bytes.get(10) != Some(&(record.codec as u8)) {
         return Err(invalid("indexed physical length or codec"));
     }
@@ -205,8 +276,7 @@ pub(crate) fn verify_pack_bytes(
     if raw.len() != record.raw_len {
         return Err(invalid("indexed raw length"));
     }
-    check_toc(&parse_toc(&raw)?)?;
-    Ok(raw)
+    DecodedPack::new(raw)
 }
 
 pub fn parse_toc(raw: &[u8]) -> Result<Vec<TocEntry<'_>>> {
@@ -294,7 +364,7 @@ pub(crate) fn crc32_update(crc: u32, bytes: &[u8]) -> u32 {
 }
 
 pub(crate) struct PackReadCache {
-    buffers: LruCache<u64, Arc<Vec<u8>>>,
+    buffers: LruCache<u64, (Arc<DecodedPack>, usize)>,
     capacity: usize,
     bytes: usize,
 }
@@ -308,27 +378,27 @@ impl PackReadCache {
         }
     }
 
-    pub fn get(&mut self, id: u64) -> Option<Arc<Vec<u8>>> {
-        self.buffers.get(&id).cloned()
+    pub fn get(&mut self, id: u64) -> Option<Arc<DecodedPack>> {
+        self.buffers.get(&id).map(|(data, _)| Arc::clone(data))
     }
 
-    pub fn insert(&mut self, id: u64, data: Arc<Vec<u8>>) {
-        let size = data.capacity();
+    pub fn insert(&mut self, id: u64, data: Arc<DecodedPack>) {
+        let size = data.cache_size;
         if size > self.capacity {
             return;
         }
         self.remove(id);
         while self.bytes > self.capacity - size {
-            let (_, old) = self.buffers.pop_lru().unwrap();
-            self.bytes -= old.capacity();
+            let (_, (_, old_size)) = self.buffers.pop_lru().unwrap();
+            self.bytes -= old_size;
         }
         self.bytes += size;
-        self.buffers.put(id, data);
+        self.buffers.put(id, (data, size));
     }
 
     pub fn remove(&mut self, id: u64) {
-        if let Some(data) = self.buffers.pop(&id) {
-            self.bytes -= data.capacity();
+        if let Some((_, size)) = self.buffers.pop(&id) {
+            self.bytes -= size;
         }
     }
 }
@@ -386,6 +456,34 @@ mod tests {
         assert_eq!(toc[0].file_offset, 0);
         assert_eq!(toc[0].path, "name");
         assert_eq!(&decoded[toc[0].data_offset..][..toc[0].data_len], b"body");
+        let pack = DecodedPack::new(decoded).unwrap();
+        let entry = SmallPackEntry {
+            pack_id: 17,
+            file_id: 7,
+            write_gen: 8,
+            offset_in_pack: 42,
+            len: 4,
+            file_offset: 256,
+        };
+        assert!(verify_pack_entry(&pack.toc, entry).is_ok());
+    }
+
+    #[test]
+    fn v2_toc_requires_the_file_offset_to_match() {
+        let files = files();
+        let encoded = encode(1, &files, CompressionCodec::None, 0, None).unwrap();
+        let decoded = DecodedPack::new(encoded.raw).unwrap();
+        let mut entry = SmallPackEntry {
+            pack_id: 1,
+            file_id: files[0].file_id,
+            write_gen: files[0].write_gen,
+            offset_in_pack: encoded.offsets[0],
+            len: files[0].data.len(),
+            file_offset: files[0].file_offset,
+        };
+        assert!(verify_pack_entry(&decoded.toc, entry).is_ok());
+        entry.file_offset += 1;
+        assert!(verify_pack_entry(&decoded.toc, entry).is_err());
     }
 
     #[test]
@@ -464,18 +562,23 @@ mod tests {
 
     #[test]
     fn cache_evicts_least_recently_used_buffer_by_bytes() {
+        let buffer = |capacity| {
+            let mut raw = Vec::with_capacity(capacity);
+            raw.extend_from_slice(&0u32.to_le_bytes());
+            Arc::new(DecodedPack::new(Arc::new(raw)).unwrap())
+        };
         let mut cache = PackReadCache {
             capacity: 12,
             ..PackReadCache::new(16 * 1024 * 1024)
         };
-        cache.insert(1, Arc::new(vec![1; 4]));
-        cache.insert(2, Arc::new(vec![2; 4]));
-        assert_eq!(cache.get(1).unwrap().len(), 4);
-        cache.insert(3, Arc::new(vec![3; 8]));
+        cache.insert(1, buffer(4));
+        cache.insert(2, buffer(4));
+        assert_eq!(cache.get(1).unwrap().raw.len(), 4);
+        cache.insert(3, buffer(8));
         assert!(cache.get(1).is_some());
         assert!(cache.get(2).is_none());
         assert!(cache.get(3).is_some());
-        cache.insert(4, Arc::new(vec![4; 16]));
+        cache.insert(4, buffer(16));
         assert!(cache.get(4).is_none());
     }
 }

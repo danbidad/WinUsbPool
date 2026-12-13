@@ -9,6 +9,40 @@ use crate::{PoolError, Result, StoredCodec};
 
 const HINT_MAGIC: &[u8; 8] = b"USBSHDR1";
 const STRIPE_MAGIC: &[u8; 8] = b"USBSTRP1";
+const POOL_STRIPE_MAGIC: &[u8; 2] = b"U3";
+
+pub(crate) type PoolFingerprint = [u8; 6];
+
+pub(crate) fn pool_fingerprint(pool_id: &str) -> PoolFingerprint {
+    let mut hash = crate::rebuild::PreservationSha256::new();
+    hash.update(pool_id.as_bytes());
+    hash.finish()[..6].try_into().unwrap()
+}
+
+fn is_stripe_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(STRIPE_MAGIC) || bytes.starts_with(POOL_STRIPE_MAGIC)
+}
+
+pub(crate) fn has_stripe_prefix(bytes: &[u8]) -> bool {
+    bytes.starts_with(STRIPE_MAGIC)
+        || (bytes.starts_with(POOL_STRIPE_MAGIC) && bytes.get(8) == Some(&3))
+}
+
+pub(crate) fn check_frame_pool(
+    frame: &[u8],
+    id: u64,
+    expected: PoolFingerprint,
+) -> io::Result<()> {
+    if let Some(header) = frame.first_chunk::<STRIPE_HEADER_LEN>() {
+        if header.starts_with(POOL_STRIPE_MAGIC)
+            && header[2..8] != expected
+            && decode_stripe_header(header, id, 0).is_some()
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "stripe belongs to a different pool"));
+        }
+    }
+    Ok(())
+}
 const HINT_PREFIX: usize = 38;
 pub(crate) const HINT_MIN: usize = HINT_PREFIX + 4;
 const HEADER_CRC16_POLY: u16 = 0x755b;
@@ -120,6 +154,23 @@ pub(crate) fn encode_stripe_header(
     bytes
 }
 
+pub(crate) fn encode_pool_stripe_header(
+    pool: PoolFingerprint,
+    id: u64,
+    stripe_idx: u64,
+    write_gen: u64,
+    codec: StoredCodec,
+    masked: bool,
+    payload: &[u8],
+) -> [u8; STRIPE_HEADER_LEN] {
+    let mut bytes = encode_stripe_header(id, stripe_idx, write_gen, codec, masked, payload);
+    bytes[..2].copy_from_slice(POOL_STRIPE_MAGIC);
+    bytes[2..8].copy_from_slice(&pool);
+    bytes[8] = 3;
+    set_header_write_gen(&mut bytes, write_gen);
+    bytes
+}
+
 #[cfg(test)]
 pub(crate) fn encode_stripe_header_v1(
     id: u64,
@@ -149,7 +200,7 @@ fn header_crc16(header: &[u8]) -> u16 {
 
 pub(crate) fn set_header_write_gen(header: &mut [u8], write_gen: u64) {
     header[28..36].copy_from_slice(&write_gen.to_le_bytes());
-    if header.len() >= STRIPE_HEADER_LEN && &header[..8] == STRIPE_MAGIC && header[8] == 2 {
+    if header.len() >= STRIPE_HEADER_LEN && is_stripe_magic(header) && matches!(header[8], 2 | 3) {
         let checksum = header_crc16(header);
         header[10..12].copy_from_slice(&checksum.to_le_bytes());
     }
@@ -160,12 +211,17 @@ fn decode_stripe_header(
     id: u64,
     payload_offset: u64,
 ) -> Option<ScannedStripe> {
-    if &bytes[..8] != STRIPE_MAGIC {
+    let valid_magic = if bytes[8] == 3 {
+        bytes.starts_with(POOL_STRIPE_MAGIC)
+    } else {
+        bytes.starts_with(STRIPE_MAGIC)
+    };
+    if !valid_magic {
         return None;
     }
     let (codec, masked, header_verified) = match (bytes[8], bytes[9]) {
         (1, 0) if bytes[11] <= 1 => (bytes[10], bytes[11] == 1, false),
-        (2, flags)
+        (2 | 3, flags)
             if flags & 0xf0 == 0 && u16::from_le_bytes(field(bytes, 10)) == header_crc16(bytes) =>
         {
             (flags & 0x07, flags & 0x08 != 0, true)
@@ -229,18 +285,27 @@ pub(crate) fn read_extent_header(
     extent: StripeExtent,
 ) -> io::Result<Option<[u8; STRIPE_HEADER_LEN]>> {
     let Some(start) = extent.disk_offset.checked_sub(STRIPE_HEADER_LEN as u64) else {
-        return Ok(None);
+        return if extent.write_gen == 0 {
+            Ok(None)
+        } else {
+            Err(io::Error::new(io::ErrorKind::InvalidData, "missing stripe frame header"))
+        };
     };
     source.seek(SeekFrom::Start(start))?;
     let mut bytes = [0; STRIPE_HEADER_LEN];
     source.read_exact(&mut bytes)?;
-    Ok(decode_stripe_header(&bytes, id, extent.disk_offset)
+    let header = decode_stripe_header(&bytes, id, extent.disk_offset)
         .filter(|header| {
             header.stripe_idx == idx
                 && header.codec == extent.codec
                 && header.stored_len as usize == extent.stored_len
         })
-        .map(|_| bytes))
+        .map(|header| check_generation(extent.write_gen, header.write_gen))
+        .transpose()?;
+    if header.is_none() && extent.write_gen != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid stripe frame header"));
+    }
+    Ok(header.map(|()| bytes))
 }
 
 pub(crate) fn verify_payload(header: &[u8], payload: &[u8]) -> io::Result<()> {
@@ -267,20 +332,29 @@ pub(crate) fn verify_extent_frame(
         .split_at_checked(STRIPE_HEADER_LEN)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "truncated stripe frame"))?;
     let header = header.try_into().unwrap();
-    let valid = decode_stripe_header(header, id, extent.disk_offset).is_some_and(|header| {
+    let decoded = decode_stripe_header(header, id, extent.disk_offset).filter(|header| {
         header.stripe_idx == idx
             && header.codec == extent.codec
             && header.stored_len as usize == extent.stored_len
             && header.masked == masked
-            && header.write_gen != 0
     });
-    if !valid {
+    let decoded = decoded.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid stripe frame header"))?;
+    check_generation(extent.write_gen, decoded.write_gen)?;
+    verify_payload(header, payload)
+}
+
+pub(crate) fn header_write_gen(header: &[u8]) -> u64 {
+    u64::from_le_bytes(field(header, 28))
+}
+
+fn check_generation(expected: u64, actual: u64) -> io::Result<()> {
+    if actual == 0 || (expected != 0 && expected != actual) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "invalid stripe frame header",
+            format!("stripe write generation mismatch (expected {expected}, found {actual})"),
         ));
     }
-    verify_payload(header, payload)
+    Ok(())
 }
 
 #[derive(Default)]
@@ -330,7 +404,7 @@ impl ScanReader {
 
 #[cfg(test)]
 pub(crate) fn scan_shard_file(path: &Path, expected_file_id: u64) -> Result<ScannedShard> {
-    scan_shard_file_inner(path, expected_file_id, 4096, ScanValidation::CrcOnly)
+    scan_shard_file_inner(path, expected_file_id, 4096, ScanValidation::CrcOnly, None)
 }
 
 pub(crate) fn scan_shard_file_with_config(
@@ -338,12 +412,14 @@ pub(crate) fn scan_shard_file_with_config(
     expected_file_id: u64,
     stripe_size: usize,
     mask: Option<PayloadMask>,
+    pool: Option<PoolFingerprint>,
 ) -> Result<ScannedShard> {
     scan_shard_file_inner(
         path,
         expected_file_id,
         stripe_size,
         ScanValidation::Full(mask),
+        pool,
     )
 }
 
@@ -359,6 +435,7 @@ fn scan_shard_file_inner(
     expected_file_id: u64,
     stripe_size: usize,
     validation: ScanValidation,
+    pool: Option<PoolFingerprint>,
 ) -> Result<ScannedShard> {
     let (expected_masked, full_mask) = match validation {
         ScanValidation::Full(mask) => (Some(mask.is_some()), Some(mask)),
@@ -399,6 +476,7 @@ fn scan_shard_file_inner(
         }
     }
 
+    let mut foreign_frame = false;
     let mut read_candidate = |reader: &mut ScanReader, offset| -> io::Result<_> {
         let payload_offset = offset + STRIPE_HEADER_LEN as u64;
         if payload_offset > end {
@@ -407,7 +485,7 @@ fn scan_shard_file_inner(
         reader.seek_to(offset)?;
         let mut header = [0; STRIPE_HEADER_LEN];
         reader.read_exact(&mut header)?;
-        let Some(stripe) =
+        let Some(mut stripe) =
             decode_stripe_header(&header, expected_file_id, payload_offset).filter(|stripe| {
                 let len = stripe.stored_len as usize;
                 let valid_len = if stripe.codec == StoredCodec::Raw {
@@ -424,6 +502,11 @@ fn scan_shard_file_inner(
             return Ok(None);
         };
         let truncated = u64::from(stripe.stored_len) > end - payload_offset;
+        if pool.is_some_and(|tag| check_frame_pool(&header, expected_file_id, tag).is_err()) {
+            foreign_frame = true;
+            stripe.header_verified = false;
+            return Ok(Some((stripe, truncated, false)));
+        }
         let mut matches = false;
         if !truncated && stripe.codec == StoredCodec::Raw {
             let mut remaining = stripe.stored_len as usize;
@@ -494,7 +577,7 @@ fn scan_shard_file_inner(
                 reader.seek_to(next_offset)?;
                 reader.read_exact(&mut magic)?;
             }
-            if &magic == STRIPE_MAGIC {
+            if is_stripe_magic(&magic) {
                 offset = next_offset;
                 continue;
             }
@@ -514,7 +597,7 @@ fn scan_shard_file_inner(
             reader.seek_to(start)?;
             reader.read_exact(&mut search[..count])?;
             for (idx, bytes) in search[..count].windows(STRIPE_MAGIC.len()).enumerate() {
-                if bytes == STRIPE_MAGIC {
+                if is_stripe_magic(bytes) {
                     if let Some((stripe, false, true)) =
                         read_candidate(&mut reader, start + idx as u64)?
                     {
@@ -531,6 +614,9 @@ fn scan_shard_file_inner(
         let Some(stripe) = next else { break };
         scanned.stripes.push(stripe);
         offset = stripe.payload_offset + u64::from(stripe.stored_len);
+    }
+    if foreign_frame && scanned.stripes.is_empty() {
+        scanned.hint = None;
     }
     scanned.bytes_read = reader.source.get_ref().bytes_read;
     scanned.read_calls = reader.source.get_ref().read_calls;
@@ -564,7 +650,7 @@ mod tests {
         bytes.extend_from_slice(&header);
         bytes.extend_from_slice(&payload);
         fs::write(&path, &bytes).unwrap();
-        let scan = scan_shard_file_with_config(&path, 42, 4096, Some(mask)).unwrap();
+        let scan = scan_shard_file_with_config(&path, 42, 4096, Some(mask), None).unwrap();
         assert_eq!(scan.hint, Some(hint));
         assert_eq!(scan.skipped_corrupt, 0);
         assert_eq!(
@@ -588,6 +674,7 @@ mod tests {
         let payload = [0x52; 4096];
         let header = encode_stripe_header(7, 3, 1, StoredCodec::Raw, false, &payload);
         let extent = StripeExtent {
+            write_gen: 0,
             disk_idx: 0,
             disk_offset: STRIPE_HEADER_LEN as u64,
             stored_len: payload.len(),
@@ -616,6 +703,7 @@ mod tests {
         let path = dir.path().join("file.shd");
         let payload = [0x69; 4096];
         let extent = StripeExtent {
+            write_gen: 0,
             disk_idx: 0,
             disk_offset: STRIPE_HEADER_LEN as u64,
             stored_len: payload.len(),
@@ -677,11 +765,11 @@ mod tests {
             ),
         ] {
             fs::write(&path, bytes).unwrap();
-            let scan = scan_shard_file_with_config(&path, 7, 4096, None).unwrap();
+            let scan = scan_shard_file_with_config(&path, 7, 4096, None, None).unwrap();
             assert_eq!(scan.skipped_corrupt, 1);
             assert_eq!(scan.stripes.len(), recovered);
         }
-        let scan = scan_shard_file_with_config(&path, 7, 4096, None).unwrap();
+        let scan = scan_shard_file_with_config(&path, 7, 4096, None, None).unwrap();
         assert_eq!(scan.corrupt_stripes.len(), 1);
         assert!(scan.corrupt_stripes[0].header_verified);
         assert!(scan.corrupt_stripes[0].truncated);
@@ -702,7 +790,7 @@ mod tests {
             [&bad[..], &fake, b"wrong", &valid, &payload].concat(),
         )
         .unwrap();
-        let scan = scan_shard_file_with_config(&path, 7, 4096, None).unwrap();
+        let scan = scan_shard_file_with_config(&path, 7, 4096, None, None).unwrap();
         assert_eq!(scan.skipped_corrupt, 1);
         assert!(scan.had_unidentified_corrupt);
         assert!(scan.corrupt_stripes.is_empty());

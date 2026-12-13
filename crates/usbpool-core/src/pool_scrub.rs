@@ -16,6 +16,7 @@ pub enum ScrubMode {
 #[derive(Clone, Debug)]
 pub struct ScrubOptions {
     pub repair: bool,
+    pub include_local_cache: bool,
     pub mode: ScrubMode,
     pub stale_after: Option<Duration>,
     pub full_scrub_interval: Option<Duration>,
@@ -27,6 +28,7 @@ impl Default for ScrubOptions {
     fn default() -> Self {
         Self {
             repair: true,
+            include_local_cache: false,
             mode: ScrubMode::Full,
             stale_after: None,
             full_scrub_interval: None,
@@ -47,6 +49,12 @@ pub struct ScrubReport {
     pub parity_checked: u64,
     pub parity_corrupt: u64,
     pub parity_repaired: u64,
+    pub parity_degraded: u64,
+    pub local_stage_checked: u64,
+    pub local_tail_checked: u64,
+    pub local_corrupt: u64,
+    pub local_unverified: u64,
+    pub local_corrupt_files: Vec<u64>,
     pub errors: Vec<String>,
     pub mode: ScrubMode,
     pub promoted_to_full: bool,
@@ -84,11 +92,29 @@ impl PoolEngine {
         cancel: &AtomicBool,
     ) -> Result<ScrubReport> {
         let shared = &self.shared;
+        if options.repair && shared.read_only {
+            shared.ensure_writable()?;
+        }
         let _scrub = shared.scrub.lock().unwrap();
         let mut scan = shared.scrub_snapshot(&options, cancel)?;
         shared.run_scrub(&mut scan, options.batch_size.max(1), cancel)?;
+        let mut local = ScrubReport::default();
+        if options.include_local_cache && !scan.checkpoint.report.cancelled {
+            shared.scrub_local_cache(cancel, &mut local)?;
+            scan.checkpoint.report.cancelled = local.cancelled;
+        }
         shared.store_scrub_progress(&mut scan, true)?;
-        Ok(scan.checkpoint.report)
+        // Local cache contents are sampled again on resume and have no durable
+        // scrub cursor. Keep those counts out of the on-member checkpoint.
+        let mut report = scan.checkpoint.report;
+        report.local_stage_checked = local.local_stage_checked;
+        report.local_tail_checked = local.local_tail_checked;
+        report.local_corrupt = local.local_corrupt;
+        report.local_unverified = local.local_unverified;
+        report.local_corrupt_files = local.local_corrupt_files;
+        report.new_errors += local.new_errors;
+        report.errors.extend(local.errors);
+        Ok(report)
     }
 }
 
@@ -110,9 +136,11 @@ pub(super) fn scrub_lane(hubs: &BTreeMap<u32, u32>, disk: usize) -> ScrubLane {
 enum ScrubRead {
     Stripe(StripeKey, StripeExtent),
     Parity(Group),
+    Operand(StripeKey, StripeExtent, Vec<u64>),
 }
 
 type ScrubQueues = BTreeMap<ScrubLane, Vec<ScrubRead>>;
+type ActiveOperands = BTreeMap<u64, Vec<(StripeKey, StripeExtent)>>;
 
 struct ScrubSnapshot {
     checkpoint: ScrubCheckpoint,
@@ -202,6 +230,8 @@ struct ScrubCheckpointData {
     skipped_unchanged_packs: u64,
     #[serde(default)]
     skipped_unchanged_parity_groups: u64,
+    #[serde(default)]
+    parity_degraded: u64,
 }
 
 struct ScrubCheckpoint {
@@ -277,6 +307,7 @@ impl ScrubCheckpoint {
                             parity_checked: row.get(12)?,
                             parity_corrupt: row.get(13)?,
                             parity_repaired: row.get(14)?,
+                            parity_degraded: data.parity_degraded,
                             packs_checked: row.get(15)?,
                             packs_corrupt: row.get(16)?,
                             packs_repaired: row.get(17)?,
@@ -326,6 +357,7 @@ impl ScrubCheckpoint {
                     skipped_unchanged_stripes: report.skipped_unchanged_stripes,
                     skipped_unchanged_packs: report.skipped_unchanged_packs,
                     skipped_unchanged_parity_groups: report.skipped_unchanged_parity_groups,
+                    parity_degraded: report.parity_degraded,
                 })?,
                 self.started_gen,
                 self.started_ns,
@@ -352,6 +384,74 @@ enum ScrubFinding {
     Retry(StripeKey, StripeExtent),
     Stripe(StripeKey, StripeExtent, PoolError),
     Parity(Group, PoolError),
+    Operand(Vec<u64>, String),
+}
+
+enum ParityFailure {
+    Frame(PoolError),
+    Operand(String),
+}
+
+#[derive(Clone, Copy)]
+enum LocalCacheItem {
+    Stage(StripeKey),
+    Tail(u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalCacheRecord {
+    Stage { write_gen: u64, crc: Option<u32> },
+    Clean { source: StripeExtent, write_gen: u64, crc: u32 },
+    Tail { size: u64, meta: Option<LocalTailMeta> },
+}
+
+impl LocalCacheItem {
+    fn file(self) -> u64 {
+        match self {
+            Self::Stage((id, _)) | Self::Tail(id) => id,
+        }
+    }
+
+    fn record(self, state: &State, stripe: u64) -> Result<Option<LocalCacheRecord>> {
+        Ok(match self {
+            Self::Stage(key) => {
+                if let Some(dirty) = state.dirty.get(&key) {
+                    (dirty.location == DirtyLocation::Stage).then_some(LocalCacheRecord::Stage {
+                        write_gen: dirty.write_gen,
+                        crc: dirty.crc32,
+                    })
+                } else {
+                    state.clean_cache.peek(&key).map(|clean| LocalCacheRecord::Clean {
+                        source: clean.source,
+                        write_gen: clean.write_gen,
+                        crc: clean.crc32,
+                    })
+                }
+            }
+            Self::Tail(id) => {
+                let Ok(entry) = state.meta().entry(id) else {
+                    return Ok(None);
+                };
+                (entry.kind == NodeKind::File
+                    && entry.tier == FileTier::Normal
+                    && !entry.size.is_multiple_of(stripe)
+                    && state.meta().get_small_pack_entry(id)?.is_none())
+                    .then_some(LocalCacheRecord::Tail {
+                        size: entry.size,
+                        meta: state.meta().local_tail(id),
+                    })
+            }
+        })
+    }
+}
+
+impl std::fmt::Display for ParityFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Frame(error) => error.fmt(f),
+            Self::Operand(error) => f.write_str(error),
+        }
+    }
 }
 
 fn elapsed_scrub_time(now: i64, then: i64, interval: Duration) -> bool {
@@ -367,6 +467,121 @@ fn scrub_file_write_gen(state: &State, id: u64) -> Result<i64> {
 }
 
 impl Shared {
+    fn scrub_local_cache(&self, cancel: &AtomicBool, report: &mut ScrubReport) -> Result<()> {
+        use tail::TailVerifyOutcome;
+
+        let (stage_keys, tails) = {
+            let state = self.lock_open()?;
+            let stage_keys: BTreeSet<_> = state.dirty.iter()
+                .filter_map(|(&key, dirty)| (dirty.location == DirtyLocation::Stage).then_some(key))
+                .chain(state.clean_keys.iter().copied())
+                .collect();
+            let mut query = state.meta().conn.prepare(
+                "SELECT id FROM nodes WHERE kind = 0 AND tier = 0 AND size % ?1 <> 0
+                 AND NOT EXISTS (SELECT 1 FROM small_pack_entries WHERE file_id = nodes.id)",
+            )?;
+            let tails = query.query_map([self.stripe()], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            (stage_keys, tails)
+        };
+        let mut store = StageStore::read_only(self.meta_dir.clone(), self.payload_mask);
+        let stripe = self.stripe() as usize;
+        let mut buffer = vec![0; stripe];
+        let mut corrupt_files = BTreeSet::new();
+        for item in stage_keys.into_iter().map(LocalCacheItem::Stage)
+            .chain(tails.into_iter().map(LocalCacheItem::Tail))
+        {
+            let id = item.file();
+            let mut outcome = None;
+            let mut present = false;
+            for _ in 0..=2 {
+                if cancel.load(Ordering::Acquire) {
+                    report.cancelled = true;
+                    break;
+                }
+                let (record, epoch, mutating) = {
+                    let state = self.lock_open()?;
+                    (item.record(&state, self.stripe())?, state.data_epoch(id),
+                     state.mutating_files.contains(&id))
+                };
+                present = record.is_some();
+                let Some(record) = record else { break };
+                if mutating {
+                    thread::yield_now();
+                    continue;
+                }
+                // A concurrent reclaim can unlink and later recreate a stage file.
+                store.close();
+                let checked = match (item, record) {
+                    (LocalCacheItem::Stage((_, idx)), LocalCacheRecord::Stage { crc, .. }) => {
+                        match crc {
+                            Some(crc) => store.read_verified(
+                                &self.pool_id, id, idx, stripe, crc, &mut buffer,
+                            ).map(|ok| if ok { None } else { Some("CRC32 mismatch".into()) }),
+                            None => store.read(id, idx * self.stripe(), &mut buffer).map(|()| None),
+                        }.map(|error| (crc.is_none(), error))
+                            .unwrap_or_else(|error| (false, Some(error.to_string())))
+                    }
+                    (LocalCacheItem::Stage(key), LocalCacheRecord::Clean { source, write_gen, crc }) => {
+                        let clean = CleanStageEntry { source, write_gen, crc32: crc };
+                        match store.read_clean_slice(&self.pool_id, key, stripe, clean, 0, &mut buffer) {
+                            Ok(true) => (false, None),
+                            Ok(false) => (false, Some("CRC32 mismatch".into())),
+                            Err(error) => (false, Some(error.to_string())),
+                        }
+                    }
+                    (LocalCacheItem::Tail(_), LocalCacheRecord::Tail { size, meta }) => {
+                        let len = size % self.stripe();
+                        match tail::verify_local_tail(
+                            &self.meta_dir, self.payload_mask.as_ref(), &self.pool_id,
+                            id, size - len, len as usize, meta, &mut tail::TailReadBytes::default(),
+                        ) {
+                            TailVerifyOutcome::Valid(_) => (false, None),
+                            TailVerifyOutcome::UnverifiedLegacy(_) => (true, None),
+                            TailVerifyOutcome::Corrupt(error) => (false, Some(error)),
+                            TailVerifyOutcome::IoError(error) => (false, Some(error.to_string())),
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                let state = self.lock_open()?;
+                let current = item.record(&state, self.stripe())?;
+                present = current.is_some();
+                if current == Some(record) && state.data_epoch(id) == epoch
+                    && !state.mutating_files.contains(&id)
+                {
+                    outcome = Some(checked);
+                    break;
+                }
+            }
+            if report.cancelled {
+                break;
+            }
+            if !present {
+                continue;
+            }
+            let label = match item {
+                LocalCacheItem::Stage((_, idx)) => {
+                    report.local_stage_checked += 1;
+                    format!("stage stripe {idx}")
+                }
+                LocalCacheItem::Tail(_) => {
+                    report.local_tail_checked += 1;
+                    "tail".into()
+                }
+            };
+            let (unverified, error) = outcome.unwrap_or((true, None));
+            report.local_unverified += u64::from(unverified);
+            if let Some(error) = error {
+                report.local_corrupt += 1;
+                corrupt_files.insert(id);
+                report.record_error(false, format!("local SSD {label} for file {id}: {error}"));
+            }
+        }
+        report.local_corrupt_files = corrupt_files.into_iter().collect();
+        Ok(())
+    }
+
     pub(super) fn lock_scrub_repair(&self) -> Result<MutexGuard<'_, State>> {
         let mut state = self.lock_write()?;
         while !state.in_flight.is_empty()
@@ -421,7 +636,13 @@ impl Shared {
                 }
             }
         }
-        let last_file_ns: i64 = if resume.is_none() {
+        let last_file_ns: i64 = if resume.is_none() && self.read_only {
+            state.meta().conn.query_row(
+                "SELECT COALESCE(max(last_scrubbed_ns), 0) FROM scrub_file_state",
+                [],
+                |row| row.get(0),
+            )?
+        } else if resume.is_none() {
             // This aggregate makes the new run timestamp distinct even after a
             // clock rollback. Other scrubs are serialized, so the WAL reader
             // can scan the clock history without keeping State locked.
@@ -448,7 +669,9 @@ impl Shared {
             None => {
                 // Completed file records and observed errors remain valid when
                 // starting a fresh run instead of resuming the old checkpoint.
-                meta.conn.execute("DELETE FROM scrub_checkpoint", [])?;
+                if !self.read_only {
+                    meta.conn.execute("DELETE FROM scrub_checkpoint", [])?;
+                }
                 let last_full_ns = meta
                     .conn
                     .query_row(
@@ -522,7 +745,11 @@ impl Shared {
             )?);
         }
         let last_lost_file = meta.conn.query_row(
-            "SELECT coalesce(max(file_id), 0) FROM lost_ranges",
+            if meta.explicit_zero_coverage {
+                "SELECT coalesce(max(id), 0) FROM nodes WHERE kind = 0"
+            } else {
+                "SELECT coalesce(max(file_id), 0) FROM lost_ranges"
+            },
             [],
             |row| row.get(0),
         )?;
@@ -720,8 +947,13 @@ impl Shared {
             let ids = meta
                 .conn
                 .prepare_cached(
-                    "SELECT DISTINCT file_id FROM lost_ranges WHERE file_id > ?1 AND file_id <= ?2
-                 ORDER BY file_id LIMIT ?3",
+                    if meta.explicit_zero_coverage {
+                        "SELECT id FROM nodes WHERE kind = 0 AND id > ?1 AND id <= ?2
+                         ORDER BY id LIMIT ?3"
+                    } else {
+                        "SELECT DISTINCT file_id FROM lost_ranges WHERE file_id > ?1 AND file_id <= ?2
+                         ORDER BY file_id LIMIT ?3"
+                    },
                 )?
                 .query_map(
                     params![
@@ -738,7 +970,15 @@ impl Shared {
             scan.files.clear();
             scan.skipped_files.clear();
             for id in ids {
-                if meta.extents(id).next().is_none() {
+                for (start, end) in meta.unexplained_coverage(id)? {
+                    let report = &mut scan.checkpoint.report;
+                    report.stripes_corrupt += end - start;
+                    report.new_errors += end - start;
+                    report.errors.push(format!(
+                        "file {id} has an unexplained stripe mapping gap at stripes {start}..{end}; rebuild candidate"
+                    ));
+                }
+                if !meta.lost_ranges(id).is_empty() && meta.extents(id).next().is_none() {
                     self.prepare_scrub_file(scan, meta, id)?;
                     if scan.files.contains_key(&id) {
                         scan.complete_file(id);
@@ -765,16 +1005,16 @@ impl Shared {
         let physical = scan.checkpoint.pages.physical.unwrap();
         if self.raid_mode == RaidMode::Raid5 {
             while !cancel.load(Ordering::Acquire) && scan.checkpoint.parity < physical.parity {
-                let batch = self.lock_open()?.meta().next_scrub_parity_page(
-                    &scan.bounds,
+                let batch = parity::next_scrub_parity_page(
+                    &self.lock_open()?.meta().conn,
                     scan.checkpoint.parity,
+                    physical.parity,
                     batch_size,
                 )?;
-                let end = batch.partition_point(|group| group.id <= physical.parity);
-                if end == 0 {
+                if batch.is_empty() {
                     break;
                 }
-                if !self.scrub_parity_batch(scan, &batch[..end], cancel)? {
+                if !self.scrub_parity_batch(scan, &batch, cancel)? {
                     scan.checkpoint.report.cancelled = true;
                     return Ok(());
                 }
@@ -805,6 +1045,10 @@ impl Shared {
     }
 
     fn store_scrub_progress(&self, scan: &mut ScrubSnapshot, finished: bool) -> Result<()> {
+        if self.read_only {
+            scan.completed_files.clear();
+            return Ok(());
+        }
         let checkpoint = &mut scan.checkpoint;
         let mut state = self.lock_open()?;
         let store = |meta: &mut MetaStore| {
@@ -1017,12 +1261,16 @@ impl Shared {
             self.scrub_pack_item(pack, &scan.hubs, checkpoint.mode.repair, cancel, report)?;
         let repaired = report.packs_repaired > repaired_before;
         let verify = if repaired {
+            let entries = self.lock_open()?.meta().list_pack_entries(pack.pack_id)?;
             [Some(pack.disk_idx), pack.replica_disk_idx]
                 .into_iter()
                 .flatten()
                 .try_for_each(|disk| {
                     let bytes = self.backend.read_pack(disk, pack.pack_id)?;
-                    pack::verify_pack_bytes(pack, bytes, self.payload_mask.as_ref(), |_| Ok(()))?;
+                    let decoded = pack::verify_pack_bytes(pack, bytes, self.payload_mask.as_ref())?;
+                    for &entry in &entries {
+                        pack::verify_pack_entry(&decoded.toc, entry)?;
+                    }
                     Ok::<_, PoolError>(())
                 })
         } else {
@@ -1054,7 +1302,9 @@ impl Shared {
         }
         let unresolved = !completed
             || report.packs_corrupt - corrupt_before > report.packs_repaired - repaired_before;
-        meta.record_pack_scrub_outcome(pack.pack_id, &sig, now_ns(), unresolved)?;
+        if !self.read_only {
+            meta.record_pack_scrub_outcome(pack.pack_id, &sig, now_ns(), unresolved)?;
+        }
         Ok(completed)
     }
 
@@ -1089,8 +1339,35 @@ impl Shared {
                     .push(ScrubRead::Parity(group.clone()));
             }
         }
+        let active_operands = if scan.checkpoint.incremental() {
+            None
+        } else {
+            let state = self.lock_open()?;
+            let mut active = ActiveOperands::new();
+            let mut operands = BTreeMap::new();
+            for group in batch {
+                let current = active.entry(group.id).or_default();
+                for &(key, extent) in &group.stripes {
+                    if state.meta().extent(key) == Some(extent) {
+                        current.push((key, extent));
+                        continue;
+                    }
+                    let physical = (
+                        key, extent.disk_idx, extent.disk_offset, extent.stored_len,
+                        extent.codec as u8, extent.write_gen,
+                    );
+                    operands.entry(physical)
+                        .or_insert_with(|| (extent, Vec::new())).1.push(group.id);
+                }
+            }
+            for ((key, disk, ..), (extent, groups)) in operands {
+                queues.entry(scrub_lane(&scan.hubs, disk)).or_default()
+                    .push(ScrubRead::Operand(key, extent, groups));
+            }
+            Some(active)
+        };
         let findings = self.inspect_scrub(queues, &scan.hubs)?;
-        self.finish_parity_batch(scan, batch, findings, &skipped, cancel)
+        self.finish_parity_batch(scan, batch, findings, &skipped, active_operands.as_ref(), cancel)
     }
 
     fn finish_parity_batch(
@@ -1099,15 +1376,23 @@ impl Shared {
         batch: &[Group],
         findings: Vec<ScrubFinding>,
         skipped: &BTreeSet<u64>,
+        active_operands: Option<&ActiveOperands>,
         cancel: &AtomicBool,
     ) -> Result<bool> {
-        let mut failures: BTreeMap<_, _> = findings
-            .into_iter()
-            .filter_map(|finding| match finding {
-                ScrubFinding::Parity(group, error) => Some((group.id, error)),
-                _ => None,
-            })
-            .collect();
+        let mut failures = BTreeMap::new();
+        for finding in findings {
+            match finding {
+                ScrubFinding::Parity(group, error) => {
+                    failures.entry(group.id).or_insert(ParityFailure::Frame(error));
+                }
+                ScrubFinding::Operand(groups, error) => {
+                    for id in groups {
+                        failures.insert(id, ParityFailure::Operand(error.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
         let repair = scan.checkpoint.mode.repair;
         let _mutation = (repair && !failures.is_empty()).then(|| self.mutations.write().unwrap());
         let mut state = if _mutation.is_some() {
@@ -1115,23 +1400,29 @@ impl Shared {
         } else {
             self.lock_open()?
         };
+        let ids: Vec<_> = batch.iter().filter(|group| !skipped.contains(&group.id))
+            .map(|group| group.id).collect();
+        let current = parity::load_groups_by_ids(&state.meta().conn, &ids)?;
         let report = &mut scan.checkpoint.report;
         for group in batch {
             if skipped.contains(&group.id) {
                 report.skipped_unchanged_parity_groups += 1;
             } else {
                 let failure = failures.remove(&group.id);
-                let current = state
-                    .meta()
-                    .scrub_parity_groups_page(group.id - 1, 1)?
-                    .pop();
-                if current.as_ref() == Some(group)
-                    && !self
-                        .finish_parity_group(&mut state, group, failure, repair, cancel, report)?
+                if current.get(&group.id) == Some(group)
+                    // A concurrent overwrite can make a previously current
+                    // operand historical without changing the group row.
+                    && active_operands.is_none_or(|active| {
+                        group.stripes.iter().copied()
+                            .filter(|&(key, extent)| state.meta().extent(key) == Some(extent))
+                            .eq(active[&group.id].iter().copied())
+                    })
                 {
-                    return Ok(false);
+                    if !self.finish_parity_group(&mut state, group, failure, repair, cancel, report)? {
+                        return Ok(false);
+                    }
+                    report.parity_checked += 1;
                 }
-                report.parity_checked += 1;
             }
             scan.checkpoint.parity = group.id;
         }
@@ -1142,7 +1433,7 @@ impl Shared {
         &self,
         state: &mut State,
         group: &Group,
-        failure: Option<PoolError>,
+        failure: Option<ParityFailure>,
         repair: bool,
         cancel: &AtomicBool,
         report: &mut ScrubReport,
@@ -1153,14 +1444,22 @@ impl Shared {
                 .meta()
                 .parity_scrub_state(group.id)?
                 .is_some_and(|record| record.unresolved);
-            state
-                .meta_mut()
-                .record_parity_scrub_outcome(group.id, &sig, now_ns(), true)?;
+            if !self.read_only {
+                state.meta_mut().record_parity_scrub_outcome(group.id, &sig, now_ns(), true)?;
+            }
             let message = if repair {
                 if cancel.load(Ordering::Acquire) {
                     return Ok(false);
                 }
-                match self.repair_parity(state, group.clone(), cancel) {
+                let mut replacement = group.clone();
+                if matches!(error, ParityFailure::Operand(_)) {
+                    // Overwritten keys have their own protection group. Retain
+                    // every stripe still protected by this group.
+                    replacement.stripes.retain(|&(key, extent)| {
+                        state.meta().extent(key) == Some(extent)
+                    });
+                }
+                match self.repair_parity(state, replacement, cancel) {
                     Ok(None) => return Ok(false),
                     Ok(Some(repaired)) => {
                         state.meta_mut().record_parity_scrub_outcome(
@@ -1182,13 +1481,14 @@ impl Shared {
                 Some(format!("parity group {}: {error}", group.id))
             };
             if let Some(message) = message {
+                if matches!(error, ParityFailure::Operand(_)) {
+                    report.parity_degraded += 1;
+                }
                 report.record_error(previously_unresolved, message);
             }
             report.parity_corrupt += 1;
-        } else {
-            state
-                .meta_mut()
-                .record_parity_scrub_outcome(group.id, &sig, now_ns(), false)?;
+        } else if !self.read_only {
+            state.meta_mut().record_parity_scrub_outcome(group.id, &sig, now_ns(), false)?;
         }
         Ok(true)
     }
@@ -1266,6 +1566,14 @@ impl Shared {
                 let result = self.read_scrub_parity(&group);
                 Ok(result.err().map(|error| ScrubFinding::Parity(group, error)))
             }
+            ScrubRead::Operand(key, extent, groups) => {
+                Ok(self.read_checked_stripe(key, extent).err().map(|error| {
+                    ScrubFinding::Operand(groups, format!(
+                        "historical XOR operand ({}, {}) on member {} at {}: {error}",
+                        key.0, key.1, extent.disk_idx, extent.disk_offset,
+                    ))
+                }))
+            }
         }
     }
 
@@ -1311,6 +1619,7 @@ impl ScrubSnapshot {
 pub(super) struct PendingRaidRead {
     key: StripeKey,
     extent: StripeExtent,
+    data_epoch: u64,
     within: usize,
     buf_offset: usize,
     count: usize,
@@ -1350,7 +1659,7 @@ impl Shared {
                 "USB shard replacement needs recovery".into(),
             ));
         }
-        let Some(extent) = state.extent(key.0, key.1).filter(|e| e.codec != StoredCodec::Zero)
+        let Some(extent) = state.checked_extent(key.0, key.1)?.filter(|e| e.codec != StoredCodec::Zero)
         else {
             output.fill(0);
             return Ok(None);
@@ -1358,20 +1667,18 @@ impl Shared {
         if let Some((cached_extent, plain)) = state.raid5_cache.get(&key) {
             if *cached_extent == extent {
                 output.copy_from_slice(&plain[within..][..output.len()]);
+                state.stats.ram_clean_hits += 1;
                 return Ok(None);
             }
+            state.remove_raid5_cache_entry(key);
         }
         Ok(Some(PendingRaidRead {
-            key, extent, within, buf_offset, count: output.len(),
+            key, extent, data_epoch: state.data_epoch(key.0), within, buf_offset, count: output.len(),
             read: self.dispatch_stripe_frame(key, extent),
         }))
     }
 
     pub(super) fn finish_raid_reads(&self, reads: Vec<PendingRaidRead>, buf: &mut [u8]) -> Result<()> {
-        if reads.is_empty() {
-            return Ok(());
-        }
-        let mut cache = Vec::with_capacity(reads.len());
         for mut read in reads {
             let output = &mut buf[read.buf_offset..][..read.count];
             loop {
@@ -1407,19 +1714,35 @@ impl Shared {
                     }
                 };
                 output.copy_from_slice(&plain[read.within..][..read.count]);
-                cache.push((key, extent, Arc::new(plain)));
+                self.cache_raid_stripe(key, extent, read.data_epoch, plain);
                 break;
             }
         }
+        Ok(())
+    }
+
+    fn cache_raid_stripe(&self, key: StripeKey, extent: StripeExtent, data_epoch: u64, plain: Vec<u8>) {
+        let bytes = plain.len() as u64;
+        if self.ram_cap == 0 || bytes > self.ram_cap {
+            return;
+        }
         let mut state = self.state.lock().unwrap();
-        if !state.closing {
-            for (key, extent, plain) in cache {
-                if state.extent(key.0, key.1) == Some(extent) {
-                    state.raid5_cache.put(key, (extent, plain));
-                }
+        if state.closing || state.data_epoch(key.0) != data_epoch
+            || state.extent(key.0, key.1) != Some(extent)
+            || state.ram_dirty.contains_key(&key) || state.is_stage_dirty(&key)
+        {
+            return;
+        }
+        if state.raid5_cache.get(&key).is_some() {
+            return;
+        }
+        while self.ram_used_bytes(&state) + bytes > self.ram_cap {
+            if !self.evict_ram_clean(&mut state, None) {
+                return;
             }
         }
-        Ok(())
+        state.raid5_cache.put(key, (extent, plain));
+        state.raid5_cache_bytes += bytes;
     }
 
     fn dispatch_stripe_frame(&self, key: StripeKey, extent: StripeExtent) -> Result<FrameRead> {
@@ -1511,6 +1834,9 @@ impl Shared {
         }
         let mut xor = vec![0; group.size];
         for &(key, extent) in &group.stripes {
+            if cancel.load(Ordering::Acquire) {
+                return Ok(None);
+            }
             let plain = self.read_checked_stripe(key, extent)?;
             parity::xor_into(&mut xor, &plain);
         }
@@ -1526,6 +1852,9 @@ impl Shared {
         state.parity_reclaim_needed = true;
         self.changed.notify_all();
         self.read_scrub_parity(&group)?;
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         state.meta_mut().replace_parity_group(old_id, &group)?;
         Ok(Some(group))
     }
@@ -1553,8 +1882,8 @@ impl Shared {
         state.invalidate_recovery(key.0);
         state.compact.insert((key.0, extent.disk_idx), None);
         self.changed.notify_all();
-        state.raid5_cache.pop(&key);
-        state.reads.pop(&key.0);
+        state.remove_raid5_cache_entry(key);
+        state.publish_data_change(key.0);
         Ok(Some(true))
     }
 
@@ -1602,7 +1931,8 @@ impl Shared {
         if let Some(mask) = self.payload_mask {
             mask.apply(DOMAIN_STRIPE, id, idx, 0, &mut frame[payload_start..]);
         }
-        let header = shard_frame::encode_stripe_header(
+        let header = shard_frame::encode_pool_stripe_header(
+            self.frame_pool,
             id,
             idx,
             gen,
@@ -1627,6 +1957,7 @@ impl Shared {
             disk_idx: disk,
             disk_offset,
             stored_len: payload.len(),
+            write_gen: gen,
             codec,
         }))
     }
@@ -1703,6 +2034,181 @@ mod tests {
             extent.disk_offset,
         );
         extent
+    }
+
+    #[test]
+    fn local_scrub_reports_damaged_stage_and_tail_without_replacing_latest_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [dir.path().join("member")];
+        let ssd = dir.path().join("ssd");
+        PoolEngine::init(&roots, PoolInitOptions {
+            meta_dir: Some(ssd.clone()),
+            stripe_size: STRIPE,
+            cache_mode: CacheMode::WriteBack,
+            reserve_percent: 0,
+            ..Default::default()
+        }).unwrap();
+        // Keep the .db file out of the Hot tier so shutdown drains the seed stripe to USB.
+        let open_options = PoolOpenOptions {
+            destage_grace_ms: Some(60_000),
+            auto_tier_enabled_override: Some(false),
+            ..Default::default()
+        };
+        let pool = PoolEngine::open_with_options(&roots, open_options.clone()).unwrap();
+        let id = pool.create_file("data.db", 0).unwrap().id;
+        pool.write_at(id, 0, &vec![0x31; STRIPE]).unwrap();
+        pool.shutdown().unwrap();
+        let pool = PoolEngine::open_with_options(&roots, open_options.clone()).unwrap();
+        stop_destager(&pool);
+        let old = pool.shared.lock_open().unwrap().meta().extent((id, 0));
+        let old = old.expect("draining the seed write must publish a USB extent");
+        pool.write_at(id, 0, &vec![0x72; STRIPE + 100]).unwrap();
+        pool.flush_file(id).unwrap();
+        pool.shutdown_with_mode(false).unwrap();
+        drop(pool);
+
+        let stage = stage::path(&ssd, id);
+        let tail = tail::path(&ssd, id);
+        flip_byte(&stage, 0);
+        flip_byte(&tail, 0);
+        let corrupt_stage = fs::read(&stage).unwrap();
+        let corrupt_tail = fs::read(&tail).unwrap();
+        let pool = PoolEngine::open_with_options(&roots, open_options).unwrap();
+        stop_destager(&pool);
+        let default = pool.scrub_with_repair(false).unwrap();
+        assert_eq!((default.local_stage_checked, default.local_tail_checked), (0, 0));
+        assert!(default.errors.is_empty());
+        let report = pool.scrub_cancellable(
+            ScrubOptions { include_local_cache: true, ..Default::default() },
+            &AtomicBool::new(false),
+        ).unwrap();
+        assert_eq!((report.local_stage_checked, report.local_tail_checked), (1, 1));
+        assert_eq!((report.local_corrupt, report.local_unverified), (2, 0));
+        assert_eq!(report.local_corrupt_files, [id]);
+        assert_eq!(report.errors.len(), 2);
+        assert_eq!(report.stripes_corrupt, 0);
+        assert_eq!(pool.shared.lock_open().unwrap().meta().extent((id, 0)), Some(old));
+        assert_eq!(pool.shared.read_checked_stripe((id, 0), old).unwrap(), vec![0x31; STRIPE]);
+        assert_eq!(fs::read(stage).unwrap(), corrupt_stage);
+        assert_eq!(fs::read(tail).unwrap(), corrupt_tail);
+        assert!(pool.read_at(id, 0, &mut [0]).is_err());
+        assert!(pool.read_at(id, STRIPE as u64, &mut [0]).is_err());
+        pool.shutdown_with_mode(false).unwrap();
+    }
+
+    #[test]
+    fn full_scrub_rebuilds_protection_after_historical_operand_damage() {
+        let (dir, pool) = scrub_pool(3, RaidMode::Raid5);
+        let file = pool.create_file("file", 0).unwrap().id;
+        let mut expected = vec![0x31; 2 * STRIPE];
+        pool.write_at(file, 0, &expected).unwrap();
+        let old_group = parity::all_groups(&pool.shared.lock_open().unwrap().meta().conn)
+            .unwrap().pop().unwrap();
+        assert_eq!(old_group.stripes.len(), 2);
+        let old = old_group.stripes[0].1;
+        let missing = old_group.stripes[1].1.disk_idx;
+        expected[..STRIPE].fill(0x72);
+        pool.write_at(file, 0, &expected[..STRIPE]).unwrap();
+        flip_byte(&shard_path(pool.shared.root(old.disk_idx), file), old.disk_offset);
+        let report = pool.scrub_with_repair(false).unwrap();
+        assert_eq!((report.stripes_corrupt, report.parity_degraded), (0, 1));
+        assert!(report.errors.iter().any(|error| error.contains("historical XOR operand")));
+        let report = pool.scrub_with_repair(true).unwrap();
+        assert_eq!((report.parity_corrupt, report.parity_repaired, report.parity_degraded), (1, 1, 0));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let groups = parity::all_groups(&pool.shared.lock_open().unwrap().meta().conn).unwrap();
+        assert!(groups.iter().all(|group| group.id != old_group.id));
+        assert!(groups.iter().any(|group| group.stripes == [old_group.stripes[1]]));
+        pool.shutdown_with_mode(false).unwrap();
+        let available: Vec<_> = (0..3).filter(|&disk| disk != missing)
+            .map(|disk| dir.path().join(format!("member-{disk}"))).collect();
+        let degraded = PoolEngine::open_degraded(&available, PoolOpenOptions {
+            meta_dir_override: Some(dir.path().join("ssd")),
+            ..Default::default()
+        }).unwrap();
+        let mut actual = vec![0; expected.len()];
+        assert_eq!(degraded.read_at(file, 0, &mut actual).unwrap(), expected.len());
+        assert_eq!(actual, expected);
+        degraded.shutdown().unwrap();
+    }
+
+    #[test]
+    fn parity_batch_revalidation_uses_one_join_and_discards_changed_findings() {
+        use rusqlite::ffi;
+        use std::ffi::{c_int, c_uint, c_void, CStr};
+
+        thread_local! {
+            static SELECTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        unsafe extern "C" fn count_selects(
+            _: c_uint, _: *mut c_void, statement: *mut c_void, _: *mut c_void,
+        ) -> c_int {
+            // SQLITE_TRACE_STMT supplies the prepared statement in its third argument.
+            let sql = unsafe { ffi::sqlite3_sql(statement.cast()) };
+            if sql.is_null() {
+                return 0;
+            }
+            let sql = unsafe { CStr::from_ptr(sql) }.to_bytes();
+            if sql.starts_with(b"SELECT")
+                && sql.windows(b"parity_group".len()).any(|word| word == b"parity_group")
+            {
+                let _ = SELECTS.try_with(|count| count.set(count.get() + 1));
+            }
+            0
+        }
+
+        let (_dir, pool) = scrub_pool(3, RaidMode::Raid5);
+        let cancel = AtomicBool::new(false);
+        let id = pool.create_file("parity-batch", 0).unwrap().id;
+        pool.write_at(id, 0, &vec![0x73; 12 * STRIPE]).unwrap();
+        let mut scan = pool.shared.scrub_snapshot(
+            &ScrubOptions { repair: false, ..Default::default() }, &cancel,
+        ).unwrap();
+        let (batch, handle) = {
+            let state = pool.shared.lock_open().unwrap();
+            let conn = &state.meta().conn;
+            let handle = unsafe { conn.handle() };
+            assert_eq!(unsafe {
+                ffi::sqlite3_trace_v2(handle, ffi::SQLITE_TRACE_STMT as _, Some(count_selects), std::ptr::null_mut())
+            }, ffi::SQLITE_OK);
+            SELECTS.set(0);
+            let batch = parity::next_scrub_parity_page(conn, 0, u64::try_from(i64::MAX).unwrap(), 64).unwrap();
+            assert!(batch.len() >= 4);
+            assert_eq!(SELECTS.get(), 1);
+            SELECTS.set(0);
+            for group in &batch {
+                state.meta().scrub_parity_groups_page(group.id - 1, 1).unwrap();
+            }
+            assert_eq!(SELECTS.get(), 2 * batch.len());
+            conn.execute(
+                "UPDATE parity_groups SET parity_offset = parity_offset + 1 WHERE group_id = ?1",
+                [batch[0].id],
+            ).unwrap();
+            conn.execute(
+                "UPDATE parity_group_stripes SET write_gen = write_gen + 1 WHERE group_id = ?1",
+                [batch[1].id],
+            ).unwrap();
+            (batch, handle)
+        };
+        let findings = batch.iter().cloned().map(|group| {
+            ScrubFinding::Parity(group, PoolError::InvalidPoolState("bad parity frame".into()))
+        }).collect();
+        SELECTS.set(0);
+        assert!(pool.shared.finish_parity_batch(
+            &mut scan, &batch, findings, &BTreeSet::new(), None, &cancel,
+        ).unwrap());
+        assert_eq!(SELECTS.get(), 1);
+        assert_eq!(unsafe {
+            ffi::sqlite3_trace_v2(handle, 0, None, std::ptr::null_mut())
+        }, ffi::SQLITE_OK);
+        let state = pool.shared.lock_open().unwrap();
+        for (index, group) in batch.iter().enumerate() {
+            let outcome = state.meta().parity_scrub_state(group.id).unwrap();
+            assert_eq!(outcome.is_some_and(|outcome| outcome.unresolved), index >= 2);
+        }
+        assert_eq!(scan.checkpoint.report.parity_corrupt, batch.len() as u64 - 2);
+        drop(state);
+        pool.shutdown_with_mode(false).unwrap();
     }
 
     #[test]
@@ -2134,7 +2640,7 @@ mod tests {
                     let state = pool.shared.lock_open().unwrap();
                     drop(
                         pool.shared
-                            .compact_shard(state, id, original.disk_idx, Vec::new())
+                            .compact_shard_force(state, id, original.disk_idx, Vec::new())
                             .unwrap(),
                     );
                 }
@@ -2256,7 +2762,7 @@ mod tests {
                 .unwrap());
             assert!(pool
                 .shared
-                .finish_parity_batch(&mut scan, &batch, groups, &BTreeSet::new(), &cancel)
+                .finish_parity_batch(&mut scan, &batch, groups, &BTreeSet::new(), None, &cancel)
                 .unwrap());
             let report = scan.checkpoint.report;
             *pool.shared.backend.write_test_hook.lock().unwrap() = None;

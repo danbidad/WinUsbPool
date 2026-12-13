@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Cursor, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,8 +10,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::io::{rename_durable, sync_parent, write_atomic};
 use crate::mask::{PayloadMask, DOMAIN_META_BACKUP};
-use crate::meta::{remove_if_present, DB_NAME};
+use crate::meta::{read_pool_id, remove_if_present, DB_NAME};
+use crate::pack::crc32_update;
 use crate::pool::disk_space;
+use crate::rebuild::{verify_snapshot_database, PreservationSha256};
 use crate::{PoolError, Result};
 
 const DOMAIN_META_DELTA: u32 = 6;
@@ -64,17 +66,27 @@ pub fn backup_meta_to_members(
     _generation: u64,
     mask: Option<&PayloadMask>,
 ) -> Result<bool> {
+    let report = backup_meta_report(conn, meta_dir, member_roots, mask)?;
+    Ok(!report.written_members.is_empty())
+}
+
+pub(crate) fn backup_meta_report(
+    conn: &Connection,
+    meta_dir: &Path,
+    member_roots: &[(u32, PathBuf)],
+    mask: Option<&PayloadMask>,
+) -> Result<SnapshotPublishReport> {
     let (generation, next_write_gen, compressed) =
         snapshot(meta_dir, |dest| copy_pages(conn, dest))?;
-    let report = publish_snapshot(
+    publish_snapshot(
         conn,
+        meta_dir,
         member_roots,
         generation,
         next_write_gen,
         mask,
         compressed,
-    )?;
-    Ok(!report.written_members.is_empty())
+    )
 }
 
 pub(crate) fn backup_meta_online_report(
@@ -90,6 +102,7 @@ pub(crate) fn backup_meta_online_report(
         snapshot(meta_dir, |dest| copy_pages(&source, dest))?;
     publish_snapshot(
         conn,
+        meta_dir,
         member_roots,
         generation,
         next_write_gen,
@@ -123,7 +136,12 @@ fn snapshot(
         )?;
         dest.execute_batch("PRAGMA secure_delete = ON; DROP TABLE IF EXISTS meta_delta; \
              DROP TABLE IF EXISTS member_backup_state; DROP TABLE IF EXISTS meta_delta_prune_state; \
-             DROP TABLE IF EXISTS snapshot_write_gen; DROP TABLE IF EXISTS member_snapshot_write_gen;")?;
+             DROP TABLE IF EXISTS snapshot_write_gen; DROP TABLE IF EXISTS member_snapshot_write_gen; \
+             DROP TABLE IF EXISTS snapshot_fingerprints;")?;
+        let check: String = dest.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+        if check != "ok" {
+            return Err(PoolError::InvalidPoolState(check));
+        }
         dest.close().map_err(|(_, error)| error)?;
         Ok((
             generation,
@@ -189,6 +207,18 @@ fn copy_pages(source: &Connection, dest: &Connection) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberBackupError {
+    pub member_id: u32,
+    pub reason: String,
+}
+
+impl std::fmt::Display for MemberBackupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "member {}: {}", self.member_id, self.reason)
+    }
+}
+
 pub(crate) struct SnapshotPublishReport {
     pub generation: u64,
     pub written_members: Vec<u32>,
@@ -196,13 +226,18 @@ pub(crate) struct SnapshotPublishReport {
     pub safe_prune_gen: u64,
     pub safe_log_prune_write_gen: u64,
     pub replicas: usize,
+    pub latest_verified_generation: Option<u64>,
+    pub latest_verified_replicas: usize,
+    pub member_errors: Vec<MemberBackupError>,
 }
 
 struct MemberBackup {
     id: u32,
     dir: PathBuf,
     base: u64,
+    base_sha256: [u8; 32],
     delta_end: u64,
+    error: Option<String>,
 }
 
 fn init_backup_state(conn: &Connection) -> Result<()> {
@@ -215,6 +250,12 @@ fn init_backup_state(conn: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS meta_delta_prune_state (
              id INTEGER PRIMARY KEY CHECK (id = 1),
              generation INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS snapshot_fingerprints (
+             generation INTEGER NOT NULL,
+             compressed_len INTEGER NOT NULL,
+             compressed_sha256 BLOB NOT NULL,
+             PRIMARY KEY (generation, compressed_len, compressed_sha256)
          );",
     )?;
     // Older versions pruned through the global snapshot generation. Remember
@@ -228,15 +269,21 @@ fn init_backup_state(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn member_backups(conn: &Connection, member_roots: &[(u32, PathBuf)]) -> Result<Vec<MemberBackup>> {
+fn member_backups(
+    conn: &Connection,
+    meta_dir: &Path,
+    member_roots: &[(u32, PathBuf)],
+    mask: Option<&PayloadMask>,
+) -> Result<Vec<MemberBackup>> {
     init_backup_state(conn)?;
     let mut tracked = conn.prepare(
         "SELECT last_snapshot_gen, last_delta_end FROM member_backup_state WHERE member_id = ?1",
     )?;
+    let pool_id = read_pool_id(conn)?;
     member_roots
         .iter()
         .map(|(id, root)| {
-            let mut member = read_member_backup(*id, root);
+            let mut member = read_member_backup(conn, meta_dir, *id, root, mask);
             member.delta_end = tracked
                 .query_row([id], |row| {
                     Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?))
@@ -245,7 +292,15 @@ fn member_backups(conn: &Connection, member_roots: &[(u32, PathBuf)]) -> Result<
                 .filter(|&(snapshot, end)| {
                     snapshot == member.base
                         && end > member.base
-                        && member.dir.join(delta_name(member.base, end)).is_file()
+                        && stream_delta(
+                            &member.dir.join(delta_name(member.base, end)),
+                            (member.base, end),
+                            &pool_id,
+                            (member.base, member.base_sha256),
+                            mask,
+                            |_| Ok(()),
+                        )
+                        .is_ok()
                 })
                 .map_or(0, |(_, end)| end);
             Ok(member)
@@ -287,12 +342,28 @@ fn report(
             .and_then(|index| bases.get(index).copied())
             .unwrap_or(0),
         replicas: bases.iter().filter(|&&base| base == generation).count(),
+        latest_verified_generation: bases.first().copied(),
+        latest_verified_replicas: bases
+            .iter()
+            .take_while(|base| Some(*base) == bases.first())
+            .count(),
         safe_log_prune_write_gen: 0,
+        member_errors: members
+            .iter()
+            .filter_map(|member| {
+                member.error.as_ref().map(|reason| MemberBackupError {
+                    member_id: member.id,
+                    reason: reason.clone(),
+                })
+            })
+            .collect(),
     }
 }
 
 fn safe_log_prune_write_gen(
     conn: &Connection,
+    meta_dir: &Path,
+    mask: Option<&PayloadMask>,
     members: &[MemberBackup],
     target_replicas: usize,
 ) -> Result<u64> {
@@ -308,7 +379,8 @@ fn safe_log_prune_write_gen(
     let mut latest_write_gens = Vec::new();
     let mut oldest_kept_snapshot_write_gen = u64::MAX;
     for member in members {
-        let Some((latest, oldest)) = member_snapshot_write_gens(conn, member)? else {
+        let Some((latest, oldest)) = member_snapshot_write_gens(conn, meta_dir, member, mask)?
+        else {
             return Ok(0);
         };
         if latest > 0 {
@@ -326,7 +398,9 @@ fn safe_log_prune_write_gen(
 
 fn member_snapshot_write_gens(
     conn: &Connection,
+    meta_dir: &Path,
     member: &MemberBackup,
+    mask: Option<&PayloadMask>,
 ) -> Result<Option<(u64, u64)>> {
     let Ok(snapshots) = snapshots(&member.dir) else {
         return Ok(None);
@@ -344,7 +418,14 @@ fn member_snapshot_write_gens(
     }
     let mut latest = None;
     let mut oldest = u64::MAX;
-    for (generation, _) in snapshots {
+    for (generation, path) in snapshots {
+        if fs::File::open(&path)
+            .map_err(PoolError::from)
+            .and_then(|file| verify_snapshot(conn, meta_dir, generation, file, mask))
+            .is_err()
+        {
+            return Ok(None);
+        }
         let Some(next_write_gen) = snapshot_replica_write_gen(conn, member.id, generation)? else {
             return Ok(None);
         };
@@ -359,19 +440,22 @@ pub(crate) fn cap_recovery_prune_by_member(
     id: u32,
     root: &Path,
     cutoff: u64,
+    meta_dir: &Path,
+    mask: Option<&PayloadMask>,
 ) -> Result<u64> {
     if cutoff == 0 {
         return Ok(0);
     }
-    let member = read_member_backup(id, root);
-    Ok(member_snapshot_write_gens(conn, &member)?.map_or(0, |(_, oldest)| cutoff.min(oldest)))
+    let member = read_member_backup(conn, meta_dir, id, root, mask);
+    Ok(member_snapshot_write_gens(conn, meta_dir, &member, mask)?
+        .map_or(0, |(_, oldest)| cutoff.min(oldest)))
 }
 
 fn snapshot_replica_write_gen(conn: &Connection, id: u32, generation: u64) -> Result<Option<u64>> {
     // A legacy copy can share a metadata generation with a freshly published
     // snapshot and have a different write counter.
     let mut lookup = conn.prepare_cached(
-        "SELECT replica.next_write_gen FROM member_snapshot_write_gen AS replica
+        "SELECT min(replica.next_write_gen, snapshot_write_gen.next_write_gen) FROM member_snapshot_write_gen AS replica
          JOIN snapshot_write_gen USING (meta_gen)
          WHERE member_id = ?1 AND meta_gen = ?2 AND replica.next_write_gen > 0",
     )?;
@@ -390,11 +474,14 @@ fn last_backup_gen(conn: &Connection) -> Result<u64> {
 
 pub(crate) fn snapshot_status(
     conn: &Connection,
+    meta_dir: &Path,
     member_roots: &[(u32, PathBuf)],
+    mask: Option<&PayloadMask>,
 ) -> Result<SnapshotPublishReport> {
+    init_backup_state(conn)?;
     let members: Vec<_> = member_roots
         .iter()
-        .map(|(id, root)| read_member_backup(*id, root))
+        .map(|(id, root)| read_member_backup(conn, meta_dir, *id, root, mask))
         .collect();
     let generation = members
         .iter()
@@ -403,26 +490,103 @@ pub(crate) fn snapshot_status(
         .max()
         .unwrap_or(0);
     let mut report = report(generation, &members, Vec::new());
-    report.safe_log_prune_write_gen =
-        safe_log_prune_write_gen(conn, &members, report.target_replicas)?;
+    if report.replicas != 0 {
+        report.safe_log_prune_write_gen =
+            safe_log_prune_write_gen(conn, meta_dir, mask, &members, report.target_replicas)?;
+    }
     Ok(report)
 }
 
-fn read_member_backup(id: u32, root: &Path) -> MemberBackup {
-    let dir = root.join("meta_backups");
-    let base = match snapshots(&dir) {
-        Ok(snapshots) => snapshots.first().map_or(0, |(generation, _)| *generation),
-        Err(error) => {
-            eprintln!("usbpool: list metadata snapshots on member {id}: {error}");
-            0
+fn fingerprint(mut source: impl Read) -> Result<(u64, [u8; 32])> {
+    let mut hash = PreservationSha256::new();
+    let mut len = 0;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = match source.read(&mut buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            return Ok((len, hash.finish()));
         }
-    };
-    MemberBackup {
-        id,
-        dir,
-        base,
-        delta_end: 0,
+        len += count as u64;
+        hash.update(&buffer[..count]);
     }
+}
+
+fn verify_snapshot(
+    conn: &Connection,
+    meta_dir: &Path,
+    generation: u64,
+    source: impl Read,
+    mask: Option<&PayloadMask>,
+) -> Result<[u8; 32]> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT compressed_len, compressed_sha256 FROM snapshot_fingerprints WHERE generation = ?1",
+    )?;
+    let hashes = stmt
+        .query_map([generation], |row| {
+            Ok((row.get::<_, u64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if hashes.is_empty() {
+        return verify_snapshot_database(
+            source,
+            meta_dir,
+            mask.copied(),
+            generation,
+            &read_pool_id(conn)?,
+            None,
+        );
+    }
+    let (len, hash) = fingerprint(source)?;
+    if hashes
+        .iter()
+        .any(|(expected_len, expected_hash)| *expected_len == len && *expected_hash == hash)
+    {
+        return Ok(hash);
+    }
+    Err(PoolError::InvalidPoolState(format!(
+        "metadata snapshot {generation} length or SHA-256 mismatch"
+    )))
+}
+
+fn read_member_backup(
+    conn: &Connection,
+    meta_dir: &Path,
+    id: u32,
+    root: &Path,
+    mask: Option<&PayloadMask>,
+) -> MemberBackup {
+    let mut member = MemberBackup {
+        id,
+        dir: root.join("meta_backups"),
+        base: 0,
+        base_sha256: [0; 32],
+        delta_end: 0,
+        error: None,
+    };
+    match snapshots(&member.dir) {
+        Ok(snapshots) => {
+            for (generation, path) in snapshots {
+                match fs::File::open(path)
+                    .map_err(PoolError::from)
+                    .and_then(|file| verify_snapshot(conn, meta_dir, generation, file, mask))
+                {
+                    Ok(hash) => {
+                        member.base_sha256 = hash;
+                        member.base = generation;
+                        break;
+                    }
+                    Err(error) => {
+                        member.error.get_or_insert_with(|| error.to_string());
+                    }
+                }
+            }
+        }
+        Err(error) => member.error = Some(error.to_string()),
+    }
+    member
 }
 
 fn snapshot_name(generation: u64) -> String {
@@ -431,6 +595,7 @@ fn snapshot_name(generation: u64) -> String {
 
 fn publish_snapshot(
     conn: &Connection,
+    meta_dir: &Path,
     member_roots: &[(u32, PathBuf)],
     generation: u64,
     next_write_gen: u64,
@@ -440,14 +605,17 @@ fn publish_snapshot(
     if let Some(mask) = mask {
         mask.apply(DOMAIN_META_BACKUP, generation, 0, 0, &mut compressed);
     }
-    let members = member_backups(conn, member_roots)?;
+    let members = member_backups(conn, meta_dir, member_roots, mask)?;
     write_snapshot_replicas(
         conn,
+        meta_dir,
+        mask,
         members,
         generation,
         &compressed,
         true,
         Some(next_write_gen),
+        true,
     )
 }
 
@@ -466,15 +634,19 @@ fn init_snapshot_write_gens(conn: &Connection) -> Result<()> {
 
 fn write_snapshot_replicas(
     conn: &Connection,
+    meta_dir: &Path,
+    mask: Option<&PayloadMask>,
     mut members: Vec<MemberBackup>,
     generation: u64,
     compressed: &[u8],
     overwrite_same_gen: bool,
     next_write_gen: Option<u64>,
+    rotate_backups: bool,
 ) -> Result<SnapshotPublishReport> {
     init_snapshot_write_gens(conn)?;
     let name = snapshot_name(generation);
     let mut written = Vec::new();
+    let (len, hash) = fingerprint(compressed)?;
     // Keep the two-replica policy: members that already hold this generation
     // count toward the target, so a healthy pool never spreads snapshots wider.
     let target_replicas = members.len().min(2);
@@ -499,8 +671,29 @@ fn write_snapshot_replicas(
             "DELETE FROM member_snapshot_write_gen WHERE member_id = ?1 AND meta_gen = ?2",
             params![member.id, generation],
         )?;
-        if write_member_backup(member, &name, compressed) {
+        if let Err(error) = write_member_backup(member, &name, compressed, (len, hash)) {
+            if member.base == generation {
+                let current = read_member_backup(
+                    conn,
+                    meta_dir,
+                    member.id,
+                    member.dir.parent().unwrap(),
+                    mask,
+                );
+                member.base = current.base;
+                member.base_sha256 = current.base_sha256;
+            }
+            member.error = Some(format!("snapshot {generation}: {error}"));
+            continue;
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO snapshot_fingerprints VALUES (?1, ?2, ?3)",
+            params![generation, len, hash.as_slice()],
+        )?;
+        {
+            member.error = None;
             member.base = generation;
+            member.base_sha256 = hash;
             member.delta_end = 0;
             needed -= 1;
             written.push(member.id);
@@ -520,13 +713,16 @@ fn write_snapshot_replicas(
         }
     }
     let mut report = report(generation, &members, written);
+    if !rotate_backups {
+        return Ok(report);
+    }
     for member in members
         .iter()
         .filter(|member| report.written_members.contains(&member.id))
     {
-        if let Err(error) = rotate(&member.dir).and_then(|oldest| {
+        if let Err(error) = rotate(conn, meta_dir, &member.dir, mask).and_then(|oldest| {
             let cutoff = oldest.min(report.safe_prune_gen);
-            rotate_deltas(&member.dir, |base, _| base < cutoff)
+            rotate_deltas(&member.dir, |base, _| base < cutoff).map_err(PoolError::from)
         }) {
             eprintln!(
                 "usbpool: metadata backup rotation on member {}: {error}",
@@ -534,8 +730,10 @@ fn write_snapshot_replicas(
             );
         }
     }
-    report.safe_log_prune_write_gen =
-        safe_log_prune_write_gen(conn, &members, report.target_replicas)?;
+    if report.replicas != 0 {
+        report.safe_log_prune_write_gen =
+            safe_log_prune_write_gen(conn, meta_dir, mask, &members, report.target_replicas)?;
+    }
     Ok(report)
 }
 
@@ -546,26 +744,23 @@ pub(crate) fn retry_snapshot(
     generation: u64,
     mask: Option<&PayloadMask>,
 ) -> Result<SnapshotPublishReport> {
-    let members = member_backups(conn, member_roots)?;
+    let members = member_backups(conn, meta_dir, member_roots, mask)?;
     init_snapshot_write_gens(conn)?;
     let name = snapshot_name(generation);
     for member in members.iter().filter(|member| member.base == generation) {
-        match fs::read(member.dir.join(&name)) {
-            Ok(compressed) => {
+        if let Ok(compressed) = fs::read(member.dir.join(&name)) {
+            if verify_snapshot(conn, meta_dir, generation, compressed.as_slice(), mask).is_ok() {
                 let next_write_gen = snapshot_replica_write_gen(conn, member.id, generation)?;
                 return write_snapshot_replicas(
                     conn,
+                    meta_dir,
+                    mask,
                     members,
                     generation,
                     &compressed,
                     false,
                     next_write_gen,
-                );
-            }
-            Err(error) => {
-                eprintln!(
-                    "usbpool: read metadata snapshot on member {}: {error}",
-                    member.id
+                    true,
                 );
             }
         }
@@ -573,38 +768,177 @@ pub(crate) fn retry_snapshot(
     backup_meta_online_report(conn, meta_dir, member_roots, mask)
 }
 
-fn write_member_backup(member: &MemberBackup, name: &str, compressed: &[u8]) -> bool {
-    let result = (|| -> Result<bool> {
-        let root = member
-            .dir
-            .parent()
-            .expect("member backup directory has a root");
-        if disk_space(root)?.1 < compressed.len() as u64 {
-            return Ok(false);
-        }
-        write_atomic(&member.dir.join(name), compressed, true)?;
-        Ok(true)
-    })();
-    match result {
-        Ok(written) => written,
-        Err(error) => {
-            eprintln!("usbpool: metadata backup on member {}: {error}", member.id);
-            false
+pub(crate) fn backup_before_retirement(
+    meta: &crate::meta::MetaStore,
+    meta_dir: &Path,
+    member_roots: &[(u32, PathBuf)],
+    retired_id: u32,
+    mask: Option<&PayloadMask>,
+) -> Result<()> {
+    if member_roots.is_empty() {
+        return Err(PoolError::InvalidPoolState(
+            "no active member for retirement snapshot".into(),
+        ));
+    }
+    let conn = &meta.conn;
+    init_backup_state(conn)?;
+    let generation = meta.generation() as u64;
+    let pool_id = read_pool_id(conn)?;
+    let verify = |root: &Path| {
+        let path = root.join("meta_backups").join(snapshot_name(generation));
+        let compressed = fs::read(path)?;
+        verify_snapshot(conn, meta_dir, generation, compressed.as_slice(), mask)?;
+        verify_snapshot_database(
+            compressed.as_slice(),
+            meta_dir,
+            mask.copied(),
+            generation,
+            &pool_id,
+            Some(retired_id),
+        )
+    };
+    let (saved_generation, saved_members) = meta.retirement_backup(retired_id)?;
+    let mut verified = Vec::new();
+    let mut missing = Vec::new();
+    for (id, root) in member_roots.iter().take(2) {
+        if saved_generation == Some(generation)
+            && saved_members.contains(id)
+            && verify(root).is_ok()
+        {
+            verified.push(*id);
+        } else {
+            missing.push((*id, root.clone()));
         }
     }
+    meta.record_retirement_backup(retired_id, generation, &verified)?;
+    if !missing.is_empty() {
+        let (copied_generation, next_write_gen, mut compressed) =
+            snapshot(meta_dir, |dest| copy_pages(conn, dest))?;
+        if copied_generation != generation {
+            return Err(PoolError::InvalidPoolState(
+                "metadata changed during retirement backup".into(),
+            ));
+        }
+        if let Some(mask) = mask {
+            mask.apply(DOMAIN_META_BACKUP, generation, 0, 0, &mut compressed);
+        }
+        let members = member_backups(conn, meta_dir, &missing, mask)?;
+        let publication = write_snapshot_replicas(
+            conn,
+            meta_dir,
+            mask,
+            members,
+            generation,
+            &compressed,
+            true,
+            Some(next_write_gen),
+            false,
+        )?;
+        let mut errors = publication.member_errors;
+        for (id, root) in &missing {
+            if publication.written_members.contains(id) {
+                match verify(root) {
+                    Ok(_) => {
+                        verified.push(*id);
+                        meta.record_retirement_backup(retired_id, generation, &verified)?;
+                    }
+                    Err(error) => errors.push(MemberBackupError {
+                        member_id: *id,
+                        reason: error.to_string(),
+                    }),
+                }
+            } else if !errors.iter().any(|error| error.member_id == *id) {
+                errors.push(MemberBackupError {
+                    member_id: *id,
+                    reason: "retirement snapshot was not published".into(),
+                });
+            }
+        }
+        if !errors.is_empty() {
+            return Err(PoolError::InvalidPoolState(format!(
+                "retirement snapshot {generation}: {}",
+                errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+    }
+    meta.set_last_backup_gen(generation)
+}
+
+fn write_member_backup(
+    member: &MemberBackup,
+    name: &str,
+    compressed: &[u8],
+    expected: (u64, [u8; 32]),
+) -> Result<()> {
+    let root = member
+        .dir
+        .parent()
+        .expect("member backup directory has a root");
+    if disk_space(root)?.1 < expected.0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "not enough space for metadata backup",
+        )
+        .into());
+    }
+    let path = member.dir.join(name);
+    write_atomic(&path, compressed, true)?;
+    if fingerprint(fs::File::open(path)?)? != expected {
+        return Err(PoolError::InvalidPoolState(
+            "metadata backup failed read-back verification".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn delta_name(base: u64, end: u64) -> String {
     format!("delta_{base:016x}_{end:016x}.jsonl.zst")
 }
 
+#[derive(Default)]
+pub(crate) struct DeltaPublishReport {
+    pub generation: Option<u64>,
+    pub replicas: usize,
+    pub member_errors: Vec<MemberBackupError>,
+}
+
+impl DeltaPublishReport {
+    fn update_replicas(&mut self, members: &[MemberBackup]) {
+        self.generation = members
+            .iter()
+            .map(|member| member.delta_end)
+            .filter(|end| *end > 0)
+            .max();
+        self.replicas = members
+            .iter()
+            .filter(|member| self.generation == Some(member.delta_end))
+            .count();
+    }
+}
+
+pub(crate) fn delta_status(
+    conn: &Connection,
+    meta_dir: &Path,
+    member_roots: &[(u32, PathBuf)],
+    mask: Option<&PayloadMask>,
+) -> Result<DeltaPublishReport> {
+    let mut report = DeltaPublishReport::default();
+    report.update_replicas(&member_backups(conn, meta_dir, member_roots, mask)?);
+    Ok(report)
+}
+
 /// Publish cumulative journals keyed to the latest snapshot on each member.
 pub(crate) fn flush_meta_delta_to_members(
     conn: &Connection,
+    meta_dir: &Path,
     member_roots: &[(u32, PathBuf)],
     mask: Option<&PayloadMask>,
-) -> Result<()> {
-    let mut members = member_backups(conn, member_roots)?;
+) -> Result<DeltaPublishReport> {
+    let mut members = member_backups(conn, meta_dir, member_roots, mask)?;
     let tx = conn.unchecked_transaction()?;
     let pruned: u64 = tx.query_row(
         "SELECT generation FROM meta_delta_prune_state WHERE id = 1",
@@ -614,49 +948,43 @@ pub(crate) fn flush_meta_delta_to_members(
     let end: Option<u64> = tx.query_row("SELECT max(generation) FROM meta_delta", [], |row| {
         row.get(0)
     })?;
-    let Some(end) = end else { return Ok(()) };
+    let Some(end) = end else {
+        let mut report = DeltaPublishReport::default();
+        report.update_replicas(&members);
+        return Ok(report);
+    };
+    let pool_id = read_pool_id(&tx)?;
     let mut batches = BTreeMap::new();
     for member in members
         .iter()
         .filter(|member| end > member.base.max(member.delta_end) && member.base != 0)
     {
-        batches.entry(member.base).or_insert(None);
-    }
-    for (&base, batch) in &mut batches {
-        let mut encoder = zstd::stream::Encoder::new(Vec::new(), 3)?;
-        encoder.include_checksum(true)?;
-        let after = if base < pruned {
-            let Some((prefix_end, records)) = delta_prefix(&members, base, pruned, end, mask)
-            else {
-                continue;
-            };
-            for record in records {
-                serde_json::to_writer(&mut encoder, &record)?;
-                encoder.write_all(b"\n")?;
-            }
-            prefix_end
-        } else {
-            base
-        };
-        let mut stmt = tx.prepare(
-            "SELECT record FROM meta_delta WHERE generation > ?1 ORDER BY generation, seq",
-        )?;
-        let rows = stmt.query_map([after], |row| row.get::<_, String>(0))?;
-        for line in rows {
-            encoder.write_all(line?.as_bytes())?;
-            encoder.write_all(b"\n")?;
+        let key = (member.base, member.base_sha256);
+        if let std::collections::btree_map::Entry::Vacant(entry) = batches.entry(key) {
+            entry.insert(encode_delta(&tx, &members, &pool_id, key, pruned, end, mask)?);
         }
-        let mut compressed = encoder.finish()?;
-        if let Some(mask) = mask {
-            mask.apply(DOMAIN_META_DELTA, base, end, 0, &mut compressed);
-        }
-        *batch = Some(compressed);
     }
     tx.commit()?;
-    for member in members.iter_mut().filter(|member| end > member.delta_end) {
-        if let Some(Some(compressed)) = batches.get(&member.base) {
-            let name = delta_name(member.base, end);
-            if write_member_backup(member, &name, compressed) {
+    let mut report = DeltaPublishReport::default();
+    for member in members
+        .iter_mut()
+        .filter(|member| end > member.base.max(member.delta_end))
+    {
+        match batches.get(&(member.base, member.base_sha256)) {
+            Some(Some(compressed)) => {
+                let name = delta_name(member.base, end);
+                if let Err(error) = write_member_backup(
+                    member,
+                    &name,
+                    compressed,
+                    fingerprint(compressed.as_slice())?,
+                ) {
+                    report.member_errors.push(MemberBackupError {
+                        member_id: member.id,
+                        reason: format!("delta {end}: {error}"),
+                    });
+                    continue;
+                }
                 member.delta_end = end;
                 save_member_backup(conn, member)?;
                 if let Err(error) = rotate_deltas(&member.dir, |base, old_end| {
@@ -668,8 +996,14 @@ pub(crate) fn flush_meta_delta_to_members(
                     );
                 }
             }
+            _ if member.base != 0 => report.member_errors.push(MemberBackupError {
+                member_id: member.id,
+                reason: format!("delta {end}: missing journal prefix"),
+            }),
+            _ => {}
         }
     }
+    report.update_replicas(&members);
     // Seed tracking for existing backups when an older DB has no member rows yet.
     for member in members
         .iter()
@@ -677,33 +1011,121 @@ pub(crate) fn flush_meta_delta_to_members(
     {
         save_member_backup(conn, member)?;
     }
-    Ok(())
+    Ok(report)
 }
 
-fn delta_prefix(
+fn encode_delta(
+    conn: &Connection,
     members: &[MemberBackup],
-    base: u64,
+    pool_id: &str,
+    (base, base_sha256): (u64, [u8; 32]),
     pruned: u64,
-    latest: u64,
+    end: u64,
     mask: Option<&PayloadMask>,
-) -> Option<(u64, Vec<MetaDeltaRecord>)> {
-    for member in members {
-        let Ok(entries) = fs::read_dir(&member.dir) else {
-            continue;
+) -> Result<Option<Vec<u8>>> {
+    let start = || {
+        let mut encoder = zstd::stream::Encoder::new(Vec::new(), 3)?;
+        encoder.include_checksum(true)?;
+        let header = DeltaHeader {
+            format_version: 2,
+            pool_id: pool_id.to_owned(),
+            base_gen: base,
+            base_snapshot_sha256: base_sha256,
         };
-        for entry in entries.flatten() {
-            let Some((start, end)) = entry.file_name().to_str().and_then(delta_generations) else {
+        let header = serde_json::to_vec(&header)?;
+        encoder.write_all(&header)?;
+        encoder.write_all(b"\n")?;
+        Ok::<_, PoolError>(DeltaEncoder {
+            encoder,
+            crc: !0,
+            count: 0,
+            remaining: MAX_DELTA_BYTES - header.len() as u64 - 1,
+        })
+    };
+    let (mut output, after) = if base < pruned {
+        let mut prefix = None;
+        'members: for member in members {
+            let Ok(entries) = fs::read_dir(&member.dir) else {
                 continue;
             };
-            if start <= base && (pruned..=latest).contains(&end) {
-                if let Ok(mut records) = read_delta(&entry.path(), start, end, mask) {
-                    records.retain(|record| record.generation > base);
-                    return Some((end, records));
+            for entry in entries.flatten() {
+                let Some((from, to)) = entry.file_name().to_str().and_then(delta_generations) else {
+                    continue;
+                };
+                if from > base || !(pruned..=end).contains(&to) {
+                    continue;
+                }
+                // Verify a v2 prefix against its own snapshot before carrying it forward.
+                let source_base = if from == base {
+                    (base, base_sha256)
+                } else {
+                    let hash = fs::File::open(member.dir.join(snapshot_name(from)))
+                        .map_err(PoolError::from)
+                        .and_then(fingerprint)
+                        .ok()
+                        .map(|(_, hash)| hash);
+                    (from, hash.unwrap_or_default())
+                };
+                let mut candidate = start()?;
+                match stream_delta(&entry.path(), (from, to), pool_id, source_base, mask, |record| {
+                    if record.generation > base {
+                        candidate.write_record(&serde_json::to_vec(&record)?)?;
+                    }
+                    Ok(())
+                }) {
+                    Ok(_) => {
+                        prefix = Some((candidate, to));
+                        break 'members;
+                    }
+                    Err(DeltaReadError::Record(error)) => return Err(error),
+                    Err(_) => {}
                 }
             }
         }
+        let Some(prefix) = prefix else { return Ok(None) };
+        prefix
+    } else {
+        (start()?, base)
+    };
+    let mut stmt = conn.prepare(
+        "SELECT record FROM meta_delta WHERE generation > ?1 ORDER BY generation, seq",
+    )?;
+    for line in stmt.query_map([after], |row| row.get::<_, String>(0))? {
+        output.write_record(line?.as_bytes())?;
     }
-    None
+    let footer = DeltaFooter {
+        end_gen: end,
+        record_count: output.count,
+        records_crc32: !output.crc,
+    };
+    let footer = serde_json::to_vec(&footer)?;
+    check_delta_line(footer.len() + 1, output.remaining)?;
+    output.encoder.write_all(&footer)?;
+    output.encoder.write_all(b"\n")?;
+    let mut compressed = output.encoder.finish()?;
+    if let Some(mask) = mask {
+        mask.apply(DOMAIN_META_DELTA, base, end, 0, &mut compressed);
+    }
+    Ok(Some(compressed))
+}
+
+struct DeltaEncoder {
+    encoder: zstd::stream::Encoder<'static, Vec<u8>>,
+    crc: u32,
+    count: u64,
+    remaining: u64,
+}
+
+impl DeltaEncoder {
+    fn write_record(&mut self, line: &[u8]) -> Result<()> {
+        check_delta_line(line.len() + 1, self.remaining)?;
+        self.encoder.write_all(line)?;
+        self.encoder.write_all(b"\n")?;
+        self.crc = crc32_update(crc32_update(self.crc, line), b"\n");
+        self.count += 1;
+        self.remaining -= line.len() as u64 + 1;
+        Ok(())
+    }
 }
 
 pub(crate) fn prune_meta_delta(conn: &Connection, generation: u64) -> Result<()> {
@@ -765,35 +1187,160 @@ pub(crate) fn delta_generations(name: &str) -> Option<(u64, u64)> {
     (base < end && end < i64::MAX as u64).then_some((base, end))
 }
 
-pub(crate) fn read_delta(
-    path: &Path,
+const MAX_DELTA_LINE: usize = 1024 * 1024;
+const MAX_DELTA_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DeltaHeader {
+    format_version: u8,
+    pool_id: String,
+    base_gen: u64,
+    base_snapshot_sha256: [u8; 32],
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DeltaFooter {
+    end_gen: u64,
+    record_count: u64,
+    records_crc32: u32,
+}
+
+pub(crate) enum DeltaReadError {
+    Unreadable,
+    Corrupt,
+    Foreign,
+    Record(PoolError),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DeltaFormat {
+    Legacy,
+    Verified,
+}
+
+struct MaskingReader<R> {
+    inner: R,
+    mask: Option<PayloadMask>,
     base: u64,
     end: u64,
-    mask: Option<&PayloadMask>,
-) -> Result<Vec<MetaDeltaRecord>> {
-    let mut compressed = fs::read(path)?;
-    if let Some(mask) = mask {
-        mask.apply(DOMAIN_META_DELTA, base, end, 0, &mut compressed);
+    offset: u64,
+    source_error: bool,
+}
+
+impl<R: Read> Read for MaskingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf).inspect_err(|error| {
+            self.source_error = error.kind() != std::io::ErrorKind::Interrupted;
+        })?;
+        if let Some(mask) = self.mask {
+            mask.apply(DOMAIN_META_DELTA, self.base, self.end, self.offset, &mut buf[..n]);
+        }
+        self.offset += n as u64;
+        Ok(n)
     }
-    let decoder = zstd::stream::Decoder::new(Cursor::new(compressed))?;
-    let mut records = Vec::new();
+}
+
+fn check_delta_line(len: usize, remaining: u64) -> Result<()> {
+    if len > MAX_DELTA_LINE || len as u64 > remaining {
+        return Err(PoolError::InvalidPoolState("metadata delta exceeds size limit".into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn stream_delta(
+    path: &Path,
+    (base, end): (u64, u64),
+    expected_pool_id: &str,
+    expected_snapshot: (u64, [u8; 32]),
+    mask: Option<&PayloadMask>,
+    mut on_record: impl FnMut(MetaDeltaRecord) -> Result<()>,
+) -> std::result::Result<DeltaFormat, DeltaReadError> {
+    use DeltaReadError::{Corrupt, Foreign, Record, Unreadable};
+
+    if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return Err(Unreadable);
+    }
+    let source = MaskingReader {
+        inner: BufReader::new(fs::File::open(path).map_err(|_| Unreadable)?),
+        mask: mask.copied(),
+        base,
+        end,
+        offset: 0,
+        source_error: false,
+    };
+    let mut decoder = zstd::stream::Decoder::new(source).map_err(|_| Corrupt)?;
+    decoder.window_log_max(27).map_err(|_| Corrupt)?;
+    let mut reader = BufReader::new(decoder);
+    let mut line = Vec::new();
+    let mut remaining = MAX_DELTA_BYTES;
+    let mut next_line = |line: &mut Vec<u8>| {
+        line.clear();
+        let limit = remaining.min(MAX_DELTA_LINE as u64) + 1;
+        let n = (&mut reader).take(limit).read_until(b'\n', line).map_err(|_| {
+            if reader.get_ref().get_ref().get_ref().source_error { Unreadable } else { Corrupt }
+        })?;
+        check_delta_line(n, remaining).map_err(|_| Corrupt)?;
+        remaining -= n as u64;
+        Ok(n != 0)
+    };
+
+    if !next_line(&mut line)? {
+        return Err(Corrupt);
+    }
+    let first: serde_json::Value = serde_json::from_slice(&line).map_err(|_| Corrupt)?;
+    let legacy = first.get("format_version").is_none();
+    if !legacy {
+        let header: DeltaHeader = serde_json::from_value(first).map_err(|_| Corrupt)?;
+        if header.format_version != 2 || !line.ends_with(b"\n") {
+            return Err(Corrupt);
+        }
+        if header.pool_id != expected_pool_id {
+            return Err(Foreign);
+        }
+        if header.base_gen != base
+            || (header.base_gen, header.base_snapshot_sha256) != expected_snapshot
+            || !next_line(&mut line)?
+        {
+            return Err(Corrupt);
+        }
+    }
+
     let mut previous = base;
-    for line in BufReader::new(decoder).lines() {
-        let record: MetaDeltaRecord = serde_json::from_str(&line?)?;
+    let mut count = 0;
+    let mut crc = !0;
+    loop {
+        let record: MetaDeltaRecord = match serde_json::from_slice(&line) {
+            Ok(record) => record,
+            Err(_) if !legacy => {
+                let footer: DeltaFooter = serde_json::from_slice(&line).map_err(|_| Corrupt)?;
+                if !line.ends_with(b"\n")
+                    || footer.end_gen != end
+                    || previous != end
+                    || footer.record_count != count
+                    || footer.records_crc32 != !crc
+                    || next_line(&mut line)?
+                {
+                    return Err(Corrupt);
+                }
+                return Ok(DeltaFormat::Verified);
+            }
+            Err(_) => return Err(Corrupt),
+        };
         if record.generation <= base || record.generation < previous || record.generation > end {
-            return Err(PoolError::InvalidPoolState(
-                "invalid metadata delta generation".into(),
-            ));
+            return Err(Corrupt);
         }
         previous = record.generation;
-        records.push(record);
+        if !legacy {
+            crc = crc32_update(crc, &line);
+            count += 1;
+        }
+        on_record(record).map_err(Record)?;
+        if !next_line(&mut line)? {
+            return if legacy && previous == end { Ok(DeltaFormat::Legacy) } else { Err(Corrupt) };
+        }
     }
-    if previous != end {
-        return Err(PoolError::InvalidPoolState(
-            "incomplete metadata delta journal".into(),
-        ));
-    }
-    Ok(records)
 }
 
 fn snapshots(dir: &Path) -> std::io::Result<Vec<(u64, PathBuf)>> {
@@ -815,8 +1362,19 @@ fn snapshots(dir: &Path) -> std::io::Result<Vec<(u64, PathBuf)>> {
     Ok(generations)
 }
 
-fn rotate(dir: &Path) -> std::io::Result<u64> {
-    let generations = snapshots(dir)?;
+fn rotate(
+    conn: &Connection,
+    meta_dir: &Path,
+    dir: &Path,
+    mask: Option<&PayloadMask>,
+) -> Result<u64> {
+    let mut generations = snapshots(dir)?;
+    generations.retain(|(generation, path)| {
+        fs::File::open(path)
+            .map_err(PoolError::from)
+            .and_then(|file| verify_snapshot(conn, meta_dir, *generation, file, mask))
+            .is_ok()
+    });
     for (_, path) in generations.iter().skip(2) {
         // The old snapshot must stop being a rebuild candidate durably before
         // its recovery log can be reclaimed. On Windows sync_parent is a no-op.

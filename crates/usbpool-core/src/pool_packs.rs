@@ -1,7 +1,7 @@
 use super::scrub::scrub_lane;
 use super::*;
 use crate::meta::{SmallPackEntry, SmallPackRecord};
-use crate::pack::{self, PackFile, HEADER_LEN};
+use crate::pack::{self, verify_pack_entry, DecodedPack, PackFile, HEADER_LEN};
 
 const SMALL_PACK_TARGET_RAW_BYTES: usize = 4 * 1024 * 1024;
 const SMALL_PACK_BACKPRESSURE_FILES: u64 = 2000;
@@ -9,8 +9,8 @@ const SMALL_PACK_BACKPRESSURE_BYTES: u64 = 128 * 1024 * 1024;
 const SMALL_PACK_MIN_BATCH_BYTES: u64 = 512 * 1024;
 const SMALL_PACK_MAX_IDLE_NS: i64 = 300_000_000_000;
 const WRITE_THROUGH_PACK_GRACE_NS: i64 = 2_000_000_000;
-// Each TOC entry takes at least 42 bytes, so this can fill a pack even with tiny files.
-const CANDIDATE_LIMIT: usize = 100 * 1024;
+const MAX_PACK_ENTRIES: usize = 100 * 1024;
+pub(super) const PACK_CANDIDATE_PAGE_SIZE: usize = 128;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackProtectionStatus {
@@ -34,7 +34,7 @@ pub struct PackReReplicationReport {
 
 #[derive(Default)]
 pub(super) struct PackLoad {
-    result: Mutex<Option<Result<Arc<Vec<u8>>>>>,
+    result: Mutex<Option<Result<Arc<DecodedPack>>>>,
     ready: Condvar,
 }
 
@@ -69,7 +69,7 @@ impl PackLoadGuard {
         self.loads.changed.notify_all();
     }
 
-    fn finish(mut self, result: &Result<Arc<Vec<u8>>>) {
+    fn finish(mut self, result: &Result<Arc<DecodedPack>>) {
         *self.load.result.lock().unwrap() =
             Some(result.as_ref().map(Arc::clone).map_err(copy_pack_error));
         self.unregister();
@@ -90,7 +90,7 @@ impl Drop for PackLoadGuard {
 }
 
 pub(super) enum PackBuffer {
-    Cached(Arc<Vec<u8>>),
+    Cached(Arc<DecodedPack>),
     Loading(Arc<PackLoad>),
     Leader(SmallPackRecord, PackLoadGuard),
 }
@@ -111,8 +111,10 @@ impl Drop for PackingFiles<'_> {
 }
 
 #[cfg(test)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PackTestEvent {
+    CandidateRows(usize),
+    CandidateClones(usize),
     Read,
     Write,
     JoinRead,
@@ -205,8 +207,12 @@ impl Shared {
     }
 
     fn re_replicate_pack(&self, meta: &mut MetaStore, pack: SmallPackRecord) -> Result<()> {
+        let entries = meta.list_pack_entries(pack.pack_id)?;
+        let verify = |decoded: &DecodedPack| {
+            entries.iter().try_for_each(|&entry| verify_pack_entry(&decoded.toc, entry).map(|_| ()))
+        };
         let bytes = self.backend.read_pack(pack.disk_idx, pack.pack_id)?;
-        self.validate_pack(pack, bytes.clone())?;
+        verify(&pack::verify_pack_bytes(pack, bytes.clone(), self.payload_mask.as_ref())?)?;
         let disk = self
             .writable_pack_members()
             .filter(|&disk| disk != pack.disk_idx as usize)
@@ -218,6 +224,7 @@ impl Shared {
             .backend
             .write_pack(disk, pack.pack_id, Arc::new(bytes))
             .and_then(|()| self.decode_pack_copy(pack, disk))
+            .and_then(|decoded| verify(&decoded))
             .and_then(|_| meta.set_pack_replica(pack.pack_id, disk));
         self.placement.lock().unwrap().refreshed_at = None;
         if let Err(error) = &result {
@@ -266,7 +273,7 @@ impl Shared {
         ))
     }
 
-    fn load_pack_buffer(&self, buffer: PackBuffer) -> Result<Arc<Vec<u8>>> {
+    fn load_pack_buffer(&self, buffer: PackBuffer) -> Result<Arc<DecodedPack>> {
         let (record, guard) = match buffer {
             PackBuffer::Cached(raw) => return Ok(raw),
             PackBuffer::Loading(load) => {
@@ -298,7 +305,7 @@ impl Shared {
         result
     }
 
-    fn read_pack_buffer(&self, record: SmallPackRecord) -> Result<Arc<Vec<u8>>> {
+    fn read_pack_buffer(&self, record: SmallPackRecord) -> Result<Arc<DecodedPack>> {
         #[cfg(test)]
         self.pack_test_event(PackTestEvent::Read);
         self.decode_pack_copy(record, record.disk_idx).or_else(|error| {
@@ -309,12 +316,9 @@ impl Shared {
         })
     }
 
-    fn decode_pack_copy(&self, record: SmallPackRecord, disk: u32) -> Result<Arc<Vec<u8>>> {
-        self.validate_pack(record, self.backend.read_pack(disk, record.pack_id)?)
-    }
-
-    fn validate_pack(&self, record: SmallPackRecord, bytes: Vec<u8>) -> Result<Arc<Vec<u8>>> {
-        pack::verify_pack_bytes(record, bytes, self.payload_mask.as_ref(), |_| Ok(()))
+    fn decode_pack_copy(&self, record: SmallPackRecord, disk: u32) -> Result<Arc<DecodedPack>> {
+        let bytes = self.backend.read_pack(disk, record.pack_id)?;
+        Ok(Arc::new(pack::verify_pack_bytes(record, bytes, self.payload_mask.as_ref())?))
     }
 
     pub(super) fn scrub_pack_item(
@@ -327,8 +331,8 @@ impl Shared {
     ) -> Result<bool> {
         let verify = |disk| {
             let bytes = self.backend.read_pack(disk, pack.pack_id)?;
-            self.validate_pack(pack, bytes.clone())?;
-            Ok::<_, PoolError>(bytes)
+            let decoded = pack::verify_pack_bytes(pack, bytes.clone(), self.payload_mask.as_ref())?;
+            Ok::<_, PoolError>((bytes, decoded))
         };
         let (primary, replica) = match pack.replica_disk_idx {
             Some(disk)
@@ -341,21 +345,19 @@ impl Shared {
             }
             replica => (verify(pack.disk_idx), replica.map(|disk| (disk, verify(disk)))),
         };
-        if primary.is_ok() && replica.as_ref().is_none_or(|(_, result)| result.is_ok()) {
-            report.packs_checked += 1;
-            return Ok(true);
-        }
-        if repair && cancel.load(Ordering::Acquire) {
+        let repair_copy = repair && (primary.is_err()
+            || replica.as_ref().is_some_and(|(_, result)| result.is_err()));
+        if repair_copy && cancel.load(Ordering::Acquire) {
             return Ok(false);
         }
 
-        let _mutation = repair.then(|| self.mutations.write().unwrap());
-        let mut state = if repair {
+        let _mutation = repair_copy.then(|| self.mutations.write().unwrap());
+        let mut state = if repair_copy {
             self.lock_scrub_repair()?
         } else {
             self.lock_open()?
         };
-        if repair && cancel.load(Ordering::Acquire) {
+        if repair_copy && cancel.load(Ordering::Acquire) {
             return Ok(false);
         }
 
@@ -377,18 +379,30 @@ impl Shared {
             return Ok(true);
         }
 
+        let entries = state.meta().list_pack_entries(pack.pack_id)?;
+        let verify_entries = |(bytes, decoded): (Vec<u8>, DecodedPack)| {
+            for &entry in &entries {
+                verify_pack_entry(&decoded.toc, entry)?;
+            }
+            Ok(bytes)
+        };
+        let primary = primary.and_then(verify_entries);
+        let replica = replica.map(|(disk, result)| (disk, result.and_then(verify_entries)));
         let result = match (primary, replica) {
-            (Ok(bytes), Some((disk, Err(_)))) if repair => {
+            (Ok(bytes), Some((disk, Err(_)))) if repair_copy => {
                 self.backend.repair_pack(disk, pack.pack_id, bytes)
             }
-            (Err(_), Some((_, Ok(bytes)))) if repair => {
+            (Err(_), Some((_, Ok(bytes)))) if repair_copy => {
                 self.backend.repair_pack(pack.disk_idx, pack.pack_id, bytes)
             }
             (Ok(_), Some((_, Err(error)))) | (Err(error), None | Some((_, Ok(_)))) => Err(error),
             (Err(primary), Some((_, Err(replica)))) => Err(PoolError::InvalidPoolState(
                 format!("both copies failed ({primary}, {replica})"),
             )),
-            (Ok(_), None | Some((_, Ok(_)))) => unreachable!(),
+            (Ok(_), None | Some((_, Ok(_)))) => {
+                report.packs_checked += 1;
+                return Ok(true);
+            }
         };
         if repair && result.is_err() && cancel.load(Ordering::Acquire) {
             return Ok(false);
@@ -546,143 +560,147 @@ impl Shared {
         } else {
             grace_ns
         });
-        let (disk_files, disk_bytes) = if only.is_none() {
-            state.meta().count_unpacked_small_files(stripe)?
-        } else {
-            (0, 0)
-        };
+        let dirty_count = state.tail_cache.dirty_count() as u64;
+        let dirty_bytes = state.tail_cache.dirty_bytes();
         let pressure = state.urgent
-            || state.tail_cache.dirty_bytes() >= self.ram_cap / 2
+            || dirty_bytes >= self.ram_cap / 2
             || (self.stage_cap == 0 && self.ram_used_bytes(&state) >= self.ram_cap / 2)
             || (!fast_write_through
-                && ((self.stage_cap == 0 && disk_files > 0)
-                    || backpressure(
-                        disk_files + state.tail_cache.dirty_count() as u64,
-                        disk_bytes.saturating_add(state.tail_cache.dirty_bytes()),
-                    )));
-        let eligible = |id| {
-            !state.packing_files.contains(&id)
-                && (only == Some(id) || !state.mutating_files.contains(&id))
-                && !state.has_ram_dirty(id)
-                && (force || (!state.open_handles.contains_key(&id)
-                    && (pressure || fast_write_through || state.tail_backoff.get(&id)
-                        .is_none_or(|backoff| backoff.next_eligible_at <= Instant::now()))))
-        };
+                && (backpressure(dirty_count, dirty_bytes)
+                    || (only.is_none() && state.meta().has_pack_backlog(
+                        stripe,
+                        if self.stage_cap == 0 {
+                            1
+                        } else {
+                            SMALL_PACK_BACKPRESSURE_FILES - dirty_count + 1
+                        },
+                        SMALL_PACK_BACKPRESSURE_BYTES - dirty_bytes + 1,
+                    )?)));
         let include_recent = force || pressure || fast_write_through;
-        let mut candidates = Vec::new();
-        let ram_ids = only.into_iter().chain(state.tail_cache.dirty_ids().rev().filter(|_| only.is_none()));
-        for id in ram_ids.filter(|&id| eligible(id)) {
-            if !state.tail_cache.peek(id).is_some_and(|entry| entry.dirty) {
-                continue;
-            }
-            let node = state.meta().entry(id)?;
-            if node.tier == FileTier::Normal && node.size % stripe > 0
-                && (include_recent || node.modified_ns.max(node.last_write_ns) <= cutoff)
-            {
-                candidates.push((node.clone(), true));
-            }
-        }
-        if disk_files > 0 {
-            for id in state.meta().list_pack_candidates(
-                stripe, if include_recent { i64::MAX } else { cutoff }, CANDIDATE_LIMIT,
-            )? {
-                if eligible(id) && !state.tail_cache.peek(id).is_some_and(|entry| entry.dirty)
-                    && !state.pending_files.contains_key(&id)
+        let disk_cutoff = if include_recent { i64::MAX } else { cutoff };
+        let aged = |node: &FileEntry| {
+            let last_write = if node.last_write_ns == 0 { node.modified_ns } else { node.last_write_ns };
+            last_write <= cutoff
+        };
+        #[cfg(not(test))]
+        let page_size = PACK_CANDIDATE_PAGE_SIZE;
+        #[cfg(test)]
+        let page_size = self.pack_candidate_page_size.load(Ordering::Relaxed).max(1);
+
+        let select = |aged_only: bool| -> Result<_> {
+            let mut selected = Vec::new();
+            let mut raw_len = pack::TOC_HEADER_LEN;
+            let mut add = |id, from_ram: bool| -> Result<bool> {
+                if state.packing_files.contains(&id)
+                    || (only != Some(id) && state.mutating_files.contains(&id))
+                    || state.has_ram_dirty(id)
+                    || (!force && (state.open_handles.contains_key(&id)
+                        || (!pressure && !fast_write_through && state.tail_backoff.get(&id)
+                            .is_some_and(|backoff| backoff.next_eligible_at > Instant::now()))))
                 {
-                    candidates.push((state.meta().entry(id)?.clone(), false));
+                    return Ok(false);
+                }
+                if !from_ram && (state.tail_cache.peek(id).is_some_and(|entry| entry.dirty)
+                    || (only.is_none() && state.pending_files.contains_key(&id))
+                    || state.meta().get_small_pack_entry(id)?.is_some())
+                {
+                    return Ok(false);
+                }
+                let node = state.meta().entry(id)?;
+                let tail_len = node.size % stripe;
+                if node.tier != FileTier::Normal || tail_len == 0
+                    || (!include_recent && node.modified_ns.max(node.last_write_ns) > cutoff)
+                    || (aged_only && !aged(node))
+                    || (!from_ram && state.meta().lost_ranges(id).iter().any(|&(start, len)| {
+                        (node.size - tail_len).max(start) < node.size.min(start + len)
+                    }))
+                {
+                    return Ok(false);
+                }
+                let path = state.meta().node_path(id)?;
+                if path.len() > u16::MAX as usize {
+                    return if force {
+                        Err(PoolError::InvalidPoolState("path too long for pack TOC".into()))
+                    } else {
+                        Ok(false)
+                    };
+                }
+                let file = PackFile {
+                    file_id: id,
+                    write_gen: 0,
+                    modified_ns: node.modified_ns,
+                    file_offset: node.size - tail_len,
+                    path,
+                    data: Vec::new(),
+                };
+                let raw_size = file.raw_len() + tail_len as usize;
+                if !selected.is_empty() && raw_len + raw_size > SMALL_PACK_TARGET_RAW_BYTES {
+                    return Ok(true);
+                }
+                raw_len += raw_size;
+                selected.push((node, from_ram, file));
+                Ok(raw_len >= SMALL_PACK_TARGET_RAW_BYTES || selected.len() >= MAX_PACK_ENTRIES)
+            };
+
+            if let Some(id) = only {
+                add(id, state.tail_cache.peek(id).is_some_and(|entry| entry.dirty))?;
+                return Ok((selected, false));
+            }
+            for id in state.tail_cache.dirty_ids().rev() {
+                if add(id, true)? {
+                    return Ok((selected, true));
                 }
             }
-        } else if let Some(id) = only.filter(|&id| eligible(id)) {
-            let node = state.meta().entry(id)?;
-            if node.tier == FileTier::Normal && node.size % stripe > 0
-                && state.meta().get_small_pack_entry(id)?.is_none()
-                && !state.tail_cache.peek(id).is_some_and(|entry| entry.dirty)
-            {
-                candidates.push((node.clone(), false));
-            }
-        }
-        let tail_is_lost = |state: &State, node: &FileEntry| {
-            let full_end = node.size / stripe * stripe;
-            state.meta().lost_ranges(node.id).iter().any(|&(start, len)| {
-                full_end.max(start) < node.size.min(start + len)
-            })
-        };
-        if !force && !pressure && !self.pack_short_grace {
-            if fast_write_through {
-                // Only packable tails count toward bypassing the per-file grace.
-                let mut eligible_bytes = 0;
-                for (node, from_ram) in &candidates {
-                    if (*from_ram || !tail_is_lost(&state, node))
-                        && state.meta().node_path(node.id)?.len() <= u16::MAX as usize
-                    {
-                        eligible_bytes += node.size % stripe;
-                        if eligible_bytes >= SMALL_PACK_MIN_BATCH_BYTES {
-                            break;
-                        }
+            let mut after = None;
+            loop {
+                let page = state.meta().pack_candidates_page(stripe, disk_cutoff, page_size, after)?;
+                #[cfg(test)]
+                self.pack_test_event(PackTestEvent::CandidateRows(page.len()));
+                after = page.last().copied();
+                let last_page = page.len() < page_size;
+                for candidate in page {
+                    if add(candidate.id, false)? {
+                        return Ok((selected, true));
                     }
                 }
-                if eligible_bytes < SMALL_PACK_MIN_BATCH_BYTES {
-                    // Copy tools can set the mtime independently of the last data write.
-                    candidates.retain(|(node, _)| {
-                        let last_write = if node.last_write_ns == 0 {
-                            node.modified_ns
-                        } else {
-                            node.last_write_ns
-                        };
-                        last_write <= cutoff
-                    });
+                if last_page {
+                    return Ok((selected, false));
                 }
-            } else {
-                let small_batch_ready =
-                    candidates.iter().map(|(node, _)| node.size % stripe).sum::<u64>()
-                        >= SMALL_PACK_MIN_BATCH_BYTES
-                    || candidates.iter().any(|(node, _)| {
-                        now.saturating_sub(node.modified_ns.max(node.last_write_ns))
-                            >= SMALL_PACK_MAX_IDLE_NS
-                    });
-                if !small_batch_ready {
+            }
+        };
+
+        let (mut selected, full) = select(false)?;
+        if !force && !pressure && !self.pack_short_grace {
+            let eligible_bytes = selected.iter().map(|(node, _, _)| node.size % stripe).sum::<u64>();
+            if eligible_bytes < SMALL_PACK_MIN_BATCH_BYTES {
+                if fast_write_through {
+                    // Copy tools can set the mtime independently of the last data write.
+                    if full {
+                        selected = select(true)?.0;
+                    } else {
+                        selected.retain(|(node, _, _)| aged(node));
+                    }
+                } else if !selected.iter().any(|(node, _, _)| {
+                    now.saturating_sub(node.modified_ns.max(node.last_write_ns)) >= SMALL_PACK_MAX_IDLE_NS
+                }) {
                     return Ok(false);
                 }
             }
         }
-
-        let mut files = Vec::new();
-        let mut raw_len = pack::TOC_HEADER_LEN;
-        for (node, from_ram) in candidates {
-            if !from_ram && tail_is_lost(&state, &node) {
-                continue;
-            }
-            let path = state.meta().node_path(node.id)?;
-            if path.len() > u16::MAX as usize {
-                if force {
-                    return Err(PoolError::InvalidPoolState("path too long for pack TOC".into()));
-                }
-                continue;
-            }
-            let mut file = PackFile {
-                file_id: node.id,
-                write_gen: 0,
-                modified_ns: node.modified_ns,
-                file_offset: node.size / stripe * stripe,
-                path,
-                data: Vec::new(),
-            };
-            let raw_size = file.raw_len() + (node.size % stripe) as usize;
-            if !files.is_empty() && raw_len + raw_size > SMALL_PACK_TARGET_RAW_BYTES {
-                break;
-            }
-            if from_ram {
-                self.flush_pending(&mut state, Some(node.id), false)?;
-            }
-            if from_ram {
-                file.data.clone_from(&state.tail_cache.peek(node.id).unwrap().data);
-            }
-            let tail_meta = state.meta().local_tail(node.id);
-            raw_len += raw_size;
-            files.push((node, from_ram, file, tail_meta));
-        }
+        let mut files: Vec<_> = selected.into_iter()
+            .map(|(node, from_ram, file)| (node.clone(), from_ram, file, None))
+            .collect();
+        #[cfg(test)]
+        self.pack_test_event(PackTestEvent::CandidateClones(files.len()));
         if files.is_empty() {
             return Ok(false);
+        }
+        for (node, from_ram, file, tail_meta) in &mut files {
+            if *from_ram {
+                self.flush_pending(&mut state, Some(node.id), false)?;
+                file.data.clone_from(&state.tail_cache.peek(node.id).unwrap().data);
+            }
+            *tail_meta = state.meta().local_tail(node.id);
         }
         let pins = self.pin_files(&mut state, files.iter().map(|(node, _, _, _)| node.id));
         drop(state);
@@ -787,10 +805,10 @@ impl Shared {
             drop(state);
 
             let raw = self.load_pack_buffer(buffer)?;
-            let toc = pack::parse_toc(&raw)?;
+            let verified = entries.iter().map(|(entry, _, _)| verify_pack_entry(&raw.toc, *entry))
+                .collect::<Result<Vec<_>>>()?;
             if record.total_count == 0 {
-                let total_count = toc.len() as u64;
-                let total_bytes = toc.iter().map(|entry| entry.data_len as u64).sum();
+                let (total_count, total_bytes) = raw.toc.totals();
                 self.state.lock().unwrap().meta()
                     .backfill_pack_totals(record.pack_id, total_count, total_bytes)?;
                 if record.live_count >= total_count
@@ -800,14 +818,11 @@ impl Shared {
                 }
             }
             let mut pin = Some(pin);
-            for (entry, modified_ns, path) in entries {
+            for ((entry, modified_ns, path), item) in entries.into_iter().zip(verified) {
                 let path = if path.len() <= u16::MAX as usize {
                     path
                 } else {
-                    toc.binary_search_by_key(&entry.offset_in_pack, |item| item.data_offset)
-                        .ok()
-                        .map(|i| toc[i].path.to_owned())
-                        .ok_or_else(|| invalid_pack_index(record.pack_id))?
+                    item.path.to_string()
                 };
                 let file = PackFile {
                     file_id: entry.file_id,
@@ -815,7 +830,7 @@ impl Shared {
                     modified_ns,
                     file_offset: entry.file_offset,
                     path,
-                    data: entry_data(&raw, entry)?.to_vec(),
+                    data: raw.raw[item.offset_in_pack..][..item.len].to_vec(),
                 };
                 if !files.is_empty() && raw_len + file.raw_len() > SMALL_PACK_TARGET_RAW_BYTES {
                     break 'packs;
@@ -886,7 +901,7 @@ impl Shared {
         &self,
         id: u64,
         files: &[PackFile],
-    ) -> Result<(SmallPackRecord, Vec<SmallPackEntry>, Arc<Vec<u8>>)> {
+    ) -> Result<(SmallPackRecord, Vec<SmallPackEntry>, Arc<DecodedPack>)> {
         let packed = pack::encode(
             id,
             files,
@@ -894,6 +909,7 @@ impl Shared {
             self.compression_level,
             self.payload_mask.as_ref(),
         )?;
+        let decoded = Arc::new(DecodedPack::new(packed.raw)?);
         let (disk, replica_disk_idx) = {
             let mut placement = self.placement.lock().unwrap();
             self.refresh_placement(&mut placement)?;
@@ -988,7 +1004,7 @@ impl Shared {
                 write_gen: file.write_gen,
             })
             .collect();
-        Ok((record, entries, packed.raw))
+        Ok((record, entries, decoded))
     }
 }
 
@@ -1023,10 +1039,9 @@ fn invalid_pack_index(id: u64) -> PoolError {
     PoolError::InvalidPoolState(format!("invalid index or lengths for pack {id}"))
 }
 
-fn entry_data(raw: &[u8], entry: SmallPackEntry) -> Result<&[u8]> {
-    raw.get(entry.offset_in_pack..)
-        .and_then(|data| data.get(..entry.len))
-        .ok_or_else(|| invalid_pack_index(entry.pack_id))
+fn entry_data(pack: &DecodedPack, entry: SmallPackEntry) -> Result<&[u8]> {
+    let item = verify_pack_entry(&pack.toc, entry)?;
+    Ok(&pack.raw[item.offset_in_pack..][..item.len])
 }
 
 pub(super) fn cleanup_empty_packs(meta: &mut MetaStore, backend: &FsDiskBackend) -> Result<()> {

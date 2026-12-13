@@ -11,7 +11,7 @@ use lru::LruCache;
 
 use crate::io::{read_positioned, write_positioned};
 use crate::mask::{DOMAIN_STAGE, PayloadMask};
-use crate::meta::remove_if_present;
+use crate::meta::{remove_if_present, StripeExtent};
 use crate::pack::crc32_update;
 
 const VERIFIED_CACHE_CAP_BYTES: usize = 16 * 1024 * 1024;
@@ -30,6 +30,23 @@ pub(crate) struct DirtyEntry {
     pub write_gen: u64,
     pub crc32: Option<u32>,
     pub dirty_since: Instant,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CleanStageEntry {
+    pub source: StripeExtent,
+    pub write_gen: u64,
+    pub crc32: u32,
+}
+
+impl CleanStageEntry {
+    pub(crate) fn checksum(pool_id: &str, (id, idx): StripeKey, write_gen: u64, data: &[u8]) -> u32 {
+        Self::bind_generation(stripe_checksum(pool_id, id, idx, data), write_gen)
+    }
+
+    pub(crate) fn bind_generation(crc32: u32, write_gen: u64) -> u32 {
+        !crc32_update(!crc32, &write_gen.to_le_bytes())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -151,6 +168,29 @@ impl StageStore {
     ) -> io::Result<bool> {
         self.read(id, idx * stripe_size as u64, buf)?;
         Ok(stripe_checksum(pool_id, id, idx, buf) == expected)
+    }
+
+    pub(crate) fn read_clean_slice(
+        &mut self,
+        pool_id: &str,
+        key: StripeKey,
+        stripe_size: usize,
+        entry: CleanStageEntry,
+        within: usize,
+        out: &mut [u8],
+    ) -> io::Result<bool> {
+        let mut buf = std::mem::take(&mut self.verify_buf);
+        buf.resize(stripe_size, 0);
+        let (id, idx) = key;
+        let result = self.read(id, idx * stripe_size as u64, &mut buf).map(|()| {
+            let valid = CleanStageEntry::checksum(pool_id, key, entry.write_gen, &buf) == entry.crc32;
+            if valid {
+                out.copy_from_slice(&buf[within..][..out.len()]);
+            }
+            valid
+        });
+        self.verify_buf = buf;
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
