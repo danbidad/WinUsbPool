@@ -76,7 +76,7 @@ export const previewConfig: Config = {
   mount_root: '%LOCALAPPDATA%\\winusbpool\\mounts',
   backup_root: '%LOCALAPPDATA%\\winusbpool\\backups',
   theme: 'dark',
-  language: 'ko',
+  language: 'auto',
   close_action: 'ask',
   launch_on_startup: false,
   pools: [pool, archive, media],

@@ -9,7 +9,7 @@ use tauri::{
 use crate::{
     commands,
     config::RegisteredPool,
-    i18n::{is_ko, t},
+    i18n::{current_language, t, t_for},
     log::{log, Level},
     state::{AppState, RecoverLock},
     Result,
@@ -79,15 +79,15 @@ fn tray_menu_entries(
     pools: &[RegisteredPool],
     mounted: &BTreeSet<String>,
     draining: &BTreeSet<String>,
-    korean: bool,
+    language: &str,
     expired: bool,
 ) -> Vec<TrayMenuEntry> {
     use TrayMenuEntry::Separator;
 
-    let label = |ko: &'static str, en: &'static str| if korean { ko } else { en };
+    let label = |ko: &'static str, en: &'static str| t_for(language, ko, en);
     let mut entries = vec![TrayMenuEntry::item(
         "show",
-        label("열기", "Open WinUsbPool"),
+        label("열기", "Open WinUsbPool").into_owned(),
         true,
     )];
     let mut mounted_count = 0;
@@ -110,11 +110,11 @@ fn tray_menu_entries(
         if is_mounted {
             mounted_count += 1;
             let point = &pool.mount_point;
-            let open_label = if korean {
-                format!("탐색기에서 {point} 열기")
-            } else {
-                format!("Open {point} in File Explorer")
-            };
+            let open_label = label(
+                "탐색기에서 {point} 열기",
+                "Open {point} in File Explorer",
+            )
+            .replace("{point}", point);
             entries.push(TrayMenuEntry::item(
                 format!("open:{}", pool.pool_id),
                 open_label,
@@ -126,7 +126,7 @@ fn tray_menu_entries(
         entries.push(Separator);
         entries.push(TrayMenuEntry::item(
             "unmount_all",
-            label("모두 안전 언마운트", "Safely unmount all"),
+            label("모두 안전 언마운트", "Safely unmount all").into_owned(),
             true,
         ));
     }
@@ -136,7 +136,8 @@ fn tray_menu_entries(
         label(
             "완전 종료 (모두 안전 언마운트)",
             "Quit completely (safely unmount all)",
-        ),
+        )
+        .into_owned(),
         true,
     ));
     entries
@@ -155,7 +156,7 @@ pub fn refresh_tray_menu(app: &AppHandle) -> tauri::Result<()> {
         &config.pools,
         &mounted,
         &draining,
-        is_ko(),
+        current_language(),
         commands::is_usage_expired(),
     ) {
         match entry {
@@ -360,7 +361,7 @@ mod tests {
         let draining = BTreeSet::from(["photos".into()]);
         let item = TrayMenuEntry::item;
         assert_eq!(
-            tray_menu_entries(&pools, &mounted, &draining, false, false),
+            tray_menu_entries(&pools, &mounted, &draining, "en", false),
             vec![
                 item("show", "Open WinUsbPool", true),
                 Separator,
@@ -389,7 +390,7 @@ mod tests {
         let draining = BTreeSet::from(["photos".into()]);
         let item = TrayMenuEntry::item;
         assert_eq!(
-            tray_menu_entries(&pools, &mounted, &draining, true, false),
+            tray_menu_entries(&pools, &mounted, &draining, "ko", false),
             vec![
                 item("show", "열기", true),
                 Separator,
@@ -407,7 +408,7 @@ mod tests {
     fn tray_without_registered_pools_shows_open_and_quit() {
         // The shared actions are available even before the user registers a pool.
         assert_eq!(
-            tray_menu_entries(&[], &BTreeSet::new(), &BTreeSet::new(), true, false),
+            tray_menu_entries(&[], &BTreeSet::new(), &BTreeSet::new(), "ko", false),
             vec![
                 TrayMenuEntry::item("show", "열기", true),
                 Separator,
@@ -421,7 +422,7 @@ mod tests {
         let pools = [pool("media", "Media", "Y:"), pool("photos", "Photos", "Z:")];
         let mounted = BTreeSet::from(["media".into(), "photos".into()]);
         assert_eq!(
-            tray_menu_entries(&pools, &mounted, &BTreeSet::new(), false, true),
+            tray_menu_entries(&pools, &mounted, &BTreeSet::new(), "en", true),
             vec![
                 TrayMenuEntry::item("show", "Open WinUsbPool", true),
                 Separator,

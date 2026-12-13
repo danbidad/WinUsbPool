@@ -1,5 +1,5 @@
 export type Theme = 'system' | 'dark' | 'light';
-export type Language = 'auto' | 'ko' | 'en';
+export type Language = 'auto' | 'en' | 'ko' | 'ja' | 'zh-CN' | 'es' | 'de' | 'fr';
 export type RaidMode = 'raid0' | 'raid5';
 export type MountMode = 'disk' | 'network';
 export type View = 'dashboard' | 'volumes' | 'settings';

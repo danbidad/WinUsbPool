@@ -1,14 +1,45 @@
 import type { Language, Theme } from './types';
+import ja from '../../locales/ja.json';
+import zhCN from '../../locales/zh-CN.json';
+import es from '../../locales/es.json';
+import de from '../../locales/de.json';
+import fr from '../../locales/fr.json';
 
-let locale: 'ko' | 'en' = 'ko';
+export type Locale = Exclude<Language, 'auto'>;
+
+const dictionaries: Record<Exclude<Locale, 'en' | 'ko'>, Record<string, string>> = {
+  ja,
+  'zh-CN': zhCN,
+  es,
+  de,
+  fr,
+};
+
+let locale: Locale = 'en';
+
+export function resolveSystemLocale(systemLanguage?: string | null): Locale {
+  if (!systemLanguage) return 'en';
+  const primary = systemLanguage.trim().toLowerCase().replace(/_/g, '-').split(/[.-]/)[0];
+  switch (primary) {
+    case 'ko': return 'ko';
+    case 'ja': return 'ja';
+    case 'zh': return 'zh-CN';
+    case 'es': return 'es';
+    case 'de': return 'de';
+    case 'fr': return 'fr';
+    default: return 'en';
+  }
+}
 
 export function setLocale(language: Language, systemLanguage = navigator.language): void {
-  locale = language === 'auto' ? (systemLanguage.toLowerCase().startsWith('ko') ? 'ko' : 'en') : language;
+  locale = language === 'auto' ? resolveSystemLocale(systemLanguage) : language;
   document.documentElement.lang = locale;
 }
 
 export function t(ko: string, en: string): string {
-  return locale === 'ko' ? ko : en;
+  if (locale === 'ko') return ko;
+  if (locale === 'en') return en;
+  return dictionaries[locale][en] ?? en;
 }
 
 export function themeOptions(selected: Theme): string {
@@ -22,7 +53,12 @@ export function themeOptions(selected: Theme): string {
 export function languageOptions(selected: Language): string {
   return [
     ['auto', t('시스템 언어', 'System language')],
-    ['ko', '한국어'],
     ['en', 'English'],
+    ['ko', '한국어'],
+    ['ja', '日本語'],
+    ['zh-CN', '简体中文'],
+    ['es', 'Español'],
+    ['de', 'Deutsch'],
+    ['fr', 'Français'],
   ].map(([value, label]) => `<option value="${value}" ${value === selected ? 'selected' : ''}>${label}</option>`).join('');
 }

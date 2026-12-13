@@ -50,7 +50,7 @@ use crate::{
     clock::{format_ymd, local_datetime},
     config::{default_ram_cache_mb, GuiConfig, MountMode, RegisteredPool, MIB},
     diagnostics, fallible,
-    i18n::{is_ko, resolved_language, set_language, t},
+    i18n::{current_language, is_ko, is_supported_language, resolved_language, set_language, t},
     log::{log, Level, LogEntry},
     mount_stderr,
     state::{recover_poison, ActiveMount, AppState, Job, RecoverLock, SpaceSnapshot},
@@ -225,7 +225,8 @@ pub async fn save_config(app: AppHandle, settings: Settings) -> Result<GuiConfig
         let previous_language = state.config().language;
         let saved = save_config_inner(&state, settings)?;
         let language = resolved_language(&saved.language);
-        let language_changed = saved.language != previous_language || is_ko() != (language == "ko");
+        let language_changed =
+            saved.language != previous_language || current_language() != language;
         set_language(language);
         log(
             &app,
@@ -249,7 +250,7 @@ fn save_config_inner(state: &AppState, settings: Settings) -> Result<GuiConfig> 
     if !matches!(settings.theme.as_str(), "system" | "dark" | "light") {
         return Err(t("지원하지 않는 테마예요.", "Unsupported theme.").into_owned());
     }
-    if !matches!(settings.language.as_str(), "auto" | "ko" | "en") {
+    if !is_supported_language(&settings.language) {
         return Err(t("지원하지 않는 언어예요.", "Unsupported language.").into_owned());
     }
     if !matches!(settings.close_action.as_str(), "ask" | "tray" | "exit") {
