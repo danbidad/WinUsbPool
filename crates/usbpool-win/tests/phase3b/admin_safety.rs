@@ -223,6 +223,7 @@ fn mixed_destructive_operations_preflight_before_mounting_for_each_format_operat
     let invalid_merge_disk = || AdminOp::MergeDiskExfat {
         target: ReviewedDisk {
             disk_number: u32::MAX,
+            disk_path: None,
             volumes: Vec::new(),
             storage_paths: Vec::new(),
         },
@@ -291,6 +292,7 @@ fn failed_single_merge_disk_operation_skips_a_following_mount() {
             AdminOp::MergeDiskExfat {
                 target: ReviewedDisk {
                     disk_number: u32::MAX,
+                    disk_path: None,
                     volumes: Vec::new(),
                     storage_paths: Vec::new(),
                 },

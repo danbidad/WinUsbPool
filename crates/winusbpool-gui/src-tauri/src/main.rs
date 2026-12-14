@@ -3,6 +3,7 @@
 #[cfg(test)]
 #[path = "../build_date.rs"]
 mod build_date;
+mod autoplay;
 mod clock;
 mod commands;
 mod config;
@@ -91,6 +92,18 @@ fn main() -> std::process::ExitCode {
             set_language(resolved_language(&state.config().language));
             app.manage(state);
             app.manage(updater::UpdaterState::default());
+            if let Some(window) = app.get_webview_window("main") {
+                if let Ok(hwnd) = window.hwnd() {
+                    let hwnd = windows::Win32::Foundation::HWND(hwnd.0 as *mut std::ffi::c_void);
+                    if let Err(error) = app.state::<state::AppState>().autoplay.attach_window(hwnd)
+                    {
+                        diagnostics::log(
+                            "autoplay",
+                            format_args!("window subclass install failed: {error}"),
+                        );
+                    }
+                }
+            }
             log(
                 app.handle(),
                 Level::Info,
@@ -156,6 +169,7 @@ fn main() -> std::process::ExitCode {
             commands::list_volumes,
             commands::reset_volume_assignment,
             commands::inspect_volume_data,
+            commands::cleanup_orphan_usbpool_dir,
             commands::inspect_disk_data,
             commands::switch_volume_to_folder,
             commands::restore_volume_to_letter,

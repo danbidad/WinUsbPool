@@ -30,6 +30,8 @@ fn volume(guid: &str) -> VolumeInfo {
         has_media: true,
         is_system_protected: false,
         protection_reason: None,
+        disk_only: false,
+        disk_path: None,
         pool_membership: None,
     }
 }
@@ -52,6 +54,7 @@ fn inventory_for(guid: &str) -> ProtectionInventory {
             cim_volume(guid, false),
         )]),
         protected_disk_numbers: HashSet::new(),
+        disks: Vec::new(),
     }
 }
 
@@ -114,6 +117,7 @@ fn merge_eligibility_blocks_protected_disk_or_volume_and_allows_safe_removable_m
             cim_volume(SYSTEM_GUID, true),
         )]),
         protected_disk_numbers: HashSet::new(),
+        disks: Vec::new(),
     };
     assert_eq!(
         protected_volume.disk_merge_block_reason(7, &system_group),
@@ -277,4 +281,42 @@ fn guid_matching_compares_all_guid_fields() {
     let different = GUID::from_u128(0xebd0a0a2_b9e5_4433_87c0_68b6b72699c6);
     assert!(guid_eq(&expected, &same));
     assert!(!guid_eq(&expected, &different));
+}
+
+#[test]
+fn disk_only_usb_rejects_single_volume_mutation_and_checks_disk_flags_for_merge() {
+    let mut disk_only = volume("disk:15");
+    disk_only.disk_number = Some(15);
+    disk_only.partition_number = None;
+    disk_only.disk_only = true;
+    disk_only.disk_path = Some(r"\\?\usbstor#disk&test".into());
+    disk_only.bus_type = BusKind::Usb;
+    disk_only.filesystem = "GPT".into();
+    disk_only.free_bytes = 0;
+
+    assert!(disk_only.ensure_mutable().is_err());
+    assert!(disk_only.ensure_formattable().is_err());
+
+    let mut inventory = inventory_for(DATA_GUID);
+    inventory.disks.push(CimDisk {
+        number: 15,
+        friendly_name: "Linux USB".into(),
+        bus_type: "USB".into(),
+        size: 16_000_000_000,
+        partition_style: "GPT".into(),
+        number_of_partitions: 2,
+        operational_status: "Online".into(),
+        is_system: false,
+        is_boot: false,
+        is_read_only: false,
+        is_offline: false,
+        path: r"\\?\usbstor#disk&test".into(),
+    });
+    assert_eq!(inventory.disk_merge_block_reason(15, &[&disk_only]), None);
+
+    inventory.disks[0].is_read_only = true;
+    assert_eq!(
+        inventory.disk_merge_block_reason(15, &[&disk_only]),
+        Some("the disk is read-only or offline")
+    );
 }

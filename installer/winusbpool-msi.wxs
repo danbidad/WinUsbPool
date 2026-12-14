@@ -183,6 +183,14 @@
                 </RegistryKey>
                 {{/each~}}
             </Component>
+            <Component Id="CancelAutoPlayRegistration" Guid="6F3E8E2A-8C44-4B79-B61A-2B9D4C5E71A3" Win64="$(var.Win64)">
+                <RegistryValue Root="HKLM"
+                               Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers\CancelAutoplay\CLSID"
+                               Name="a7c4d1b2-9e53-4f86-b2c1-3d8e5f9a6042"
+                               Type="string"
+                               Value=""
+                               KeyPath="yes" />
+            </Component>
             <Component Id="Path" Guid="{{path_component_guid}}" Win64="$(var.Win64)">
                 <File Id="Path" Source="{{main_binary_path}}" KeyPath="yes" Checksum="yes"/>
                 {{#each file_associations as |association| ~}}{{#each association.ext as |ext| ~}}
@@ -266,6 +274,7 @@
                 Absent="disallow">
 
             <ComponentRef Id="RegistryEntries"/>
+            <ComponentRef Id="CancelAutoPlayRegistration"/>
 
             {{#each resource_file_ids as |resource_file_id| ~}}
                 <ComponentRef Id="{{ resource_file_id }}"/>

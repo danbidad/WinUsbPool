@@ -57,12 +57,15 @@ export type Volume = {
   has_media: boolean;
   is_system_protected: boolean;
   protection_reason: string | null;
+  disk_only?: boolean;
+  disk_path?: string | null;
   pool_membership: { pool_id: string; pool_name: string; member_id: number } | null;
 };
 export type DataReport = {
   root: string;
   fingerprint: string;
   has_usbpool_dir: boolean;
+  has_pool_manifest?: boolean;
   user_file_count: number;
   user_dir_count: number;
   user_total_bytes: number;
@@ -82,6 +85,8 @@ export interface DiskDataReport {
   product_name: string;
   volumes: DiskVolumeDataReport[];
   has_usbpool_dir: boolean;
+  has_pool_manifest?: boolean;
+  orphan_usbpool_volume_guids?: string[];
   total_user_file_count: number;
   total_user_dir_count: number;
   total_user_bytes: number;
@@ -108,7 +113,7 @@ export type Space = {
 export type PoolDetail = {
   pool: RegisteredPool;
   raid_mode?: RaidMode | null;
-  status?: 'mounted' | 'offline' | 'draining';
+  status?: 'mounted' | 'mounting' | 'offline' | 'draining';
   masking: boolean | null;
   space: Space | null;
   error?: string;
@@ -116,7 +121,7 @@ export type PoolDetail = {
   faulted?: boolean;
   reserve_percent?: number;
 };
-export type PoolStatus = 'mounted' | 'offline' | 'draining' | 'faulted' | 'checking';
+export type PoolStatus = 'mounted' | 'mounting' | 'offline' | 'draining' | 'faulted' | 'checking';
 export type PoolSnapshot = { detail?: PoolDetail; sample?: Telemetry; drain?: Drain };
 export type LogEntry = { ts_ms: number; level: 'info' | 'warn' | 'error' | 'canceled'; message: string };
 export type Telemetry = {

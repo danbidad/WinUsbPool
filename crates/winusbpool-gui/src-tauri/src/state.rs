@@ -1,10 +1,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     os::windows::fs::MetadataExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, MutexGuard, PoisonError, TryLockError,
+        mpsc, Arc, Mutex, MutexGuard, PoisonError, TryLockError,
     },
     thread,
     time::{Duration, Instant},
@@ -17,6 +17,7 @@ use usbpool_fs::MountedPool;
 use usbpool_win::hotplug::{HotplugEvent, HotplugWatcher};
 
 use crate::{
+    autoplay::{AutoPlayGuard, AutoPlaySuppressor},
     commands,
     config::{GuiConfig, RegisteredPool},
     fallible,
@@ -58,13 +59,44 @@ pub struct AppState {
     config: Mutex<GuiConfig>,
     config_path: PathBuf,
     pub mounts: Mutex<BTreeMap<String, ActiveMount>>,
+    pub mounting: Mutex<BTreeSet<String>>,
     pub draining: Mutex<BTreeSet<String>>,
     pub operation: Mutex<()>,
+    active_operation: Mutex<Option<String>>,
     pub exiting: AtomicBool,
     pub exit_ready: AtomicBool,
     pub watcher: Mutex<Option<HotplugWatcher>>,
+    pub autoplay: AutoPlaySuppressor,
     pub logs: Mutex<VecDeque<LogEntry>>,
     jobs: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
+}
+
+pub struct OperationGuard<'a> {
+    state: &'a AppState,
+    _guard: MutexGuard<'a, ()>,
+}
+
+impl std::fmt::Debug for OperationGuard<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperationGuard").finish_non_exhaustive()
+    }
+}
+
+impl Drop for OperationGuard<'_> {
+    fn drop(&mut self) {
+        *self.state.active_operation.lock_recover() = None;
+    }
+}
+
+pub struct MountingGuard<'a> {
+    state: &'a AppState,
+    pool_id: String,
+}
+
+impl Drop for MountingGuard<'_> {
+    fn drop(&mut self) {
+        self.state.mounting.lock_recover().remove(&self.pool_id);
+    }
 }
 
 impl AppState {
@@ -80,11 +112,14 @@ impl AppState {
             config: Mutex::new(config),
             config_path,
             mounts: Mutex::default(),
+            mounting: Mutex::default(),
             draining: Mutex::default(),
             operation: Mutex::default(),
+            active_operation: Mutex::default(),
             exiting: AtomicBool::default(),
             exit_ready: AtomicBool::default(),
             watcher: Mutex::default(),
+            autoplay: AutoPlaySuppressor::new(),
             logs: Mutex::default(),
             jobs: Mutex::default(),
         }
@@ -133,20 +168,55 @@ impl AppState {
             })
     }
 
-    pub fn begin_operation(&self) -> Result<MutexGuard<'_, ()>> {
+    pub fn suppress_autoplay(&self) -> AutoPlayGuard {
+        self.autoplay.hold()
+    }
+
+    pub fn begin_operation(&self) -> Result<OperationGuard<'_>> {
+        self.begin_operation_inner(None)
+    }
+
+    pub fn begin_operation_named(&self, label: impl Into<String>) -> Result<OperationGuard<'_>> {
+        self.begin_operation_inner(Some(label.into()))
+    }
+
+    fn begin_operation_inner(&self, label: Option<String>) -> Result<OperationGuard<'_>> {
         let guard = match self.operation.try_lock() {
             Ok(guard) => guard,
             Err(TryLockError::Poisoned(error)) => recover_poison(&self.operation, error),
             Err(TryLockError::WouldBlock) => {
+                if let Some(active) = self.active_operation.lock_recover().clone() {
+                    return Err(if crate::i18n::is_ko() {
+                        format!("현재 {active} 작업이 진행 중이에요.")
+                    } else {
+                        format!("{active} is currently in progress.")
+                    });
+                }
                 return Err(t(
                     "다른 저장소 작업이 진행 중이에요.",
                     "Another storage operation is in progress.",
                 )
-                .into_owned())
+                .into_owned());
             }
         };
         self.ensure_not_exiting()?;
-        Ok(guard)
+        *self.active_operation.lock_recover() = label;
+        Ok(OperationGuard {
+            state: self,
+            _guard: guard,
+        })
+    }
+
+    pub fn is_operation_busy(&self) -> bool {
+        matches!(self.operation.try_lock(), Err(TryLockError::WouldBlock))
+    }
+
+    pub fn begin_mounting(&self, pool_id: &str) -> MountingGuard<'_> {
+        self.mounting.lock_recover().insert(pool_id.to_owned());
+        MountingGuard {
+            state: self,
+            pool_id: pool_id.to_owned(),
+        }
     }
 
     pub(crate) fn ensure_not_exiting(&self) -> Result<()> {
@@ -280,11 +350,46 @@ pub struct MemberSnapshot {
     pub hidden: Option<bool>,
 }
 
+fn member_root_attributes_with_timeout(
+    root: &Path,
+    timeout: Duration,
+    read_attributes: impl FnOnce(&Path) -> Option<u32> + Send + 'static,
+) -> Option<u32> {
+    static PENDING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+    struct PendingRoot(PathBuf);
+    impl Drop for PendingRoot {
+        fn drop(&mut self) {
+            PENDING.lock_recover().remove(&self.0);
+        }
+    }
+
+    // A timed-out filesystem call may still be running. Repeated samples must
+    // not start more workers for the same root until that call returns.
+    if !PENDING.lock_recover().insert(root.to_owned()) {
+        return None;
+    }
+    let pending = PendingRoot(root.to_owned());
+    let (sender, receiver) = mpsc::channel();
+    thread::Builder::new()
+        .name("winusbpool-member-attributes".into())
+        .spawn(move || {
+            let attributes = read_attributes(&pending.0);
+            drop(pending);
+            let _ = sender.send(attributes);
+        })
+        .ok()?;
+    receiver.recv_timeout(timeout).ok().flatten()
+}
+
 impl From<MemberSpace> for MemberSnapshot {
     fn from(member: MemberSpace) -> Self {
-        let attrs = std::fs::metadata(&member.root)
-            .ok()
-            .map(|meta| meta.file_attributes());
+        let attrs =
+            member_root_attributes_with_timeout(&member.root, Duration::from_secs(2), |root| {
+                std::fs::metadata(root)
+                    .ok()
+                    .map(|meta| meta.file_attributes())
+            });
         Self {
             member_id: member.member_id,
             state: match member.state {
@@ -353,6 +458,48 @@ struct Telemetry {
     space: Option<SpaceSnapshot>,
 }
 
+fn telemetry_rates(
+    previous: &PoolStatsSnapshot,
+    current: &PoolStatsSnapshot,
+    elapsed_secs: f64,
+) -> (f64, f64, f64) {
+    let elapsed = elapsed_secs.max(0.001);
+    let rate = |delta| delta as f64 / elapsed / 1_000_000.0;
+    let usb_write = current
+        .disks
+        .iter()
+        .zip(&previous.disks)
+        .fold(0_u64, |write, (new, old)| {
+            write.saturating_add(new.bytes_written.saturating_sub(old.bytes_written))
+        });
+    (
+        rate(
+            current
+                .client_bytes_read
+                .saturating_sub(previous.client_bytes_read),
+        ),
+        rate(
+            current
+                .client_bytes_written
+                .saturating_sub(previous.client_bytes_written),
+        ),
+        rate(usb_write),
+    )
+}
+
+fn sample_space(
+    is_faulted: impl Fn() -> bool,
+    volume_space: impl FnOnce() -> Option<VolumeSpace>,
+) -> (Option<SpaceSnapshot>, bool) {
+    let already_faulted = is_faulted();
+    if already_faulted {
+        return (None, true);
+    }
+    let space = volume_space().map(SpaceSnapshot::from);
+    let faulted = is_faulted() || space.is_none();
+    (space, faulted)
+}
+
 fn sample(app: &AppHandle) {
     let state = app.state::<AppState>();
     let engines: Vec<_> = state
@@ -364,8 +511,8 @@ fn sample(app: &AppHandle) {
     for (pool_id, engine) in engines {
         let now = Instant::now();
         let stats = engine.stats();
-        let space = engine.volume_space().ok().map(SpaceSnapshot::from);
-        let faulted = engine.is_faulted() || space.is_none();
+        let (space, faulted) =
+            sample_space(|| engine.is_faulted(), || engine.volume_space().ok());
         let mut mounts = state.mounts.lock_recover();
         let Some(active) = mounts
             .get_mut(&pool_id)
@@ -374,49 +521,13 @@ fn sample(app: &AppHandle) {
             continue;
         };
         let previous = &active.previous;
-        let elapsed = now
-            .duration_since(active.sampled_at)
-            .as_secs_f64()
-            .max(0.001);
-        let rate = |delta| delta as f64 / elapsed / 1_000_000.0;
-        let (usb_read, usb_write) = stats.disks.iter().zip(&previous.disks).fold(
-            (0_u64, 0_u64),
-            |(read, write), (new, old)| {
-                (
-                    read.saturating_add(new.bytes_read.saturating_sub(old.bytes_read)),
-                    write.saturating_add(new.bytes_written.saturating_sub(old.bytes_written)),
-                )
-            },
-        );
+        let elapsed = now.duration_since(active.sampled_at).as_secs_f64();
+        let (read_mbps, write_mbps, destage_mbps) = telemetry_rates(previous, &stats, elapsed);
         let data = Telemetry {
             pool_id: pool_id.clone(),
-            read_mbps: rate(
-                usb_read
-                    .saturating_add(
-                        stats
-                            .tail_bytes_read
-                            .saturating_sub(previous.tail_bytes_read),
-                    )
-                    .saturating_add(
-                        stats
-                            .stage_bytes_read
-                            .saturating_sub(previous.stage_bytes_read),
-                    ),
-            ),
-            write_mbps: rate(
-                usb_write
-                    .saturating_add(
-                        stats
-                            .tail_bytes_written
-                            .saturating_sub(previous.tail_bytes_written),
-                    )
-                    .saturating_add(
-                        stats
-                            .stage_bytes_written
-                            .saturating_sub(previous.stage_bytes_written),
-                    ),
-            ),
-            destage_mbps: rate(usb_write),
+            read_mbps,
+            write_mbps,
+            destage_mbps,
             ram_cache_cap_bytes: stats.ram_cache_cap_bytes,
             ram_dirty_bytes: stats.ram_dirty_bytes,
             ram_clean_bytes: stats.ram_clean_bytes,
@@ -511,6 +622,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn member_root_attributes_times_out_without_starting_duplicate_lookup() {
+        let temp = tempfile::tempdir().unwrap();
+        let (release, wait_for_release) = mpsc::channel::<()>();
+        let (started, wait_for_start) = mpsc::channel();
+        let attrs = member_root_attributes_with_timeout(
+            temp.path(),
+            Duration::from_millis(20),
+            move |_| {
+                started.send(()).unwrap();
+                let _ = wait_for_release.recv();
+                Some(0x2002)
+            },
+        );
+        assert_eq!(attrs, None);
+        wait_for_start.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let duplicate = Arc::new(AtomicBool::new(false));
+        let worker_started = Arc::clone(&duplicate);
+        let attrs =
+            member_root_attributes_with_timeout(temp.path(), Duration::from_secs(2), move |_| {
+                worker_started.store(true, Ordering::Release);
+                Some(0x2002)
+            });
+        assert_eq!(attrs, None);
+        assert!(!duplicate.load(Ordering::Acquire));
+        drop(release);
+    }
+
+    #[test]
+    fn telemetry_skips_space_probe_for_already_faulted_pool() {
+        let (space, faulted) = sample_space(|| true, || panic!("faulted pool was probed"));
+        assert!(space.is_none());
+        assert!(faulted);
+    }
+
+    #[test]
     fn load_preserves_legacy_pool_registrations() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("gui-config.json");
@@ -573,5 +720,78 @@ mod tests {
             state.begin_operation().unwrap_err().as_str(),
             "WinUsbPool을 종료하고 있어요." | "WinUsbPool is shutting down."
         ));
+    }
+
+    #[test]
+    fn named_operation_reports_active_name_and_mounting_guard_cleans_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = AppState::new(GuiConfig::default(), temp.path().join("gui-config.json"));
+
+        let guard = state.begin_operation_named("UsbPool 자동 마운트").unwrap();
+        assert!(state.is_operation_busy());
+        let busy = state.begin_operation().unwrap_err();
+        assert!(busy.contains("UsbPool 자동 마운트"), "{busy}");
+        drop(guard);
+        assert!(!state.is_operation_busy());
+        assert!(state.begin_operation().is_ok());
+
+        {
+            let _mounting = state.begin_mounting("pool-1");
+            assert!(state.mounting.lock_recover().contains("pool-1"));
+        }
+        assert!(!state.mounting.lock_recover().contains("pool-1"));
+    }
+
+    #[test]
+    fn telemetry_rates_separate_client_io_from_internal_destage_io() {
+        let previous = PoolStatsSnapshot {
+            disks: vec![
+                usbpool_core::DiskStatsSnapshot {
+                    bytes_read: 1_000_000,
+                    bytes_written: 2_000_000,
+                    ..Default::default()
+                },
+                usbpool_core::DiskStatsSnapshot {
+                    bytes_read: 500_000,
+                    bytes_written: 1_000_000,
+                    ..Default::default()
+                },
+            ],
+            stage_bytes_read: 10_000_000,
+            stage_bytes_written: 10_000_000,
+            tail_bytes_read: 1_000_000,
+            tail_bytes_written: 1_000_000,
+            client_bytes_read: 5_000_000,
+            client_bytes_written: 20_000_000,
+            ..Default::default()
+        };
+        let current = PoolStatsSnapshot {
+            disks: vec![
+                usbpool_core::DiskStatsSnapshot {
+                    bytes_read: 4_000_000,
+                    bytes_written: 12_000_000,
+                    ..Default::default()
+                },
+                usbpool_core::DiskStatsSnapshot {
+                    bytes_read: 2_500_000,
+                    bytes_written: 6_000_000,
+                    ..Default::default()
+                },
+            ],
+            // Internal stage destaging reads and writes must not show up as client reads
+            // or double-count client writes.
+            stage_bytes_read: 25_000_000,
+            stage_bytes_written: 30_000_000,
+            tail_bytes_read: 2_000_000,
+            tail_bytes_written: 3_000_000,
+            client_bytes_read: 5_000_000,
+            client_bytes_written: 40_000_000,
+            ..Default::default()
+        };
+
+        let (read_mbps, write_mbps, destage_mbps) = telemetry_rates(&previous, &current, 2.0);
+        assert_eq!(read_mbps, 0.0);
+        assert_eq!(write_mbps, 10.0);
+        assert_eq!(destage_mbps, 7.5);
     }
 }

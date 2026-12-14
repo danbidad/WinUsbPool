@@ -3,7 +3,7 @@ import { t } from '../i18n';
 import type { PoolSnapshot, RegisteredPool, Volume } from '../types';
 
 export function formattable(volume: Volume): boolean {
-  return volume.has_media && !volume.is_system_protected && !volume.pool_membership
+  return volume.has_media && !volume.is_system_protected && !volume.pool_membership && !volume.disk_only
     && (volume.drive_type === 'Removable' || volume.bus_type === 'Usb');
 }
 
@@ -37,6 +37,8 @@ function mergeBlockText(reason: string): string {
       return t('미디어를 사용할 수 없어요.', 'Media is unavailable.');
     case 'the disk contains a volume that is neither USB nor removable':
       return t('디스크에 USB나 이동식 장치로 인식되지 않는 볼륨이 있어요.', 'The disk contains a volume that is neither USB nor removable.');
+    case 'the disk is read-only or offline':
+      return t('디스크가 읽기 전용이거나 오프라인 상태예요.', 'The disk is read-only or offline.');
     case 'remove all volumes on the disk from their pools before formatting':
       return t('포맷하기 전에 이 디스크의 모든 볼륨을 소속 풀에서 제거해 주세요.', 'Remove all volumes on the disk from their pools before formatting.');
     default:
@@ -51,7 +53,7 @@ function isPoolUnmounted(snap: PoolSnapshot): boolean {
 function volumeRow(v: Volume, partitionCount: number, preview: boolean, pools: RegisteredPool[],
   snapshot: (poolId: string) => PoolSnapshot, hasOfflinePool: boolean, columns: string[]): string {
   const editable = formattable(v);
-  const switchable = v.has_media && !v.is_system_protected;
+  const switchable = v.has_media && !v.is_system_protected && !v.disk_only;
   const membership = v.pool_membership;
   const owner = membership && pools.some(p => p.pool_id === membership.pool_id) ? snapshot(membership.pool_id) : undefined;
   const ownerLocked = owner !== undefined && !isPoolUnmounted(owner);
@@ -62,13 +64,14 @@ function volumeRow(v: Volume, partitionCount: number, preview: boolean, pools: R
     : '';
   const addHint = hasOfflinePool ? '' : t('멤버를 추가하려면 오프라인 상태인 풀이 있어야 해요.',
     'At least one pool must be offline to add a member.');
-  const diskInfo = v.disk_number != null && partitionCount >= 2
+  const diskInfo = v.disk_number != null && (partitionCount >= 2 || v.disk_only)
     ? t(`디스크 ${v.disk_number} · 파티션 ${partitionCount}개 · 전체 ${size(v.disk_total_bytes)}`,
         `Disk ${v.disk_number} · ${partitionCount} partitions · ${size(v.disk_total_bytes)} total`)
     : '';
   const status = membership
     ? membershipBadge(membership, pools)
     : v.is_system_protected ? badge(t('보호됨', 'Protected'), 'amber')
+      : v.disk_only ? badge(t('Windows 볼륨 없음', 'No Windows volume'), 'amber')
       : v.has_media ? badge(t('미할당', 'Unassigned'), 'emerald') : badge(t('미디어 없음', 'No media'));
   return `<tr class="volume-row" role="row">
     <td role="cell"><strong>${html(volumeName(v))}</strong><div class="small muted">${html(v.product_name)}</div>
@@ -77,12 +80,13 @@ function volumeRow(v: Volume, partitionCount: number, preview: boolean, pools: R
       ${switchable ? button(v.drive_letter ? t('폴더 마운트', 'Mount in folder') : t('문자 복원', 'Restore letter'),
         v.drive_letter ? 'folder' : 'restore', v.volume_guid, 'mini', preview || ownerLocked, ownerHint) : ''}</td>
     <td role="cell" data-label="${columns[2]}"><div>${html(v.filesystem || '—')}</div>
+      ${v.disk_only ? `<div class="small muted">${t('Linux 등 Windows 미인식 포맷', 'Unrecognized by Windows (e.g. Linux)')}</div>` : ''}
       ${editable ? button(isExfat(v) ? t('데이터 지우기', 'Clear data') : t('exFAT 포맷', 'Format as exFAT'),
         'format', v.volume_guid, 'mini danger', preview) : ''}
       ${v.can_merge_disk_format && v.disk_number != null ? `<div>${button(t('합쳐서 exFAT 포맷', 'Merge and format as exFAT'),
         'merge-disk', String(v.disk_number), 'mini danger', preview)}</div>` : ''}
       ${v.merge_block_reason ? `<div class="small muted">${html(mergeBlockText(v.merge_block_reason))}</div>` : ''}</td>
-    <td role="cell" data-label="${columns[3]}"><span class="mono">${v.has_media ? size(v.total_bytes) : '—'}</span>${v.has_media
+    <td role="cell" data-label="${columns[3]}"><span class="mono">${v.has_media ? size(v.total_bytes) : '—'}</span>${v.has_media && !v.disk_only
       ? `<div class="small muted">${t('여유', 'Free')} ${size(v.free_bytes)}</div>` : ''}</td>
     <td role="cell" data-label="${columns[4]}">${status}
       ${v.protection_reason ? `<div class="small muted">${html(v.protection_reason)}</div>` : ''}

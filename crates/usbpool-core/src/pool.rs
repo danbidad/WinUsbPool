@@ -5,7 +5,7 @@ use std::num::NonZeroUsize;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Condvar, LockResult, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
+    mpsc, Arc, Condvar, LockResult, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -16,12 +16,12 @@ use uuid::Uuid;
 use crate::compress::{self, CompressAdaptiveState, StoredCodec};
 use crate::config::{
     validate_geometry, validate_ram_cache, validate_speed_limit_percent, validate_stage_cache,
-    validate_v3, APP_DATA_DIR, FORMAT_VERSION, MAX_PACK_REPLICATION, MIN_PACK_REPLICATION,
+    validate_v3, APP_DATA_DIR, DEFAULT_MEMBER_IO_TIMEOUT_MS, DEFAULT_MEMBER_PROBE_TIMEOUT_MS, FORMAT_VERSION, MAX_PACK_REPLICATION, MIN_PACK_REPLICATION,
 };
 use crate::device_id::{inspect_member_devices_with_overrides, resolve_member_identity};
 use crate::error::member_io;
 use crate::io::{
-    rename_durable, shard_path, CompactRange, DiskBackend, FsDiskBackend, PendingIo,
+    member_timeout, rename_durable, shard_path, CompactRange, DiskBackend, FsDiskBackend, PendingIo,
     UsbSpeedLimitConfig,
 };
 use crate::layout::{DiskReadOp, DiskWriteOp};
@@ -341,7 +341,7 @@ pub struct PoolEngine {
 
 struct Lifecycle {
     worker: Option<JoinHandle<()>>,
-    member_locks: Vec<fs::File>,
+    member_locks: Vec<Arc<fs::File>>,
     shutdown_error: Option<String>,
     shutdown_report: ShutdownReport,
 }
@@ -387,22 +387,30 @@ struct Shared {
     stripe_size: u64,
     active_members: usize,
     backend: FsDiskBackend,
+    member_locks: BTreeMap<usize, Weak<fs::File>>,
     faulted: Arc<AtomicBool>,
     cancel_compaction: Arc<AtomicBool>,
     destage_buffers: Mutex<Vec<Vec<u8>>>,
     // Lock before State, and release State before touching member logs.
     recovery_log_lock: Mutex<()>,
     state: Mutex<State>,
+    stats_refresh: Mutex<()>,
+    #[cfg(test)]
+    member_probe_hook: Mutex<Option<Arc<dyn Fn(usize) + Send + Sync>>>,
     changed: Condvar,
 }
 
 struct PlacementState {
     capacity: CapacityPlacement,
     hub_groups: BTreeMap<u32, u32>,
+    last_hub: Option<u32>,
     refreshed_at: Option<Instant>,
     pack_write_pending: bool,
     stripe_writes_pending: usize,
+    space_revision: u64,
     shared_bytes_pending: BTreeMap<u32, u64>,
+    shard_append_offsets: HashMap<(u64, usize), u64>,
+    shard_offsets_epoch: u64,
     #[cfg(debug_assertions)]
     test_space: bool,
 }
@@ -462,6 +470,7 @@ struct State {
     checkpoint_generation: i64,
     metadata_backup: MetadataBackupSchedule,
     mutating_files: BTreeSet<u64>,
+    concurrent_writes: HashMap<u64, usize>,
     pending_deletes: BTreeSet<u64>,
     pending_files: BTreeMap<u64, PendingFile>,
     // New stripes are written to stage immediately. Overwrites of indexed
@@ -793,6 +802,29 @@ impl MutationIds {
     }
 }
 
+struct ConcurrentFileWrite<'a> {
+    shared: &'a Shared,
+    file_id: u64,
+    active: bool,
+    _mutation: RwLockReadGuard<'a, ()>,
+}
+
+impl Drop for ConcurrentFileWrite<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut state = self.shared.state.lock().unwrap();
+        if let Some(count) = state.concurrent_writes.get_mut(&self.file_id) {
+            *count -= 1;
+            if *count == 0 {
+                state.concurrent_writes.remove(&self.file_id);
+            }
+        }
+        self.shared.changed.notify_all();
+    }
+}
+
 struct FileMutation<'a> {
     shared: &'a Shared,
     ids: MutationIds,
@@ -872,6 +904,16 @@ struct PendingFile {
 }
 
 impl State {
+    fn stats_queue_key(&self) -> StatsQueueKey {
+        StatsQueueKey {
+            write_gen: self.write_gen,
+            dirty_stripes: self.dirty.len(),
+            destaged_stripes: self.destaged.len(),
+            dirty_tails: self.tail_cache.dirty_count(),
+            tail_revision: self.tail_stats_rev,
+        }
+    }
+
     fn queue_directory_state(&mut self, entry: &FileEntry) {
         self.directory_recovery_pending.push_back((entry.id, RecoveryOperation::DirCreate(
             DirectoryState {
@@ -991,6 +1033,10 @@ impl State {
     fn publish_data_change(&mut self, id: u64) {
         *self.data_epoch.entry(id).or_default() += 1;
         self.reads.pop(&id);
+    }
+
+    pub(super) fn is_file_mutating(&self, id: u64) -> bool {
+        self.mutating_files.contains(&id) || self.concurrent_writes.contains_key(&id)
     }
 
     fn checked_extent(&self, id: u64, idx: u64) -> Result<Option<StripeExtent>> {
@@ -1608,6 +1654,8 @@ impl PoolEngine {
                 .usb_speed_cool_delay_ms_override
                 .map_or(defaults.idle_cool_delay, Duration::from_millis),
         };
+        let member_locks: Vec<_> = member_locks.into_iter().map(Arc::new).collect();
+        let weak_member_locks: Vec<_> = member_locks.iter().map(Arc::downgrade).collect();
         let backend = FsDiskBackend::with_members_and_speed_limit(
             &members,
             Arc::clone(&faulted),
@@ -1616,6 +1664,9 @@ impl PoolEngine {
             usb3_flags,
             speed_config,
             Some(&manifest.pool_id),
+            opts.member_io_timeout_override
+                .unwrap_or(Duration::from_millis(DEFAULT_MEMBER_IO_TIMEOUT_MS)),
+            &weak_member_locks,
         )?;
         let size = manifest.stripe_size as u64;
         let payload_mask = manifest
@@ -1730,10 +1781,14 @@ impl PoolEngine {
             placement: Mutex::new(PlacementState {
                 capacity: placement,
                 hub_groups: BTreeMap::new(),
+                last_hub: None,
                 refreshed_at: Some(Instant::now()),
                 pack_write_pending: false,
                 stripe_writes_pending: 0,
+                space_revision: 0,
                 shared_bytes_pending: BTreeMap::new(),
+                shard_append_offsets: HashMap::new(),
+                shard_offsets_epoch: 0,
                 #[cfg(debug_assertions)]
                 test_space: false,
             }),
@@ -1779,6 +1834,7 @@ impl PoolEngine {
             stripe_size: size,
             active_members: active,
             backend,
+            member_locks: members.iter().map(|member| member.0 as usize).zip(weak_member_locks).collect(),
             faulted,
             cancel_compaction: Arc::new(AtomicBool::new(false)),
             destage_buffers: Mutex::new(Vec::new()),
@@ -1815,6 +1871,7 @@ impl PoolEngine {
                 tail_backoff: HashMap::new(),
                 packing_files: BTreeSet::new(),
                 mutating_files: BTreeSet::new(),
+                concurrent_writes: HashMap::new(),
                 data_epoch: HashMap::new(),
                 pending_deletes: BTreeSet::new(),
                 pending_files: BTreeMap::new(),
@@ -1849,8 +1906,17 @@ impl PoolEngine {
                 physical_stats_rev: 0,
                 tail_stats_rev: 0,
             }),
+            stats_refresh: Mutex::new(()),
+            #[cfg(test)]
+            member_probe_hook: Mutex::new(None),
             changed: Condvar::new(),
         });
+        let weak = Arc::downgrade(&shared);
+        shared.backend.set_on_fault(Arc::new(move || {
+            if let Some(shared) = weak.upgrade() {
+                shared.changed.notify_all();
+            }
+        }));
         if !read_only {
             let roots = shared.backup_roots();
             let mut state = shared.state.lock().unwrap();
@@ -1984,15 +2050,27 @@ impl PoolEngine {
     }
 
     pub fn read_at(&self, file_id: u64, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let count = self
+            .shared
+            .observe(self.shared.read_at(file_id, offset, buf))?;
         self.shared
-            .observe(self.shared.read_at(file_id, offset, buf))
+            .backend
+            .stats_counters()
+            .record_client_read(count as u64);
+        Ok(count)
     }
 
     /// Read available data without rejecting ranges where rebuild lost the latest write.
     /// Bytes in those ranges may be from an older USB copy or zero-filled if absent.
     pub fn read_stale_at(&self, id: u64, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let count = self
+            .shared
+            .observe(self.shared.read_at_inner(id, offset, buf, false))?;
         self.shared
-            .observe(self.shared.read_at_inner(id, offset, buf, false))
+            .backend
+            .stats_counters()
+            .record_client_read(count as u64);
+        Ok(count)
     }
 
     /// Defer background tail packing while a writable handle is open.
@@ -2036,6 +2114,28 @@ impl PoolEngine {
         write_to_eof: bool,
         constrained_io: bool,
     ) -> Result<(usize, FileEntry)> {
+        let stripe = self.shared.stripe();
+        if self.shared.mode == CacheMode::WriteThrough
+            && !write_to_eof
+            && !constrained_io
+            && !data.is_empty()
+            && offset.is_multiple_of(stripe)
+            && (data.len() as u64).is_multiple_of(stripe)
+        {
+            if let Some((_guard, state, entry)) = self
+                .shared
+                .try_begin_concurrent_write_through(file_id, offset, data.len() as u64)?
+            {
+                let entry = self.shared.observe(
+                    self.shared.write_through_concurrent(state, entry, offset, data),
+                )?;
+                self.shared
+                    .backend
+                    .stats_counters()
+                    .record_client_write(data.len() as u64);
+                return Ok((data.len(), entry));
+            }
+        }
         let (mut mutation, mut state) = self.shared.begin_file_mutation_one(file_id)?;
         let entry = state.meta().stat_id(file_id)?;
         require_file(&entry)?;
@@ -2059,6 +2159,10 @@ impl PoolEngine {
             &data[..count],
             target,
         ))?;
+        self.shared
+            .backend
+            .stats_counters()
+            .record_client_write(count as u64);
         Ok((count, entry))
     }
 
@@ -2201,7 +2305,13 @@ impl PoolEngine {
             }
             if source.kind == NodeKind::Directory {
                 // Descendant writes and packs can record their paths while State is unlocked.
-                for &id in state.packing_files.union(&state.mutating_files) {
+                for id in state
+                    .packing_files
+                    .iter()
+                    .chain(&state.mutating_files)
+                    .chain(state.concurrent_writes.keys())
+                    .copied()
+                {
                     let mut node = match state.meta().entry(id) {
                         Ok(node) => node,
                         Err(PoolError::NotFound) => continue,
@@ -2371,10 +2481,11 @@ impl PoolEngine {
 
     pub fn volume_space(&self) -> Result<VolumeSpace> {
         self.shared.observe((|| {
+            let members = self.shared.probe_member_space(true)?;
             let mut ledger = self.shared.space_reservations.lock().unwrap();
             ledger.expire();
             let held = ledger.held_bytes(None, None);
-            let (mut volume, capacity) = self.reservation_space(&held)?;
+            let (mut volume, capacity) = self.reservation_space(members, &held)?;
             volume.reserved_write_bytes = sum_space_bytes(&held);
             if !self.is_degraded() {
                 let stripe = self.shared.stripe();
@@ -2400,9 +2511,8 @@ impl PoolEngine {
     ) -> Result<u64> {
         validate_size(additional_logical_bytes)?;
         let (size, hints) = self.write_hint_costs(file_id, file_path_hint_len)?;
-        let (_, capacity) = self
-            .shared
-            .observe(self.reservation_space(&BTreeMap::new()))?;
+        let members = self.shared.observe(self.shared.probe_member_space(true))?;
+        let (_, capacity) = self.reservation_space(members, &BTreeMap::new())?;
         let stripe = self.shared.stripe();
         let stripes = append_stripe_count(size, additional_logical_bytes, stripe);
         let plan = self.plan_reservation(capacity.clone(), stripes, &hints);
@@ -2491,9 +2601,11 @@ impl PoolEngine {
         };
         let (size, hints) = self.shared.observe(self.write_hint_costs(file_id, None))?;
         self.shared.observe((|| {
+            let members = self.shared.probe_member_space(true)?;
             let mut ledger = self.shared.space_reservations.lock().unwrap();
             ledger.expire();
-            let (volume, capacity) = self.reservation_space(&ledger.held_bytes(previous, None))?;
+            let (volume, capacity) =
+                self.reservation_space(members, &ledger.held_bytes(previous, None))?;
             if additional_logical_bytes > volume.physical_usable_free_bytes {
                 return Err(write_space_error(additional_logical_bytes));
             }
@@ -2550,6 +2662,7 @@ impl PoolEngine {
         file_id: Option<u64>,
         path_len: Option<usize>,
     ) -> Result<(u64, BTreeMap<u32, u64>)> {
+        self.shared.ensure_healthy()?;
         let (size, path_len) = if let Some(id) = file_id {
             self.with_meta(|meta| {
                 let entry = meta.stat_id(id)?;
@@ -2585,34 +2698,11 @@ impl PoolEngine {
 
     fn reservation_space(
         &self,
+        mut members: Vec<MemberSpace>,
         held: &BTreeMap<u32, u64>,
     ) -> Result<(VolumeSpace, CapacityPlacement)> {
-        let check_manifests = || {
-            for (id, root, state) in &self.members {
-                if *state != MemberState::Active {
-                    continue;
-                }
-                let index = *id as usize;
-                if !root
-                    .join(MANIFEST_NAME)
-                    .try_exists()
-                    .map_err(|err| member_io(index, err))?
-                {
-                    return Err(member_io(
-                        index,
-                        std::io::Error::new(
-                            std::io::ErrorKind::NotConnected,
-                            "member manifest missing",
-                        ),
-                    ));
-                }
-            }
-            Ok(())
-        };
-        check_manifests()?;
+        self.shared.ensure_healthy()?;
         let placement = self.shared.placement.lock().unwrap();
-        let mut members = measure_member_space(&self.members, self.manifest.reserve_percent)?;
-        check_manifests()?;
         let mut capacity = placement.capacity.clone();
         let mut limits = Vec::new();
         for (member, available) in members
@@ -2668,8 +2758,13 @@ impl PoolEngine {
     }
 
     pub fn stats(&self) -> PoolStatsSnapshot {
-        let mut state = self.shared.state.lock().unwrap();
-        let mut stats = self.shared.stats_snapshot(&mut state);
+        let state = if self.is_faulted() {
+            self.shared.state.lock().unwrap()
+        } else {
+            let _refresh = self.shared.stats_refresh.lock().unwrap();
+            self.shared.refresh_stats(self.shared.state.lock().unwrap())
+        };
+        let mut stats = self.shared.stats_snapshot(&state);
         if let Some(warning) = &state.metadata_backup.last_warning {
             stats.last_stats_error = Some(match stats.last_stats_error {
                 Some(error) => format!("{error}. {warning}"),
@@ -2781,7 +2876,7 @@ impl PoolEngine {
         self.shared.backend.cancel_retries();
         if self.shared.read_only {
             self.shared.state.lock().unwrap().closing = true;
-            self.shared.pack_loads.wait_until_empty();
+            self.shared.pack_loads.wait_until_empty(self.shared.backend.shutdown_timeout());
             {
                 let mut state = self.shared.state.lock().unwrap();
                 state.stage.close();
@@ -2795,28 +2890,21 @@ impl PoolEngine {
         }
         if self.is_degraded() {
             self.shared.state.lock().unwrap().closing = true;
-            self.shared.pack_loads.wait_until_empty();
+            self.shared.pack_loads.wait_until_empty(self.shared.backend.shutdown_timeout());
             let mut state = self.shared.state.lock().unwrap();
             let flushed = state.meta_mut().flush_deferred().map(|_| ());
-            let roots = self.shared.backup_roots();
-            let meta = state.meta();
-            let mask = self.shared.payload_mask.as_ref();
-            use crate::meta_backup;
-            let publications =
-                meta_backup::snapshot_status(&meta.conn, &self.shared.meta_dir, &roots, mask)
-                    .and_then(|snapshot| {
-                        let delta = meta_backup::delta_status(
-                            &meta.conn,
-                            &self.shared.meta_dir,
-                            &roots,
-                            mask,
-                        )?;
-                        Ok(ShutdownReport::from_publications(
-                            meta.generation() as u64,
-                            &snapshot,
-                            delta,
-                        ))
-                    });
+            let generation = state.meta().generation() as u64;
+            drop(state);
+            let publications = self.shared.with_backup_timeout(move |shared| {
+                use crate::meta_backup;
+                let roots = shared.backup_roots();
+                let conn = meta_backup::open_metadata_writer(&shared.meta_dir)?;
+                let mask = shared.payload_mask.as_ref();
+                let snapshot = meta_backup::snapshot_status(&conn, &shared.meta_dir, &roots, mask)?;
+                let delta = meta_backup::delta_status(&conn, &shared.meta_dir, &roots, mask)?;
+                Ok(ShutdownReport::from_publications(generation, &snapshot, delta))
+            });
+            let mut state = self.shared.state.lock().unwrap();
             let mut report = publications.unwrap_or_else(|error| ShutdownReport {
                 member_errors: self.shared.backup_errors(error.to_string()),
                 ..Default::default()
@@ -2850,8 +2938,8 @@ impl PoolEngine {
         {
             let mut state = self.shared.state.lock().unwrap();
             state.closing = true;
-            state.stop = !drain;
-            if !drain {
+            state.stop = !drain || self.is_faulted();
+            if state.stop {
                 self.shared.cancel_compaction.store(true, Ordering::Release);
                 if let Some((_, cancel)) = &state.compacting {
                     cancel.store(true, Ordering::Release);
@@ -2871,12 +2959,17 @@ impl PoolEngine {
             state.stop = true;
             self.shared.changed.notify_all();
         }
+        let mut detached = false;
         let joined = lifecycle.worker.take().map_or(Ok(()), |worker| {
-            worker
-                .join()
+            if !wait_for_thread(&worker, self.shared.backend.shutdown_timeout()) {
+                detached = true;
+                self.shared.backend.mark_faulted();
+                return Err(PoolError::PoolFaulted("destager shutdown timed out".into()));
+            }
+            worker.join()
                 .map_err(|_| PoolError::InvalidPoolState("destager stopped unexpectedly".into()))
         });
-        self.shared.pack_loads.wait_until_empty();
+        self.shared.pack_loads.wait_until_empty(self.shared.backend.shutdown_timeout());
         let mut state = self.shared.state.lock().unwrap();
         let deleted = if !drain && joined.is_ok() && !self.is_faulted() {
             let result = (|| {
@@ -2905,7 +2998,7 @@ impl PoolEngine {
             self.shared.spill_stripes(&mut state, &keys)
                 .and_then(|()| self.shared.flush_pending(&mut state, None, true))
         };
-        let full_backup = drain && result.is_ok() && joined.is_ok() && flushed.is_ok();
+        let full_backup = drain && !self.is_faulted() && result.is_ok() && joined.is_ok() && flushed.is_ok();
         if full_backup {
             match self.shared.cleanup_empty_packs(state) {
                 Ok(locked) => state = locked,
@@ -2916,6 +3009,7 @@ impl PoolEngine {
             }
         }
         let reclaimed = if !drain
+            && !self.is_faulted()
             && flushed.is_ok()
             && deleted.is_ok()
             && joined.is_ok()
@@ -2955,33 +3049,45 @@ impl PoolEngine {
             }
         };
         let local_synced = synced.is_ok();
-        let synced = synced.and_then(|()| {
-            drop(self.shared.publish_ready_recovery(state)?);
-            Ok(())
-        });
+        let synced = if self.is_faulted() {
+            drop(state);
+            synced
+        } else {
+            synced.and_then(|()| {
+                drop(self.shared.publish_ready_recovery(state)?);
+                Ok(())
+            })
+        };
         let mut state = self.shared.state.lock().unwrap();
-        state.stats = self.shared.stats_snapshot(&mut state);
-        state.stage.close();
-        state.reads.clear();
+        state.stats = self.shared.stats_snapshot(&state);
         let retry = state.metadata_backup.snapshot_attempted;
-        let mut meta = state.meta.take().expect("metadata open until shutdown");
+        let meta = if detached {
+            None
+        } else {
+            state.stage.close();
+            state.reads.clear();
+            state.meta.take()
+        };
         drop(state);
         let mut shutdown_report = ShutdownReport {
             local_synced,
             ..ShutdownReport::default()
         };
-        if synced.is_ok() {
-            use crate::meta_backup;
-            let result =
-                meta_backup::open_metadata_writer(&self.shared.meta_dir).and_then(|conn| {
-                    self.shared.publish_metadata_backup(
-                        &conn,
-                        full_backup,
-                        require_usb_backup,
-                        retry,
-                        |roots, mask| meta.backup_to_members(&self.shared.meta_dir, roots, mask),
-                    )
-                });
+        let stopped = self.shared.backend.shutdown();
+        let mut backup_timeout = Ok(());
+        if synced.is_ok() && !self.is_faulted() {
+            let mut meta = meta.expect("metadata open until shutdown");
+            let result = self.shared.with_backup_timeout(move |shared| {
+                use crate::meta_backup;
+                let conn = meta_backup::open_metadata_writer(&shared.meta_dir)?;
+                shared.publish_metadata_backup(
+                    &conn,
+                    full_backup,
+                    require_usb_backup,
+                    retry,
+                    |roots, mask| meta.backup_to_members(&shared.meta_dir, roots, mask),
+                )
+            });
             let mut state = self.shared.state.lock().unwrap();
             match result {
                 Ok((snapshot, report)) => {
@@ -2993,14 +3099,19 @@ impl PoolEngine {
                 }
                 Err(error) => {
                     shutdown_report.member_errors = self.shared.backup_errors(error.to_string());
+                    if crate::io::is_member_timeout(&error) {
+                        backup_timeout = Err(error);
+                    }
                 }
             }
             state.metadata_backup.last_warning = shutdown_report.backup_warning();
+        } else if self.is_faulted() {
+            shutdown_report.member_errors = self.shared.backup_errors(
+                "USB metadata backup skipped after pool fault".into(),
+            );
         }
-        drop(meta);
-        let stopped = self.shared.backend.shutdown();
         lifecycle.member_locks.clear();
-        let result = result.and(joined).and(synced).and(stopped);
+        let result = result.and(joined).and(synced).and(stopped).and(backup_timeout);
         lifecycle.shutdown_error = result.as_ref().err().map(ToString::to_string);
         lifecycle.shutdown_report = shutdown_report;
         result?;
@@ -3015,6 +3126,18 @@ impl Drop for PoolEngine {
     fn drop(&mut self) {
         let _ = self.shutdown();
     }
+}
+
+fn wait_for_thread(worker: &JoinHandle<()>, timeout: Duration) -> bool {
+    let start = Instant::now();
+    while !worker.is_finished() {
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return false;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
+    true
 }
 
 fn closed() -> PoolError {
@@ -3937,25 +4060,35 @@ fn space_with_identities(
     Ok(volume_from_distinct_volumes(members, raid_mode, stripe_size, volume_ids))
 }
 
+fn check_member_manifest((id, root, state): &MemberRoot) -> Result<()> {
+    if *state == MemberState::Active
+        && !root.join(MANIFEST_NAME).try_exists().map_err(|err| member_io(*id as usize, err))?
+    {
+        return Err(member_io(*id as usize, std::io::Error::new(
+            std::io::ErrorKind::NotConnected, "member manifest missing",
+        )));
+    }
+    Ok(())
+}
+
 fn measure_member_space(roots: &[MemberRoot], reserve_percent: u8) -> Result<Vec<MemberSpace>> {
-    roots
-        .iter()
-        .map(|(member_id, root, state)| {
-            let (total_bytes, free_bytes) =
-                disk_space(root).map_err(|err| member_io(*member_id as usize, err))?;
-            let reserved_bytes = reserved(total_bytes, reserve_percent);
-            Ok(MemberSpace {
-                member_id: *member_id,
-                state: *state,
-                root: root.clone(),
-                total_bytes,
-                free_bytes,
-                reserved_bytes,
-                usable_total_bytes: total_bytes.saturating_sub(reserved_bytes),
-                usable_free_bytes: free_bytes.saturating_sub(reserved_bytes),
-            })
-        })
-        .collect()
+    roots.iter().map(|member| measure_one_member(member, reserve_percent)).collect()
+}
+
+fn measure_one_member((member_id, root, state): &MemberRoot, reserve_percent: u8) -> Result<MemberSpace> {
+    let (total_bytes, free_bytes) =
+        disk_space(root).map_err(|err| member_io(*member_id as usize, err))?;
+    let reserved_bytes = reserved(total_bytes, reserve_percent);
+    Ok(MemberSpace {
+        member_id: *member_id,
+        state: *state,
+        root: root.clone(),
+        total_bytes,
+        free_bytes,
+        reserved_bytes,
+        usable_total_bytes: total_bytes.saturating_sub(reserved_bytes),
+        usable_free_bytes: free_bytes.saturating_sub(reserved_bytes),
+    })
 }
 
 #[cfg(test)]
@@ -4272,41 +4405,178 @@ impl Shared {
         ledger.entries.retain(|_, entry| entry.file_id != Some(file_id));
     }
 
-    fn stats_snapshot(&self, state: &mut State) -> PoolStatsSnapshot {
-        let Some(meta) = state.meta.as_ref() else {
-            return state.stats.clone();
-        };
-        let usage_rev = meta.usage_rev();
-        // Writes can replace queued stripes without changing the number of items.
-        // Workers only remove dirty stripes, or move them to the destaged set.
-        let queue_key = StatsQueueKey {
-            write_gen: state.write_gen,
-            dirty_stripes: state.dirty.len(),
-            destaged_stripes: state.destaged.len(),
-            dirty_tails: state.tail_cache.dirty_count(),
-            tail_revision: state.tail_stats_rev,
-        };
-        if !state.stats.stats_incomplete && state.cached_meta_stats.as_ref().is_some_and(|cached| {
-            cached.usage_rev == usage_rev && cached.physical_rev == state.physical_stats_rev
-                && cached.queue_key == queue_key
-        }) {
+    fn refresh_stats<'a>(&'a self, mut state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        if self.faulted.load(Ordering::Acquire) || state.closing || state.meta.is_none() {
+            return state;
+        }
+        let usage_rev = state.meta().usage_rev();
+        let physical_rev = state.physical_stats_rev;
+        let queue_key = state.stats_queue_key();
+        let reusable = state.cached_meta_stats.as_ref().filter(|cached| {
+            !state.stats.stats_incomplete && cached.usage_rev == usage_rev
+                && cached.physical_rev == physical_rev
+        });
+        if reusable.is_some_and(|cached| cached.queue_key == queue_key) {
             state.stats.stats_cache_hits += 1;
-        } else {
-            state.stats.stats_recomputes += 1;
-            match self.collect_meta_stats(state, usage_rev, queue_key) {
-                Ok(cached) => {
-                    state.cached_meta_stats = Some(cached);
-                    state.stats.stats_incomplete = false;
-                    state.stats.last_stats_error = None;
-                    state.stats.last_complete_stats_unix_ms = Some((now_ns() / 1_000_000) as u64);
-                }
-                Err(error) => {
-                    state.stats.stats_incomplete = true;
-                    state.stats.last_stats_error = Some(error.to_string());
-                }
+            return state;
+        }
+        let cached_physical = reusable.map(|cached| (cached.summary.clone(), cached.physical));
+        state.stats.stats_recomputes += 1;
+        let result: Result<_> = (|| {
+            if let Some((summary, physical)) = cached_physical {
+                return Ok((self.collect_meta_stats(&state, summary, physical)?, None));
+            }
+            let summary = state.meta_mut().cached_meta_usage_summary(self.stripe())?;
+            let roots = self.members.iter()
+                .map(|(id, root, _)| (*id as usize, root.clone()))
+                .collect();
+            let (physical, probes) = state.meta().physical_usage_plan(&roots)?;
+            Ok((self.collect_meta_stats(&state, summary, physical)?, Some(probes)))
+        })();
+        let result: Result<_> = match result {
+            Ok((mut cached, Some(probes))) => {
+                drop(state);
+                let measured = self.run_member_probes(self.probe_timeout(), probes, |probe| probe.measure());
+                state = self.state.lock().unwrap();
+                measured.map(|members| {
+                    for (headers, pending) in members {
+                        cached.physical.add_member(headers, pending);
+                    }
+                    cached
+                })
+            }
+            Ok((cached, None)) => Ok(cached),
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(cached) if !state.closing && !self.faulted.load(Ordering::Acquire)
+                && state.meta().usage_rev() == usage_rev
+                && state.physical_stats_rev == physical_rev
+                && state.stats_queue_key() == queue_key =>
+            {
+                state.cached_meta_stats = Some(cached);
+                state.stats.stats_incomplete = false;
+                state.stats.last_stats_error = None;
+                state.stats.last_complete_stats_unix_ms = Some((now_ns() / 1_000_000) as u64);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                state.stats.stats_incomplete = true;
+                state.stats.last_stats_error = Some(error.to_string());
             }
         }
+        state
+    }
 
+    fn probe_timeout(&self) -> Duration {
+        self.backend.io_timeout().min(Duration::from_millis(DEFAULT_MEMBER_PROBE_TIMEOUT_MS))
+    }
+
+    // Probe OS paths independently of both State and the member data queues.
+    // Dropping a receiver leaves a blocked syscall isolated in its own thread.
+    fn run_member_probes<I: Send + 'static, T: Send + 'static>(
+        &self,
+        timeout: Duration,
+        inputs: impl IntoIterator<Item = (usize, I)>,
+        probe: impl Fn(I) -> Result<T> + Send + Sync + 'static,
+    ) -> Result<Vec<T>> {
+        let mut measured = Vec::new();
+        let mut error = None;
+        for (_, result) in self.run_member_operations(timeout, inputs, probe) {
+            match result {
+                Ok(value) => measured.push(value),
+                Err(err) if error.is_none() || crate::io::is_member_timeout(&err) => error = Some(err),
+                Err(_) => {}
+            }
+        }
+        error.map_or(Ok(measured), Err)
+    }
+
+    fn run_member_operations<I: Send + 'static, T: Send + 'static>(
+        &self,
+        timeout: Duration,
+        inputs: impl IntoIterator<Item = (usize, I)>,
+        operation: impl Fn(I) -> Result<T> + Send + Sync + 'static,
+    ) -> Vec<(usize, Result<T>)> {
+        let operation = Arc::new(operation);
+        let started = Instant::now();
+        let mut replies = Vec::new();
+        let mut results = Vec::new();
+        for (id, input) in inputs {
+            if self.backend.member_unresponsive(id) {
+                results.push((id, Err(member_timeout(id, "member I/O unresponsive"))));
+                continue;
+            }
+            let operation = Arc::clone(&operation);
+            let (send, receive) = mpsc::channel();
+            let member_lock = self.member_locks.get(&id).and_then(Weak::upgrade);
+            #[cfg(test)]
+            let hook = self.member_probe_hook.lock().unwrap().clone();
+            match thread::Builder::new().name(format!("usbpool-probe-{id}")).spawn(move || {
+                let _member_lock = member_lock;
+                #[cfg(test)]
+                if let Some(hook) = hook {
+                    hook(id);
+                }
+                let _ = send.send(operation(input));
+            }) {
+                Ok(_) => replies.push((id, receive)),
+                Err(error) => results.push((id, Err(error.into()))),
+            }
+        }
+        for (id, receive) in replies {
+            let result = match receive.recv_timeout(timeout.saturating_sub(started.elapsed())) {
+                Ok(result) => result,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.backend.mark_member_unresponsive(id);
+                    Err(member_timeout(id, "member probe timed out"))
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    Err(PoolError::InvalidPoolState("member probe stopped unexpectedly".into()))
+                }
+            };
+            results.push((id, result));
+        }
+        results
+    }
+
+    fn probe_member<T: Send + 'static>(
+        &self,
+        id: usize,
+        probe: impl Fn(PathBuf) -> Result<T> + Send + Sync + 'static,
+    ) -> Result<T> {
+        self.ensure_healthy()?;
+        let mut result = self.run_member_probes(
+            self.probe_timeout(), [(id, self.root(id).to_owned())], probe,
+        )?;
+        Ok(result.pop().expect("one member probe result"))
+    }
+
+    fn probe_member_space(&self, manifests: bool) -> Result<Vec<MemberSpace>> {
+        self.ensure_healthy()?;
+        let reserve = self.reserve_percent;
+        self.run_member_probes(
+            self.probe_timeout(),
+            self.members.iter().cloned().map(|member| (member.0 as usize, member)),
+            move |member| {
+                if manifests {
+                    check_member_manifest(&member)?;
+                }
+                let space = measure_one_member(&member, reserve)?;
+                if manifests {
+                    check_member_manifest(&member)?;
+                }
+                Ok(space)
+            },
+        )
+    }
+
+    fn stats_snapshot(&self, state: &State) -> PoolStatsSnapshot {
+        if state.meta.is_none() {
+            let mut snapshot = state.stats.clone();
+            self.apply_stats_fault(&mut snapshot);
+            return snapshot;
+        }
         let backend = self.backend.stats();
         let mut snapshot = PoolStatsSnapshot {
             disks: backend.disks,
@@ -4316,6 +4586,8 @@ impl Shared {
             ssd_file_read_bytes: backend.ssd_file_read_bytes,
             ssd_verified_bytes: backend.ssd_verified_bytes,
             ssd_cache_hit_bytes: backend.ssd_cache_hit_bytes,
+            client_bytes_read: backend.client_bytes_read,
+            client_bytes_written: backend.client_bytes_written,
             ram_cache_cap_bytes: self.ram_cap,
             stage_cache_cap_bytes: self.stage_cap,
             ram_dirty_stripes: state.ram_dirty.len() as u64,
@@ -4351,30 +4623,32 @@ impl Shared {
             snapshot.hot_tier_bytes = cached.hot_tier_bytes;
             snapshot.incompressible_files_skipped = cached.summary.incompressible_files_skipped;
         }
+        self.apply_stats_fault(&mut snapshot);
         snapshot
+    }
+
+    fn apply_stats_fault(&self, snapshot: &mut PoolStatsSnapshot) {
+        if self.faulted.load(Ordering::Acquire) {
+            snapshot.stats_incomplete = true;
+            if snapshot.last_stats_error.is_none() {
+                snapshot.last_stats_error = self.backend.member_ids().iter()
+                    .find(|&&id| self.backend.member_unresponsive(id))
+                    .map(|&id| member_timeout(id, "member I/O unresponsive").to_string());
+            }
+            if snapshot.last_stats_error.is_none() {
+                snapshot.last_stats_error = Some("pool faulted".into());
+            }
+        }
     }
 
     fn collect_meta_stats(
         &self,
-        state: &mut State,
-        usage_rev: (u64, u64),
-        queue_key: StatsQueueKey,
+        state: &State,
+        summary: CachedMetaUsageSummary,
+        physical: MetaPhysicalUsage,
     ) -> Result<CachedMetaStats> {
-        let reusable = state.cached_meta_stats.as_ref().filter(|cached| {
-            !state.stats.stats_incomplete && cached.usage_rev == usage_rev
-                && cached.physical_rev == state.physical_stats_rev
-        });
-        let (summary, physical) = if let Some(cached) = reusable {
-            (cached.summary.clone(), cached.physical)
-        } else {
-            let summary = state.meta_mut().cached_meta_usage_summary(self.stripe())?;
-            let roots = self.members.iter()
-                .map(|(id, root, _)| (*id as usize, root.clone()))
-                .collect();
-            let physical = state.meta().meta_physical_usage_with_members(&roots)?;
-            (summary, physical)
-        };
         let meta = state.meta();
+        let queue_key = state.stats_queue_key();
         let pending_tail_bytes = if queue_key.dirty_tails == 0 {
             summary.unpacked_tail_bytes
         } else {
@@ -4392,7 +4666,7 @@ impl Shared {
             .filter(|key| !meta.is_hot(key.0))
             .count() as u64;
         Ok(CachedMetaStats {
-            usage_rev,
+            usage_rev: meta.usage_rev(),
             physical_rev: state.physical_stats_rev,
             queue_key,
             summary,
@@ -4590,7 +4864,7 @@ impl Shared {
         loop {
             let mutation = self.mutations.read().unwrap();
             let state = self.lock_write()?;
-            if !state.packing_files.contains(&file_id) && !state.mutating_files.contains(&file_id) {
+            if !state.packing_files.contains(&file_id) && !state.is_file_mutating(file_id) {
                 return Ok((mutation, state));
             }
             drop(mutation);
@@ -4598,7 +4872,7 @@ impl Shared {
             if state.packing_files.contains(&file_id) {
                 self.pack_test_event(packs::PackTestEvent::PinWait);
             }
-            let state = self.changed.wait(state).unwrap();
+            let state = self.wait_for_change(state);
             if state.closing || state.stop {
                 return Err(closed());
             }
@@ -4613,7 +4887,7 @@ impl Shared {
         loop {
             let mutation = self.mutations.read().unwrap();
             let mut state = self.lock_write()?;
-            if !state.packing_files.contains(&file_id) && !state.mutating_files.contains(&file_id) {
+            if !state.packing_files.contains(&file_id) && !state.is_file_mutating(file_id) {
                 state.mutating_files.insert(file_id);
                 return Ok((
                     FileMutation {
@@ -4629,11 +4903,67 @@ impl Shared {
             if state.packing_files.contains(&file_id) {
                 self.pack_test_event(packs::PackTestEvent::PinWait);
             }
-            let state = self.changed.wait(state).unwrap();
+            let state = self.wait_for_change(state);
             if state.closing || state.stop {
                 return Err(closed());
             }
             self.ensure_healthy()?;
+        }
+    }
+
+    fn try_begin_concurrent_write_through(
+        &self,
+        file_id: u64,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<(ConcurrentFileWrite<'_>, MutexGuard<'_, State>, FileEntry)>> {
+        let stripe = self.stripe();
+        loop {
+            let mutation = self.mutations.read().unwrap();
+            let mut state = self.lock_write()?;
+            if state.packing_files.contains(&file_id) || state.mutating_files.contains(&file_id) {
+                drop(mutation);
+                #[cfg(test)]
+                if state.packing_files.contains(&file_id) {
+                    self.pack_test_event(packs::PackTestEvent::PinWait);
+                }
+                let state = self.wait_for_change(state);
+                if state.closing || state.stop {
+                    return Err(closed());
+                }
+                self.ensure_healthy()?;
+                continue;
+            }
+            let entry = state.meta().stat_id(file_id)?;
+            require_file(&entry)?;
+            let end = offset.checked_add(len).ok_or_else(size_error)?;
+            validate_size(end)?;
+            let target = entry.size.max(end);
+            let old_tail_start = (entry.size / stripe) * stripe;
+            let touches_tail = !entry.size.is_multiple_of(stripe) && end > old_tail_start;
+            let may_promote_hot = self.stage_cap > 0
+                && self.auto_tier.enabled
+                && self.tier_after_write(&entry, true, target) != FileTier::Normal;
+            if entry.tier != FileTier::Normal
+                || self.tier_after_write(&entry, false, target) != FileTier::Normal
+                || may_promote_hot
+                || touches_tail
+                || state.dirty.range((file_id, 0)..=(file_id, u64::MAX)).next().is_some()
+                || state.meta().get_small_pack_entry(file_id)?.is_some()
+            {
+                return Ok(None);
+            }
+            *state.concurrent_writes.entry(file_id).or_default() += 1;
+            return Ok(Some((
+                ConcurrentFileWrite {
+                    shared: self,
+                    file_id,
+                    active: true,
+                    _mutation: mutation,
+                },
+                state,
+                entry,
+            )));
         }
     }
 
@@ -4646,7 +4976,7 @@ impl Shared {
             let mut state = self.lock_write()?;
             let ids = file_ids(&state)?;
             if ids.iter().all(|id| {
-                !state.packing_files.contains(id) && !state.mutating_files.contains(id)
+                !state.packing_files.contains(id) && !state.is_file_mutating(*id)
             }) {
                 state.mutating_files.extend(ids.iter().copied());
                 return Ok((
@@ -4665,7 +4995,7 @@ impl Shared {
             if ids.iter().any(|id| state.packing_files.contains(id)) {
                 self.pack_test_event(packs::PackTestEvent::PinWait);
             }
-            let state = self.changed.wait(state).unwrap();
+            let state = self.wait_for_change(state);
             if state.closing || state.stop {
                 return Err(closed());
             }
@@ -4841,7 +5171,7 @@ impl Shared {
         let mut state = self.state.lock().unwrap();
         let key = (id, slice.index);
         if state.closing
-            || state.mutating_files.contains(&id)
+            || state.is_file_mutating(id)
             || state.ram_dirty.contains_key(&key)
             || state.is_stage_dirty(&key)
             || state.extent(id, slice.index) != Some(slice.extent)
@@ -4883,15 +5213,35 @@ impl Shared {
     ) -> Result<usize> {
         let (ahead, pending, raid_reads, packed_tail, len) = {
             let mut state = self.lock_open()?;
-            let entry = state.meta().stat_id(id)?;
-            require_file(&entry)?;
-            let len = entry.size.saturating_sub(offset).min(buf.len() as u64) as usize;
-            if len == 0 {
-                return Ok(0);
-            }
-            let end = offset + len as u64;
-            let stripe = self.stripe();
-            let full_end = entry.size / stripe * stripe;
+            let (entry, len, end, stripe, full_end, full_len) = loop {
+                let entry = state.meta().stat_id(id)?;
+                require_file(&entry)?;
+                let len = entry.size.saturating_sub(offset).min(buf.len() as u64) as usize;
+                if len == 0 {
+                    return Ok(0);
+                }
+                let end = offset + len as u64;
+                let stripe = self.stripe();
+                let full_end = entry.size / stripe * stripe;
+                let full_len = full_end.saturating_sub(offset).min(len as u64) as usize;
+                if full_len > 0 {
+                    let first_idx = offset / stripe;
+                    let last_idx = (offset + full_len as u64 - 1) / stripe;
+                    if state
+                        .in_flight
+                        .iter()
+                        .any(|&(file, idx)| file == id && (first_idx..=last_idx).contains(&idx))
+                    {
+                        state = self.wait_for_change(state);
+                        if state.closing {
+                            return Err(closed());
+                        }
+                        self.ensure_healthy()?;
+                        continue;
+                    }
+                }
+                break (entry, len, end, stripe, full_end, full_len);
+            };
             if check_loss && state.meta().live_lost_ranges(id).iter().any(|&(start, size)| {
                 start < end && offset < start + size
             })
@@ -4900,7 +5250,6 @@ impl Shared {
                     "file {id} has unrecovered lost data in range {offset}..{end}"
                 )));
             }
-            let full_len = full_end.saturating_sub(offset).min(len as u64) as usize;
             let previous = state.reads.pop(&id);
             let sequential = use_ahead && previous.as_ref().is_some_and(|read| read.end == offset);
             let data_epoch = state.data_epoch(id);
@@ -4973,7 +5322,7 @@ impl Shared {
                 .clone()
                 .filter(|ahead| end < ahead.offset + ahead.len as u64);
             if sequential
-                && !state.mutating_files.contains(&id)
+                && !state.is_file_mutating(id)
                 && self.missing_members.is_empty()
                 && self.raid_mode != RaidMode::Raid5
                 && ahead.is_none()
@@ -5097,11 +5446,8 @@ impl Shared {
         end: u64,
     ) -> Result<MutexGuard<'a, State>> {
         while self.has_active_file_io(&state, id) || state.parity_compacting {
-            state = self.changed.wait(state).unwrap();
-            if state.closing {
-                return Err(closed());
-            }
-            self.ensure_healthy()?;
+            state = self.wait_for_change(state);
+            self.ensure_waiting_pool_open(&state)?;
         }
         let stripe = self.stripe();
         let mut entry = state.meta().stat_id(id)?;
@@ -5113,7 +5459,7 @@ impl Shared {
             let key = (id, idx);
             if let Some(data) = state.ram_dirty.get(&key).cloned() {
                 let buffer = WriteBuffer { stripes: vec![idx], data };
-                state = self.write_through(state, &mut entry, &buffer, false, 0..0)?;
+                state = self.write_through(state, &mut entry, &buffer, false, 0..0, false)?;
                 state.remove_dirty(key);
             } else {
                 self.flush_pending(&mut state, Some(id), false)?;
@@ -5225,7 +5571,6 @@ impl Shared {
         }
         let zero_preallocation = data.is_empty()
             && entry.size == 0
-            && self.mode == CacheMode::WriteBack
             && self.tier_after_write(&entry, false, target) == FileTier::Normal;
         let mut write_time = None;
         let (random, staged, tail_state) = {
@@ -5318,12 +5663,8 @@ impl Shared {
         }
         while first < last {
             let direct_stage = self.stage_cap > 0 && self.tier_after_write(&entry, random, target) != FileTier::Normal;
-            let batch_width = if !staged && self.raid_mode == RaidMode::Raid5 {
-                // Publish one full parity group at a time, with narrower groups
-                // as members run out of space for raw stripe frames.
-                let mut placement = self.placement.lock().unwrap();
-                self.refresh_placement_space(&mut placement)?;
-                raid_data_width(&placement.capacity, stripe + STRIPE_HEADER_LEN as u64)
+            let batch_width = if !staged {
+                self.write_through_batch_width()?
             } else {
                 self.active_members
             };
@@ -5377,13 +5718,23 @@ impl Shared {
                     self.flush_pending(&mut state, None, false)?;
                 }
             } else {
-                state = self.write_through(state, &mut entry, &buffer, promoted_tail, offset..end)?;
+                state = self.write_through(state, &mut entry, &buffer, promoted_tail, offset..end, false)?;
             }
             if was_hot || entry.tier != FileTier::Normal || !state.compact.is_empty() {
                 self.changed.notify_all();
             }
-            drop(self.publish_ready_recovery(state)?);
+            if staged {
+                drop(self.publish_ready_recovery(state)?);
+            } else {
+                drop(state);
+            }
             first = batch_end;
+        }
+        if !staged && tail_state.is_none() {
+            let state = self.lock_write()?;
+            if !state.open_handles.contains_key(&id) {
+                drop(self.publish_ready_recovery(state)?);
+            }
         }
         let full_end = new_full * stripe;
         if target > full_end && (target != entry.size || (end > full_end && !data.is_empty())) {
@@ -5510,17 +5861,29 @@ impl Shared {
         Ok(state)
     }
 
+    fn wait_for_change<'a>(&self, state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        // The backend sets its atomic fault flag without acquiring State.
+        // Recheck the predicate even if that notification raced this wait.
+        self.changed.wait_timeout(state, Duration::from_millis(100)).unwrap().0
+    }
+
+    fn ensure_waiting_pool_open(&self, state: &State) -> Result<()> {
+        self.ensure_healthy()?;
+        if state.closing {
+            return Err(closed());
+        }
+        Ok(())
+    }
+
     fn wait_for_progress<'a>(&self, mut state: MutexGuard<'a, State>) -> Result<MutexGuard<'a, State>> {
+        self.ensure_waiting_pool_open(&state)?;
         if let Some(error) = &state.space_error {
             return Err(PoolError::OutOfSpace(error.clone()));
         }
         state.urgent = true;
         self.changed.notify_all();
-        state = self.changed.wait(state).unwrap();
-        if state.closing {
-            return Err(closed());
-        }
-        self.ensure_healthy()?;
+        state = self.wait_for_change(state);
+        self.ensure_waiting_pool_open(&state)?;
         Ok(state)
     }
 
@@ -5529,6 +5892,7 @@ impl Shared {
         mut state: MutexGuard<'a, State>,
         is_tail: bool,
     ) -> Result<MutexGuard<'a, State>> {
+        self.ensure_waiting_pool_open(&state)?;
         if let Some(error) = &state.space_error {
             return Err(PoolError::OutOfSpace(error.clone()));
         }
@@ -5536,13 +5900,10 @@ impl Shared {
         state.tail_waiters += usize::from(is_tail);
         state.urgent = true;
         self.changed.notify_all();
-        state = self.changed.wait(state).unwrap();
+        state = self.wait_for_change(state);
         state.ram_waiters -= 1;
         state.tail_waiters -= usize::from(is_tail);
-        if state.closing {
-            return Err(closed());
-        }
-        self.ensure_healthy()?;
+        self.ensure_waiting_pool_open(&state)?;
         if let Some(error) = &state.space_error {
             return Err(PoolError::OutOfSpace(error.clone()));
         }
@@ -5615,7 +5976,7 @@ impl Shared {
                     }
                 } else if state.ram_dirty.is_empty() || keep_tail.is_some() {
                     let oldest = state.tail_cache.oldest_dirty_matching(|id| {
-                        Some(id) != keep_tail && !state.mutating_files.contains(&id)
+                        Some(id) != keep_tail && !state.is_file_mutating(id)
                             && !state.packing_files.contains(&id) && !state.has_ram_dirty(id)
                     });
                     if let Some(id) = oldest {
@@ -5770,6 +6131,85 @@ impl Shared {
         entry.last_write_ns = time;
     }
 
+    fn write_through_batch_width(&self) -> Result<usize> {
+        let stripe = self.stripe();
+        let max_wt_stripes = DESTAGE_BATCH_STRIPES
+            .min((DESTAGE_BATCH_BYTES / stripe as usize).max(1))
+            .max(self.active_members);
+        if self.raid_mode == RaidMode::Raid5 {
+            self.refresh_placement_space()?;
+            let placement = self.placement.lock().unwrap();
+            let frame_cost = stripe + STRIPE_HEADER_LEN as u64;
+            let width = raid_data_width(&placement.capacity, frame_cost);
+            let full_width = self.active_members.saturating_sub(1);
+            if width == full_width && width > 0 {
+                let max_groups = (max_wt_stripes / width).max(1);
+                let min_free = placement
+                    .capacity
+                    .feedback()
+                    .map(|member| member.usable_free_bytes)
+                    .min()
+                    .unwrap_or(0);
+                let parity_cost = (parity::HEADER_LEN as u64 + stripe).max(frame_cost);
+                let safe_groups = min_free.saturating_sub(MAX_SHARD_HINT_BYTES) / parity_cost;
+                let groups = (safe_groups as usize).clamp(1, max_groups);
+                Ok(width * groups)
+            } else {
+                Ok(width)
+            }
+        } else {
+            let groups = (max_wt_stripes / self.active_members).max(1);
+            Ok(self.active_members * groups)
+        }
+    }
+
+    fn write_through_concurrent<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State>,
+        mut entry: FileEntry,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<FileEntry> {
+        let id = entry.id;
+        let stripe = self.stripe();
+        let end = offset + data.len() as u64;
+        let start_stripe = offset / stripe;
+        let mut first = start_stripe;
+        let last = end / stripe;
+        state.invalidate_recovery(id);
+        drop(state);
+
+        let mut write_time = None;
+        while first < last {
+            let batch_width = self.write_through_batch_width()?;
+            let batch_end = last.min(first + batch_width as u64);
+            let slice_start = ((first - start_stripe) * stripe) as usize;
+            let slice_end = ((batch_end - start_stripe) * stripe) as usize;
+            let buffer = WriteBuffer {
+                stripes: (first..batch_end).collect(),
+                data: data[slice_start..slice_end].to_vec(),
+            };
+            let mut state = self.lock_write()?;
+            self.commit_destaged(&mut state)?;
+            state.reads.pop(&id);
+            entry = state.meta().stat_id(id)?;
+            let target_size = entry.size.max(batch_end * stripe);
+            self.record_write(&mut entry, false, target_size, &mut write_time);
+            entry.size = target_size;
+            state = self.write_through(state, &mut entry, &buffer, false, offset..end, true)?;
+            if !state.compact.is_empty() {
+                self.changed.notify_all();
+            }
+            drop(state);
+            first = batch_end;
+        }
+        let mut state = self.lock_open()?;
+        if !state.open_handles.contains_key(&id) {
+            state = self.publish_ready_recovery(state)?;
+        }
+        state.meta().stat_id(id)
+    }
+
     fn write_through<'a>(
         &'a self,
         mut state: MutexGuard<'a, State>,
@@ -5777,14 +6217,24 @@ impl Shared {
         buffer: &WriteBuffer,
         promoted_tail: bool,
         written: std::ops::Range<u64>,
+        concurrent: bool,
     ) -> Result<MutexGuard<'a, State>> {
         let id = entry.id;
-        while state.parity_compacting || self.has_active_file_io(&state, id) {
-            state = self.changed.wait(state).unwrap();
-            if state.closing {
-                return Err(closed());
+        let blocked = |state: &State| {
+            if concurrent {
+                state.parity_compacting
+                    || state.compacting.as_ref().is_some_and(|(file, _)| *file == id)
+                    || buffer
+                        .stripes
+                        .iter()
+                        .any(|&idx| state.in_flight.contains(&(id, idx)))
+            } else {
+                state.parity_compacting || self.has_active_file_io(state, id)
             }
-            self.ensure_healthy()?;
+        };
+        while blocked(&state) {
+            state = self.wait_for_change(state);
+            self.ensure_waiting_pool_open(&state)?;
         }
         // Keep the old index until the appended data is durable. Recovery trims
         // unpublished appends to the last committed extent.
@@ -5818,7 +6268,9 @@ impl Shared {
         let appended = match appended {
             Ok(batch) => batch,
             Err(error @ PoolError::OutOfSpace(_)) => {
-                state.meta_mut().clear_cleanup(id)?;
+                if !self.has_active_file_io(&state, id) {
+                    state.meta_mut().clear_cleanup(id)?;
+                }
                 return Err(error);
             }
             Err(error) => {
@@ -5828,12 +6280,46 @@ impl Shared {
             }
         };
         self.ensure_healthy()?;
+        let live = state.meta().stat_id(id)?;
+        if concurrent {
+            entry.size = live.size.max(entry.size);
+            entry.modified_ns = live.modified_ns.max(entry.modified_ns);
+            entry.last_write_ns = live.last_write_ns.max(entry.last_write_ns);
+            entry.accessed_ns = live.accessed_ns.max(entry.accessed_ns);
+        }
         if adaptive_state.in_backoff() != initial_state.in_backoff() {
             entry.incompressible = adaptive_state.in_backoff();
         }
         self.update_live(&mut state, entry)?;
         if promoted_tail {
             state.tail_cache.remove(id);
+        }
+        if concurrent {
+            let stripe = self.stripe();
+            let live_full = live.size / stripe;
+            if let Some(&first_written) = buffer.stripes.first() {
+                if live_full < first_written {
+                    let zero_disk = self
+                        .members
+                        .iter()
+                        .find(|(_, _, state)| *state == MemberState::Active)
+                        .map_or(0, |&(disk, _, _)| disk as usize);
+                    for gap_idx in live_full..first_written {
+                        if state.extent(id, gap_idx).is_none() {
+                            state.pending_extents.insert(
+                                (id, gap_idx),
+                                StripeExtent {
+                                    disk_idx: zero_disk,
+                                    disk_offset: 0,
+                                    stored_len: 0,
+                                    write_gen: 0,
+                                    codec: StoredCodec::Zero,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
         }
         state.pending_parity.extend(appended.parity);
         for (key, extent) in appended.extents {
@@ -5876,36 +6362,56 @@ impl Shared {
     }
 
     fn shard_len(&self, id: u64, disk: usize) -> Result<u64> {
-        shard_len(self.root(disk), id, disk)
+        self.probe_member(disk, move |root| shard_len(&root, id, disk))
+    }
+
+    fn clear_shard_append_offsets(&self, id: u64) {
+        let mut placement = self.placement.lock().unwrap();
+        placement.shard_append_offsets.retain(|&(file, _), _| file != id);
+        placement.shard_offsets_epoch = placement.shard_offsets_epoch.wrapping_add(1);
+    }
+
+    fn clear_shard_append_offset(&self, id: u64, disk: usize) {
+        let mut placement = self.placement.lock().unwrap();
+        placement.shard_append_offsets.remove(&(id, disk));
+        placement.shard_offsets_epoch = placement.shard_offsets_epoch.wrapping_add(1);
     }
 
     fn usable_free(&self, disk: usize) -> Result<u64> {
-        let (total, free) = disk_space(self.root(disk)).map_err(|err| member_io(disk, err))?;
+        let (total, free) = self.probe_member(disk, move |root| {
+            disk_space(&root).map_err(|err| member_io(disk, err))
+        })?;
         Ok(free.saturating_sub(reserved(total, self.reserve_percent)))
     }
 
-    fn refresh_placement_space(&self, placement: &mut PlacementState) -> Result<()> {
-        #[cfg(debug_assertions)]
-        if placement.test_space {
-            return Ok(());
-        }
-        // Disk space may not yet reflect the bytes debited for in-flight writes.
-        // Keep their reservations until all pending I/O has completed.
-        if !placement.pack_write_pending
-            && placement.stripe_writes_pending == 0
-            && placement
-                .refreshed_at
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
-        {
-            let member_spaces = measure_member_space(&self.members, self.reserve_percent)?;
+    fn refresh_placement_space(&self) -> Result<()> {
+        let needs_refresh = |placement: &PlacementState| {
+            #[cfg(debug_assertions)]
+            if placement.test_space {
+                return false;
+            }
+            !placement.pack_write_pending
+                && placement.stripe_writes_pending == 0
+                && placement.refreshed_at
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
+        };
+        let revision = {
+            let placement = self.placement.lock().unwrap();
+            if !needs_refresh(&placement) {
+                return Ok(());
+            }
+            placement.space_revision
+        };
+        let member_spaces = self.probe_member_space(false)?;
+        let mut placement = self.placement.lock().unwrap();
+        if placement.space_revision == revision && needs_refresh(&placement) {
             placement.capacity.refresh(&active_member_free(&member_spaces));
             placement.refreshed_at = Some(Instant::now());
         }
         Ok(())
     }
 
-    fn refresh_placement(&self, placement: &mut PlacementState) -> Result<()> {
-        self.refresh_placement_space(placement)?;
+    fn refresh_placement_feedback(&self, placement: &mut PlacementState) {
         let stats = self.backend.stats_counters();
         let feedback: Vec<_> = placement
             .capacity
@@ -5928,7 +6434,6 @@ impl Shared {
             })
             .collect();
         placement.capacity.update_feedback(&feedback);
-        Ok(())
     }
 
     fn shard_hint(&self, state: &State, entry: &FileEntry) -> Result<FileHint> {
@@ -5961,31 +6466,81 @@ impl Shared {
 
         let stripes: Vec<_> = stripes.into_iter().collect();
         let encoded_hint = shard_frame::encode_hint(id, hint)?;
-        // The caller holds in-flight ownership of this file, so its shard offsets
-        // cannot change while we measure them or wait for the placement lock.
-        let mut shard_lengths = BTreeMap::new();
-        if stripes.iter().any(|&(_, codec, _, _)| codec != StoredCodec::Zero) {
-            for &(member, _, state) in &self.members {
-                if state == MemberState::Active {
-                    let disk = member as usize;
-                    shard_lengths.insert(disk, self.shard_len(id, disk)?);
-                }
-            }
-        }
+        let has_non_zero = stripes.iter().any(|&(_, codec, _, _)| codec != StoredCodec::Zero);
 
+        let mut shard_lengths = BTreeMap::new();
         let mut per_disk = BTreeMap::<usize, (u64, Vec<StripeWrite<'a>>)>::new();
         let mut extents = Vec::with_capacity(stripes.len());
         let mut groups = Vec::<(Group, Vec<&[u8]>)>::new();
         let stripe_size = self.stripe() as usize;
         let mut written_space = BTreeMap::<u32, u64>::new();
+        let mut touched_disks = Vec::new();
         let reservation_cutoff;
+        let pending_write;
+        let length: usize;
+        self.refresh_placement_space()?;
         {
-            let mut ledger = self.space_reservations.lock().unwrap();
-            ledger.expire();
+            let (ledger, mut placement, held, shared_free) = loop {
+                let (uncached_disks, epoch, revision, domains) = {
+                    let mut ledger = self.space_reservations.lock().unwrap();
+                    ledger.expire();
+                    let placement = self.placement.lock().unwrap();
+                    let uncached = self.members.iter().filter_map(|(member, root, state)| {
+                        let disk = *member as usize;
+                        (has_non_zero && *state == MemberState::Active
+                            && !placement.shard_append_offsets.contains_key(&(id, disk)))
+                            .then(|| (disk, (disk, root.clone())))
+                    }).collect::<Vec<_>>();
+                    let held = ledger.held_bytes(None, Some(id));
+                    let domains = self.shared_space_domains.iter().copied()
+                        .filter(|disk| held.get(disk).is_some_and(|&bytes| bytes > 0))
+                        .collect::<Vec<_>>();
+                    (uncached, placement.shard_offsets_epoch, placement.space_revision, domains)
+                };
+                let measured_lengths: BTreeMap<_, _> = self.run_member_probes(
+                    self.probe_timeout(), uncached_disks, move |(disk, root)| {
+                        Ok((disk, shard_len(&root, id, disk)?))
+                    },
+                )?.into_iter().collect();
+                let reserve = self.reserve_percent;
+                let shared_free: BTreeMap<_, _> = self.run_member_probes(
+                    self.probe_timeout(),
+                    domains.into_iter().map(|disk| (disk as usize, (disk, self.root(disk as usize).to_owned()))),
+                    move |(disk, root)| {
+                        let (total, free) = disk_space(&root).map_err(|error| member_io(disk as usize, error))?;
+                        Ok((disk, free.saturating_sub(reserved(total, reserve))))
+                    },
+                )?.into_iter().collect();
+
+                self.ensure_healthy()?;
+                let mut ledger = self.space_reservations.lock().unwrap();
+                ledger.expire();
+                let held = ledger.held_bytes(None, Some(id));
+                let placement = self.placement.lock().unwrap();
+                // Cache eviction and newly reserved shared space can invalidate
+                // the probe inputs while placement is unlocked.
+                if (has_non_zero && placement.shard_offsets_epoch != epoch)
+                    || (!shared_free.is_empty() && placement.space_revision != revision)
+                    || held.iter().any(|(domain, &bytes)| bytes > 0
+                        && self.shared_space_domains.contains(domain)
+                        && !shared_free.contains_key(domain))
+                {
+                    continue;
+                }
+                if has_non_zero {
+                    for &(member, _, state) in &self.members {
+                        if state == MemberState::Active {
+                            let disk = member as usize;
+                            let current_len = placement.shard_append_offsets.get(&(id, disk))
+                                .copied().unwrap_or_else(|| measured_lengths[&disk]);
+                            shard_lengths.insert(disk, current_len);
+                        }
+                    }
+                }
+                break (ledger, placement, held, shared_free);
+            };
             reservation_cutoff = ledger.next_id;
-            let held = ledger.held_bytes(None, Some(id));
-            let mut placement = self.placement.lock().unwrap();
-            self.refresh_placement(&mut placement)?;
+            self.refresh_placement_feedback(&mut placement);
             let mut next = placement.capacity.clone();
             let mut limits = Vec::new();
             let mut shared_limits = BTreeMap::new();
@@ -5996,7 +6551,7 @@ impl Shared {
                         .get(&domain)
                         .copied()
                         .unwrap_or(0);
-                    let room = self.usable_free(domain as usize)?.saturating_sub(pending);
+                    let room = shared_free[&domain].saturating_sub(pending);
                     shared_limits.insert(domain, room.saturating_sub(held));
                 }
             }
@@ -6011,7 +6566,7 @@ impl Shared {
                 limits.push((disk, free));
             }
             next.refresh(&limits);
-            let mut last_hub = None;
+            let mut last_hub = placement.last_hub;
             let mut excluded = Vec::new();
             let parity_width = self.active_members - 1;
             for (index, (idx, codec, payload, plain)) in stripes.into_iter().enumerate() {
@@ -6119,24 +6674,14 @@ impl Shared {
                     ));
                 }
             }
-            for (&domain, &bytes) in &written_space {
-                if self.shared_space_domains.contains(&domain) {
-                    *placement.shared_bytes_pending.entry(domain).or_default() += bytes;
-                }
-            }
-            next.refresh(&actual_limits);
-            placement.capacity = next;
-            placement.stripe_writes_pending += 1;
-        }
-
-        let result = (|| {
-            let length = per_disk
+            length = per_disk
                 .iter()
                 .map(|(disk, (offset, _))| (shard_lengths[disk] - offset) as usize)
                 .sum();
             let mut data = Vec::with_capacity(length);
             let mut ops = Vec::with_capacity(per_disk.len());
             for (disk_idx, (shard_offset, stripes)) in per_disk {
+                touched_disks.push(disk_idx);
                 let buf_offset = data.len();
                 if shard_offset == 0 {
                     data.extend_from_slice(&encoded_hint);
@@ -6167,9 +6712,35 @@ impl Shared {
                     len: data.len() - buf_offset,
                 });
             }
-            if !ops.is_empty() {
-                self.backend.write_owned(id, &ops, Arc::new(data))?;
-                self.backend.flush_file(id)?;
+            // Enqueue per-disk writes in allocation order under the placement lock
+            // so concurrent writers to the same (file, disk) keep FIFO offset order
+            // (including the initial FileHint at offset 0) without holding the lock
+            // during the actual USB I/O.
+            pending_write = if !ops.is_empty() {
+                Some(self.backend.dispatch_write_owned_flushed(id, &ops, Arc::new(data))?)
+            } else {
+                None
+            };
+            for &disk_idx in &touched_disks {
+                placement
+                    .shard_append_offsets
+                    .insert((id, disk_idx), shard_lengths[&disk_idx]);
+            }
+            for (&domain, &bytes) in &written_space {
+                if self.shared_space_domains.contains(&domain) {
+                    *placement.shared_bytes_pending.entry(domain).or_default() += bytes;
+                }
+            }
+            next.refresh(&actual_limits);
+            placement.capacity = next;
+            placement.last_hub = last_hub;
+            placement.stripe_writes_pending += 1;
+            placement.space_revision = placement.space_revision.wrapping_add(1);
+        }
+
+        let result = (|| {
+            if let Some(pending) = pending_write {
+                pending.finish_write()?;
             }
 
             let mut bytes = length as u64;
@@ -6206,6 +6777,7 @@ impl Shared {
         let mut ledger = self.space_reservations.lock().unwrap();
         let mut placement = self.placement.lock().unwrap();
         placement.stripe_writes_pending -= 1;
+        placement.space_revision = placement.space_revision.wrapping_add(1);
         for (&domain, &bytes) in &written_space {
             if let Some(pending) = placement.shared_bytes_pending.get_mut(&domain) {
                 *pending -= bytes;
@@ -6213,10 +6785,18 @@ impl Shared {
         }
         if result.is_err() {
             // Successful members may have written part of this batch. Sample
-            // actual free space once the other reservations settle.
+            // actual free space and shard lengths once other writes settle.
             placement.refreshed_at = None;
+            placement.shard_offsets_epoch = placement.shard_offsets_epoch.wrapping_add(1);
+            for &disk_idx in &touched_disks {
+                placement.shard_append_offsets.remove(&(id, disk_idx));
+            }
         } else {
             ledger.consume_written(id, reservation_cutoff, written_space);
+            if placement.stripe_writes_pending == 0 && placement.shard_append_offsets.len() > 8192 {
+                placement.shard_append_offsets.clear();
+                placement.shard_offsets_epoch = placement.shard_offsets_epoch.wrapping_add(1);
+            }
         }
         result
     }
@@ -6336,16 +6916,20 @@ impl Shared {
         state.meta_mut().with_full_sync(|meta| meta.allocate_write_gens(1))
     }
 
-    fn append_recovery_frames(&self, root: &Path, frames: &[Vec<u8>]) -> std::io::Result<()> {
-        for frame in frames {
-            if self.members.iter().any(|(id, member_root, _)| {
-                member_root == root && self.backend.member_identity_faulted(*id as usize)
-            }) {
-                return Err(std::io::ErrorKind::NotConnected.into());
+    fn append_recovery_copies<'a>(
+        &self,
+        targets: impl IntoIterator<Item = (u32, &'a Path)>,
+        frames: Vec<Vec<u8>>,
+    ) -> Vec<(usize, Result<()>)> {
+        let mask = self.payload_mask;
+        let targets = targets.into_iter()
+            .map(|(disk, root)| (disk as usize, (disk as usize, root.to_owned())));
+        self.run_member_operations(self.backend.io_timeout(), targets, move |(disk, root)| {
+            for frame in &frames {
+                recovery_log::append(&root, frame, mask).map_err(|error| member_io(disk, error))?;
             }
-            recovery_log::append(root, frame, self.payload_mask)?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     // The caller owns recovery_log_lock. Keep each entry queued until it
@@ -6365,9 +6949,8 @@ impl Shared {
             let frames = RecoveryRecord { file_id: *id, write_gen, op: op.clone() }
                 .encode_frames(self.payload_mask)?;
             drop(state);
-            let result = self.recovery_targets().try_for_each(|(disk, root)| {
-                self.append_recovery_frames(root, &frames).map_err(|err| member_io(disk as usize, err))
-            });
+            let result = self.append_recovery_copies(self.recovery_targets(), frames)
+                .into_iter().try_for_each(|(_, result)| result);
             state = self.state.lock().unwrap();
             self.commit_result(&mut state, result)?;
             state.directory_recovery_pending.pop_front();
@@ -6386,10 +6969,8 @@ impl Shared {
         let frames = self.recovery_frame(&mut state, id, op);
         let (_, frames) = self.commit_result(&mut state, frames)?;
         drop(state);
-        let result = self.recovery_targets().try_for_each(|(disk, root)| {
-            self.append_recovery_frames(root, &frames)
-                .map_err(|err| member_io(disk as usize, err))
-        });
+        let result = self.append_recovery_copies(self.recovery_targets(), frames)
+            .into_iter().try_for_each(|(_, result)| result);
         let mut state = self.state.lock().unwrap();
         self.commit_result(&mut state, result)?;
         Ok(state)
@@ -6527,18 +7108,16 @@ impl Shared {
         drop(state);
         let mut error = None;
         let mut written = false;
-        for (disk, root) in targets {
-            match self.append_recovery_frames(root, &frames) {
+        for (disk, result) in self.append_recovery_copies(targets, frames) {
+            match result {
                 Ok(()) => {
-                    confirmed_members.insert(disk);
+                    confirmed_members.insert(disk as u32);
                     written = true;
                 }
-                Err(err) => {
-                    error.get_or_insert_with(|| member_io(disk as usize, err));
-                    if !explicit {
-                        break;
-                    }
+                Err(err) if error.is_none() || crate::io::is_member_timeout(&err) => {
+                    error = Some(err);
                 }
+                Err(_) => {}
             }
         }
         let mut state = self.state.lock().unwrap();
@@ -7054,20 +7633,22 @@ impl Shared {
             state.pending_deletes.insert(id);
             state = self.wait_for_file_io(state, id);
             let result = (|| {
+                self.ensure_waiting_pool_open(&state)?;
                 state.meta_mut().flush_wal()?;
                 self.remove_tail(id)?;
                 self.trim_stage(&mut state, id)?;
                 state.invalidate_physical_stats();
+                self.clear_shard_append_offsets(id);
                 self.backend.delete_shards(id)?;
                 state.meta().clear_cleanup(id)
             })();
             if inserted {
                 state.mutating_files.remove(&id);
             }
-            if result.is_err() {
-                self.backend.mark_faulted();
-            } else {
+            if result.is_ok() {
                 state.pending_deletes.remove(&id);
+            } else if !state.closing {
+                self.backend.mark_faulted();
             }
             state.parity_reclaim_needed |= self.raid_mode == RaidMode::Raid5;
             self.changed.notify_all();
@@ -7093,11 +7674,13 @@ impl Shared {
     ) -> MutexGuard<'a, State> {
         self.changed.notify_all();
         // The index is committed already. No subsequent batch will select a removed stripe.
-        while self.has_active_file_io(&state, id) {
+        while self.has_active_file_io(&state, id)
+            && !state.closing && !self.faulted.load(Ordering::Acquire)
+        {
             if let Some((_, cancel)) = state.compacting.as_ref().filter(|(file, _)| *file == id) {
                 cancel.store(true, Ordering::Release);
             }
-            state = self.changed.wait(state).unwrap();
+            state = self.wait_for_change(state);
         }
         state
     }
@@ -7109,6 +7692,7 @@ impl Shared {
         ssd: Result<()>,
     ) -> Result<()> {
         let mut state = self.wait_for_file_io(state, id);
+        self.ensure_waiting_pool_open(&state)?;
         state.invalidate_physical_stats();
         let usb = self.commit_destaged(&mut state)
             .and_then(|()| self.shrink_backing(state.meta(), id));
@@ -7136,7 +7720,7 @@ impl Shared {
             .pending_deletes
             .iter()
             .copied()
-            .filter(|&id| !state.mutating_files.contains(&id) && !self.has_active_file_io(&state, id))
+            .filter(|&id| !state.is_file_mutating(id) && !self.has_active_file_io(&state, id))
             .take(128)
             .collect();
         if ready_ids.is_empty() {
@@ -7150,6 +7734,9 @@ impl Shared {
         // Keep the batch in the queue until both the backing files and the
         // recovery records have been removed. Drain and scrub wait on it.
         drop(state);
+        for &id in &ready_ids {
+            self.clear_shard_append_offsets(id);
+        }
         let deleted = ready_ids.iter().try_for_each(|&id| self.backend.delete_shards(id));
         let mut state = self.state.lock().unwrap();
         state.invalidate_physical_stats();
@@ -7317,6 +7904,7 @@ impl Shared {
 
     fn shrink_backing(&self, meta: &MetaStore, id: u64) -> Result<()> {
         let sizes = protected_shard_sizes(meta, id, self.backend.member_ids())?;
+        self.clear_shard_append_offsets(id);
         self.backend.truncate_shards(id, &sizes)?;
         self.backend.flush_file(id)
     }
@@ -7396,11 +7984,8 @@ impl Shared {
         }
         loop {
             while !state.in_flight.is_empty() || state.compacting.is_some() || state.parity_compacting {
-                state = self.changed.wait(state).unwrap();
-                if state.closing {
-                    return Err(closed());
-                }
-                self.ensure_healthy()?;
+                state = self.wait_for_change(state);
+                self.ensure_waiting_pool_open(&state)?;
             }
             let (batch, _) = self.select_file_batch(&mut state, true, Some(id), self.stage_cap > 0)?;
             let Some(batch) = batch else { break };
@@ -7445,7 +8030,7 @@ impl Shared {
             {
                 break Ok(());
             }
-            state = self.changed.wait(state).unwrap();
+            state = self.wait_for_change(state);
         };
         let result = if result.is_ok() {
             loop {
@@ -7469,7 +8054,7 @@ impl Shared {
         self.clear_clean_cache(&mut state)?;
         if self.raid_mode == RaidMode::Raid5 {
             while state.parity_compacting {
-                state = self.changed.wait(state).unwrap();
+                state = self.wait_for_change(state);
                 if state.closing && !closing {
                     return Err(closed());
                 }
@@ -7621,11 +8206,47 @@ impl Shared {
         Ok(())
     }
 
-    fn run_metadata_backup(&self, snapshot: bool, retry: bool) {
-        use crate::meta_backup;
-        let result = meta_backup::open_metadata_writer(&self.meta_dir).and_then(|conn| {
-            self.publish_metadata_backup(&conn, snapshot, false, retry, |roots, mask| {
-                meta_backup::backup_meta_online_report(&conn, &self.meta_dir, roots, mask)
+    fn with_backup_timeout<T: Send + 'static>(
+        self: &Arc<Self>,
+        backup: impl FnOnce(&Shared) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let shared = Arc::clone(self);
+        let activity = Arc::new(crate::meta_backup::BackupIo::default());
+        let worker_activity = Arc::clone(&activity);
+        let member_locks = self.member_locks.values().filter_map(Weak::upgrade).collect::<Vec<_>>();
+        let (send, receive) = mpsc::channel();
+        thread::Builder::new().name("usbpool-backup-io".into()).spawn(move || {
+            worker_activity.install();
+            let result = backup(&shared);
+            drop(member_locks);
+            let _ = send.send(result);
+        })?;
+        loop {
+            match receive.recv_timeout(Duration::from_millis(25).min(self.backend.io_timeout())) {
+                Ok(result) => return result,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(id) = activity.cancel_if_timed_out(self.backend.io_timeout()) {
+                        self.backend.mark_member_unresponsive(id as usize);
+                        return Err(member_timeout(id as usize, "USB metadata backup timed out"));
+                    }
+                    if let Err(error) = self.ensure_healthy() {
+                        activity.cancel();
+                        return Err(error);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(PoolError::InvalidPoolState("metadata backup worker stopped unexpectedly".into()));
+                }
+            }
+        }
+    }
+
+    fn run_metadata_backup(self: &Arc<Self>, snapshot: bool, retry: bool) {
+        let result = self.with_backup_timeout(move |shared| {
+            use crate::meta_backup;
+            let conn = meta_backup::open_metadata_writer(&shared.meta_dir)?;
+            shared.publish_metadata_backup(&conn, snapshot, false, retry, |roots, mask| {
+                meta_backup::backup_meta_online_report(&conn, &shared.meta_dir, roots, mask)
             })
         });
         let mut state = self.state.lock().unwrap();
@@ -7729,6 +8350,7 @@ impl Shared {
                 }
             }
             for (id, root) in &roots {
+                let _io = meta_backup::BackupMemberIo::start(*id)?;
                 if let Err(error) =
                     recovery_log::prune_segments(root, report.safe_log_prune_write_gen)
                 {
@@ -7899,8 +8521,8 @@ impl Shared {
                             state.space_error = Some(error);
                             self.changed.notify_all();
                             // A future batch can retry after space is released.
-                            while state.draining && !state.stop {
-                                state = self.changed.wait(state).unwrap();
+                            while state.draining && !state.stop && !self.faulted.load(Ordering::Acquire) {
+                                state = self.wait_for_change(state);
                             }
                             Duration::from_secs(1)
                         }
@@ -7922,13 +8544,15 @@ impl Shared {
                 {
                     state = self.changed.wait_timeout(state, delay).unwrap().0;
                 } else {
-                    state = self.changed.wait(state).unwrap();
+                    state = self.wait_for_change(state);
                 }
             }
             Ok(())
         })();
         if let Some(worker) = metadata_worker {
-            if worker.join().is_err() {
+            if !wait_for_thread(&worker, self.backend.shutdown_timeout()) {
+                self.backend.mark_faulted();
+            } else if worker.join().is_err() {
                 eprintln!("usbpool: metadata backup worker stopped unexpectedly");
             }
         }
@@ -8379,6 +9003,7 @@ impl Shared {
             let file_len = self.shard_len(id, disk)?;
             if frame_bytes == 0 {
                 if file_len != 0 {
+                    self.clear_shard_append_offset(id, disk);
                     self.backend.delete_shard(id, disk)?;
                 }
                 continue;
@@ -8386,16 +9011,16 @@ impl Shared {
             if !worth_compacting(file_len, frame_bytes) {
                 continue;
             }
-            let hint_len = (|| {
-                let mut source = fs::File::open(shard_path(self.root(disk), id))?;
-                Ok::<_, std::io::Error>(shard_frame::read_hint(&mut source, id)?.len() as u64)
-            })();
+            let hint_len = self.probe_member(disk, move |root| {
+                let mut source = fs::File::open(shard_path(&root, id))?;
+                Ok(shard_frame::read_hint(&mut source, id)?.len() as u64)
+            });
             let hint_len = match hint_len {
                 Ok(len) => len,
                 // Leave unreadable frames available for scrub and parity recovery.
-                Err(error) if self.raid_mode == RaidMode::Raid5
+                Err(PoolError::Io(error)) if self.raid_mode == RaidMode::Raid5
                     && error.kind() == std::io::ErrorKind::InvalidData => continue,
-                Err(error) => return Err(member_io(disk, error)),
+                Err(error) => return Err(error),
             };
             let expected_compacted_len = frame_bytes.saturating_add(hint_len);
             if worth_compacting(file_len, expected_compacted_len) {
@@ -8461,7 +9086,7 @@ impl Shared {
             .iter()
             .filter_map(|(key, _)| (!state.dirty.contains_key(key)).then_some(*key))
             .collect();
-        let mut gens = state.meta_mut().allocate_write_gens(refresh.len())?..;
+        let gens = state.meta_mut().allocate_write_gens(refresh.len())?..;
         let cancel = Arc::new(AtomicBool::new(false));
         state.compacting = Some((id, Arc::clone(&cancel)));
         drop(state);
@@ -8476,15 +9101,17 @@ impl Shared {
                 .chain(&protected)
                 .map(|&(key, extent)| (extent.disk_offset, (key, extent)))
                 .collect();
-            let plan = compaction_plan(
-                self.root(disk),
-                id,
-                disk,
-                keep.values().copied().collect(),
-                |key, extent| {
-                    (refresh.contains(&key) && is_live(key, extent)).then(|| gens.next().unwrap())
-                },
-            )?;
+            let extents: Vec<_> = keep.values().copied().collect();
+            let before_copy = before.clone();
+            let plan = self.probe_member(disk, move |root| {
+                let mut gens = gens.clone();
+                compaction_plan(&root, id, disk, extents.clone(), |key, extent| {
+                    (refresh.contains(&key)
+                        && before_copy.binary_search_by_key(&key, |(key, _)| *key)
+                            .is_ok_and(|index| before_copy[index].1 == extent))
+                        .then(|| gens.next().unwrap())
+                })
+            })?;
             if cancel.load(Ordering::Acquire)
                 || (check_savings && !worth_compacting(self.shard_len(id, disk)?, plan.len))
                 || plan.len > self.usable_free(disk)?
@@ -8556,6 +9183,7 @@ impl Shared {
                 state.remove_clean(key);
             }
             self.reclaim_stage_ranges(&mut state, &clean)?;
+            self.clear_shard_append_offset(id, disk);
             let installed = state.meta_mut().prepare_compaction(id, disk, &extents, &moves)
                 .and_then(|()| self.backend.install_compact(id, disk, len));
             if let Err(err) = installed {
@@ -9093,7 +9721,7 @@ mod tests {
             .lock()
             .unwrap()
             .member_locks
-            .push(hold_manifest(&root.join(MANIFEST_NAME)).unwrap());
+            .push(Arc::new(hold_manifest(&root.join(MANIFEST_NAME)).unwrap()));
         pool.shutdown_with_mode(false).unwrap();
         assert!(matches!(
             result,

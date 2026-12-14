@@ -68,6 +68,8 @@ pub struct ExistingDataReport {
     pub user_total_bytes: u64,
     pub sample_entries: Vec<String>,
     pub has_usbpool_dir: bool,
+    #[serde(default)]
+    pub has_pool_manifest: bool,
     pub has_user_data: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fingerprint: String,
@@ -754,16 +756,40 @@ fn inspect_with_read_progress(
         Some(review) => review.fingerprint(review.mode, cancel)?,
         None => String::new(),
     };
+    let usbpool_dir = root.join(".usbpool");
+    let has_usbpool_dir = usbpool_dir.is_dir();
+    let has_pool_manifest = has_usbpool_dir && usbpool_dir.join("pool.json").is_file();
     Ok(ExistingDataReport {
         root: root.to_owned(),
         user_file_count: counts.files,
         user_dir_count: counts.dirs,
         user_total_bytes: counts.bytes,
         sample_entries: samples,
-        has_usbpool_dir: root.join(".usbpool").is_dir(),
+        has_usbpool_dir,
+        has_pool_manifest,
         has_user_data: counts.files != 0 || counts.dirs != 0,
         fingerprint,
     })
+}
+
+/// Remove an incomplete `.usbpool` directory left behind by an interrupted pool creation.
+/// Refuses to remove a directory that contains `pool.json`.
+pub fn remove_orphan_usbpool_dir(volume_root: &Path) -> Result<()> {
+    let usbpool_dir = volume_root.join(".usbpool");
+    match fs::metadata(&usbpool_dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    if usbpool_dir.join("pool.json").exists() {
+        return Err(WinError::ProtectedVolume(format!(
+            "{} contains a pool manifest (pool.json)",
+            usbpool_dir.display()
+        )));
+    }
+    fs::remove_dir_all(&usbpool_dir)?;
+    Ok(())
 }
 
 pub(crate) fn clear_user_data(volume_root: &Path, expected_fingerprint: &str) -> Result<()> {

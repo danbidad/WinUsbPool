@@ -459,9 +459,12 @@ async function action(name: string, key: string): Promise<void> {
     case 'refresh-volumes': await refreshVolumes(); break;
     case 'refresh-protection': await refreshProtection(); break;
     case 'mount':
-      await call('mount_pool', { poolId: key });
-      toast(t('풀을 마운트했어요.', 'Pool mounted.'), 'emerald');
-      await refreshDetails();
+      try {
+        await call('mount_pool', { poolId: key });
+        toast(t('풀을 마운트했어요.', 'Pool mounted.'), 'emerald');
+      } finally {
+        await refreshDetails();
+      }
       break;
     case 'unmount':
       try {

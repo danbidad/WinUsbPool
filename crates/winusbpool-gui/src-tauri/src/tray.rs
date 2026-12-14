@@ -1,4 +1,7 @@
-use std::{collections::BTreeSet, sync::atomic::Ordering};
+use std::{
+    collections::BTreeSet,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -78,6 +81,7 @@ impl TrayMenuEntry {
 fn tray_menu_entries(
     pools: &[RegisteredPool],
     mounted: &BTreeSet<String>,
+    mounting: &BTreeSet<String>,
     draining: &BTreeSet<String>,
     language: &str,
     expired: bool,
@@ -94,9 +98,12 @@ fn tray_menu_entries(
     for pool in if expired { &[] } else { pools } {
         entries.push(Separator);
         let is_mounted = mounted.contains(&pool.pool_id);
+        let is_mounting = mounting.contains(&pool.pool_id);
         let is_draining = draining.contains(&pool.pool_id);
         let action = if is_draining {
             label("드레인 중", "Draining")
+        } else if is_mounting {
+            label("마운트 중", "Mounting")
         } else if is_mounted {
             label("안전 언마운트", "Safely unmount")
         } else {
@@ -105,7 +112,7 @@ fn tray_menu_entries(
         entries.push(TrayMenuEntry::item(
             format!("toggle:{}", pool.pool_id),
             format!("{} ({}) · {action}", pool.name, pool.mount_point),
-            !is_draining,
+            !is_draining && !is_mounting,
         ));
         if is_mounted {
             mounted_count += 1;
@@ -150,11 +157,13 @@ pub fn refresh_tray_menu(app: &AppHandle) -> tauri::Result<()> {
     let state = app.state::<AppState>();
     let config = state.config();
     let mounted = state.mounts.lock_recover().keys().cloned().collect();
+    let mounting = state.mounting.lock_recover().clone();
     let draining = state.draining.lock_recover().clone();
     let menu = Menu::new(app)?;
     for entry in tray_menu_entries(
         &config.pools,
         &mounted,
+        &mounting,
         &draining,
         current_language(),
         commands::is_usage_expired(),
@@ -239,6 +248,12 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
     refresh_tray_menu(app)
 }
 
+fn clear_exiting_if_mounts_remain(exiting: &AtomicBool, mounts_remain: bool) {
+    if mounts_remain {
+        exiting.store(false, Ordering::Release);
+    }
+}
+
 pub fn request_exit(app: &AppHandle) {
     let state = app.state::<AppState>();
     if state.exiting.swap(true, Ordering::AcqRel) {
@@ -252,20 +267,22 @@ pub fn request_exit(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let errors = {
+        let (errors, mounts_remain) = {
             let _guard = state.operation.lock_recover();
             let errors = commands::unmount_all_locked(&state, |id| {
                 commands::unmount_locked(&app, &state, id, true)
             });
-            if !errors.is_empty() {
-                state.exiting.store(false, Ordering::Release);
-            }
-            errors
+            let mounts_remain = !state.mounts.lock_recover().is_empty();
+            clear_exiting_if_mounts_remain(&state.exiting, mounts_remain);
+            (errors, mounts_remain)
         };
-        if !errors.is_empty() {
+        if mounts_remain {
             show_window(&app);
             notify_error(&app, errors.join(" / "));
             return;
+        }
+        for error in errors {
+            log(&app, Level::Error, error);
         }
         let watcher = state.watcher.lock_recover().take();
         drop(watcher);
@@ -323,11 +340,28 @@ pub fn finish_fast_shutdown(app: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::{tray_menu_entries, TrayMenuEntry};
+    use super::{clear_exiting_if_mounts_remain, tray_menu_entries, TrayMenuEntry};
     use crate::config::{default_cache_mb, default_ram_cache_mb, MountMode, RegisteredPool};
-    use std::collections::BTreeSet;
+    use std::{
+        collections::BTreeSet,
+        sync::atomic::{AtomicBool, Ordering},
+    };
     use usbpool_core::{CacheMode, CompressionCodec};
     use TrayMenuEntry::Separator;
+
+    #[test]
+    fn quit_remains_requested_after_all_mounts_are_detached() {
+        let exiting = AtomicBool::new(true);
+        clear_exiting_if_mounts_remain(&exiting, false);
+        assert!(exiting.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn quit_is_cleared_if_a_mount_remains() {
+        let exiting = AtomicBool::new(true);
+        clear_exiting_if_mounts_remain(&exiting, true);
+        assert!(!exiting.load(Ordering::Acquire));
+    }
 
     fn pool(id: &str, name: &str, point: &str) -> RegisteredPool {
         RegisteredPool {
@@ -358,10 +392,11 @@ mod tests {
             pool("backup", "Backup", "W:"),
         ];
         let mounted = BTreeSet::from(["archive".into(), "media".into()]);
+        let mounting = BTreeSet::new();
         let draining = BTreeSet::from(["photos".into()]);
         let item = TrayMenuEntry::item;
         assert_eq!(
-            tray_menu_entries(&pools, &mounted, &draining, "en", false),
+            tray_menu_entries(&pools, &mounted, &mounting, &draining, "en", false),
             vec![
                 item("show", "Open WinUsbPool", true),
                 Separator,
@@ -387,10 +422,11 @@ mod tests {
         // A detached pool that's still draining does not count as a mounted pool.
         let pools = [pool("media", "미디어", "Y:"), pool("photos", "사진", "Z:")];
         let mounted = BTreeSet::from(["media".into()]);
+        let mounting = BTreeSet::new();
         let draining = BTreeSet::from(["photos".into()]);
         let item = TrayMenuEntry::item;
         assert_eq!(
-            tray_menu_entries(&pools, &mounted, &draining, "ko", false),
+            tray_menu_entries(&pools, &mounted, &mounting, &draining, "ko", false),
             vec![
                 item("show", "열기", true),
                 Separator,
@@ -408,7 +444,14 @@ mod tests {
     fn tray_without_registered_pools_shows_open_and_quit() {
         // The shared actions are available even before the user registers a pool.
         assert_eq!(
-            tray_menu_entries(&[], &BTreeSet::new(), &BTreeSet::new(), "ko", false),
+            tray_menu_entries(
+                &[],
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                "ko",
+                false
+            ),
             vec![
                 TrayMenuEntry::item("show", "열기", true),
                 Separator,
@@ -422,7 +465,14 @@ mod tests {
         let pools = [pool("media", "Media", "Y:"), pool("photos", "Photos", "Z:")];
         let mounted = BTreeSet::from(["media".into(), "photos".into()]);
         assert_eq!(
-            tray_menu_entries(&pools, &mounted, &BTreeSet::new(), "en", true),
+            tray_menu_entries(
+                &pools,
+                &mounted,
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+                "en",
+                true
+            ),
             vec![
                 TrayMenuEntry::item("show", "Open WinUsbPool", true),
                 Separator,

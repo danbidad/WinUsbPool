@@ -403,3 +403,365 @@ fn plan3_compaction_updates_live_generation_and_preserves_historical_operands() 
         pool.shutdown().unwrap();
     }
 }
+
+#[test]
+fn write_through_concurrent_disjoint_stripes_hit_different_members_in_parallel() {
+    let (_dir, pool) = open(RaidMode::Raid0);
+    let id = pool.create_file("parallel-wt", 0).unwrap().id;
+    let first = vec![0x31; STRIPE];
+    let second = vec![0x62; STRIPE];
+    let active_disks = Arc::new((Mutex::new(BTreeSet::new()), Condvar::new()));
+    let hook_state = Arc::clone(&active_disks);
+    *pool.shared.backend.write_test_hook.lock().unwrap() = Some(Arc::new(move |disk, file| {
+        if file != id {
+            return;
+        }
+        let (lock, ready) = &*hook_state;
+        let mut disks = lock.lock().unwrap();
+        disks.insert(disk);
+        ready.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while disks.len() < 2 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for both members to write in parallel; observed={disks:?}"
+            );
+            let (guard, _) = ready.wait_timeout(disks, remaining).unwrap();
+            disks = guard;
+        }
+    }));
+
+    thread::scope(|scope| {
+        let a = scope.spawn(|| pool.write_at(id, 0, &first).unwrap());
+        let b = scope.spawn(|| pool.write_at(id, STRIPE as u64, &second).unwrap());
+        assert_eq!(a.join().unwrap(), STRIPE);
+        assert_eq!(b.join().unwrap(), STRIPE);
+    });
+
+    *pool.shared.backend.write_test_hook.lock().unwrap() = None;
+    assert_eq!(active_disks.0.lock().unwrap().len(), 2);
+    read(&pool, id, &[first, second].concat());
+    pool.flush_file(id).unwrap();
+    assert!(pool.scrub_with_repair(false).unwrap().errors.is_empty());
+    pool.shutdown().unwrap();
+}
+
+#[test]
+fn write_through_concurrent_out_of_order_growth_and_overlapping_read_wait() {
+    let (_dir, pool) = open(RaidMode::Raid0);
+    let id = pool.create_file("ooo-wt", 0).unwrap().id;
+    let first = vec![0x41; STRIPE];
+    let second = vec![0x52; STRIPE];
+    let (pause, entered, resume) = pause();
+    let paused_disk = Arc::new(Mutex::new(None));
+    let hook_disk = Arc::clone(&paused_disk);
+    *pool.shared.backend.write_test_hook.lock().unwrap() = Some(Arc::new(move |disk, file| {
+        if file != id {
+            return;
+        }
+        let mut slot = hook_disk.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(disk);
+            drop(slot);
+            pause();
+        }
+    }));
+
+    thread::scope(|scope| {
+        let w0 = scope.spawn(|| pool.write_at(id, 0, &first).unwrap());
+        entered.recv_timeout(TIMEOUT).unwrap();
+        // Stripe 0 is paused inside its member worker; stripe 1 must still complete
+        // on the other member and advance EOF without violating explicit zero coverage.
+        assert_eq!(pool.write_at(id, STRIPE as u64, &second).unwrap(), STRIPE);
+        assert_eq!(pool.stat_id(id).unwrap().size, (2 * STRIPE) as u64);
+
+        let (read_done, read_checked) = mpsc::channel();
+        let pool_ref = &pool;
+        let reader = scope.spawn(move || {
+            let mut actual = vec![0; 2 * STRIPE];
+            let count = pool_ref.read_at(id, 0, &mut actual).unwrap();
+            let _ = read_done.send(());
+            (count, actual)
+        });
+        assert!(
+            read_checked.recv_timeout(Duration::from_millis(150)).is_err(),
+            "read overlapping an in-flight concurrent stripe must wait instead of returning stale zeros"
+        );
+        resume.send(()).unwrap();
+        assert_eq!(w0.join().unwrap(), STRIPE);
+        let (count, actual) = reader.join().unwrap();
+        assert_eq!(count, 2 * STRIPE);
+        assert_eq!(actual, [first.as_slice(), second.as_slice()].concat());
+    });
+
+    *pool.shared.backend.write_test_hook.lock().unwrap() = None;
+    pool.flush_file(id).unwrap();
+    assert!(pool.scrub_with_repair(false).unwrap().errors.is_empty());
+    pool.shutdown().unwrap();
+}
+
+#[test]
+fn write_through_concurrent_raid5_and_same_stripe_conflict_stay_consistent() {
+    let (_dir, pool) = open(RaidMode::Raid5);
+    let id = pool.create_file("parallel-raid5", 0).unwrap().id;
+    let total_stripes = 12usize;
+    let payloads: Vec<Vec<u8>> = (0..total_stripes)
+        .map(|idx| vec![(idx as u8).wrapping_mul(17).wrapping_add(3); STRIPE])
+        .collect();
+
+    thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for group in 0..4 {
+            let pool = &pool;
+            let payloads = &payloads;
+            handles.push(scope.spawn(move || {
+                for offset_in_group in 0..3 {
+                    let stripe_idx = group * 3 + offset_in_group;
+                    assert_eq!(
+                        pool.write_at(id, (stripe_idx * STRIPE) as u64, &payloads[stripe_idx])
+                            .unwrap(),
+                        STRIPE
+                    );
+                }
+            }));
+        }
+        // Also contend on stripe 0 with an older payload, then write final payload after join.
+        let pool_ref = &pool;
+        handles.push(scope.spawn(move || {
+            assert_eq!(pool_ref.write_at(id, 0, &[0xee; STRIPE]).unwrap(), STRIPE);
+        }));
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    });
+
+    assert_eq!(pool.write_at(id, 0, &payloads[0]).unwrap(), STRIPE);
+    pool.flush_file(id).unwrap();
+    let expected: Vec<u8> = payloads.into_iter().flatten().collect();
+    read(&pool, id, &expected);
+    let report = pool.scrub_with_repair(false).unwrap();
+    assert_eq!(report.stripes_corrupt, 0);
+    assert_eq!(report.parity_corrupt, 0);
+    assert!(report.errors.is_empty());
+    pool.shutdown().unwrap();
+}
+
+const HANG_TIMEOUT: Duration = Duration::from_millis(200);
+const HANG_TEST_BOUND: Duration = Duration::from_secs(3);
+
+fn timeout_pool() -> (tempfile::TempDir, PoolEngine) {
+    let dir = tempfile::tempdir().unwrap();
+    let roots = [dir.path().join("usb")];
+    PoolEngine::init(
+        &roots,
+        PoolInitOptions {
+            meta_dir: Some(dir.path().join("ssd")),
+            stripe_size: STRIPE,
+            cache_mode: CacheMode::WriteThrough,
+            compression: CompressionCodec::None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let pool = PoolEngine::open_with_options(
+        &roots,
+        PoolOpenOptions {
+            member_io_timeout_override: Some(HANG_TIMEOUT),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    (dir, pool)
+}
+
+// Keeping the sender alive leaves the call blocked indefinitely. Dropping it
+// also releases the test thread when an assertion fails.
+fn block_member() -> (
+    Arc<dyn Fn(usize) + Send + Sync>,
+    mpsc::Receiver<usize>,
+    mpsc::Sender<()>,
+) {
+    let (entered, started) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let blocked = Mutex::new(blocked);
+    let hook = Arc::new(move |disk| {
+        let _ = entered.send(disk);
+        let _ = blocked.lock().unwrap().recv();
+    });
+    (hook, started, release)
+}
+
+fn assert_member_timeout<T: std::fmt::Debug>(result: Result<T>) {
+    assert!(
+        matches!(
+            &result,
+            Err(PoolError::MemberDisconnected { member_index: 0, source })
+                if source.kind() == std::io::ErrorKind::TimedOut
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn hung_member_worker_faults_pool_and_rejects_new_work() {
+    let (_dir, pool) = timeout_pool();
+    let pool = Arc::new(pool);
+    let file = pool.create_file("blocked.bin", 0).unwrap().id;
+    let (block, started, release) = block_member();
+    *pool.shared.backend.write_test_hook.lock().unwrap() =
+        Some(Arc::new(move |disk, _| block(disk as usize)));
+
+    let (finished, result) = mpsc::channel();
+    let writer_pool = Arc::clone(&pool);
+    let writer = thread::spawn(move || {
+        finished.send(writer_pool.write_at(file, 0, &vec![3; STRIPE])).unwrap();
+    });
+    assert_eq!(started.recv_timeout(HANG_TEST_BOUND).unwrap(), 0);
+    assert_member_timeout(result.recv_timeout(HANG_TEST_BOUND).unwrap());
+    assert!(pool.is_faulted());
+    assert!(matches!(pool.volume_space(), Err(PoolError::PoolFaulted(_))));
+    assert_member_timeout(pool.shared.backend.flush_all());
+    pool.shutdown_with_mode(false).unwrap();
+    drop(release);
+    writer.join().unwrap();
+}
+
+#[test]
+fn hung_stats_probe_releases_state_and_keeps_last_complete_usage() {
+    let (_dir, pool) = timeout_pool();
+    let pool = Arc::new(pool);
+    let file = pool.create_file("data.bin", 0).unwrap().id;
+    pool.write_at(file, 0, &vec![5; STRIPE]).unwrap();
+    let complete = pool.stats();
+    assert!(!complete.stats_incomplete);
+    assert!(complete.allocated_usb_bytes > 0);
+    pool.shared.state.lock().unwrap().invalidate_physical_stats();
+
+    let (block, started, release) = block_member();
+    *pool.shared.member_probe_hook.lock().unwrap() = Some(block);
+    let (finished, result) = mpsc::channel();
+    let stats_pool = Arc::clone(&pool);
+    let poller = thread::spawn(move || finished.send(stats_pool.stats()).unwrap());
+    assert_eq!(started.recv_timeout(HANG_TEST_BOUND).unwrap(), 0);
+    assert!(pool.shared.state.try_lock().is_ok());
+
+    let incomplete = result.recv_timeout(HANG_TEST_BOUND).unwrap();
+    assert!(incomplete.stats_incomplete);
+    assert!(incomplete.last_stats_error.unwrap().contains("member 0"));
+    assert_eq!(incomplete.allocated_usb_bytes, complete.allocated_usb_bytes);
+    assert_eq!(incomplete.last_complete_stats_unix_ms, complete.last_complete_stats_unix_ms);
+    assert!(pool.is_faulted());
+    assert!(pool.stats().stats_incomplete);
+    assert!(matches!(pool.volume_space(), Err(PoolError::PoolFaulted(_))));
+    pool.shutdown_with_mode(false).unwrap();
+    drop(release);
+    poller.join().unwrap();
+}
+
+#[test]
+fn hung_capacity_probe_releases_reservation_and_placement_locks() {
+    let (_dir, pool) = timeout_pool();
+    let pool = Arc::new(pool);
+    let (block, started, release) = block_member();
+    *pool.shared.member_probe_hook.lock().unwrap() = Some(block);
+    let (finished, result) = mpsc::channel();
+    let volume_pool = Arc::clone(&pool);
+    let volume = thread::spawn(move || finished.send(volume_pool.volume_space()).unwrap());
+    assert_eq!(started.recv_timeout(HANG_TEST_BOUND).unwrap(), 0);
+    assert!(pool.shared.space_reservations.try_lock().is_ok());
+    assert!(pool.shared.placement.try_lock().is_ok());
+    assert_member_timeout(result.recv_timeout(HANG_TEST_BOUND).unwrap());
+    assert!(pool.is_faulted());
+    assert!(matches!(pool.volume_space(), Err(PoolError::PoolFaulted(_))));
+    pool.shutdown_with_mode(false).unwrap();
+    drop(release);
+    volume.join().unwrap();
+}
+
+#[test]
+fn fast_shutdown_and_drop_return_while_member_worker_is_hung() {
+    for explicit in [true, false] {
+        let (_dir, pool) = timeout_pool();
+        let (block, started, release) = block_member();
+        *pool.shared.backend.read_test_hook.lock().unwrap() =
+            Some(Arc::new(move |disk, _| block(disk)));
+        let read = [DiskReadOp { disk_idx: 0, shard_offset: 0, buf_offset: 0, len: 1 }];
+        drop(pool.shared.backend.dispatch_reads(19, &read, 1).unwrap());
+        assert_eq!(started.recv_timeout(HANG_TEST_BOUND).unwrap(), 0);
+        let (closed, done) = mpsc::channel();
+        let shutdown = thread::spawn(move || {
+            if explicit {
+                assert_member_timeout(pool.shutdown_with_mode(false));
+            }
+            drop(pool);
+            closed.send(()).unwrap();
+        });
+        done.recv_timeout(HANG_TEST_BOUND).unwrap();
+        drop(release);
+        shutdown.join().unwrap();
+    }
+}
+
+#[test]
+fn hung_member_wakes_foreground_file_and_cache_waiters() {
+    let (_dir, pool) = timeout_pool();
+    let pool = Arc::new(pool);
+    let file = pool.create_file("waiting.bin", 0).unwrap().id;
+    let (block, started, release) = block_member();
+    *pool.shared.backend.write_test_hook.lock().unwrap() =
+        Some(Arc::new(move |disk, _| block(disk as usize)));
+    let writer_pool = Arc::clone(&pool);
+    let writer = thread::spawn(move || writer_pool.write_at(file, 0, &vec![9; STRIPE]));
+    assert_eq!(started.recv_timeout(HANG_TEST_BOUND).unwrap(), 0);
+
+    let (finished, result) = mpsc::channel();
+    let file_pool = Arc::clone(&pool);
+    let file_done = finished.clone();
+    let file_waiter = thread::spawn(move || {
+        let state = file_pool.shared.state.lock().unwrap();
+        let state = file_pool.shared.wait_for_file_io(state, file);
+        file_done.send(file_pool.shared.ensure_waiting_pool_open(&state)).unwrap();
+    });
+    let cache_pool = Arc::clone(&pool);
+    let cache_waiter = thread::spawn(move || {
+        let mut state = cache_pool.shared.state.lock().unwrap();
+        let result = loop {
+            match cache_pool.shared.wait_for_ram_progress(state, false) {
+                Ok(next) => state = next,
+                Err(error) => break Err(error),
+            }
+        };
+        finished.send(result).unwrap();
+    });
+    assert!(matches!(result.recv_timeout(HANG_TEST_BOUND).unwrap(), Err(PoolError::PoolFaulted(_))));
+    assert!(matches!(result.recv_timeout(HANG_TEST_BOUND).unwrap(), Err(PoolError::PoolFaulted(_))));
+    assert_member_timeout(writer.join().unwrap());
+    drop(release);
+    file_waiter.join().unwrap();
+    cache_waiter.join().unwrap();
+}
+
+#[test]
+fn hung_metadata_backup_identifies_the_member() {
+    let (_dir, pool) = timeout_pool();
+    let (entered, started) = mpsc::channel();
+    let (release, blocked) = mpsc::channel::<()>();
+    let shared = Arc::clone(&pool.shared);
+    let (finished, result) = mpsc::channel();
+    let backup = thread::spawn(move || {
+        let result = shared.with_backup_timeout(move |_| {
+            let _io = crate::meta_backup::BackupMemberIo::start(0)?;
+            entered.send(()).unwrap();
+            let _ = blocked.recv();
+            Ok(())
+        });
+        finished.send(result).unwrap();
+    });
+    started.recv_timeout(HANG_TEST_BOUND).unwrap();
+    assert_member_timeout(result.recv_timeout(HANG_TEST_BOUND).unwrap());
+    assert!(pool.is_faulted());
+    pool.shutdown_with_mode(false).unwrap();
+    drop(release);
+    backup.join().unwrap();
+}

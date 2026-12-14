@@ -38,8 +38,11 @@ export function normalizeProtectionKey(path: string): string {
 
 export function effectiveDefenderExcluded(protection: Protection | undefined, entry: ProtectionPath): boolean | null {
   if (entry.defender_excluded != null) return entry.defender_excluded;
-  if (protection && !protection.defender_exclusions_readable &&
-    protection.verified_defender_paths?.includes(normalizeProtectionKey(entry.path))) return true;
+  if (protection && !protection.defender_exclusions_readable) {
+    const key = normalizeProtectionKey(entry.path);
+    if (protection.verified_defender_paths?.some(verified =>
+      key === verified || key.startsWith(`${verified}\\`))) return true;
+  }
   return null;
 }
 
@@ -73,6 +76,7 @@ export function protectionIssues(protection: Protection | undefined) {
 
 export function poolStatus({ detail, sample, drain }: PoolSnapshot): PoolStatus {
   if (drain || detail?.status === 'draining') return 'draining';
+  if (detail?.status === 'mounting') return 'mounting';
   if (detail?.error || (sample?.faulted ?? detail?.faulted)) return 'faulted';
   return detail?.status ?? 'checking';
 }
@@ -80,6 +84,7 @@ export function poolStatus({ detail, sample, drain }: PoolSnapshot): PoolStatus 
 export function poolBadge(status: PoolStatus): string {
   switch (status) {
     case 'mounted': return badge(t('마운트됨', 'Mounted'), 'emerald');
+    case 'mounting': return badge(t('마운트 중', 'Mounting'), 'amber');
     case 'offline': return badge(t('오프라인', 'Offline'));
     case 'draining': return badge(t('안전 언마운트 중', 'Safely unmounting'), 'amber');
     case 'faulted': return badge(t('장치 누락 또는 오류', 'Missing device or error'), 'coral');

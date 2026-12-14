@@ -15,7 +15,7 @@ use crate::io::shard_path;
 use crate::shard_frame::{self, STRIPE_HEADER_LEN};
 use crate::stage::StripeKey;
 use crate::stats::PoolStatsSnapshot;
-use crate::{MemberRecord, MemberState, PoolError, PoolManifest, Result};
+use crate::{MemberRecord, MemberState, PoolError, PoolManifest, RaidMode, Result};
 
 #[path = "meta_packs.rs"]
 mod packs;
@@ -55,10 +55,11 @@ pub(crate) fn read_pool_id(conn: &Connection) -> rusqlite::Result<String> {
 pub struct InspectedMetaDir {
     pub pool_id: String,
     pub pool_name: String,
+    pub raid_mode: Option<RaidMode>,
     pub expected_member_ids: Vec<u32>,
 }
 
-/// Read the pool identity and expected membership from an existing metadata DB.
+/// Read the pool identity, RAID mode, and expected membership from an existing metadata DB.
 pub fn inspect_meta_dir(root: &Path) -> Result<InspectedMetaDir> {
     let conn = Connection::open_with_flags(root.join(DB_NAME), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let (pool_id, settings): (String, String) = conn.query_row(
@@ -66,8 +67,8 @@ pub fn inspect_meta_dir(root: &Path) -> Result<InspectedMetaDir> {
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let pool_name = serde_json::from_str::<PoolManifest>(&settings)
-        .map(|settings| settings.pool_name)
+    let (pool_name, raid_mode) = serde_json::from_str::<PoolManifest>(&settings)
+        .map(|settings| (settings.pool_name, Some(settings.raid_mode)))
         .unwrap_or_default();
     let expected_member_ids = read_members(&conn)?
         .into_iter()
@@ -76,6 +77,7 @@ pub fn inspect_meta_dir(root: &Path) -> Result<InspectedMetaDir> {
     Ok(InspectedMetaDir {
         pool_id,
         pool_name,
+        raid_mode,
         expected_member_ids,
     })
 }
@@ -2254,21 +2256,45 @@ impl MetaStore {
         self.usage.borrow().zero_range_stripes
     }
 
+    #[cfg(test)]
     pub(crate) fn meta_physical_usage(&self) -> Result<MetaPhysicalUsage> {
         self.meta_physical_usage_with_members(&BTreeMap::new())
     }
 
-    /// Member paths let us read the original shard hints and find stale data
-    /// beyond the last live frame, which the extent map cannot describe.
+    #[cfg(test)]
     pub(crate) fn meta_physical_usage_with_members(
         &self,
         roots: &BTreeMap<usize, PathBuf>,
     ) -> Result<MetaPhysicalUsage> {
-        let packs = if roots.is_empty() {
-            packs::packed_usage_breakdown(&self.conn)?
-        } else {
-            packs::packed_usage_with_members(&self.conn, roots)?
-        };
+        let (mut usage, probes) = self.physical_usage_plan(roots)?;
+        for (_, probe) in probes {
+            let (headers, pending) = probe.measure()?;
+            usage.add_member(headers, pending);
+        }
+        Ok(usage)
+    }
+
+    pub(crate) fn physical_usage_plan(
+        &self,
+        roots: &BTreeMap<usize, PathBuf>,
+    ) -> Result<(MetaPhysicalUsage, BTreeMap<usize, MemberPhysicalUsageProbe>)> {
+        let mut probes = BTreeMap::new();
+        for (&disk, root) in roots {
+            probes.insert(disk, MemberPhysicalUsageProbe {
+                root: root.clone(),
+                live_parity_bytes: crate::parity::live_bytes(&self.conn, disk as u32)?,
+                shards: Vec::new(),
+                pending_packs: Vec::new(),
+            });
+        }
+        let packs = packs::packed_usage_with_pending_copies(&self.conn, |disk, id, estimated| {
+            if let Some(probe) = probes.get_mut(&(disk as usize)) {
+                probe.pending_packs.push(id);
+                0
+            } else {
+                estimated
+            }
+        })?;
         let parity_usb_bytes = crate::parity::total_live_bytes(&self.conn)?;
         let pack_overhead_usb_bytes = packs.pack_physical_bytes.saturating_sub(packs.payload_bytes);
         let mut payload_usb_bytes = packs.payload_bytes;
@@ -2277,7 +2303,6 @@ impl MetaStore {
             payload_usb_bytes += extent.stored_len as u64;
             shards.entry((file, extent.disk_idx)).or_default().push((stripe, extent));
         }
-
         let ready: BTreeSet<_> = if roots.is_empty() {
             BTreeSet::new()
         } else {
@@ -2285,28 +2310,18 @@ impl MetaStore {
                 ready.then_some((id, disk))
             }).collect()
         };
+
         let mut stripe_header_usb_bytes = 0;
-        let mut active_by_disk = BTreeMap::<usize, u64>::new();
-        let mut pending_shard_bytes = 0;
+        let mut pending_reclaim_usb_bytes = packs.pending_reclaim_bytes;
         for ((file, disk), extents) in shards {
             let live_payload = self.live_disk_bytes(file, disk);
-            if let Some(root) = roots.get(&disk) {
-                let path = shard_path(root, file);
-                let compact = path.with_extension("shd.compact");
-                let path = if ready.contains(&(file, disk)) && compact.try_exists()? {
-                    compact
-                } else {
-                    path
-                };
-                let mut source = fs::File::open(path)?;
-                let mut overhead = shard_frame::read_hint(&mut source, file)?.len() as u64;
-                for (stripe, extent) in extents {
-                    if shard_frame::read_extent_header(&mut source, file, stripe, extent)?.is_some() {
-                        overhead += STRIPE_HEADER_LEN as u64;
-                    }
-                }
-                stripe_header_usb_bytes += overhead;
-                *active_by_disk.entry(disk).or_default() += live_payload + overhead;
+            if let Some(probe) = probes.get_mut(&disk) {
+                probe.shards.push(ShardUsageProbe {
+                    file,
+                    compact_ready: ready.contains(&(file, disk)),
+                    live_payload,
+                    extents,
+                });
             } else {
                 let framed = extents.iter().filter(|(_, extent)| {
                     extent.disk_offset >= STRIPE_HEADER_LEN as u64
@@ -2321,18 +2336,16 @@ impl MetaStore {
                 let end = extents.iter()
                     .map(|(_, extent)| extent.disk_offset.saturating_add(extent.stored_len as u64))
                     .max().unwrap_or_default();
-                pending_shard_bytes += end.saturating_sub(live_payload + overhead);
+                pending_reclaim_usb_bytes += end.saturating_sub(live_payload + overhead);
             }
         }
-        for (disk, root) in roots {
-            pending_shard_bytes += member_shard_bytes(root)?
-                .saturating_sub(active_by_disk.get(disk).copied().unwrap_or_default());
+        if roots.is_empty() {
+            pending_reclaim_usb_bytes += crate::parity::estimated_pending_reclaim_bytes(&self.conn)?;
         }
-
         let logical_usb_bytes = (self.zero_range_stripe_count() + self.extents.len() as u64)
             .saturating_mul(self.stripe_size)
             .saturating_add(packs.logical_bytes);
-        Ok(MetaPhysicalUsage {
+        let usage = MetaPhysicalUsage {
             logical_usb_bytes,
             payload_usb_bytes,
             stripe_header_usb_bytes,
@@ -2340,9 +2353,9 @@ impl MetaStore {
             pack_overhead_usb_bytes,
             active_protected_usb_bytes: payload_usb_bytes + stripe_header_usb_bytes
                 + parity_usb_bytes + pack_overhead_usb_bytes,
-            pending_reclaim_usb_bytes: pending_shard_bytes + packs.pending_reclaim_bytes
-                + crate::parity::pending_reclaim_bytes(&self.conn, roots)?,
-        })
+            pending_reclaim_usb_bytes,
+        };
+        Ok((usage, probes))
     }
 
     pub(crate) fn commit_zero_preallocation(
@@ -3233,6 +3246,62 @@ pub(crate) fn usage_file_len(path: &Path) -> Result<u64> {
         Ok(metadata) => Ok(metadata.len()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(error) => Err(error.into()),
+    }
+}
+
+struct ShardUsageProbe {
+    file: u64,
+    compact_ready: bool,
+    live_payload: u64,
+    extents: Vec<(u64, StripeExtent)>,
+}
+
+pub(crate) struct MemberPhysicalUsageProbe {
+    root: PathBuf,
+    live_parity_bytes: u64,
+    shards: Vec<ShardUsageProbe>,
+    pending_packs: Vec<u64>,
+}
+
+impl MemberPhysicalUsageProbe {
+    pub(crate) fn measure(self) -> Result<(u64, u64)> {
+        let mut headers = 0;
+        let mut active_shard_bytes = 0;
+        for shard in self.shards {
+            let path = shard_path(&self.root, shard.file);
+            let compact = path.with_extension("shd.compact");
+            let source_path = if shard.compact_ready && compact.try_exists()? {
+                compact
+            } else {
+                path
+            };
+            let mut source = fs::File::open(source_path)?;
+            let mut overhead = shard_frame::read_hint(&mut source, shard.file)?.len() as u64;
+            for (stripe, extent) in shard.extents {
+                if shard_frame::read_extent_header(&mut source, shard.file, stripe, extent)?.is_some() {
+                    overhead += STRIPE_HEADER_LEN as u64;
+                }
+            }
+            headers += overhead;
+            active_shard_bytes += shard.live_payload + overhead;
+        }
+        let mut pending = member_shard_bytes(&self.root)?.saturating_sub(active_shard_bytes);
+        for id in self.pending_packs {
+            pending += usage_file_len(&crate::pack::pack_path(&self.root, id))?;
+        }
+        let parity = self.root.join("data").join("parity.par");
+        let parity_bytes = usage_file_len(&parity)?
+            .saturating_add(usage_file_len(&parity.with_extension("par.compact"))?);
+        pending += parity_bytes.saturating_sub(self.live_parity_bytes);
+        Ok((headers, pending))
+    }
+}
+
+impl MetaPhysicalUsage {
+    pub(crate) fn add_member(&mut self, headers: u64, pending: u64) {
+        self.stripe_header_usb_bytes += headers;
+        self.active_protected_usb_bytes += headers;
+        self.pending_reclaim_usb_bytes += pending;
     }
 }
 
@@ -4595,13 +4664,14 @@ mod inspect_meta_dir_tests {
 
         assert_eq!(inspected.pool_id, manifest.pool_id);
         assert_eq!(inspected.pool_name, "Inspected pool");
+        assert_eq!(inspected.raid_mode, Some(manifest.raid_mode));
         assert_eq!(inspected.expected_member_ids, vec![0, 1, 2]);
         assert_eq!(fs::read(db_path).unwrap(), before);
     }
 
     #[test]
     fn inspect_meta_dir_keeps_members_when_manifest_settings_cannot_be_parsed() {
-        // A damaged settings JSON should only remove the display name; pool identity and member
+        // Damaged settings can hide the display name and RAID mode; pool identity and member
         // IDs still come from their independent metadata columns.
         let temp = tempfile::tempdir().unwrap();
         let manifest = make_pool(temp.path(), 2);
@@ -4618,6 +4688,7 @@ mod inspect_meta_dir_tests {
 
         assert_eq!(inspected.pool_id, manifest.pool_id);
         assert_eq!(inspected.pool_name, "");
+        assert_eq!(inspected.raid_mode, None);
         assert_eq!(inspected.expected_member_ids, vec![0, 1]);
     }
 }

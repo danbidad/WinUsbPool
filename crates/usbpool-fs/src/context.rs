@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -77,10 +77,12 @@ pub(crate) struct FileContext {
     closed_noted: AtomicBool,
     dir_buffer: DirBuffer,
     dir_snapshot: Mutex<DirSnapshotState>,
+    reservation_gen: AtomicU64,
     space_reservation: Mutex<Option<AllocationReservation>>,
 }
 
 struct AllocationReservation {
+    gen: u64,
     end: u64,
     written_to_end: bool,
     guard: SpaceReservationGuard,
@@ -118,6 +120,7 @@ impl UsbPoolFs {
             closed_noted: AtomicBool::new(false),
             dir_buffer: DirBuffer::new(),
             dir_snapshot: Mutex::default(),
+            reservation_gen: AtomicU64::new(0),
             space_reservation: Mutex::default(),
         })
     }
@@ -333,6 +336,7 @@ impl FileSystemContext for UsbPoolFs {
             .pool
             .set_file_size(ctx.file_id, 0)
             .map_err(pool_error)?;
+        ctx.reservation_gen.fetch_add(1, Ordering::AcqRel);
         reservation.take();
         self.mark_dirty(ctx);
         let mut updated = attributes | FILE_ATTRIBUTE_ARCHIVE;
@@ -406,19 +410,24 @@ impl FileSystemContext for UsbPoolFs {
         constrained_io: bool,
         info: &mut FileInfo,
     ) -> Result<u32> {
-        let mut reservation = ctx.space_reservation.lock().unwrap();
+        let reservation_gen = ctx.reservation_gen.load(Ordering::Acquire);
         let (written, entry) = self
             .pool
             .write_at_info(ctx.file_id, offset, buffer, write_to_eof, constrained_io)
             .map_err(pool_error)?;
         if written > 0 {
-            if let Some(claim) = reservation.as_mut() {
-                let end = if write_to_eof {
-                    entry.size
-                } else {
-                    offset + written as u64
-                };
-                claim.written_to_end |= end >= claim.end;
+            let end = if write_to_eof {
+                entry.size
+            } else {
+                offset + written as u64
+            };
+            {
+                let mut reservation = ctx.space_reservation.lock().unwrap();
+                if let Some(claim) = reservation.as_mut() {
+                    if claim.gen == reservation_gen {
+                        claim.written_to_end |= end >= claim.end;
+                    }
+                }
             }
             self.mark_dirty(ctx);
         }
@@ -429,14 +438,15 @@ impl FileSystemContext for UsbPoolFs {
     fn flush(&self, ctx: Option<&FileContext>, info: &mut FileInfo) -> Result<()> {
         match ctx {
             Some(ctx) => {
-                let mut reservation = ctx.space_reservation.lock().unwrap();
+                let reservation_gen = ctx.reservation_gen.load(Ordering::Acquire);
                 if !ctx.is_dir {
                     self.pool.flush_file(ctx.file_id).map_err(pool_error)?;
                 }
                 self.get_file_info(ctx, info)?;
+                let mut reservation = ctx.space_reservation.lock().unwrap();
                 if reservation
                     .as_ref()
-                    .is_some_and(|claim| claim.written_to_end)
+                    .is_some_and(|claim| claim.gen == reservation_gen && claim.written_to_end)
                 {
                     reservation.take().unwrap().guard.commit();
                 }
@@ -507,10 +517,12 @@ impl FileSystemContext for UsbPoolFs {
                 return Err(FspError::NTSTATUS(STATUS_INVALID_PARAMETER));
             }
             let delta = new_size - entry.size;
+            let gen = ctx.reservation_gen.fetch_add(1, Ordering::AcqRel) + 1;
             if let Some(claim) = reservation.as_mut() {
                 self.pool
                     .replace_space_reservation(&mut claim.guard, delta)
                     .map_err(pool_error)?;
+                claim.gen = gen;
                 claim.end = new_size;
                 claim.written_to_end = false;
             } else {
@@ -519,6 +531,7 @@ impl FileSystemContext for UsbPoolFs {
                     .try_reserve_space(Some(ctx.file_id), delta)
                     .map_err(pool_error)?;
                 *reservation = Some(AllocationReservation {
+                    gen,
                     end: new_size,
                     written_to_end: false,
                     guard,
@@ -536,10 +549,12 @@ impl FileSystemContext for UsbPoolFs {
                 .set_file_size(ctx.file_id, new_size)
                 .map_err(pool_error)?;
             if shrank {
+                ctx.reservation_gen.fetch_add(1, Ordering::AcqRel);
                 reservation.take();
             }
             self.mark_dirty(ctx);
         } else if new_size == entry.size {
+            ctx.reservation_gen.fetch_add(1, Ordering::AcqRel);
             reservation.take();
         }
         *info = file_info(&entry);
@@ -875,6 +890,7 @@ mod tests {
             closed_noted: AtomicBool::new(false),
             dir_buffer: DirBuffer::new(),
             dir_snapshot: Mutex::default(),
+            reservation_gen: AtomicU64::new(0),
             space_reservation: Mutex::default(),
         }
     }
@@ -1563,6 +1579,7 @@ mod tests {
             closed_noted: AtomicBool::new(false),
             dir_buffer: DirBuffer::new(),
             dir_snapshot: Mutex::default(),
+            reservation_gen: AtomicU64::new(0),
             space_reservation: Mutex::default(),
         };
 
@@ -1613,6 +1630,74 @@ mod tests {
         assert!(context.dirty_handle.load(Ordering::Relaxed));
 
         fixture.shutdown();
+    }
+
+    #[test]
+    fn concurrent_writes_on_same_handle_commit_space_reservation() {
+        crate::check_winfsp().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [dir.path().join("member0"), dir.path().join("member1")];
+        let meta = dir.path().join("meta");
+        usbpool_core::PoolEngine::init(
+            &roots,
+            usbpool_core::PoolInitOptions {
+                meta_dir: Some(meta),
+                stripe_size: 4096,
+                reserve_percent: 0,
+                cache_mode: usbpool_core::CacheMode::WriteThrough,
+                compression: usbpool_core::CompressionCodec::None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pool = Arc::new(usbpool_core::PoolEngine::open(&roots).unwrap());
+        let fs = UsbPoolFs::new(Arc::clone(&pool), None).unwrap();
+        let entry = pool.create_file("concurrent.bin", 0).unwrap();
+        let context = clean_file_context(entry.id);
+        let stripe = pool.manifest().stripe_size;
+        let total = (stripe * 4) as u64;
+        let mut info = FileInfo::default();
+        fs.set_file_size(&context, total, true, &mut info).unwrap();
+        assert!(context.space_reservation.lock().unwrap().is_some());
+
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4usize)
+                .map(|idx| {
+                    let fs = &fs;
+                    let context = &context;
+                    scope.spawn(move || {
+                        let data = vec![(idx as u8) + 0x20; stripe];
+                        let mut write_info = FileInfo::default();
+                        let written = fs
+                            .write(
+                                context,
+                                &data,
+                                (idx * stripe) as u64,
+                                false,
+                                false,
+                                &mut write_info,
+                            )
+                            .unwrap();
+                        assert_eq!(written as usize, stripe);
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+
+        fs.flush(Some(&context), &mut info).unwrap();
+        assert!(context.space_reservation.lock().unwrap().is_none());
+        let mut actual = vec![0u8; total as usize];
+        assert_eq!(pool.read_at(entry.id, 0, &mut actual).unwrap(), actual.len());
+        for idx in 0..4usize {
+            assert!(actual[idx * stripe..(idx + 1) * stripe]
+                .iter()
+                .all(|&b| b == (idx as u8) + 0x20));
+        }
+        fs.close(context);
+        pool.shutdown().unwrap();
     }
 }
 

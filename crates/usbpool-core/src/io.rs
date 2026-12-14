@@ -7,7 +7,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    mpsc, Arc, Condvar, Mutex,
+    mpsc, Arc, Condvar, Mutex, Weak,
 };
 use std::thread::{self, JoinHandle};
 
@@ -18,7 +18,7 @@ use lru::LruCache;
 use crate::device_id::{data_directory_identity, DataDirectoryIdentity};
 use crate::pool::{read_manifest, MANIFEST_NAME};
 use crate::config::{
-    default_retry_delays, DEFAULT_USB_SPEED_COOL_DELAY_MS, DEFAULT_USB_SPEED_FULL_GRACE_MS,
+    default_retry_delays, DEFAULT_MEMBER_IO_TIMEOUT_MS, DEFAULT_USB_SPEED_COOL_DELAY_MS, DEFAULT_USB_SPEED_FULL_GRACE_MS,
     DEFAULT_USB_SPEED_LIMIT_PERCENT, DEFAULT_USB_SPEED_RAMP_MS,
 };
 
@@ -91,7 +91,18 @@ pub(crate) enum SpeedLimitTestEvent {
     Throttle(Duration),
 }
 
+type FaultCallback = Arc<dyn Fn() + Send + Sync>;
+
+struct MemberIoState {
+    unresponsive: Vec<Arc<AtomicBool>>,
+    io_timeout: Duration,
+    degraded: bool,
+    faulted: Arc<AtomicBool>,
+    retry_control: Arc<RetryControl>,
+}
+
 pub struct FsDiskBackend {
+    io: Arc<MemberIoState>,
     workers: Mutex<Option<Vec<WorkerHandle>>>,
     member_ids: Vec<usize>,
     worker_indices: BTreeMap<usize, usize>,
@@ -99,13 +110,11 @@ pub struct FsDiskBackend {
     missing_members: BTreeSet<u32>,
     stats: Arc<PoolStats>,
     queue_metrics: Vec<Arc<DiskQueueMetrics>>,
-    faulted: Arc<AtomicBool>,
     retry_delays: Arc<Vec<Duration>>,
-    retry_control: Arc<RetryControl>,
     #[cfg(test)]
     pub(crate) read_test_hook: Arc<Mutex<Option<MemberReadHook>>>,
     #[cfg(test)]
-    pub(crate) write_test_hook: Mutex<Option<MemberWriteHook>>,
+    pub(crate) write_test_hook: Arc<Mutex<Option<MemberWriteHook>>>,
     #[cfg(test)]
     pack_write_test_hook: Mutex<Option<PackWriteTestHook>>,
     #[cfg(test)]
@@ -331,6 +340,7 @@ struct RetryControl {
     before_retry: Option<Box<dyn Fn() + Send + Sync>>,
     closing: Mutex<bool>,
     identity_faults: Mutex<BTreeSet<usize>>,
+    on_fault: Mutex<Option<FaultCallback>>,
     changed: Condvar,
 }
 
@@ -341,9 +351,14 @@ impl RetryControl {
     }
 
     fn mark_faulted(&self, faulted: &AtomicBool) {
-        let _closing = self.closing.lock().unwrap();
-        faulted.store(true, Ordering::Release);
-        self.changed.notify_all();
+        {
+            let _closing = self.closing.lock().unwrap();
+            faulted.store(true, Ordering::Release);
+            self.changed.notify_all();
+        }
+        if let Some(notify) = self.on_fault.lock().unwrap().as_ref() {
+            notify();
+        }
     }
 
     fn wait(&self, delay: Duration, faulted: &AtomicBool) -> bool {
@@ -373,6 +388,7 @@ impl RetryControl {
 struct WorkerHandle {
     queue: MemberQueue,
     thread: JoinHandle<()>,
+    done: mpsc::Receiver<()>,
 }
 
 struct Job {
@@ -391,7 +407,7 @@ pub(crate) struct CompactRange {
 
 enum Command {
     Read(u64, Vec<DiskReadOp>, u64),
-    Write(u64, Vec<DiskWriteOp>, Arc<Vec<u8>>),
+    Write(u64, Vec<DiskWriteOp>, Arc<Vec<u8>>, bool),
     Truncate(u64, u64),
     Delete(u64),
     Flush(u64),
@@ -486,19 +502,34 @@ struct ReadChunk {
     data: Vec<u8>,
 }
 
+struct IoReply {
+    member_id: usize,
+    worker_index: usize,
+    receiver: mpsc::Receiver<Result<Vec<ReadChunk>>>,
+}
+
 pub(crate) struct PendingIo {
-    replies: Vec<mpsc::Receiver<Result<Vec<ReadChunk>>>>,
+    io: Arc<MemberIoState>,
+    replies: Vec<IoReply>,
     dispatch_error: Option<PoolError>,
 }
 
 impl PendingIo {
+    pub(crate) fn finish_write(self) -> Result<()> {
+        self.finish(|_| {})
+    }
+
     fn finish(self, mut consume: impl FnMut(ReadChunk)) -> Result<()> {
         let mut result = self.dispatch_error.map_or(Ok(()), Err);
+        let started = Instant::now();
         for reply in self.replies {
-            match reply.recv().unwrap_or_else(|_| Err(worker_stopped())) {
+            let remaining = self.io.io_timeout.saturating_sub(started.elapsed());
+            match self.io.receive(reply.member_id, reply.worker_index, reply.receiver, remaining).and_then(|result| result) {
                 Ok(chunks) => chunks.into_iter().for_each(&mut consume),
                 Err(err)
-                    if result.is_ok() || matches!(err, PoolError::MemberDisconnected { .. }) =>
+                    if result.is_ok() || is_member_timeout(&err)
+                        || (matches!(err, PoolError::MemberDisconnected { .. })
+                            && !result.as_ref().err().is_some_and(is_member_timeout)) =>
                 {
                     result = Err(err);
                 }
@@ -523,6 +554,39 @@ fn update_ewma(counter: &AtomicU64, sample: u128) {
         (u128::from(old) * 7 + sample) / 8
     };
     counter.store(ewma as u64, Ordering::Relaxed);
+}
+
+impl MemberIoState {
+    fn mark_unresponsive(&self, index: usize) {
+        self.unresponsive[index].store(true, Ordering::Release);
+        if !self.degraded {
+            self.retry_control.mark_faulted(&self.faulted);
+        }
+    }
+
+    fn receive<T>(
+        &self,
+        member_id: usize,
+        worker_index: usize,
+        receive: mpsc::Receiver<T>,
+        timeout: Duration,
+    ) -> Result<T> {
+        match receive.recv_timeout(timeout) {
+            Ok(value) => Ok(value),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.mark_unresponsive(worker_index);
+                Err(member_timeout(member_id, "member I/O timed out"))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if self.unresponsive[worker_index].load(Ordering::Acquire) {
+                    Err(member_timeout(member_id, "member I/O unresponsive"))
+                } else {
+                    Err(worker_stopped())
+                }
+            }
+        }
+    }
+
 }
 
 impl FsDiskBackend {
@@ -573,6 +637,8 @@ impl FsDiskBackend {
             vec![false; members.len()],
             UsbSpeedLimitConfig::default(),
             None,
+            Duration::from_millis(DEFAULT_MEMBER_IO_TIMEOUT_MS),
+            &[],
         )
     }
 
@@ -584,6 +650,8 @@ impl FsDiskBackend {
         usb3_members: Vec<bool>,
         speed_limit: UsbSpeedLimitConfig,
         pool_id: Option<&str>,
+        io_timeout: Duration,
+        member_locks: &[Weak<File>],
     ) -> Result<Self> {
         if members.is_empty() {
             return Err(PoolError::InvalidConfig("no members".into()));
@@ -604,6 +672,13 @@ impl FsDiskBackend {
             return Err(PoolError::InvalidConfig("duplicate member ID".into()));
         }
         let mut backend = Self {
+            io: Arc::new(MemberIoState {
+                unresponsive: members.iter().map(|_| Arc::new(AtomicBool::new(false))).collect(),
+                io_timeout,
+                degraded: !missing_members.is_empty(),
+                faulted,
+                retry_control: Arc::new(RetryControl::default()),
+            }),
             member_ids,
             worker_indices,
             missing_members,
@@ -614,13 +689,11 @@ impl FsDiskBackend {
             workers: Mutex::new(Some(Vec::new())),
             stats: Arc::new(PoolStats::new(members.len())),
             queue_metrics: Vec::with_capacity(members.len()),
-            faulted,
             retry_delays: Arc::new(retry_delays),
-            retry_control: Arc::new(RetryControl::default()),
             #[cfg(test)]
             read_test_hook: Arc::new(Mutex::new(None)),
             #[cfg(test)]
-            write_test_hook: Mutex::new(None),
+            write_test_hook: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             pack_write_test_hook: Mutex::new(None),
             #[cfg(test)]
@@ -635,13 +708,15 @@ impl FsDiskBackend {
             let queue = Arc::new((Mutex::new(queue), Condvar::new()));
             let receive = QueueReceiver(Arc::clone(&queue));
             let retry_delays = Arc::clone(&backend.retry_delays);
-            let retry_control = Arc::clone(&backend.retry_control);
+            let retry_control = Arc::clone(&backend.io.retry_control);
             let stats = Arc::clone(&backend.stats);
-            let faulted = Arc::clone(&backend.faulted);
+            let faulted = Arc::clone(&backend.io.faulted);
             let degraded = !backend.missing_members.is_empty();
             let mut limiter = UsbSpeedLimiter::new(speed_limit, usb3_members[idx]);
             #[cfg(test)]
             let read_test_hook = Arc::clone(&backend.read_test_hook);
+            #[cfg(test)]
+            let write_test_hook = Arc::clone(&backend.write_test_hook);
             #[cfg(test)]
             let speed_limit_test_hook = Arc::clone(&backend.speed_limit_test_hook);
             let identity = MemberIdentity::capture(root, id as u32, pool_id)?;
@@ -658,12 +733,23 @@ impl FsDiskBackend {
                 compact_reads: HashSet::new(),
             compact_parity: false,
             };
+            let unresponsive = Arc::clone(&backend.io.unresponsive[idx]);
+            let member_lock = member_locks.get(idx).cloned();
+            let (finished, done) = mpsc::channel();
             let thread = thread::Builder::new()
                 .name(format!("usbpool-member-{id}"))
                 .spawn(move || {
                     let mut last_active_end = None;
                     while let Some(Job { command, reply, .. }) = receive.next() {
                         let disk = &stats.disks[idx];
+                        if unresponsive.load(Ordering::Acquire) {
+                            disk.pending_ops.fetch_sub(1, Ordering::Relaxed);
+                            let _ = reply.send(Err(member_timeout(id, "member I/O unresponsive")));
+                            continue;
+                        }
+                        // A timed-out write may still be running in the kernel.
+                        // Keep its member locked against another pool open.
+                        let _member_lock = member_lock.as_ref().and_then(Weak::upgrade);
                         let telemetry = match command {
                             Command::Read(..) | Command::PackRead(..) => Some((
                                 &disk.read_latency_ewma_us,
@@ -688,11 +774,20 @@ impl FsDiskBackend {
                             (latency, throughput, bytes, before, Instant::now())
                         });
                         #[cfg(test)]
-                        if let Command::Read(file, ..) = &command {
-                            let hook = read_test_hook.lock().unwrap().clone();
-                            if let Some(hook) = hook {
-                                hook(id, *file);
+                        match &command {
+                            Command::Read(file, ..) => {
+                                let hook = read_test_hook.lock().unwrap().clone();
+                                if let Some(hook) = hook {
+                                    hook(id, *file);
+                                }
                             }
+                            Command::Write(file, ..) => {
+                                let hook = write_test_hook.lock().unwrap().clone();
+                                if let Some(hook) = hook {
+                                    hook(id as u32, *file);
+                                }
+                            }
+                            _ => {}
                         }
                         let io_started = throttled.then(Instant::now);
                         #[cfg(test)]
@@ -740,6 +835,9 @@ impl FsDiskBackend {
                         disk.pending_ops.fetch_sub(1, Ordering::Relaxed);
                         let _ = reply.send(result);
                     }
+                    drop(worker);
+                    drop(receive);
+                    let _ = finished.send(());
                 })?;
             backend
                 .workers
@@ -747,7 +845,7 @@ impl FsDiskBackend {
                 .unwrap()
                 .as_mut()
                 .unwrap()
-                .push(WorkerHandle { queue, thread });
+                .push(WorkerHandle { queue, thread, done });
         }
         Ok(backend)
     }
@@ -774,7 +872,7 @@ impl FsDiskBackend {
     }
 
     pub(crate) fn member_identity_faulted(&self, id: usize) -> bool {
-        self.retry_control.identity_faults.lock().unwrap().contains(&id)
+        self.io.retry_control.identity_faults.lock().unwrap().contains(&id)
     }
 
     fn writable_index(&self, id: usize) -> Result<usize> {
@@ -788,11 +886,38 @@ impl FsDiskBackend {
     }
 
     pub(crate) fn cancel_retries(&self) {
-        self.retry_control.cancel();
+        self.io.retry_control.cancel();
     }
 
     pub(crate) fn mark_faulted(&self) {
-        self.retry_control.mark_faulted(&self.faulted);
+        self.io.retry_control.mark_faulted(&self.io.faulted);
+    }
+
+    pub(crate) fn set_on_fault(&self, on_fault: FaultCallback) {
+        *self.io.retry_control.on_fault.lock().unwrap() = Some(on_fault);
+    }
+
+    pub(crate) fn io_timeout(&self) -> Duration {
+        self.io.io_timeout
+    }
+
+    pub(crate) fn shutdown_timeout(&self) -> Duration {
+        self.io.io_timeout.min(Duration::from_secs(3))
+    }
+
+    pub(crate) fn member_unresponsive(&self, id: usize) -> bool {
+        self.worker_indices.get(&id)
+            .is_some_and(|&index| self.io.unresponsive[index].load(Ordering::Acquire))
+    }
+
+    pub(crate) fn mark_member_unresponsive(&self, id: usize) {
+        if let Some(&index) = self.worker_indices.get(&id) {
+            self.io.mark_unresponsive(index);
+        }
+    }
+
+    fn receive_aux<T>(&self, id: usize, receive: mpsc::Receiver<T>) -> Result<T> {
+        self.io.receive(id, self.worker_index(id)?, receive, self.io_timeout())
     }
 
     pub fn stats(&self) -> PoolStatsSnapshot {
@@ -816,9 +941,16 @@ impl FsDiskBackend {
         let workers = self.workers.lock().unwrap();
         let workers = workers.as_ref().ok_or_else(worker_stopped)?;
         let mut pending = PendingIo {
+            io: Arc::clone(&self.io),
             replies: Vec::new(),
             dispatch_error: None,
         };
+        let commands: Vec<_> = commands.into_iter().collect();
+        for (idx, _) in &commands {
+            if self.io.unresponsive[*idx].load(Ordering::Acquire) {
+                return Err(member_timeout(self.member_ids[*idx], "member I/O unresponsive"));
+            }
+        }
         for (idx, command) in commands {
             let (reply, receive) = mpsc::channel();
             let (queue, ready) = &*workers[idx].queue;
@@ -828,7 +960,11 @@ impl FsDiskBackend {
             } else {
                 self.stats.disks[idx].pending_ops.fetch_add(1, Ordering::Relaxed);
                 queue.push(command, reply, Instant::now());
-                pending.replies.push(receive);
+                pending.replies.push(IoReply {
+                    member_id: self.member_ids[idx],
+                    worker_index: idx,
+                    receiver: receive,
+                });
                 ready.notify_one();
             }
         }
@@ -887,22 +1023,33 @@ impl FsDiskBackend {
         self.write_batch([(file_id, ops)], data)
     }
 
+    pub(crate) fn dispatch_write_owned_flushed(
+        &self,
+        file_id: u64,
+        ops: &[DiskWriteOp],
+        data: Arc<Vec<u8>>,
+    ) -> Result<PendingIo> {
+        self.dispatch_write_batch([(file_id, ops)], data, true)
+    }
+
     pub(crate) fn write_batch<'a>(
         &self,
         writes: impl IntoIterator<Item = (u64, &'a [DiskWriteOp])>,
         data: Arc<Vec<u8>>,
     ) -> Result<()> {
+        self.dispatch_write_batch(writes, data, false)?.finish(|_| {})
+    }
+
+    fn dispatch_write_batch<'a>(
+        &self,
+        writes: impl IntoIterator<Item = (u64, &'a [DiskWriteOp])>,
+        data: Arc<Vec<u8>>,
+        flush: bool,
+    ) -> Result<PendingIo> {
         let mut by_disk = vec![Vec::new(); self.stats.disks.len()];
         for (file_id, ops) in writes {
             for op in ops {
                 validate_op(op.buf_offset, op.len, data.len(), op.shard_offset)?;
-                #[cfg(test)]
-                {
-                    let hook = self.write_test_hook.lock().unwrap().clone();
-                    if let Some(hook) = hook {
-                        hook(op.disk_idx as u32, file_id);
-                    }
-                }
                 let jobs: &mut Vec<(u64, Vec<DiskWriteOp>)> =
                     &mut by_disk[self.writable_index(op.disk_idx)?];
                 if let Some((_, ops)) = jobs.last_mut().filter(|(id, _)| *id == file_id) {
@@ -915,9 +1062,8 @@ impl FsDiskBackend {
         self.dispatch(by_disk.into_iter().enumerate().flat_map(|(idx, ops)| {
             let data = &data;
             ops.into_iter()
-                .map(move |(id, ops)| (idx, Command::Write(id, ops, Arc::clone(data))))
-        }))?
-        .finish(|_| {})
+                .map(move |(id, ops)| (idx, Command::Write(id, ops, Arc::clone(data), flush)))
+        }))
     }
 
     pub(crate) fn delete_shard(&self, id: u64, disk: usize) -> Result<()> {
@@ -969,7 +1115,7 @@ impl FsDiskBackend {
         let (send, receive) = mpsc::channel();
         self.dispatch([(index, Command::OpenCompact(id, send))])?
             .finish(|_| {})?;
-        receive.recv().map_err(|_| worker_stopped())?
+        self.receive_aux(disk, receive)?
             .copy(ranges, &self.stats.disks[index], cancel)
             .map_err(|error| member_io(disk, error))
     }
@@ -995,7 +1141,7 @@ impl FsDiskBackend {
         let (send, receive) = mpsc::channel();
         self.dispatch([(self.writable_index(disk as usize)?, Command::ParityAppend(bytes, send))])?
             .finish(|_| {})?;
-        receive.recv().map_err(|_| worker_stopped())
+        self.receive_aux(disk as usize, receive)
     }
 
     /// Append nonempty frames in input order and return their offsets after all workers sync.
@@ -1049,7 +1195,7 @@ impl FsDiskBackend {
         receivers
             .into_iter()
             .map(|(id, receive)| {
-                let offsets = receive.recv().map_err(|_| worker_stopped())?;
+                let offsets = self.receive_aux(id, receive)?;
                 Ok((id, offsets))
             })
             .collect()
@@ -1069,7 +1215,7 @@ impl FsDiskBackend {
     pub(crate) fn parity_len(&self, disk: u32) -> Result<u64> {
         let (send, recv) = mpsc::channel();
         self.parity_command(disk, Command::ParityLen(send))?;
-        recv.recv().map_err(|_| worker_stopped())
+        self.receive_aux(disk as usize, recv)
     }
 
     pub(crate) fn delete_parity(&self, disk: u32) -> Result<()> {
@@ -1138,7 +1284,7 @@ impl FsDiskBackend {
         let (send, receive) = mpsc::channel();
         self.dispatch([(self.worker_index(disk as usize)?, Command::PackScan(send))])?
             .finish(|_| {})?;
-        receive.recv().map_err(|_| worker_stopped())
+        self.receive_aux(disk as usize, receive)
     }
 
     fn all(&self, command: impl Fn(usize) -> Command) -> Result<()> {
@@ -1189,17 +1335,40 @@ impl DiskBackend for FsDiskBackend {
 
     fn shutdown(&self) -> Result<()> {
         self.cancel_retries();
-        let mut workers = self.workers.lock().unwrap();
-        let handles = workers.take().unwrap_or_default();
+        let handles = self.workers.lock().unwrap().take().unwrap_or_default();
         for WorkerHandle { queue, .. } in &handles {
             let (queue, ready) = &**queue;
             queue.lock().unwrap().closed = true;
             ready.notify_one();
         }
         let mut result = Ok(());
-        for WorkerHandle { thread, .. } in handles {
-            if thread.join().is_err() {
-                result = Err(worker_stopped());
+        let started = Instant::now();
+        for (index, WorkerHandle { thread, done, .. }) in handles.into_iter().enumerate() {
+            if self.io.unresponsive[index].load(Ordering::Acquire) {
+                continue;
+            }
+            let remaining = self.shutdown_timeout().saturating_sub(started.elapsed());
+            match done.recv_timeout(remaining) {
+                Ok(()) => {
+                    if thread.join().is_err() && result.is_ok() {
+                        result = Err(worker_stopped());
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if thread.is_finished() {
+                        let _ = thread.join();
+                    }
+                    if result.is_ok() {
+                        result = Err(worker_stopped());
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let id = self.member_ids[index];
+                    self.mark_member_unresponsive(id);
+                    if result.as_ref().err().is_none_or(|error| !is_member_timeout(error)) {
+                        result = Err(member_timeout(id, "disk worker shutdown timed out"));
+                    }
+                }
             }
         }
         result
@@ -1210,6 +1379,17 @@ impl Drop for FsDiskBackend {
     fn drop(&mut self) {
         let _ = self.shutdown();
     }
+}
+
+pub(crate) fn member_timeout(member_index: usize, reason: &str) -> PoolError {
+    PoolError::MemberDisconnected {
+        member_index,
+        source: io::Error::new(ErrorKind::TimedOut, reason),
+    }
+}
+
+pub(crate) fn is_member_timeout(error: &PoolError) -> bool {
+    matches!(error, PoolError::MemberDisconnected { source, .. } if source.kind() == ErrorKind::TimedOut)
 }
 
 fn worker_stopped() -> PoolError {
@@ -1605,7 +1785,7 @@ impl Worker {
                 }
                 self.compact_reads.remove(&id);
             }
-            Command::Write(id, ops, data) => {
+            Command::Write(id, ops, data, flush) => {
                 let id = *id;
                 self.check_data_root()?;
                 self.dirty.insert(id);
@@ -1624,6 +1804,9 @@ impl Worker {
                         offset += n as u64;
                         data = &data[n..];
                     }
+                }
+                if *flush {
+                    self.flush(id)?;
                 }
             }
             Command::Truncate(id, size) => {
@@ -2246,7 +2429,7 @@ mod tests {
             ..Default::default()
         };
         let op = DiskWriteOp { disk_idx: id as usize, shard_offset: 0, buf_offset: 0, len: 1 };
-        let write = Command::Write(file, vec![op], Arc::new(vec![9]));
+        let write = Command::Write(file, vec![op], Arc::new(vec![9]), false);
         let faulted = AtomicBool::new(false);
         let stats = DiskStats::default();
         let id = id as usize;
@@ -2327,7 +2510,7 @@ mod tests {
     fn realtime_budget_yields_to_same_file_write_and_flush_in_fifo_order() {
         let mut queue = WorkerQueue::default();
         let now = Instant::now();
-        enqueue_at(&mut queue, Command::Write(1, vec![], Arc::new(vec![])), now);
+        enqueue_at(&mut queue, Command::Write(1, vec![], Arc::new(vec![]), false), now);
         enqueue_at(&mut queue, Command::Flush(1), now);
         let budget = DEFAULT_MAX_CONSECUTIVE_REALTIME as u64;
         for _ in 0..2 * budget + 1 {

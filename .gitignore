@@ -6,7 +6,9 @@ node_modules/
 /.agent_scratch/
 /.design/
 /.vscode/
+/installer
 /target
 /tools
 /AGENTS.md
 /HANDOFF.md
+/MEMORY.md

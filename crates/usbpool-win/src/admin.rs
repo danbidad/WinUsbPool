@@ -160,6 +160,8 @@ pub struct ReviewedDiskVolume {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReviewedDisk {
     pub disk_number: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_path: Option<String>,
     pub volumes: Vec<ReviewedDiskVolume>,
     pub storage_paths: Vec<PathBuf>,
 }

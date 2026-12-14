@@ -39,6 +39,7 @@ fn detects_only_user_entries_and_limits_samples() {
     }
     let report = inspect_existing_data(root).unwrap();
     assert!(report.has_usbpool_dir);
+    assert!(!report.has_pool_manifest);
     assert!(!report.has_user_data);
 
     fs::create_dir_all(root.join("photos/.usbpool")).unwrap();
@@ -61,6 +62,33 @@ fn detects_only_user_entries_and_limits_samples() {
         .sample_entries
         .iter()
         .all(|entry| entry.starts_with("photos")));
+}
+
+#[test]
+fn remove_orphan_usbpool_dir_protects_manifest() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let usbpool_dir = root.join(".usbpool");
+    fs::create_dir(&usbpool_dir).unwrap();
+    fs::write(usbpool_dir.join("partial"), b"tmp").unwrap();
+
+    let report = inspect_existing_data(root).unwrap();
+    assert!(report.has_usbpool_dir);
+    assert!(!report.has_pool_manifest);
+
+    usbpool_win::backup::remove_orphan_usbpool_dir(root).unwrap();
+    assert!(!usbpool_dir.exists());
+
+    fs::create_dir(&usbpool_dir).unwrap();
+    fs::write(usbpool_dir.join("pool.json"), b"{}").unwrap();
+
+    let report = inspect_existing_data(root).unwrap();
+    assert!(report.has_usbpool_dir);
+    assert!(report.has_pool_manifest);
+
+    let err = usbpool_win::backup::remove_orphan_usbpool_dir(root).unwrap_err();
+    assert!(matches!(err, WinError::ProtectedVolume(_)));
+    assert!(usbpool_dir.exists());
 }
 
 #[test]

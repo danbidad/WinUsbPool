@@ -502,7 +502,7 @@ impl Shared {
                 let (record, epoch, mutating) = {
                     let state = self.lock_open()?;
                     (item.record(&state, self.stripe())?, state.data_epoch(id),
-                     state.mutating_files.contains(&id))
+                     state.is_file_mutating(id))
                 };
                 present = record.is_some();
                 let Some(record) = record else { break };
@@ -548,7 +548,7 @@ impl Shared {
                 let current = item.record(&state, self.stripe())?;
                 present = current.is_some();
                 if current == Some(record) && state.data_epoch(id) == epoch
-                    && !state.mutating_files.contains(&id)
+                    && !state.is_file_mutating(id)
                 {
                     outcome = Some(checked);
                     break;
@@ -1911,10 +1911,11 @@ impl Shared {
         } else {
             (codec, payload)
         };
-        let mut placement = self.placement.lock().unwrap();
-        self.refresh_placement(&mut placement)?;
-        let mut next = placement.capacity.clone();
+        self.refresh_placement_space()?;
         let offset = self.shard_len(id, disk)?;
+        let mut placement = self.placement.lock().unwrap();
+        self.refresh_placement_feedback(&mut placement);
+        let mut next = placement.capacity.clone();
         let mut frame = if offset == 0 {
             shard_frame::encode_hint(id, &self.shard_hint(state, entry)?)?
         } else {
@@ -1950,9 +1951,12 @@ impl Shared {
         if cancel.load(Ordering::Acquire) {
             return Ok(None);
         }
+        placement.shard_append_offsets.remove(&(id, disk));
+        placement.shard_offsets_epoch = placement.shard_offsets_epoch.wrapping_add(1);
         self.backend.write_owned(id, &[op], Arc::new(frame))?;
         self.backend.flush_file(id)?;
         placement.capacity = next;
+        placement.space_revision = placement.space_revision.wrapping_add(1);
         Ok(Some(StripeExtent {
             disk_idx: disk,
             disk_offset,

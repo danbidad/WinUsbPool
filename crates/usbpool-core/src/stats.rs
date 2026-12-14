@@ -95,6 +95,8 @@ pub struct PoolStats {
     pub ssd_file_read_bytes: AtomicU64,
     pub ssd_verified_bytes: AtomicU64,
     pub ssd_cache_hit_bytes: AtomicU64,
+    pub client_bytes_read: AtomicU64,
+    pub client_bytes_written: AtomicU64,
 }
 
 #[derive(Clone, Debug, Default, Eq)]
@@ -115,6 +117,10 @@ pub struct PoolStatsSnapshot {
     pub ssd_verified_bytes: u64,
     /// Logical bytes served by the verified stage cache or the tail LRU.
     pub ssd_cache_hit_bytes: u64,
+    /// Logical bytes returned to filesystem clients through pool reads.
+    pub client_bytes_read: u64,
+    /// Logical bytes accepted from filesystem clients through pool writes.
+    pub client_bytes_written: u64,
     pub destaged_bytes: u64,
     pub ram_cache_cap_bytes: u64,
     pub ram_dirty_bytes: u64,
@@ -188,6 +194,8 @@ impl PartialEq for PoolStatsSnapshot {
             ssd_file_read_bytes,
             ssd_verified_bytes,
             ssd_cache_hit_bytes,
+            client_bytes_read,
+            client_bytes_written,
             destaged_bytes,
             ram_cache_cap_bytes,
             ram_dirty_bytes,
@@ -283,6 +291,18 @@ impl PoolStats {
         }
     }
 
+    pub(crate) fn record_client_read(&self, bytes: u64) {
+        if bytes != 0 {
+            self.client_bytes_read.fetch_add(bytes, Relaxed);
+        }
+    }
+
+    pub(crate) fn record_client_write(&self, bytes: u64) {
+        if bytes != 0 {
+            self.client_bytes_written.fetch_add(bytes, Relaxed);
+        }
+    }
+
     pub fn snapshot(&self) -> PoolStatsSnapshot {
         let ssd_read_requested_bytes = self.ssd_read_requested_bytes.load(Relaxed);
         PoolStatsSnapshot {
@@ -312,6 +332,8 @@ impl PoolStats {
             ssd_file_read_bytes: self.ssd_file_read_bytes.load(Relaxed),
             ssd_verified_bytes: self.ssd_verified_bytes.load(Relaxed),
             ssd_cache_hit_bytes: self.ssd_cache_hit_bytes.load(Relaxed),
+            client_bytes_read: self.client_bytes_read.load(Relaxed),
+            client_bytes_written: self.client_bytes_written.load(Relaxed),
             ..PoolStatsSnapshot::default()
         }
     }

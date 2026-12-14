@@ -49,6 +49,7 @@ pub(crate) fn mount_volume_to_folder_with_inventory(
     protection: &ProtectionInventory,
 ) -> Result<MountSwitchResult> {
     let _quiet = QuietVolumes::new()?;
+    let _ = crate::autoplay::ensure_cancel_autoplay_clsid_registered();
     let volume = volume_for_change_with_inventory(volume_guid, protection)?;
     let guid = &volume.volume_guid;
     let folder = std::path::absolute(folder)?;
@@ -194,6 +195,7 @@ pub(crate) fn restore_volume_drive_letter_with_inventory(
     protection: &ProtectionInventory,
 ) -> Result<char> {
     let _quiet = QuietVolumes::new()?;
+    let _ = crate::autoplay::ensure_cancel_autoplay_clsid_registered();
     let volume = volume_for_change_with_inventory(volume_guid, protection)?;
     let guid = &volume.volume_guid;
     let root = std::path::absolute(managed_mount_root)?;
@@ -446,6 +448,7 @@ pub(crate) fn format_volume_exfat_with_inventory_progress(
     on_progress: &mut dyn FnMut(&str),
 ) -> Result<()> {
     let _quiet = QuietVolumes::new()?;
+    let _ = crate::autoplay::ensure_cancel_autoplay_clsid_registered();
     let volume = validate_format_exfat_with_inventory(
         volume_guid,
         label,
@@ -558,13 +561,20 @@ pub(crate) fn merge_disk_to_single_exfat_with_inventory_progress(
     on_progress: &mut dyn FnMut(&str),
 ) -> Result<()> {
     let _quiet = QuietVolumes::new()?;
+    let _ = crate::autoplay::ensure_cancel_autoplay_clsid_registered();
     on_progress("verify_target");
     let volumes = validate_merge_disk_with_inventory(target, label, cluster_bytes, protection)?;
     let guids = volumes
         .iter()
+        .filter(|v| !v.disk_only)
         .map(|v| v.volume_guid.as_str())
         .collect::<Vec<_>>()
         .join(";");
+    let disk_path = target
+        .disk_path
+        .as_deref()
+        .or_else(|| volumes.iter().find_map(|v| v.disk_path.as_deref()))
+        .unwrap_or("");
     let new_guid = powershell_streaming_with_timeout(
         MERGE_DISK_EXFAT_SCRIPT,
         &[
@@ -572,6 +582,7 @@ pub(crate) fn merge_disk_to_single_exfat_with_inventory_progress(
                 "USBPOOL_DISK_NUMBER",
                 OsStr::new(&target.disk_number.to_string()),
             ),
+            ("USBPOOL_DISK_PATH", OsStr::new(disk_path)),
             ("USBPOOL_DISK_VOLUME_GUIDS", OsStr::new(&guids)),
             ("USBPOOL_VOL_LABEL", OsStr::new(label)),
             ("USBPOOL_CLUSTER", OsStr::new(&cluster_bytes.to_string())),
@@ -601,6 +612,15 @@ pub(crate) fn validate_merge_disk_with_inventory(
     }
     let volumes =
         ensure_disk_mergeable_with_inventory(target.disk_number, &target.storage_paths, protection)?;
+    if let Some(expected_path) = target.disk_path.as_deref().filter(|p| !p.is_empty()) {
+        if let Some(actual_path) = volumes.iter().find_map(|v| v.disk_path.as_deref()) {
+            if !actual_path.eq_ignore_ascii_case(expected_path) {
+                return Err(WinError::InvalidInput(
+                    "the physical disk changed; inspect the disk again".into(),
+                ));
+            }
+        }
+    }
     verify_disk_volume_guids(
         &volumes,
         target.volumes.iter().map(|v| v.volume_guid.as_str()),
@@ -610,6 +630,9 @@ pub(crate) fn validate_merge_disk_with_inventory(
             .iter()
             .find(|v| v.volume_guid.eq_ignore_ascii_case(&reviewed.volume_guid))
             .expect("the reviewed volume set was verified");
+        if volume.disk_only {
+            continue;
+        }
         verify_disk_volume_before_format(Path::new(&volume.volume_guid), reviewed)?;
     }
     Ok(volumes)
@@ -625,17 +648,22 @@ const MERGE_DISK_EXFAT_SCRIPT: &str = r#"
         throw 'The disk is protected, read-only, offline or on an unsupported bus'
     }
 
-    # Anchor the disk number to a reviewed volume in case Windows reassigned it.
-    $reviewed = $env:USBPOOL_DISK_VOLUME_GUIDS -split ';'
-    $matched = @(
-        foreach ($partition in (Get-Partition -DiskNumber $diskNum)) {
-            @($partition.AccessPaths) + @(
-                $partition | Get-Volume -ErrorAction SilentlyContinue |
-                    ForEach-Object { $_.Path; $_.UniqueId }
-            ) | Where-Object { $_ -in $reviewed }
-        }
-    )
-    if ($matched.Count -eq 0) { throw 'The disk no longer contains any reviewed volume' }
+    # Anchor the disk number to its physical path (for disk-only targets) or a reviewed volume GUID.
+    $diskPath = [string]$env:USBPOOL_DISK_PATH
+    if ($diskPath -ne '') {
+        if ($disk.Path -ne $diskPath) { throw 'The physical disk changed before clearing' }
+    } else {
+        $reviewed = $env:USBPOOL_DISK_VOLUME_GUIDS -split ';'
+        $matched = @(
+            foreach ($partition in (Get-Partition -DiskNumber $diskNum)) {
+                @($partition.AccessPaths) + @(
+                    $partition | Get-Volume -ErrorAction SilentlyContinue |
+                        ForEach-Object { $_.Path; $_.UniqueId }
+                ) | Where-Object { $_ -in $reviewed }
+            }
+        )
+        if ($matched.Count -eq 0) { throw 'The disk no longer contains any reviewed volume' }
+    }
 
     Write-Output "STEP:clear_disk"
     if ($disk.PartitionStyle -ne 'RAW') {
@@ -648,8 +676,10 @@ const MERGE_DISK_EXFAT_SCRIPT: &str = r#"
     $style = if ($updated.Size -gt 2TB) { 'GPT' } else { 'MBR' }
     if ($updated.PartitionStyle -eq 'RAW') {
         Initialize-Disk -Number $diskNum -PartitionStyle $style | Out-Null
-    } elseif ($updated.PartitionStyle -ne $style -or $updated.NumberOfPartitions -ne 0) {
-        throw 'The cleared disk is not empty or has an unexpected partition style'
+    } elseif ($updated.NumberOfPartitions -ne 0) {
+        throw 'The cleared disk is not empty'
+    } elseif ($updated.PartitionStyle -ne $style) {
+        Set-Disk -Number $diskNum -PartitionStyle $style | Out-Null
     }
 
     Write-Output "STEP:new_partition"

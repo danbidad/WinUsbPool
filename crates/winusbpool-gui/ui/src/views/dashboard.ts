@@ -22,6 +22,14 @@ const scan = () => button(t('기존 풀 스캔', 'Scan for existing pools'), 'sc
 const autoMount = (pool: RegisteredPool) => pool.auto_mount
   ? `<span class="auto-pill">${t('자동 마운트', 'Auto-mount')}</span>` : '';
 
+function raidBadge(pool: RegisteredPool, detail: PoolSnapshot['detail']): string {
+  switch (detail?.raid_mode ?? pool.raid_mode) {
+    case 'raid0': return badge('RAID 0');
+    case 'raid5': return badge('RAID 5');
+    default: return badge(t('RAID 설정 정보 없음', 'RAID configuration unavailable'));
+  }
+}
+
 function poolMenuItem(label: string, action: string, key: string, disabled = false, danger = false): string {
   return `<button type="button" role="menuitem" class="pool-menu-item${danger ? ' danger' : ''}"
     data-action="${action}" data-key="${html(key)}" tabindex="-1" ${disabled ? 'disabled' : ''}>${html(label)}</button>`;
@@ -151,6 +159,7 @@ function renderPoolStrip(data: Dashboard): string {
       const quick = [
         canUnmount ? button(t('안전 언마운트', 'Safely unmount'), 'unmount', id, 'mini', data.preview) : '',
         status === 'offline' ? button(t('마운트', 'Mount'), 'mount', id, 'mini primary', data.preview || !!data.winfspError) : '',
+        status === 'mounting' ? `<span class="pool-card-progress">${t('마운트 중…', 'Mounting…')}</span>` : '',
         status === 'draining' ? '<span class="pool-card-progress mono" data-drain-progress></span>' : '',
       ].join('');
       return `<article class="pool-card ${isSelected ? 'is-selected' : ''} ${status}" data-pool-id="${html(id)}">
@@ -159,7 +168,7 @@ function renderPoolStrip(data: Dashboard): string {
           <div class="pool-card-title">
             <button type="button" class="pool-card-select" data-action="select-pool" data-key="${html(id)}"
               aria-pressed="${isSelected}" aria-controls="poolWorkspace" title="${html(pool.name)}">${html(pool.name)}</button>
-            <div class="pool-card-badges">${poolBadge(status)}${autoMount(pool)}</div>
+            <div class="pool-card-badges">${raidBadge(pool, snapshot.detail)}${poolBadge(status)}${autoMount(pool)}</div>
           </div>
         </div>
         <div class="pool-card-cap">
@@ -179,15 +188,14 @@ function renderPoolStrip(data: Dashboard): string {
 export function renderDashboard(data: Dashboard, verification?: string): string {
   const { detail, volumes, selected, pools, preview, winfspError } = data;
   const pool = pools.find(entry => entry.pool_id === selected)!;
-  const raidMode = detail?.raid_mode ?? pool.raid_mode;
-  const raidLabel = raidMode ? (raidMode === 'raid5' ? 'RAID 5' : 'RAID 0') : '';
   const status = poolStatus(data);
   const mounted = status === 'mounted';
+  const mounting = status === 'mounting';
   const draining = status === 'draining';
   const faulted = status === 'faulted';
   const offline = status === 'offline';
-  const canEditSettings = !preview && !draining && (detail?.status === 'offline' || detail?.status === 'mounted');
-  const canUnmount = !draining && detail?.status === 'mounted';
+  const canEditSettings = !preview && !draining && !mounting && (detail?.status === 'offline' || detail?.status === 'mounted');
+  const canUnmount = !draining && !mounting && detail?.status === 'mounted';
   const canMaintain = !preview && offline;
   const menuLabel = t('풀 작업 메뉴', 'Pool actions');
   const members = poolSpace(data)?.members ?? [];
@@ -218,6 +226,7 @@ export function renderDashboard(data: Dashboard, verification?: string): string 
   </div></li>`).join('');
   const reason = preview ? t('장치 작업은 데스크톱 앱에서 실행하세요.', 'Run device operations in the desktop app.') :
     draining ? t('안전 언마운트가 진행 중입니다.', 'Safe unmount is in progress.') :
+    mounting ? t('풀을 마운트하고 있어요.', 'Mounting pool.') :
     mounted ? t('멤버를 변경하거나 검사하려면 먼저 안전 언마운트하세요.', 'Safely unmount the pool before maintenance.') :
     detail?.metadata_missing ? t('USB에 남은 데이터로 로컬 메타데이터를 재구성할 수 있어요.', 'You can rebuild local metadata from the data on the USB members.') :
     faulted ? t('멤버 연결과 풀 오류를 확인한 뒤 유지보수를 실행하세요.', 'Check the member connections and pool error before maintenance.') :
@@ -233,14 +242,14 @@ export function renderDashboard(data: Dashboard, verification?: string): string 
         <div class="pool-context-identity">
           ${driveBadge(pool, status)}
           <div class="pool-context-title">
-            <div class="pool-context-title-row"><h2 id="poolTitle">${html(pool.name)}</h2>${poolBadge(status)}${autoMount(pool)}
+            <div class="pool-context-title-row"><h2 id="poolTitle">${html(pool.name)}</h2>${raidBadge(pool, detail)}${poolBadge(status)}${autoMount(pool)}
               ${pool.mount_mode === 'network' ? badge(t('네트워크 드라이브', 'Network drive')) : ''}</div>
-            <span class="pool-context-sub mono path">${html(pool.mount_point)}\\ · ${raidLabel ? raidLabel + ' · ' : ''}${html(pool.compression)} · ${html(pool.cache_mode)}</span>
+            <span class="pool-context-sub mono path">${html(pool.mount_point)}\\ · ${html(pool.compression)} · ${html(pool.cache_mode)}</span>
           </div>
         </div>
         <div class="actions pool-context-actions">
-          ${button(canUnmount ? t('안전 언마운트', 'Safely unmount') : t('마운트', 'Mount'),
-            canUnmount ? 'unmount' : 'mount', selected, canUnmount ? '' : 'primary', preview || (!canUnmount && (!offline || !!winfspError)))}
+          ${button(canUnmount ? t('안전 언마운트', 'Safely unmount') : mounting ? t('마운트 중…', 'Mounting…') : t('마운트', 'Mount'),
+            canUnmount ? 'unmount' : 'mount', selected, canUnmount ? '' : 'primary', preview || mounting || (!canUnmount && (!offline || !!winfspError)))}
           <div class="pool-menu-wrap">
             <button type="button" class="button pool-menu-trigger" data-action="toggle-pool-menu"
               aria-haspopup="menu" aria-expanded="false" aria-controls="poolActionMenu"
@@ -258,6 +267,7 @@ export function renderDashboard(data: Dashboard, verification?: string): string 
         </div>
       </header>
       <div id="drainRegion"></div>
+      ${mounting ? `<p class="pool-banner notice" role="status">${t('USB 멤버를 확인하고 풀을 마운트하고 있어요.', 'Checking USB members and mounting the pool.')}</p>` : ''}
       ${winfspError ? `<p class="pool-banner notice warning" role="alert">${t('WinFsp를 초기화할 수 없어요.', 'WinFsp could not initialize.')} ${html(winfspError)}</p>` : ''}
       ${faulted ? `<p class="pool-banner pool-error" role="alert">${html(detail?.error || t('USB 연결 또는 I/O 오류를 확인해 주세요.', 'Check the USB connection and I/O status.'))}</p>` : ''}
       <dl class="summary kpi-6" id="capacitySummary"></dl>

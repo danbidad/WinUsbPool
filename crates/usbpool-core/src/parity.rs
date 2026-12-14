@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
@@ -406,20 +405,7 @@ pub(crate) fn total_live_bytes(conn: &Connection) -> Result<u64> {
     )?)
 }
 
-pub(crate) fn pending_reclaim_bytes(
-    conn: &Connection,
-    roots: &BTreeMap<usize, PathBuf>,
-) -> Result<u64> {
-    if !roots.is_empty() {
-        let mut pending = 0u64;
-        for (&disk, root) in roots {
-            let path = root.join("data").join("parity.par");
-            let len = crate::meta::usage_file_len(&path)?
-                .saturating_add(crate::meta::usage_file_len(&path.with_extension("par.compact"))?);
-            pending = pending.saturating_add(len.saturating_sub(live_bytes(conn, disk as u32)?));
-        }
-        return Ok(pending);
-    }
+pub(crate) fn estimated_pending_reclaim_bytes(conn: &Connection) -> Result<u64> {
     // Offsets show dead gaps before live frames even without the member paths.
     Ok(conn.query_row(
         "SELECT coalesce(sum(tail_end - live), 0) FROM (
@@ -604,6 +590,6 @@ mod tests {
         assert_eq!(live_bytes(&conn, 0).unwrap(), 4128);
         assert_eq!(live_bytes(&conn, 1).unwrap(), 8224);
         assert_eq!(total_live_bytes(&conn).unwrap(), 12352);
-        assert_eq!(pending_reclaim_bytes(&conn, &BTreeMap::new()).unwrap(), 100);
+        assert_eq!(estimated_pending_reclaim_bytes(&conn).unwrap(), 100);
     }
 }

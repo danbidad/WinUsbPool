@@ -45,11 +45,11 @@ pub(super) struct PackLoads {
 }
 
 impl PackLoads {
-    pub(super) fn wait_until_empty(&self) {
+    pub(super) fn wait_until_empty(&self, timeout: Duration) {
         let active = self.active.lock().unwrap();
         drop(
             self.changed
-                .wait_while(active, |active| !active.is_empty())
+                .wait_timeout_while(active, timeout, |active| !active.is_empty())
                 .unwrap(),
         );
     }
@@ -277,13 +277,13 @@ impl Shared {
         let (record, guard) = match buffer {
             PackBuffer::Cached(raw) => return Ok(raw),
             PackBuffer::Loading(load) => {
-                let result = load.result.lock().unwrap();
+                let mut result = load.result.lock().unwrap();
                 #[cfg(test)]
                 self.pack_test_event(PackTestEvent::JoinRead);
-                let result = load
-                    .ready
-                    .wait_while(result, |result| result.is_none())
-                    .unwrap();
+                while result.is_none() {
+                    self.ensure_healthy()?;
+                    result = load.ready.wait_timeout(result, Duration::from_millis(100)).unwrap().0;
+                }
                 return result
                     .as_ref()
                     .unwrap()
@@ -592,7 +592,7 @@ impl Shared {
             let mut raw_len = pack::TOC_HEADER_LEN;
             let mut add = |id, from_ram: bool| -> Result<bool> {
                 if state.packing_files.contains(&id)
-                    || (only != Some(id) && state.mutating_files.contains(&id))
+                    || (only != Some(id) && state.is_file_mutating(id))
                     || state.has_ram_dirty(id)
                     || (!force && (state.open_handles.contains_key(&id)
                         || (!pressure && !fast_write_through && state.tail_backoff.get(&id)
@@ -777,7 +777,7 @@ impl Shared {
             if entries.is_empty()
                 || entries
                     .iter()
-                    .any(|entry| state.mutating_files.contains(&entry.file_id) || state.packing_files.contains(&entry.file_id))
+                    .any(|entry| state.is_file_mutating(entry.file_id) || state.packing_files.contains(&entry.file_id))
             {
                 continue;
             }
@@ -910,9 +910,10 @@ impl Shared {
             self.payload_mask.as_ref(),
         )?;
         let decoded = Arc::new(DecodedPack::new(packed.raw)?);
+        self.refresh_placement_space()?;
         let (disk, replica_disk_idx) = {
             let mut placement = self.placement.lock().unwrap();
-            self.refresh_placement(&mut placement)?;
+            self.refresh_placement_feedback(&mut placement);
             let mut next = placement.capacity.clone();
             let bytes = packed.bytes.len() as u64;
             let disk = next.place(bytes)?;
@@ -923,6 +924,7 @@ impl Shared {
             };
             placement.capacity = next;
             placement.pack_write_pending = true;
+            placement.space_revision = placement.space_revision.wrapping_add(1);
             (disk, replica)
         };
         let record = SmallPackRecord {
@@ -979,6 +981,7 @@ impl Shared {
         {
             let mut placement = self.placement.lock().unwrap();
             placement.pack_write_pending = false;
+            placement.space_revision = placement.space_revision.wrapping_add(1);
             if result.is_err() {
                 placement.refreshed_at = None;
             }

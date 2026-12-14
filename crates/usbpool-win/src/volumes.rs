@@ -113,11 +113,21 @@ pub struct VolumeInfo {
     pub has_media: bool,
     pub is_system_protected: bool,
     pub protection_reason: Option<String>,
+    #[serde(default)]
+    pub disk_only: bool,
+    #[serde(default)]
+    pub disk_path: Option<String>,
     pub pool_membership: Option<VolumePoolMembership>,
 }
 
 impl VolumeInfo {
     pub fn ensure_mutable(&self) -> Result<()> {
+        if self.disk_only {
+            return Err(WinError::InvalidInput(format!(
+                "{} has no Windows-recognized volume; use merge/format disk instead",
+                self.volume_guid
+            )));
+        }
         if self.is_system_protected {
             return Err(WinError::ProtectedVolume(format!(
                 "{} ({})",
@@ -196,6 +206,11 @@ pub fn list_volumes(include_empty_readers: bool) -> Result<Vec<VolumeInfo>> {
     Ok(volumes)
 }
 
+fn list_volumes_for_topology() -> Result<Vec<VolumeInfo>> {
+    let _quiet = QuietVolumes::new()?;
+    enumerate_volumes(&ProtectionInventory::empty())
+}
+
 fn enumerate_volumes(protection: &ProtectionInventory) -> Result<Vec<VolumeInfo>> {
     let mut name = [0u16; 64];
     let handle = unsafe { FindFirstVolumeW(name.as_mut_ptr(), name.len() as u32) };
@@ -222,8 +237,10 @@ fn enumerate_volumes(protection: &ProtectionInventory) -> Result<Vec<VolumeInfo>
         }
     }
     let mut disk_volumes = HashMap::<_, Vec<_>>::new();
+    let mut seen_disks = HashSet::new();
     for (index, volume) in volumes.iter().enumerate() {
         if let Some(number) = volume.disk_number {
+            seen_disks.insert(number);
             disk_volumes.entry(number).or_default().push(index);
         }
     }
@@ -237,6 +254,66 @@ fn enumerate_volumes(protection: &ProtectionInventory) -> Result<Vec<VolumeInfo>
             volumes[index].can_merge_disk_format = reason.is_none();
             volumes[index].merge_block_reason = reason.map(str::to_owned);
         }
+    }
+    for disk in &protection.disks {
+        if seen_disks.contains(&disk.number) {
+            continue;
+        }
+        let Some(bus_type) = disk.supported_bus() else {
+            continue;
+        };
+        if disk.size == 0 {
+            continue;
+        }
+        let has_media = !disk.operational_status.eq_ignore_ascii_case("No Media");
+        let topology = if bus_type == BusKind::Usb {
+            usb_topology.inspect(disk.number).unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        let is_system_protected =
+            disk.is_system || disk.is_boot || disk.is_read_only || disk.is_offline;
+        let protection_reason = if disk.is_system || disk.is_boot {
+            Some("Windows system or boot disk".to_owned())
+        } else if disk.is_read_only {
+            Some("disk is read-only".to_owned())
+        } else if disk.is_offline {
+            Some("disk is offline".to_owned())
+        } else {
+            None
+        };
+        let mut info = VolumeInfo {
+            volume_guid: format!("disk:{}", disk.number),
+            disk_number: Some(disk.number),
+            partition_number: None,
+            disk_partition_count: disk.number_of_partitions,
+            disk_total_bytes: disk.size,
+            can_merge_disk_format: false,
+            merge_block_reason: None,
+            drive_letter: None,
+            mount_folders: Vec::new(),
+            access_paths: Vec::new(),
+            label: String::new(),
+            filesystem: disk.partition_style.clone(),
+            drive_type: DriveKind::Removable,
+            bus_type,
+            usb_hub_id: topology.hub_id,
+            usb_speed: topology.link_speed,
+            usb_speed_warning: topology.speed_warning,
+            product_name: disk.friendly_name.trim().to_owned(),
+            total_bytes: disk.size,
+            free_bytes: 0,
+            has_media,
+            is_system_protected,
+            protection_reason,
+            disk_only: true,
+            disk_path: (!disk.path.is_empty()).then(|| disk.path.clone()),
+            pool_membership: None,
+        };
+        let reason = protection.disk_merge_block_reason(disk.number, &[&info]);
+        info.can_merge_disk_format = reason.is_none();
+        info.merge_block_reason = reason.map(str::to_owned);
+        volumes.push(info);
     }
     Ok(volumes)
 }
@@ -304,7 +381,7 @@ pub fn verify_disk_volume_guids<'a>(
 
 /// Identify pool members on volumes currently connected at USB 3.x speeds.
 pub fn usb3_member_roots(member_roots: &[PathBuf]) -> BTreeSet<PathBuf> {
-    let Ok(volumes) = list_volumes(true) else {
+    let Ok(volumes) = list_volumes_for_topology() else {
         return BTreeSet::new();
     };
     usb3_member_roots_with_volumes(member_roots, &volumes)
@@ -359,7 +436,7 @@ pub fn member_hub_groups_from_volumes(
 
 /// Inspect both USB link speeds and hub groups with a single Windows volume enumeration.
 pub fn inspect_member_usb_topology(members: &[(u32, PathBuf)]) -> MemberUsbTopology {
-    let Ok(volumes) = list_volumes(true) else {
+    let Ok(volumes) = list_volumes_for_topology() else {
         return MemberUsbTopology::default();
     };
     inspect_member_usb_topology_with_volumes(members, &volumes)
@@ -539,14 +616,73 @@ struct CimVolume {
     page_file_present: Option<bool>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct CimDisk {
+    number: u32,
+    #[serde(default)]
+    friendly_name: String,
+    #[serde(default)]
+    bus_type: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    partition_style: String,
+    #[serde(default)]
+    number_of_partitions: u32,
+    #[serde(default)]
+    operational_status: String,
+    #[serde(default)]
+    is_system: bool,
+    #[serde(default)]
+    is_boot: bool,
+    #[serde(default)]
+    is_read_only: bool,
+    #[serde(default)]
+    is_offline: bool,
+    #[serde(default)]
+    path: String,
+}
+
+impl CimDisk {
+    fn supported_bus(&self) -> Option<BusKind> {
+        match self.bus_type.to_ascii_uppercase().as_str() {
+            "USB" => Some(BusKind::Usb),
+            "SD" => Some(BusKind::Sd),
+            "MMC" => Some(BusKind::Mmc),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct CimInventory {
+    #[serde(default)]
+    volumes: Vec<CimVolume>,
+    #[serde(default)]
+    disks: Vec<CimDisk>,
+}
+
 pub(crate) struct ProtectionInventory {
     windows_volume: Option<String>,
     system_drive: Option<String>,
     volumes: HashMap<String, CimVolume>,
     protected_disk_numbers: HashSet<u32>,
+    disks: Vec<CimDisk>,
 }
 
 impl ProtectionInventory {
+    pub(crate) fn empty() -> Self {
+        Self {
+            windows_volume: None,
+            system_drive: None,
+            volumes: HashMap::new(),
+            protected_disk_numbers: HashSet::new(),
+            disks: Vec::new(),
+        }
+    }
+
     pub(crate) fn read() -> Self {
         let mut dir = [0; 32768];
         let len = unsafe { GetWindowsDirectoryW(dir.as_mut_ptr(), dir.len() as u32) };
@@ -555,12 +691,32 @@ impl ProtectionInventory {
             .and_then(|path| containing_volume_guid(&path).ok());
         let script = r"
             $volumes = @(Get-CimInstance Win32_Volume -OperationTimeoutSec 10 | Select-Object DeviceID,BootVolume,SystemVolume,PageFilePresent)
-            ConvertTo-Json -InputObject $volumes -Compress
+            $disks = @(Get-Disk -ErrorAction SilentlyContinue | ForEach-Object {
+                [pscustomobject]@{
+                    Number = [uint32]$_.Number
+                    FriendlyName = [string]$_.FriendlyName
+                    BusType = [string]$_.BusType
+                    Size = [uint64]$_.Size
+                    PartitionStyle = [string]$_.PartitionStyle
+                    NumberOfPartitions = [uint32]$_.NumberOfPartitions
+                    OperationalStatus = [string]$_.OperationalStatus
+                    IsSystem = [bool]$_.IsSystem
+                    IsBoot = [bool]$_.IsBoot
+                    IsReadOnly = [bool]$_.IsReadOnly
+                    IsOffline = [bool]$_.IsOffline
+                    Path = [string]$_.Path
+                }
+            })
+            ConvertTo-Json -InputObject ([pscustomobject]@{ Volumes = $volumes; Disks = $disks }) -Depth 3 -Compress
         ";
-        let volumes: HashMap<_, _> = powershell_with_timeout(script, &[], Duration::from_secs(15))
+        let inventory = powershell_with_timeout(script, &[], Duration::from_secs(15))
             .ok()
-            .and_then(|json| serde_json::from_str::<Vec<CimVolume>>(&json).ok())
-            .unwrap_or_default()
+            .and_then(|json| serde_json::from_str::<CimInventory>(&json).ok());
+        let (raw_volumes, disks) = match inventory {
+            Some(inv) => (inv.volumes, inv.disks),
+            None => (Vec::new(), Vec::new()),
+        };
+        let volumes: HashMap<_, _> = raw_volumes
             .into_iter()
             .filter_map(|volume| Some((canonical_guid(&volume.device_id)?, volume)))
             .collect();
@@ -569,7 +725,7 @@ impl ProtectionInventory {
             let root = format!("{drive}\\");
             mount_point_volume_guid(Path::new(&root)).ok()
         });
-        let protected_disk_numbers = windows_volume
+        let mut protected_disk_numbers: HashSet<u32> = windows_volume
             .iter()
             .chain(system_volume.iter())
             .chain(
@@ -581,11 +737,17 @@ impl ProtectionInventory {
             .filter_map(|guid| device(guid.trim_end_matches('\\')))
             .flat_map(|handle| volume_disk_numbers(&handle))
             .collect();
+        for disk in &disks {
+            if disk.is_system || disk.is_boot {
+                protected_disk_numbers.insert(disk.number);
+            }
+        }
         Self {
             windows_volume,
             system_drive,
             volumes,
             protected_disk_numbers,
+            disks,
         }
     }
 
@@ -624,6 +786,13 @@ impl ProtectionInventory {
             Some("the disk contains a Windows system, boot or pagefile volume")
         } else if !group.iter().any(|v| v.has_media) {
             Some("media is unavailable")
+        } else if self
+            .disks
+            .iter()
+            .find(|d| d.number == number)
+            .is_some_and(|d| d.is_read_only || d.is_offline)
+        {
+            Some("the disk is read-only or offline")
         } else if group
             .iter()
             .any(|v| v.drive_type != DriveKind::Removable && v.bus_type != BusKind::Usb)
@@ -759,6 +928,8 @@ fn inspect_volume(
         has_media,
         is_system_protected: false,
         protection_reason: None,
+        disk_only: false,
+        disk_path: None,
         pool_membership,
     };
     info.protection_reason = protection

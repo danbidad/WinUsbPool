@@ -648,7 +648,9 @@ fn sequential_reads_use_the_prefetched_row() {
         .sum();
     assert!(prefetched >= ROW as u64);
     assert_read(&pool, id, &expected, 384, 128);
-    assert_eq!(after, pool.stats());
+    let cached = pool.stats();
+    assert_eq!(after.disks, cached.disks);
+    assert_eq!(cached.client_bytes_read, after.client_bytes_read + 128);
     pool.shutdown().unwrap();
 }
 
@@ -1082,4 +1084,28 @@ fn interrupted_overwrite_replays_the_ssd_undo_records() {
     assert_read(&pool, id, &data[..STRIPE - 20], 0, data.len());
     assert!(!fixture.stage(id).exists());
     fixture.assert_no_shards(id);
+}
+
+#[test]
+fn client_io_stats_exclude_internal_stage_destage_reads() {
+    let fixture = Fixture::new();
+    let pool = fixture.delayed();
+    let id = pool.create_file("copy-only", 0).unwrap().id;
+    let data = pattern(2 * STRIPE + 123, 919);
+
+    // Partial chunked write exercises tail read-modify-write and SSD staging.
+    pool.write_at(id, 0, &data[..100]).unwrap();
+    pool.write_at(id, 100, &data[100..]).unwrap();
+    pool.flush_file(id).unwrap();
+    pool.drain_cache().unwrap();
+
+    let after_write = pool.stats();
+    assert_eq!(after_write.client_bytes_written, data.len() as u64);
+    assert_eq!(after_write.client_bytes_read, 0);
+    assert!(after_write.stage_bytes_read >= (2 * STRIPE) as u64);
+
+    assert_read(&pool, id, &data, 0, data.len());
+    let after_read = pool.stats();
+    assert_eq!(after_read.client_bytes_written, data.len() as u64);
+    assert_eq!(after_read.client_bytes_read, data.len() as u64);
 }

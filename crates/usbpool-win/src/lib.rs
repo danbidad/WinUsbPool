@@ -2,6 +2,7 @@
 #![cfg(windows)]
 
 pub mod admin;
+pub mod autoplay;
 pub mod backup;
 pub mod error;
 pub mod hotplug;

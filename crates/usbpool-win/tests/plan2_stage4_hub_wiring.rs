@@ -41,6 +41,8 @@ fn volume(guid: &str, access: &Path, hub: Option<&str>) -> VolumeInfo {
         has_media: true,
         is_system_protected: false,
         protection_reason: None,
+        disk_only: false,
+        disk_path: None,
         pool_membership: None,
     }
 }

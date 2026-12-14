@@ -189,7 +189,7 @@ pub fn inspect_protection(backend_paths: &[PathBuf]) -> Result<ProtectionStatus>
             defender_excluded: defender
                 .as_ref()
                 .filter(|_| defender_exclusions_readable)
-                .map(|report| report.exclusions.iter().any(|item| same_path(item, &path))),
+                .map(|report| report.exclusions.iter().any(|item| path_covered(item, &path))),
             search_excluded,
             ntfs_compressed: is_ntfs_compressed(&path).ok(),
             path,
@@ -274,6 +274,21 @@ fn same_path(value: &str, path: &Path) -> bool {
             .to_string_lossy()
             .trim_end_matches(['\\', '/'])
             .to_lowercase()
+}
+
+fn path_covered(exclusion: &str, target: &Path) -> bool {
+    let base = exclusion.trim_end_matches(['\\', '/']).to_lowercase();
+    let candidate = target
+        .to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_lowercase();
+    if base.is_empty() {
+        return false;
+    }
+    candidate == base
+        || candidate
+            .strip_prefix(&base)
+            .is_some_and(|rest| rest.starts_with('\\') || rest.starts_with('/'))
 }
 
 fn validate_backend_path(path: &Path) -> Result<PathBuf> {

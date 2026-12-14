@@ -1,7 +1,9 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,6 +17,60 @@ use crate::pack::crc32_update;
 use crate::pool::disk_space;
 use crate::rebuild::{verify_snapshot_database, PreservationSha256};
 use crate::{PoolError, Result};
+
+// Mounted backups keep their SQLite connection on one thread. Report the
+// current member operation so the engine can time it without timing local SQL.
+#[derive(Default)]
+pub(crate) struct BackupIo {
+    active: Mutex<Option<(u32, Instant)>>,
+    cancelled: AtomicBool,
+}
+
+thread_local! {
+    static BACKUP_IO: RefCell<Option<Arc<BackupIo>>> = const { RefCell::new(None) };
+}
+
+impl BackupIo {
+    pub(crate) fn install(self: Arc<Self>) {
+        BACKUP_IO.set(Some(self));
+    }
+
+    pub(crate) fn cancel_if_timed_out(&self, timeout: Duration) -> Option<u32> {
+        let active = self.active.lock().unwrap();
+        let (id, _) = active.filter(|&(_, started)| started.elapsed() >= timeout)?;
+        self.cancel();
+        Some(id)
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+pub(crate) struct BackupMemberIo(Option<Arc<BackupIo>>);
+
+impl BackupMemberIo {
+    pub(crate) fn start(id: u32) -> Result<Self> {
+        BACKUP_IO.with_borrow(|slot| {
+            if let Some(io) = slot {
+                let mut active = io.active.lock().unwrap();
+                if io.cancelled.load(Ordering::Acquire) {
+                    return Err(PoolError::Cancelled);
+                }
+                *active = Some((id, Instant::now()));
+            }
+            Ok(Self(slot.clone()))
+        })
+    }
+}
+
+impl Drop for BackupMemberIo {
+    fn drop(&mut self) {
+        if let Some(io) = &self.0 {
+            *io.active.lock().unwrap() = None;
+        }
+    }
+}
 
 const DOMAIN_META_DELTA: u32 = 6;
 
@@ -284,6 +340,7 @@ fn member_backups(
         .iter()
         .map(|(id, root)| {
             let mut member = read_member_backup(conn, meta_dir, *id, root, mask);
+            let _io = BackupMemberIo::start(*id)?;
             member.delta_end = tracked
                 .query_row([id], |row| {
                     Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?))
@@ -402,6 +459,7 @@ fn member_snapshot_write_gens(
     member: &MemberBackup,
     mask: Option<&PayloadMask>,
 ) -> Result<Option<(u64, u64)>> {
+    let _io = BackupMemberIo::start(member.id)?;
     let Ok(snapshots) = snapshots(&member.dir) else {
         return Ok(None);
     };
@@ -566,6 +624,13 @@ fn read_member_backup(
         delta_end: 0,
         error: None,
     };
+    let _io = match BackupMemberIo::start(id) {
+        Ok(io) => io,
+        Err(error) => {
+            member.error = Some(error.to_string());
+            return member;
+        }
+    };
     match snapshots(&member.dir) {
         Ok(snapshots) => {
             for (generation, path) in snapshots {
@@ -720,6 +785,7 @@ fn write_snapshot_replicas(
         .iter()
         .filter(|member| report.written_members.contains(&member.id))
     {
+        let _io = BackupMemberIo::start(member.id)?;
         if let Err(error) = rotate(conn, meta_dir, &member.dir, mask).and_then(|oldest| {
             let cutoff = oldest.min(report.safe_prune_gen);
             rotate_deltas(&member.dir, |base, _| base < cutoff).map_err(PoolError::from)
@@ -748,7 +814,11 @@ pub(crate) fn retry_snapshot(
     init_snapshot_write_gens(conn)?;
     let name = snapshot_name(generation);
     for member in members.iter().filter(|member| member.base == generation) {
-        if let Ok(compressed) = fs::read(member.dir.join(&name)) {
+        let compressed = {
+            let _io = BackupMemberIo::start(member.id)?;
+            fs::read(member.dir.join(&name))
+        };
+        if let Ok(compressed) = compressed {
             if verify_snapshot(conn, meta_dir, generation, compressed.as_slice(), mask).is_ok() {
                 let next_write_gen = snapshot_replica_write_gen(conn, member.id, generation)?;
                 return write_snapshot_replicas(
@@ -874,6 +944,7 @@ fn write_member_backup(
     compressed: &[u8],
     expected: (u64, [u8; 32]),
 ) -> Result<()> {
+    let _io = BackupMemberIo::start(member.id)?;
     let root = member
         .dir
         .parent()
@@ -987,6 +1058,7 @@ pub(crate) fn flush_meta_delta_to_members(
                 }
                 member.delta_end = end;
                 save_member_backup(conn, member)?;
+                let _io = BackupMemberIo::start(member.id)?;
                 if let Err(error) = rotate_deltas(&member.dir, |base, old_end| {
                     base == member.base && old_end < end
                 }) {
@@ -1045,6 +1117,7 @@ fn encode_delta(
     let (mut output, after) = if base < pruned {
         let mut prefix = None;
         'members: for member in members {
+            let _io = BackupMemberIo::start(member.id)?;
             let Ok(entries) = fs::read_dir(&member.dir) else {
                 continue;
             };

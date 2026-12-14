@@ -36,6 +36,8 @@ fn volume(volume_guid: &str, disk_number: Option<u32>, usb_hub_id: Option<&str>)
         has_media: true,
         is_system_protected: false,
         protection_reason: None,
+        disk_only: false,
+        disk_path: None,
         pool_membership: None,
         usb_hub_id: usb_hub_id.map(str::to_owned),
         usb_speed: UsbLinkSpeed::SuperSpeed,
@@ -162,6 +164,7 @@ fn merge_disk_exfat_admin_op_round_trips_reviewed_volumes() {
         operations: vec![AdminOp::MergeDiskExfat {
             target: ReviewedDisk {
                 disk_number: 12,
+                disk_path: None,
                 volumes: vec![ReviewedDiskVolume {
                     volume_guid: "volume-a".into(),
                     readable: true,

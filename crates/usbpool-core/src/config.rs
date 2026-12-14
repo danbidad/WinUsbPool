@@ -20,6 +20,8 @@ pub const DEFAULT_MAX_CACHE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const DEFAULT_COMPRESSION_LEVEL: i32 = 3;
 pub const DEFAULT_DESTAGE_GRACE_SECS: u64 = 15;
 pub const DEFAULT_DESTAGE_GRACE_MS: u64 = DEFAULT_DESTAGE_GRACE_SECS * 1000;
+pub const DEFAULT_MEMBER_IO_TIMEOUT_MS: u64 = 15_000;
+pub const DEFAULT_MEMBER_PROBE_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_RESERVE_PERCENT: u8 = 15;
 pub const MIN_PACK_REPLICATION: u8 = 1;
 pub const MAX_PACK_REPLICATION: u8 = 2;
@@ -246,6 +248,8 @@ pub struct PoolOpenOptions {
     pub auto_tier_enabled_override: Option<bool>,
     /// Use measured write throughput for placement. Defaults to false.
     pub throughput_placement: Option<bool>,
+    #[doc(hidden)]
+    pub member_io_timeout_override: Option<Duration>,
 }
 
 pub(crate) fn default_retry_delays() -> Vec<Duration> {

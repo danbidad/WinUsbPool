@@ -727,12 +727,12 @@ pub(super) fn packed_usage(conn: &Connection) -> Result<(u64, u64)> {
 }
 
 pub(super) fn packed_usage_breakdown(conn: &Connection) -> Result<PackUsageBreakdown> {
-    packed_usage_with_members(conn, &BTreeMap::new())
+    packed_usage_with_pending_copies(conn, |_, _, len| len)
 }
 
-pub(super) fn packed_usage_with_members(
+pub(super) fn packed_usage_with_pending_copies(
     conn: &Connection,
-    roots: &BTreeMap<usize, PathBuf>,
+    mut pending_copy: impl FnMut(u32, u64, u64) -> u64,
 ) -> Result<PackUsageBreakdown> {
     let mut usage = PackUsageBreakdown::default();
     let mut packs = conn.prepare_cached(&format!("SELECT {PACK_COLUMNS} FROM small_packs"))?;
@@ -743,7 +743,7 @@ pub(super) fn packed_usage_with_members(
         if pack.live_bytes == 0 {
             for disk in [Some(pack.disk_idx), pack.replica_disk_idx].into_iter().flatten() {
                 usage.pending_reclaim_bytes +=
-                    pending_copy_len(roots, disk, pack.pack_id, pack.physical_len())?;
+                    pending_copy(disk, pack.pack_id, pack.physical_len());
             }
             continue;
         }
@@ -773,20 +773,9 @@ pub(super) fn packed_usage_with_members(
     let mut rows = cleanup.query([crate::pack::HEADER_LEN])?;
     while let Some(row) = rows.next()? {
         usage.pending_reclaim_bytes +=
-            pending_copy_len(roots, row.get(1)?, row.get(0)?, row.get(2)?)?;
+            pending_copy(row.get(1)?, row.get(0)?, row.get(2)?);
     }
     Ok(usage)
-}
-
-fn pending_copy_len(
-    roots: &BTreeMap<usize, PathBuf>,
-    disk: u32,
-    pack_id: u64,
-    estimated_len: u64,
-) -> Result<u64> {
-    roots.get(&(disk as usize)).map_or(Ok(estimated_len), |root| {
-        usage_file_len(&crate::pack::pack_path(root, pack_id))
-    })
 }
 
 fn read_pack(row: &rusqlite::Row<'_>) -> rusqlite::Result<SmallPackRecord> {

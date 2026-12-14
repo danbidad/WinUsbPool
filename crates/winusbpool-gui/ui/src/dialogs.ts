@@ -382,9 +382,38 @@ function targetDescription(v: Volume): string {
     <div class="small muted path">${html(volumePaths(v).join(' · ') || v.volume_guid)} · ${html(v.filesystem)} · ${size(v.total_bytes)}</div>`;
 }
 
-async function inspect(v: Volume, jobId?: string): Promise<DataReport> {
+async function inspectRaw(v: Volume, jobId?: string): Promise<DataReport> {
   const report = await call<DataReport>('inspect_volume_data', { volumeGuid: v.volume_guid, jobId });
-  if (report.has_usbpool_dir) throw new Error(t('이 볼륨에 풀 저장소가 있어요. 기존 풀을 스캔해 주세요.', 'This volume contains pool storage. Scan for an existing pool.'));
+  if (report.has_usbpool_dir && report.has_pool_manifest !== false) {
+    throw new Error(t('이 볼륨에 풀 저장소가 있어요. 기존 풀을 스캔해 주세요.', 'This volume contains pool storage. Scan for an existing pool.'));
+  }
+  return report;
+}
+
+async function cleanupOrphanAndReinspect(v: Volume, jobId?: string): Promise<DataReport> {
+  await call('cleanup_orphan_usbpool_dir', { volumeGuid: v.volume_guid });
+  const refreshed = await call<DataReport>('inspect_volume_data', { volumeGuid: v.volume_guid, jobId });
+  if (refreshed.has_usbpool_dir) {
+    throw new Error(t('이 볼륨에 풀 저장소가 있어요. 기존 풀을 스캔해 주세요.', 'This volume contains pool storage. Scan for an existing pool.'));
+  }
+  return refreshed;
+}
+
+async function inspect(v: Volume, jobId?: string): Promise<DataReport> {
+  const report = await inspectRaw(v, jobId);
+  if (report.has_usbpool_dir) {
+    const ok = window.confirm(t(
+      `${volumeName(v)} 볼륨에 이전 풀 생성이 중단되어 남은 불완전한 .usbpool 폴더(pool.json 없음)가 있어요.\n\n이 폴더를 삭제하고 계속할까요?`,
+      `Volume ${volumeName(v)} has an incomplete .usbpool folder (missing pool.json) left by an interrupted pool creation.\n\nDelete it and continue?`,
+    ));
+    if (!ok) {
+      throw new Error(t(
+        '이 볼륨에 불완전한 .usbpool 폴더가 남아 있어요. 정리한 뒤 다시 시도해 주세요.',
+        'An incomplete .usbpool folder remains on this volume. Clean it up and try again.',
+      ));
+    }
+    return cleanupOrphanAndReinspect(v, jobId);
+  }
   return report;
 }
 
@@ -528,12 +557,12 @@ export async function formatDialog(v: Volume, cfg: Config, pools: RegisteredPool
           ${toggle(t('exFAT으로 재포맷', 'Reformat as exFAT'), 'reformat', false)}
           <fieldset id="reformatFields" disabled>${formatFields}</fieldset></details>` : formatFields}
       ${adding ? `<p>${t('선택한 USB를 exFAT으로 포맷합니다.', 'The selected USB will be formatted as exFAT.')}</p>${backupPlan(report)}` : ''}
-      ${backupControl(cfg, values.has('backup'))}
+      ${report.has_user_data ? backupControl(cfg, values.has('backup')) : ''}
       <label class="choice"><input required type="checkbox" name="confirm">
         ${t('위 USB에서 기존 데이터가 삭제되는 것을 확인했어요.', 'I confirm that existing data on the USB volume shown above will be deleted.')}</label>`,
       submitButton(canClear ? t('데이터 지우기', 'Clear data') : adding ?
         t('포맷 후 멤버 추가', 'Format and add member') : t('exFAT 포맷', 'Format as exFAT'), true), async final => {
-        const member = memberInput(v, report, final.has('backup'));
+        const member = memberInput(v, report, report.has_user_data && final.has('backup'));
         const clear = canClear && !final.has('reformat');
         showOperationProgress(title);
         await runJob<Mutation | null>(adding ? 'add_pool_member' : clear ? 'clear_exfat_data' : 'format_volume_with_backup',
@@ -582,17 +611,25 @@ export async function mergeDiskDialog(diskNumber: number, diskVolumes: Volume[],
   const product = diskVolumes.find(v => v.product_name)?.product_name;
   const diskName = t(`디스크 ${diskNumber}`, `Disk ${diskNumber}`);
   const total = diskVolumes.find(v => v.disk_total_bytes > 0)?.disk_total_bytes ?? 0;
+  const isDiskOnly = diskVolumes.length > 0 && diskVolumes.every(v => v.disk_only);
   const used = diskVolumes.reduce((sum, v) => sum + Math.max(0, v.total_bytes - v.free_bytes), 0);
+  const diskMeta = (name: string | undefined, bytes: number) =>
+    `${name ? `${diskName} · ` : ''}${t('전체 용량', 'Total capacity')} ${size(bytes)}${isDiskOnly ? '' : ` · ${usedCapacity(used)}`}`;
   const diskInfo = (name: string | undefined, bytes: number) => `<div class="notice"><strong>${html(name || diskName)}</strong>
-    <div class="small muted">${name ? `${diskName} · ` : ''}${t('전체 용량', 'Total capacity')} ${size(bytes)} · ${usedCapacity(used)}</div></div>`;
+    <div class="small muted">${diskMeta(name, bytes)}</div></div>`;
+  const step1Backup = isDiskOnly
+    ? `<p class="small muted">${t('Windows에서 접근할 수 있는 볼륨이 없어 기존 파일 백업은 건너뛰며, 포맷하면 디스크의 모든 데이터가 삭제됩니다.',
+      'No Windows-accessible volume is present, so existing files cannot be backed up. Formatting will delete all data on this disk.')}</p>`
+    : `<p>${t('작업 전에 접근 가능한 볼륨의 기존 파일을 백업할까요?', 'Back up existing files on accessible volumes before continuing?')}</p>
+    ${backupControl(cfg, true)}`;
   show(t(`${title} (1/2 · 데이터 확인)`, `${title} (1/2 · Check data)`),
     `${diskInfo(product, total)}${inspectionSummary()}
-    <p>${t('작업 전에 접근 가능한 볼륨의 기존 파일을 백업할까요?', 'Back up existing files on accessible volumes before continuing?')}</p>
-    ${backupControl(cfg, true)}`, submitButton(t('작업 내용 확인', 'Review operation')), async values => {
+    ${step1Backup}`, submitButton(t('작업 내용 확인', 'Review operation')), async values => {
     const disk = await inspection;
     if (!disk) return;
     const name = disk.product_name || product;
     const firstDataVolume = disk.volumes.find(v => v.report?.has_user_data) ?? disk.volumes.find(v => v.readable);
+    const canBackup = disk.volumes.some(v => v.readable && v.report?.has_user_data);
     const volumes = disk.volumes.map(v => ({
       volume_guid: v.volume_guid, readable: v.readable, fingerprint: v.report?.fingerprint ?? null,
     }));
@@ -600,14 +637,14 @@ export async function mergeDiskDialog(diskNumber: number, diskVolumes: Volume[],
       `<div class="notice danger-banner" role="alert">${t(
         `${diskName}의 모든 파티션이 삭제되며, 기존 데이터는 영구적으로 삭제됩니다.`,
         `All partitions on ${diskName} will be removed and existing data will be permanently deleted.`)}</div>
-      <p class="small muted">${name ? `${html(name)} · ` : ''}${usedCapacity(used)}</p>
+      <p class="small muted">${name ? `${html(name)} · ` : ''}${isDiskOnly ? `${t('전체 용량', 'Total capacity')} ${size(total)}` : usedCapacity(used)}</p>
       ${exfatFields(firstDataVolume?.label ?? '')}
-      ${backupControl(cfg, values.has('backup'))}
+      ${canBackup ? backupControl(cfg, values.has('backup')) : ''}
       <label class="choice"><input required type="checkbox" name="confirm">
         ${t('이 디스크의 모든 파티션을 삭제하고 하나의 exFAT 볼륨으로 합치는 것을 확인했어요.',
           'I confirm that all partitions on this disk will be deleted and replaced with one exFAT volume.')}</label>`,
     submitButton(title, true), async final => {
-      const backup = final.has('backup');
+      const backup = canBackup && final.has('backup');
       showOperationProgress(title);
       await runJob('merge_disk_to_single_exfat', job_id => ({ req: {
         job_id, disk_number: diskNumber, label: str(final, 'label'), cluster_bytes: Number(str(final, 'cluster')),
@@ -631,8 +668,29 @@ export async function mergeDiskDialog(diskNumber: number, diskVolumes: Volume[],
   const inspection = inspectInDialog(step => step(async jobId => {
     const disk = await call<DiskDataReport>('inspect_disk_data', { diskNumber, jobId });
     if (disk.has_usbpool_dir) {
-      throw new Error(t('이 디스크에 풀 저장소가 있어요. 기존 풀을 스캔해 주세요.',
-        'This disk contains pool storage. Scan for an existing pool.'));
+      if (disk.has_pool_manifest !== false || !disk.orphan_usbpool_volume_guids?.length) {
+        throw new Error(t('이 디스크에 풀 저장소가 있어요. 기존 풀을 스캔해 주세요.',
+          'This disk contains pool storage. Scan for an existing pool.'));
+      }
+      const ok = window.confirm(t(
+        '이 디스크에 이전 풀 생성이 중단되어 남은 불완전한 .usbpool 폴더(pool.json 없음)가 있어요.\n\n이 폴더를 삭제하고 계속할까요?',
+        'This disk has an incomplete .usbpool folder (missing pool.json) left by an interrupted pool creation.\n\nDelete it and continue?',
+      ));
+      if (!ok) {
+        throw new Error(t(
+          '이 디스크에 불완전한 .usbpool 폴더가 남아 있어요. 정리한 뒤 다시 시도해 주세요.',
+          'An incomplete .usbpool folder remains on this disk. Clean it up and try again.',
+        ));
+      }
+      for (const volumeGuid of disk.orphan_usbpool_volume_guids) {
+        await call('cleanup_orphan_usbpool_dir', { volumeGuid });
+      }
+      const refreshed = await call<DiskDataReport>('inspect_disk_data', { diskNumber, jobId });
+      if (refreshed.has_usbpool_dir) {
+        throw new Error(t('이 디스크에 풀 저장소가 있어요. 기존 풀을 스캔해 주세요.',
+          'This disk contains pool storage. Scan for an existing pool.'));
+      }
+      return refreshed;
     }
     return disk;
   }), describeDiskReport, [
@@ -665,6 +723,7 @@ export function chooseTargetPoolDialog(volume: Volume, pools: RegisteredPool[], 
   const descriptions: Record<PoolStatus, string> = {
     offline: t('오프라인 · 추가 가능', 'Offline · Ready to add'),
     mounted: t('마운트됨 · 먼저 안전 언마운트 필요', 'Mounted · Safely unmount first'),
+    mounting: t('마운트 중', 'Mounting'),
     draining: t('안전 언마운트 중', 'Safely unmounting'),
     faulted: t('장치 누락 또는 오류', 'Missing device or error'),
     checking: t('풀 상태 확인 중', 'Checking pool status'),
@@ -1122,9 +1181,33 @@ export function reviewPool(values: FormData, cfg: Config, volumes: Volume[], ref
   const inspection = inspectInDialog(async step => {
     const reports: DataReport[] = [];
     for (const [index, v] of chosen.entries()) {
-      const report = await step(jobId => inspect(v, jobId), `${index + 1}/${chosen.length} · ${volumeName(v)}`);
+      const report = await step(jobId => inspectRaw(v, jobId), `${index + 1}/${chosen.length} · ${volumeName(v)}`);
       if (!report) return;
       reports.push(report);
+    }
+    const orphans = chosen
+      .map((v, index) => ({ v, index }))
+      .filter(({ index }) => reports[index].has_usbpool_dir && reports[index].has_pool_manifest === false);
+    if (orphans.length) {
+      const names = orphans.map(({ v }) => `- ${volumeName(v)}`).join('\n');
+      const ok = window.confirm(t(
+        `다음 ${orphans.length}개 볼륨에 이전 풀 생성이 중단되어 남은 불완전한 .usbpool 폴더(pool.json 없음)가 있어요.\n\n${names}\n\n모두 삭제하고 계속할까요?`,
+        `The following ${orphans.length} volume(s) have an incomplete .usbpool folder (missing pool.json) left by an interrupted pool creation.\n\n${names}\n\nDelete all of them and continue?`,
+      ));
+      if (!ok) {
+        throw new Error(t(
+          '불완전한 .usbpool 폴더가 남아 있는 볼륨이 있어요. 정리한 뒤 다시 시도해 주세요.',
+          'Some volumes still have an incomplete .usbpool folder. Clean them up and try again.',
+        ));
+      }
+      for (const [pos, { v, index }] of orphans.entries()) {
+        const refreshed = await step(
+          jobId => cleanupOrphanAndReinspect(v, jobId),
+          `${pos + 1}/${orphans.length} · ${volumeName(v)}`,
+        );
+        if (!refreshed) return;
+        reports[index] = refreshed;
+      }
     }
     return reports;
   }, reports => `<ol class="review-list">${chosen.map((v, index) => `<li>${targetDescription(v)}

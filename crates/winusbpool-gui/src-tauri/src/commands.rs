@@ -11,7 +11,7 @@ use std::{
     path::{Component, Path, PathBuf, Prefix},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, TryLockError,
+        Arc,
     },
     thread,
     time::{Duration, Instant},
@@ -53,7 +53,7 @@ use crate::{
     i18n::{current_language, is_ko, is_supported_language, resolved_language, set_language, t},
     log::{log, Level, LogEntry},
     mount_stderr,
-    state::{recover_poison, ActiveMount, AppState, Job, RecoverLock, SpaceSnapshot},
+    state::{ActiveMount, AppState, Job, RecoverLock, SpaceSnapshot},
     tray, Result,
 };
 
@@ -599,9 +599,67 @@ pub struct DiskDataReport {
     product_name: String,
     volumes: Vec<DiskVolumeDataReport>,
     has_usbpool_dir: bool,
+    has_pool_manifest: bool,
+    orphan_usbpool_volume_guids: Vec<String>,
     total_user_file_count: u64,
     total_user_dir_count: u64,
     total_user_bytes: u64,
+}
+
+#[tauri::command]
+pub async fn cleanup_orphan_usbpool_dir(app: AppHandle, volume_guid: String) -> Result<()> {
+    require_unexpired()?;
+    background_logged(
+        app.clone(),
+        "cleanup_orphan_usbpool_dir",
+        [
+            t(
+                "불완전한 .usbpool 폴더 정리를 시작했어요.",
+                "Started cleaning up incomplete .usbpool folder.",
+            ),
+            t(
+                "불완전한 .usbpool 폴더를 정리했어요.",
+                "Cleaned up incomplete .usbpool folder.",
+            ),
+            t(
+                "불완전한 .usbpool 폴더 정리 실패",
+                "Failed to clean up incomplete .usbpool folder",
+            ),
+        ],
+        move || {
+            let state = app.state::<AppState>();
+            let _guard = state.begin_operation()?;
+            let config = state.config();
+            let v = volume(&volume_guid)?;
+            if v.disk_only || v.is_system_protected || !usb(&v) {
+                return Err(t(
+                    "정리할 수 없는 볼륨이에요.",
+                    "This volume cannot be cleaned up.",
+                )
+                .into_owned());
+            }
+            let root = Path::new(&v.volume_guid);
+            let usbpool_path = normalized_storage_path(&root.join(".usbpool"));
+            let app_paths: Vec<PathBuf> = storage_paths(&config)
+                .into_iter()
+                .map(|p| normalized_storage_path(&p))
+                .collect();
+            if app_paths
+                .iter()
+                .any(|configured| contains_storage_path(&usbpool_path, configured))
+            {
+                return Err(t(
+                    "앱 저장소 경로와 겹치는 폴더는 정리할 수 없어요.",
+                    "Cannot clean up a folder that overlaps app storage paths.",
+                )
+                .into_owned());
+            }
+            fallible(usbpool_win::backup::remove_orphan_usbpool_dir(root))?;
+            changed(&app);
+            Ok(())
+        },
+    )
+    .await
 }
 
 #[tauri::command]
@@ -652,6 +710,8 @@ pub async fn inspect_disk_data(
                     .unwrap_or_default(),
                 volumes: Vec::with_capacity(volumes.len()),
                 has_usbpool_dir: false,
+                has_pool_manifest: false,
+                orphan_usbpool_volume_guids: Vec::new(),
                 total_user_file_count: 0,
                 total_user_dir_count: 0,
                 total_user_bytes: 0,
@@ -682,15 +742,19 @@ pub async fn inspect_disk_data(
                 };
                 show_progress(&InspectProgress::default());
                 let mut last = Instant::now();
-                let report = fallible(inspect_quick_reviewed_disk_volume_with_progress(
-                    root,
-                    cancel,
-                    |p| {
-                        if inspection_tick(&mut last) {
-                            show_progress(p);
-                        }
-                    },
-                ))?;
+                let report = if volume.disk_only {
+                    None
+                } else {
+                    fallible(inspect_quick_reviewed_disk_volume_with_progress(
+                        root,
+                        cancel,
+                        |p| {
+                            if inspection_tick(&mut last) {
+                                show_progress(p);
+                            }
+                        },
+                    ))?
+                };
                 log_volume_inspection(&app, "inspect_disk_data", &volume, report.as_ref());
                 if let Some(report) = &report {
                     show_progress(&InspectProgress {
@@ -699,11 +763,24 @@ pub async fn inspect_disk_data(
                         bytes: report.user_total_bytes,
                     });
                     disk.has_usbpool_dir |= report.has_usbpool_dir;
+                    disk.has_pool_manifest |= report.has_pool_manifest;
+                    if report.has_usbpool_dir && !report.has_pool_manifest {
+                        disk.orphan_usbpool_volume_guids
+                            .push(volume.volume_guid.clone());
+                    }
                     disk.total_user_file_count += report.user_file_count;
                     disk.total_user_dir_count += report.user_dir_count;
                     disk.total_user_bytes += report.user_total_bytes;
-                } else {
-                    disk.has_usbpool_dir |= root.join(".usbpool").is_dir();
+                } else if !volume.disk_only {
+                    let usbpool_dir = root.join(".usbpool");
+                    let has_dir = usbpool_dir.is_dir();
+                    let has_manifest = has_dir && usbpool_dir.join("pool.json").is_file();
+                    disk.has_usbpool_dir |= has_dir;
+                    disk.has_pool_manifest |= has_manifest;
+                    if has_dir && !has_manifest {
+                        disk.orphan_usbpool_volume_guids
+                            .push(volume.volume_guid.clone());
+                    }
                 }
                 disk.volumes.push(DiskVolumeDataReport {
                     volume_guid: volume.volume_guid,
@@ -768,7 +845,22 @@ fn log_volume_inspection(
     log(app, level, message);
 }
 
-fn admin(operations: Vec<AdminOp>) -> Result<Vec<AdminOpResult>> {
+fn needs_autoplay_suppression(op: &AdminOp) -> bool {
+    matches!(
+        op,
+        AdminOp::MergeDiskExfat { .. }
+            | AdminOp::FormatExfat { .. }
+            | AdminOp::FormatReviewed { .. }
+            | AdminOp::RestoreDriveLetter { .. }
+            | AdminOp::MountToFolder { .. }
+    )
+}
+
+fn admin(state: &AppState, operations: Vec<AdminOp>) -> Result<Vec<AdminOpResult>> {
+    let _autoplay = operations
+        .iter()
+        .any(needs_autoplay_suppression)
+        .then(|| state.suppress_autoplay());
     let count = operations.len();
     let response = fallible(run_admin_batch(
         &fallible(std::env::current_exe())?,
@@ -784,17 +876,19 @@ fn admin(operations: Vec<AdminOp>) -> Result<Vec<AdminOpResult>> {
     Ok(response.results)
 }
 
-fn admin_one(op: AdminOp) -> Result<AdminOpResult> {
-    match admin(vec![op])?.remove(0) {
+fn admin_one(state: &AppState, op: AdminOp) -> Result<AdminOpResult> {
+    match admin(state, vec![op])?.remove(0) {
         AdminOpResult::Error(error) | AdminOpResult::Skipped(error) => Err(error),
         result => Ok(result),
     }
 }
 
 fn admin_one_with_progress(
+    state: &AppState,
     op: AdminOp,
     on_progress: &mut dyn FnMut(&str),
 ) -> Result<AdminOpResult> {
+    let _autoplay = needs_autoplay_suppression(&op).then(|| state.suppress_autoplay());
     let response = fallible(run_admin_batch_with_progress(
         &fallible(std::env::current_exe())?,
         &AdminBatchRequest {
@@ -868,6 +962,7 @@ fn ensure_mount_switchable(state: &AppState, v: &VolumeInfo) -> Result<()> {
             .mounts
             .lock_recover()
             .contains_key(&membership.pool_id)
+            || state.mounting.lock_recover().contains(&membership.pool_id)
             || state.draining.lock_recover().contains(&membership.pool_id)
         {
             let message = t(
@@ -997,10 +1092,13 @@ pub async fn switch_volume_to_folder(
         state.update_config(|cfg| {
             cfg.record(&v.volume_guid, v.drive_letter, &v.label);
         })?;
-        let AdminOpResult::MountToFolder(switched) = admin_one(AdminOp::MountToFolder {
-            volume_guid,
-            folder,
-        })?
+        let AdminOpResult::MountToFolder(switched) = admin_one(
+            &state,
+            AdminOp::MountToFolder {
+                volume_guid,
+                folder,
+            },
+        )?
         else {
             return Err(t(
                 "폴더 마운트 응답을 확인할 수 없어요.",
@@ -1037,11 +1135,14 @@ fn restore(state: &AppState, v: &VolumeInfo, preferred: Option<char>) -> Result<
         })
         .unwrap_or(&config.mount_root)
         .to_owned();
-    let AdminOpResult::RestoreDriveLetter(letter) = admin_one(AdminOp::RestoreDriveLetter {
-        volume_guid: v.volume_guid.clone(),
-        preferred_letter: preferred.or_else(|| prior.and_then(|r| r.original_drive_letter)),
-        managed_mount_root: root,
-    })?
+    let AdminOpResult::RestoreDriveLetter(letter) = admin_one(
+        state,
+        AdminOp::RestoreDriveLetter {
+            volume_guid: v.volume_guid.clone(),
+            preferred_letter: preferred.or_else(|| prior.and_then(|r| r.original_drive_letter)),
+            managed_mount_root: root,
+        },
+    )?
     else {
         return Err(t(
             "드라이브 문자 복원 응답을 확인할 수 없어요.",
@@ -1251,13 +1352,16 @@ pub async fn merge_disk_to_single_exfat(app: AppHandle, req: MergeDiskRequest) -
                 };
                 job.progress_step(&app, "reinspect", &phase, 0, 0, true);
                 let mut last = Instant::now();
-                let report =
+                let report = if volume.disk_only {
+                    None
+                } else {
                     reinspect_disk_volume_with_progress(source, &job.cancel, input, |p| {
                         if inspection_tick(&mut last) {
                             job.progress_step(&app, "reinspect", &phase, p.bytes, 0, true);
                         }
-                    })?;
-                if report.is_none() && source.join(".usbpool").is_dir() {
+                    })?
+                };
+                if !volume.disk_only && report.is_none() && source.join(".usbpool").is_dir() {
                     return Err(t(
                         "볼륨에 풀 저장소가 있어요.",
                         "The volume contains pool storage.",
@@ -1276,6 +1380,7 @@ pub async fn merge_disk_to_single_exfat(app: AppHandle, req: MergeDiskRequest) -
                 }
                 reports.push(report);
             }
+            let disk_path = volumes.iter().find_map(|v| v.disk_path.clone());
             let mut reviewed = Vec::with_capacity(volumes.len());
             for (volume, mut report) in volumes.into_iter().zip(reports) {
                 if let Some(report) = report.as_mut().filter(|r| req.backup && r.has_user_data) {
@@ -1302,9 +1407,11 @@ pub async fn merge_disk_to_single_exfat(app: AppHandle, req: MergeDiskRequest) -
             );
             job.check()?;
             let result = admin_one_with_progress(
+                &state,
                 AdminOp::MergeDiskExfat {
                     target: ReviewedDisk {
                         disk_number: req.disk_number,
+                        disk_path,
                         volumes: reviewed,
                         storage_paths: paths,
                     },
@@ -1519,7 +1626,8 @@ async fn change_volume_data(
             0,
             false,
         );
-        match admin_one_with_progress(op, &mut |step| report_admin_step(&app, &job, step))? {
+        match admin_one_with_progress(&state, op, &mut |step| report_admin_step(&app, &job, step))?
+        {
             AdminOpResult::FormatExfat | AdminOpResult::ClearExfat => Ok(()),
             _ => Err(t(
                 "포맷 응답을 확인할 수 없어요.",
@@ -1773,6 +1881,13 @@ pub async fn register_scanned_pool(
 }
 
 fn offline(state: &AppState, id: &str) -> Result<RegisteredPool> {
+    if state.mounting.lock_recover().contains(id) {
+        return Err(t(
+            "풀을 마운트하고 있어요. 완료된 뒤 다시 시도해 주세요.",
+            "The pool is currently mounting. Try again when it finishes.",
+        )
+        .into_owned());
+    }
     if state.mounts.lock_recover().contains_key(id) || state.draining.lock_recover().contains(id) {
         return Err(t(
             "풀을 안전하게 언마운트한 뒤 다시 실행해 주세요.",
@@ -1905,6 +2020,9 @@ pub async fn unregister_pool(
                 }
             };
             log(&app, Level::Info, message);
+            if delete_local_storage.unwrap_or(false) {
+                release_connected_pool_volumes(&app, &state, &pool_id);
+            }
             changed(&app);
             Ok(())
         },
@@ -1978,6 +2096,7 @@ pub async fn delete_unregistered_pool_storage(app: AppHandle, meta_dir: PathBuf)
             fallible(fs::remove_dir_all(&path))?;
             if let Some(meta) = inspected.filter(|meta| !meta.pool_id.is_empty()) {
                 state.update_config(|cfg| clear_volume_pool_references(cfg, &meta.pool_id))?;
+                release_connected_pool_volumes(&app, &state, &meta.pool_id);
             }
             changed(&app);
             Ok(())
@@ -1992,6 +2111,76 @@ fn clear_volume_pool_references(cfg: &mut GuiConfig, pool_id: &str) {
             record.last_pool_id = None;
             record.last_member_id = None;
         }
+    }
+}
+
+fn release_connected_pool_volumes(app: &AppHandle, state: &AppState, pool_id: &str) {
+    let config = state.config();
+    let app_paths: Vec<PathBuf> = storage_paths(&config)
+        .into_iter()
+        .map(|p| normalized_storage_path(&p))
+        .collect();
+    let Ok(volumes) = volumes::list_volumes(false) else {
+        return;
+    };
+    let mut released = 0usize;
+    let mut failed = 0usize;
+    for v in volumes {
+        if v.disk_only || v.is_system_protected || !usb(&v) {
+            continue;
+        }
+        let Some(membership) = &v.pool_membership else {
+            continue;
+        };
+        if membership.pool_id != pool_id {
+            continue;
+        }
+        let root = Path::new(&v.volume_guid);
+        let Ok(source) = reset_assignment_source(root, pool_id, membership.member_id) else {
+            failed += 1;
+            continue;
+        };
+        let path = normalized_storage_path(&source);
+        if app_paths
+            .iter()
+            .any(|configured| contains_storage_path(&path, configured))
+        {
+            failed += 1;
+            continue;
+        }
+        let archive_name = format!("usbpool-reset-{}", Uuid::new_v4());
+        let archive = if source == root.join(".usbpool") {
+            root.join(archive_name)
+        } else {
+            root.join(format!("{archive_name}.json"))
+        };
+        match fs::rename(&source, &archive) {
+            Ok(()) => released += 1,
+            Err(error) => {
+                failed += 1;
+                log(
+                    app,
+                    Level::Warn,
+                    format!("{}: {error}", v.volume_guid),
+                );
+            }
+        }
+    }
+    if released > 0 {
+        let message = if is_ko() {
+            format!("연결된 USB 볼륨 {released}개의 풀 할당을 해제했어요.")
+        } else {
+            format!("Released pool assignment from {released} connected USB volume(s).")
+        };
+        log(app, Level::Info, message);
+    }
+    if failed > 0 {
+        let message = if is_ko() {
+            format!("USB 볼륨 {failed}개의 풀 할당을 자동 해제하지 못했어요. 볼륨 목록에서 수동으로 해제해 주세요.")
+        } else {
+            format!("Could not automatically release {failed} USB volume(s). Release them manually from the volume list.")
+        };
+        log(app, Level::Warn, message);
     }
 }
 
@@ -2139,15 +2328,32 @@ fn gui_protection_status(state: &AppState, status: ProtectionStatus) -> Result<G
 }
 
 fn protection_paths(cfg: &GuiConfig) -> Vec<PathBuf> {
-    let mut paths = BTreeSet::from([dos_path(&cfg.mount_root), dos_path(&cfg.pool_root)]);
-    paths.extend(cfg.pools.iter().map(|p| dos_path(&p.meta_dir)));
-    paths.extend(cfg.volume_registry.values().filter_map(|r| {
+    let mut candidates = BTreeSet::from([dos_path(&cfg.mount_root), dos_path(&cfg.pool_root)]);
+    candidates.extend(cfg.pools.iter().map(|p| dos_path(&p.meta_dir)));
+    candidates.extend(cfg.volume_registry.values().filter_map(|r| {
         r.managed_mount_path
             .as_deref()
             .and_then(Path::parent)
             .map(dos_path)
     }));
-    paths.into_iter().collect()
+    // Keep only top-most directories; Defender and Search exclusions apply recursively to subfolders.
+    let mut sorted: Vec<_> = candidates.into_iter().collect();
+    sorted.sort_by_key(|p| normalize_protection_key(p));
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for path in sorted {
+        let key = normalize_protection_key(&path);
+        if roots.iter().any(|existing| {
+            let parent = normalize_protection_key(existing);
+            key == parent
+                || key
+                    .strip_prefix(&parent)
+                    .is_some_and(|rest| rest.starts_with('\\'))
+        }) {
+            continue;
+        }
+        roots.push(path);
+    }
+    roots
 }
 
 #[tauri::command]
@@ -2176,12 +2382,15 @@ pub async fn apply_protection(app: AppHandle) -> Result<GuiProtectionStatus> {
             let state = app.state::<AppState>();
             let _guard = state.begin_operation()?;
             let backend_paths = protection_paths(&state.config());
-            let results = admin(vec![
-                AdminOp::ApplyProtection {
-                    backend_paths: backend_paths.clone(),
-                },
-                AdminOp::InspectProtection { backend_paths },
-            ])?;
+            let results = admin(
+                &state,
+                vec![
+                    AdminOp::ApplyProtection {
+                        backend_paths: backend_paths.clone(),
+                    },
+                    AdminOp::InspectProtection { backend_paths },
+                ],
+            )?;
             if let Some(AdminOpResult::ApplyProtection(report)) = results.first() {
                 if let Some(error) = &report.compression_error {
                     let message = t("NTFS 압축 해제 경고", "NTFS compression warning");
@@ -2257,7 +2466,7 @@ fn execute_members(
         0,
         false,
     );
-    let results = admin(member_batch(members, protection))?;
+    let results = admin(state, member_batch(members, protection))?;
     let (member_results, _) = results.as_chunks::<2>();
     let mut formatted = 0;
     let mut mounted = 0;
@@ -2462,7 +2671,9 @@ fn save_pool_cache(
         validate_usb_speed_limit_percent(pct)?;
     }
     let drive_locked = drive_letter.is_some()
-        && (state.mounts.lock_recover().contains_key(id) || state.draining.lock_recover().contains(id));
+        && (state.mounts.lock_recover().contains_key(id)
+            || state.mounting.lock_recover().contains(id)
+            || state.draining.lock_recover().contains(id));
     state.try_update_config_if_changed(|config| {
         let index = config.pools.iter().position(|pool| pool.pool_id == id).ok_or_else(|| {
             t("등록된 풀을 찾을 수 없어요.", "Registered pool not found.").into_owned()
@@ -2690,12 +2901,42 @@ pub async fn create_pool_wizard(app: AppHandle, req: CreatePool) -> Result<Value
     .await
 }
 
+struct MountTimings {
+    resolve_ms: u128,
+    usb3_ms: u128,
+    open_ms: u128,
+    winfsp_ms: u128,
+}
+
+fn pool_op_name(state: &AppState, id: &str, ko: &str, en: &str) -> String {
+    let name = state
+        .pool(id)
+        .map(|pool| pool.name)
+        .unwrap_or_else(|_| id.to_owned());
+    if is_ko() {
+        format!("{name} {ko}")
+    } else {
+        format!("{en} ({name})")
+    }
+}
+
 fn open(p: &RegisteredPool) -> Result<PoolEngine> {
     open_with_roots(p, &roots(p)?)
 }
 
 fn open_with_roots(p: &RegisteredPool, member_roots: &[PathBuf]) -> Result<PoolEngine> {
-    fallible(PoolEngine::open_with_options(
+    open_with_roots_timed(p, member_roots).map(|(engine, _, _)| engine)
+}
+
+fn open_with_roots_timed(
+    p: &RegisteredPool,
+    member_roots: &[PathBuf],
+) -> Result<(PoolEngine, u128, u128)> {
+    let usb3_started = Instant::now();
+    let usb3_member_roots = volumes::usb3_member_roots(member_roots);
+    let usb3_ms = usb3_started.elapsed().as_millis();
+    let open_started = Instant::now();
+    let engine = fallible(PoolEngine::open_with_options(
         member_roots,
         PoolOpenOptions {
             meta_dir_override: Some(p.meta_dir.clone()),
@@ -2708,10 +2949,12 @@ fn open_with_roots(p: &RegisteredPool, member_roots: &[PathBuf]) -> Result<PoolE
             auto_tier_enabled_override: Some(p.auto_tier_enabled && p.cache_mb > 0),
             usb_speed_limit_percent_override: Some(p.usb_speed_limit_percent),
             destage_limit_mbps_override: Some(0),
-            usb3_member_roots: volumes::usb3_member_roots(member_roots),
+            usb3_member_roots,
             ..PoolOpenOptions::default()
         },
-    ))
+    ))?;
+    let open_ms = open_started.elapsed().as_millis();
+    Ok((engine, usb3_ms, open_ms))
 }
 
 fn start_mount(
@@ -2719,15 +2962,28 @@ fn start_mount(
     member_roots: &[PathBuf],
     mount: impl FnOnce(Arc<PoolEngine>, MountOptions) -> Result<MountedPool>,
 ) -> Result<ActiveMount> {
+    start_mount_timed(pool, member_roots, mount).map(|(active, _)| active)
+}
+
+fn start_mount_timed(
+    pool: RegisteredPool,
+    member_roots: &[PathBuf],
+    mount: impl FnOnce(Arc<PoolEngine>, MountOptions) -> Result<MountedPool>,
+) -> Result<(ActiveMount, MountTimings)> {
     let mut pending_engine = None;
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let engine = Arc::new(if member_roots.is_empty() {
-            open(&pool)?
+        let (resolved_roots, resolve_ms) = if member_roots.is_empty() {
+            let started = Instant::now();
+            let found = roots(&pool)?;
+            (found, started.elapsed().as_millis())
         } else {
-            open_with_roots(&pool, member_roots)?
-        });
+            (member_roots.to_vec(), 0)
+        };
+        let (engine, usb3_ms, open_ms) = open_with_roots_timed(&pool, &resolved_roots)?;
+        let engine = Arc::new(engine);
         pending_engine = Some(Arc::clone(&engine));
         let previous = engine.stats();
+        let winfsp_started = Instant::now();
         let host = mount(
             Arc::clone(&engine),
             MountOptions {
@@ -2737,14 +2993,23 @@ fn start_mount(
                 network_mode: pool.mount_mode == MountMode::Network,
             },
         )?;
-        Ok(ActiveMount {
-            host,
-            previous,
-            engine,
-            mount_point: pool.mount_point,
-            sampled_at: Instant::now(),
-            fault_reported: false,
-        })
+        let winfsp_ms = winfsp_started.elapsed().as_millis();
+        Ok((
+            ActiveMount {
+                host,
+                previous,
+                engine,
+                mount_point: pool.mount_point,
+                sampled_at: Instant::now(),
+                fault_reported: false,
+            },
+            MountTimings {
+                resolve_ms,
+                usb3_ms,
+                open_ms,
+                winfsp_ms,
+            },
+        ))
     }))
     .unwrap_or_else(|payload| {
         let message = diagnostics::panic_message(&*payload);
@@ -2780,19 +3045,58 @@ fn mount_host(engine: Arc<PoolEngine>, options: MountOptions) -> Result<MountedP
 }
 
 fn mount_locked(state: &AppState, id: &str, member_roots: &[PathBuf]) -> Result<()> {
+    mount_locked_with_notify(state, id, member_roots, || {})
+}
+
+fn mount_locked_with_notify(
+    state: &AppState,
+    id: &str,
+    member_roots: &[PathBuf],
+    notify: impl Fn(),
+) -> Result<()> {
     if state.mounts.lock_recover().contains_key(id) {
         return Ok(());
     }
-    let result = offline(state, id).and_then(|pool| start_mount(pool, member_roots, mount_host));
+    let started = Instant::now();
+    let pool = match offline(state, id) {
+        Ok(pool) => pool,
+        Err(error) => {
+            diagnostics::log("mount", format_args!("pool={id} failed: {error}"));
+            return Err(error);
+        }
+    };
+    let mounting_guard = state.begin_mounting(id);
+    notify();
+    let result = start_mount_timed(pool, member_roots, mount_host);
     match result {
-        Ok(active) => {
+        Ok((active, timings)) => {
             let point = active.mount_point.clone();
             state.mounts.lock_recover().insert(id.into(), active);
-            diagnostics::log("mount", format_args!("pool={id} point={point} success"));
+            drop(mounting_guard);
+            notify();
+            diagnostics::log(
+                "mount",
+                format_args!(
+                    "pool={id} point={point} success (resolve={}ms usb3={}ms open={}ms winfsp={}ms total={}ms)",
+                    timings.resolve_ms,
+                    timings.usb3_ms,
+                    timings.open_ms,
+                    timings.winfsp_ms,
+                    started.elapsed().as_millis(),
+                ),
+            );
             Ok(())
         }
         Err(error) => {
-            diagnostics::log("mount", format_args!("pool={id} failed: {error}"));
+            drop(mounting_guard);
+            notify();
+            diagnostics::log(
+                "mount",
+                format_args!(
+                    "pool={id} failed (total={}ms): {error}",
+                    started.elapsed().as_millis()
+                ),
+            );
             Err(error)
         }
     }
@@ -2801,11 +3105,11 @@ fn mount_locked(state: &AppState, id: &str, member_roots: &[PathBuf]) -> Result<
 pub fn mount_registered(app: &AppHandle, id: &str) -> Result<()> {
     mount_with_log(app, || {
         let state = app.state::<AppState>();
-        let _guard = state.begin_operation().inspect_err(|error| {
+        let op_name = pool_op_name(&state, id, "마운트", "Mounting pool");
+        let _guard = state.begin_operation_named(op_name).inspect_err(|error| {
             diagnostics::log("mount", format_args!("pool={id} failed: {error}"));
         })?;
-        mount_locked(&state, id, &[])?;
-        changed(app);
+        mount_locked_with_notify(&state, id, &[], || changed(app))?;
         Ok(())
     })
 }
@@ -2816,7 +3120,7 @@ pub fn try_auto_mount_registered(app: &AppHandle) {
     }
     let state = app.state::<AppState>();
     let mounted = auto_mount_ready(&state, roots, |id, member_roots| {
-        mount_locked(&state, id, member_roots)
+        mount_locked_with_notify(&state, id, member_roots, || changed(app))
     });
     if mounted.is_empty() || state.exiting.load(Ordering::Acquire) {
         return;
@@ -2845,9 +3149,13 @@ fn auto_mount_ready(
     if state.exiting.load(Ordering::Acquire) {
         return Vec::new();
     }
-    let Ok(_guard) = state.begin_operation() else {
+    if state.is_operation_busy() {
+        diagnostics::log(
+            "auto_mount",
+            format_args!("skipped: another operation is busy"),
+        );
         return Vec::new();
-    };
+    }
     let mut mounted = Vec::new();
     for pool in state.config().pools {
         if state.exiting.load(Ordering::Acquire) {
@@ -2855,17 +3163,61 @@ fn auto_mount_ready(
         }
         if !pool.auto_mount
             || state.mounts.lock_recover().contains_key(&pool.pool_id)
+            || state.mounting.lock_recover().contains(&pool.pool_id)
             || state.draining.lock_recover().contains(&pool.pool_id)
         {
             continue;
         }
-        let Ok(member_roots) = resolve(&pool) else {
-            continue;
+        let resolve_started = Instant::now();
+        let member_roots = match resolve(&pool) {
+            Ok(roots) => roots,
+            Err(error) => {
+                diagnostics::log(
+                    "auto_mount",
+                    format_args!(
+                        "pool={} resolve skipped ({}ms): {error}",
+                        pool.pool_id,
+                        resolve_started.elapsed().as_millis()
+                    ),
+                );
+                continue;
+            }
         };
-        if state.exiting.load(Ordering::Acquire) {
-            break;
+        let resolve_ms = resolve_started.elapsed().as_millis();
+        if state.exiting.load(Ordering::Acquire) || member_roots.is_empty() {
+            continue;
         }
-        if !member_roots.is_empty() && mount(&pool.pool_id, &member_roots).is_ok() {
+        let op_name = if is_ko() {
+            format!("{} 자동 마운트", pool.name)
+        } else {
+            format!("Auto-mounting {}", pool.name)
+        };
+        let _guard = match state.begin_operation_named(op_name) {
+            Ok(guard) => guard,
+            Err(error) => {
+                diagnostics::log(
+                    "auto_mount",
+                    format_args!("pool={} skipped: {error}", pool.pool_id),
+                );
+                break;
+            }
+        };
+        if state.mounts.lock_recover().contains_key(&pool.pool_id)
+            || state.mounting.lock_recover().contains(&pool.pool_id)
+            || state.draining.lock_recover().contains(&pool.pool_id)
+        {
+            continue;
+        }
+        diagnostics::log(
+            "auto_mount",
+            format_args!(
+                "pool={} resolved {} members in {}ms",
+                pool.pool_id,
+                member_roots.len(),
+                resolve_ms
+            ),
+        );
+        if mount(&pool.pool_id, &member_roots).is_ok() {
             mounted.push(pool);
         }
     }
@@ -2897,7 +3249,8 @@ pub async fn mount_pool(app: AppHandle, pool_id: String) -> Result<()> {
 pub fn unmount_registered(app: &AppHandle, id: &str, fast: bool) -> Result<()> {
     let state = app.state::<AppState>();
     unmount_with_log(app, || {
-        let _guard = state.begin_operation()?;
+        let op_name = pool_op_name(&state, id, "안전 언마운트", "Safely unmounting pool");
+        let _guard = state.begin_operation_named(op_name)?;
         drain_mount(app, &state, id, fast)
     })
 }
@@ -2935,12 +3288,28 @@ fn unmount_with_log(app: &AppHandle, unmount: impl FnOnce() -> Result<()>) -> Re
 }
 
 fn drain_mount(app: &AppHandle, state: &AppState, id: &str, fast: bool) -> Result<()> {
-    let job = if fast || state.exiting.load(Ordering::Acquire) {
+    let faulted = state
+        .mounts
+        .lock_recover()
+        .get(id)
+        .is_some_and(|mount| mount.engine.is_faulted());
+    let effective_fast = fast || faulted;
+    let job = if effective_fast || state.exiting.load(Ordering::Acquire) {
         None
     } else {
         Some(state.job(format!("drain:{id}"))?)
     };
     let mount = take_mount(state, id)?;
+    if faulted {
+        log(
+            app,
+            Level::Warn,
+            t(
+                "장애가 발생한 풀이라 USB 기록을 건너뛰고 로컬에 저장한 뒤 언마운트해요.",
+                "Pool is faulted; skipping USB drain and saving locally before unmount.",
+            ),
+        );
+    }
     state.draining.lock_recover().insert(id.to_owned());
     changed(app);
     let engine = mount.host.detach_host();
@@ -2965,7 +3334,7 @@ fn drain_mount(app: &AppHandle, state: &AppState, id: &str, fast: bool) -> Resul
             if interactive {
                 engine.drain_cache()
             } else {
-                engine.shutdown_with_mode(!fast)
+                engine.shutdown_with_mode(!effective_fast)
             }
         });
         while !worker.is_finished() {
@@ -2994,7 +3363,7 @@ fn drain_mount(app: &AppHandle, state: &AppState, id: &str, fast: bool) -> Resul
             emit(
                 engine.stats().pending_drain_bytes,
                 false,
-                if fast {
+                if effective_fast {
                     &saving_locally
                 } else {
                     &draining_to_usb
@@ -3057,7 +3426,9 @@ pub fn unmount_all_registered(app: &AppHandle, fast: bool) -> Result<()> {
         t("모든 풀의 언마운트를 시작했어요.", "Unmounting all pools."),
     );
     let state = app.state::<AppState>();
-    let result = state.begin_operation().and_then(|guard| {
+    let result = state
+        .begin_operation_named(t("전체 풀 안전 언마운트", "Safely unmounting all pools"))
+        .and_then(|guard| {
         let errors = unmount_all_locked(&state, |id| drain_mount(app, &state, id, fast));
         drop(guard);
         changed(app);
@@ -3102,53 +3473,64 @@ fn pool_detail_for_state(state: &AppState, pool_id: &str) -> Result<Value> {
         .get(pool_id)
         .map(|m| Arc::clone(&m.engine));
     let draining = state.draining.lock_recover().contains(pool_id);
+    let mounting = state.mounting.lock_recover().contains(pool_id);
     let status = if draining {
         "draining"
+    } else if mounting {
+        "mounting"
     } else if engine.is_some() {
         "mounted"
     } else {
         "offline"
     };
     let mut detail = json!({ "pool": pool, "status": status, "space": null, "masking": null });
-    if let Some(mode) = pool.raid_mode {
+    let raid_mode = engine.as_ref().map(|engine| engine.manifest().raid_mode)
+        .or(pool.raid_mode)
+        .or_else(|| {
+            let metadata = usbpool_core::inspect_meta_dir(&pool.meta_dir).ok()?;
+            if metadata.pool_id == pool.pool_id {
+                metadata.raid_mode
+            } else {
+                None
+            }
+        });
+    if let Some(mode) = raid_mode {
         detail["raid_mode"] = json!(mode);
     }
     if let Some(engine) = engine {
-        detail["raid_mode"] = json!(engine.manifest().raid_mode);
+        let faulted = engine.is_faulted();
         detail["reserve_percent"] = json!(engine.manifest().reserve_percent);
-        detail["faulted"] = json!(engine.is_faulted());
+        detail["faulted"] = json!(faulted);
         detail["masking"] = json!(engine.manifest().payload_mask_key.is_some());
-        match engine.volume_space() {
-            Ok(space) => detail["space"] = json!(SpaceSnapshot::from(space)),
-            Err(error) => detail["error"] = json!(error.to_string()),
+        if !faulted {
+            match engine.volume_space() {
+                Ok(space) => detail["space"] = json!(SpaceSnapshot::from(space)),
+                Err(error) => detail["error"] = json!(error.to_string()),
+            }
         }
-    } else if !draining {
+    } else if !draining && !mounting {
         let db = pool.meta_dir.join("meta.db");
         let metadata_missing = matches!(
             fs::symlink_metadata(&db),
             Err(ref error) if error.kind() == io::ErrorKind::NotFound
         );
         detail["metadata_missing"] = json!(metadata_missing);
-        let inspection = {
-            let _guard = match state.operation.try_lock() {
-                Ok(guard) => guard,
-                Err(TryLockError::Poisoned(error)) => recover_poison(&state.operation, error),
-                Err(TryLockError::WouldBlock) => return Ok(detail),
-            };
-            if metadata_missing {
-                detail["error"] = json!(format!(
-                    "{} {}",
-                    t(
-                        "로컬 풀 메타데이터 파일이 없어요.",
-                        "The local pool metadata file is missing.",
-                    ),
-                    db.display()
-                ));
-                return Ok(detail);
-            }
-            roots(&pool)
-                .and_then(|r| fallible(PoolEngine::inspect_with_meta(&r, Some(&pool.meta_dir))))
-        };
+        if state.is_operation_busy() {
+            return Ok(detail);
+        }
+        if metadata_missing {
+            detail["error"] = json!(format!(
+                "{} {}",
+                t(
+                    "로컬 풀 메타데이터 파일이 없어요.",
+                    "The local pool metadata file is missing.",
+                ),
+                db.display()
+            ));
+            return Ok(detail);
+        }
+        let inspection = roots(&pool)
+            .and_then(|r| fallible(PoolEngine::inspect_with_meta(&r, Some(&pool.meta_dir))));
         match inspection {
             Ok(info) => {
                 detail["raid_mode"] = json!(info.manifest.raid_mode);
@@ -3166,7 +3548,14 @@ fn pool_detail_for_state(state: &AppState, pool_id: &str) -> Result<Value> {
                     members: info.members,
                 }));
             }
-            Err(error) => detail["error"] = json!(error),
+            Err(error) => {
+                if !state.is_operation_busy()
+                    && !state.mounts.lock_recover().contains_key(pool_id)
+                    && !state.mounting.lock_recover().contains(pool_id)
+                {
+                    detail["error"] = json!(error);
+                }
+            }
         }
     }
     Ok(detail)
@@ -4069,6 +4458,8 @@ mod tests {
             has_media: true,
             is_system_protected: false,
             protection_reason: None,
+            disk_only: false,
+            disk_path: None,
             pool_membership: None,
         };
         ensure_unassigned_members(std::slice::from_ref(&volume)).unwrap();
@@ -4171,9 +4562,25 @@ mod tests {
         assert_eq!(detail["metadata_missing"], true);
         assert!(detail["space"].is_null());
         assert!(detail["masking"].is_null());
-        // A legacy registration with no saved mode stays unknown while inspection is blocked.
+        // Neither the legacy registration nor the missing metadata can supply a mode.
         assert!(detail.get("raid_mode").is_none());
         assert!(detail.get("error").is_none(), "{detail}");
+    }
+
+    #[test]
+    fn pool_detail_reads_legacy_raid_mode_from_local_metadata_while_busy() {
+        let temp = tempfile::tempdir().unwrap();
+        let manifest = init_test_raid5_pool(temp.path());
+        let mut pool = auto_mount_pool(&manifest.pool_id, false);
+        pool.meta_dir = manifest.meta_dir;
+        let state = auto_mount_state(temp.path(), vec![pool]);
+        let _operation = state.begin_operation().unwrap();
+
+        let detail = pool_detail_for_state(&state, &manifest.pool_id).unwrap();
+
+        assert_eq!(detail["status"], "offline");
+        assert!(detail["space"].is_null());
+        assert_eq!(detail["raid_mode"], "raid5");
     }
 
     #[test]
@@ -4552,6 +4959,46 @@ mod tests {
         );
 
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn auto_mount_resolves_without_holding_operation_lock_and_locks_on_mount() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = auto_mount_state(temp.path(), vec![auto_mount_pool("eligible", true)]);
+
+        let mounted = auto_mount_ready(
+            &state,
+            |_| {
+                assert!(
+                    !state.is_operation_busy(),
+                    "auto-mount must not hold the operation lock while scanning USB members"
+                );
+                Ok(vec![PathBuf::from("member")])
+            },
+            |_, _| {
+                assert!(
+                    state.is_operation_busy(),
+                    "auto-mount must hold the operation lock while mounting"
+                );
+                let err = state.begin_operation().unwrap_err();
+                assert!(err.contains("eligible"), "{err}");
+                Ok(())
+            },
+        );
+
+        assert_eq!(mounted.len(), 1);
+        assert!(!state.is_operation_busy());
+    }
+
+    #[test]
+    fn pool_detail_reports_mounting_status() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = auto_mount_state(temp.path(), vec![auto_mount_pool("mounting-pool", true)]);
+        let _mounting = state.begin_mounting("mounting-pool");
+
+        let detail = pool_detail_for_state(&state, "mounting-pool").unwrap();
+        assert_eq!(detail["status"], "mounting");
+        assert!(detail.get("error").is_none(), "{detail}");
     }
 
     #[test]
