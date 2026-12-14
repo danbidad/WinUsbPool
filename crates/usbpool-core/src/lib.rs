@@ -39,6 +39,10 @@ pub use device_id::{
     inspect_member_devices, DeviceFaultDomainReport, MemberDeviceIdentity, MemberDeviceReport,
 };
 pub use error::{PoolError, Result};
+pub use io::{
+    InFlightIoSnapshot, IoFlightSnapshot, IoTraceEvent, IoTracePhase, PoolFaultInfo,
+    DEFAULT_IO_FLIGHT_CAPACITY, UNPOWERED_HUB_MAX_CONCURRENT_WRITES,
+};
 pub use layout::{LayoutEngine, Raid0Layout};
 pub use mask::PayloadMask;
 pub use meta::{inspect_meta_dir, FileEntry, FileTier, InspectedMetaDir, NodeKind};

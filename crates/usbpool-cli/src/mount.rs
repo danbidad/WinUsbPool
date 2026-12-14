@@ -1,15 +1,18 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io;
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
+use std::{env, fs, io};
 
-use usbpool_core::{PoolEngine, PoolError, PoolManifest, PoolOpenOptions, ShutdownOptions};
+use usbpool_core::{
+    config::APP_DATA_DIR, PoolEngine, PoolError, PoolOpenOptions, ShutdownOptions,
+    UNPOWERED_HUB_MAX_CONCURRENT_WRITES,
+};
 use usbpool_fs::{MountOptions, MountedPool};
 use usbpool_win::volumes::{
-    inspect_member_usb_topology_with_volumes, list_volumes, usb3_member_roots_with_volumes,
+    inspect_member_usb_topology_with_overrides, list_volumes, usb3_member_roots_with_volumes,
+    MemberUsbTopology,
 };
 
 use crate::{human_size, print_stats, Result};
@@ -19,28 +22,45 @@ enum Event {
     Drained(usbpool_core::Result<()>),
 }
 
-pub(crate) fn apply_windows_member_hub_groups(
+#[derive(Default)]
+struct HubConfig {
+    hub_external_power: BTreeMap<String, bool>,
+    volume_hub_overrides: BTreeMap<String, String>,
+}
+
+fn load_hub_config(path: &Path) -> HubConfig {
+    let Some(mut config) = fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    else {
+        return HubConfig::default();
+    };
+    let power: BTreeMap<String, bool> = config
+        .get_mut("hub_external_power")
+        .and_then(|field| serde_json::from_value(field.take()).ok())
+        .unwrap_or_default();
+    HubConfig {
+        hub_external_power: power
+            .into_iter()
+            .map(|(hub_id, powered)| (hub_id.trim().to_ascii_uppercase(), powered))
+            .collect(),
+        volume_hub_overrides: config
+            .get_mut("volume_hub_overrides")
+            .and_then(|field| serde_json::from_value(field.take()).ok())
+            .unwrap_or_default(),
+    }
+}
+
+fn apply_windows_member_usb_topology(
     engine: &PoolEngine,
-    roots: &[PathBuf],
-    inspect: impl FnOnce(&[(u32, PathBuf)]) -> BTreeMap<u32, u32>,
+    hub_external_power: &BTreeMap<String, bool>,
+    inspect: impl FnOnce(&[(u32, PathBuf)]) -> MemberUsbTopology,
 ) {
-    let online_ids: BTreeSet<_> = engine.member_ids().collect();
-    // Member manifests are held open by the engine. Degraded open can skip input paths.
-    let members: Vec<_> = roots
-        .iter()
-        .filter_map(|root| {
-            if !root.join("data").symlink_metadata().ok()?.is_dir() {
-                return None;
-            }
-            let file = File::open(root.join("pool.json")).ok()?;
-            let manifest: PoolManifest = serde_json::from_reader(io::BufReader::new(file)).ok()?;
-            (manifest.pool_id == engine.manifest().pool_id
-                && manifest.format_version == engine.manifest().format_version
-                && online_ids.contains(&manifest.member_id))
-            .then(|| (manifest.member_id, root.clone()))
-        })
-        .collect();
-    engine.set_member_hub_groups(inspect(&members));
+    let topology = inspect(&engine.member_roots_with_ids());
+    let (member_hubs, hub_limits) = topology
+        .unpowered_hub_write_limits(hub_external_power, UNPOWERED_HUB_MAX_CONCURRENT_WRITES);
+    engine.set_member_hub_groups(topology.member_hub_groups);
+    engine.set_hub_write_limits(member_hubs, hub_limits);
 }
 
 pub(crate) fn open_pool(
@@ -57,8 +77,18 @@ pub(crate) fn open_pool(
     } else {
         PoolEngine::open_with_options(disks, options)?
     };
-    apply_windows_member_hub_groups(&engine, disks, |members| {
-        inspect_member_usb_topology_with_volumes(members, &volumes).member_hub_groups
+    let config = env::var_os("LOCALAPPDATA")
+        .filter(|path| !path.is_empty())
+        .map(|path| {
+            load_hub_config(
+                &PathBuf::from(path)
+                    .join(APP_DATA_DIR)
+                    .join("gui-config.json"),
+            )
+        })
+        .unwrap_or_default();
+    apply_windows_member_usb_topology(&engine, &config.hub_external_power, |members| {
+        inspect_member_usb_topology_with_overrides(members, &volumes, &config.volume_hub_overrides)
     });
     Ok(engine)
 }
@@ -220,6 +250,34 @@ mod tests {
     };
 
     #[test]
+    fn gui_hub_power_config_uses_normalized_keys_and_defaults_to_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("gui-config.json");
+        assert!(load_hub_config(&path).hub_external_power.is_empty());
+        for contents in [
+            r#"{"theme":"dark"}"#,
+            r#"{"hub_external_power":{"hub":"on"}}"#,
+            "{",
+        ] {
+            fs::write(&path, contents).unwrap();
+            let config = load_hub_config(&path);
+            assert!(config.hub_external_power.is_empty());
+            assert!(config.volume_hub_overrides.is_empty());
+        }
+        fs::write(
+            &path,
+            r#"{"hub_external_power":{" hub A ":true,"hub B":false},"volume_hub_overrides":{"volume-a":"HUB B"}}"#,
+        )
+        .unwrap();
+        let config = load_hub_config(&path);
+        assert_eq!(
+            config.hub_external_power,
+            BTreeMap::from([("HUB A".to_owned(), true), ("HUB B".to_owned(), false)])
+        );
+        assert_eq!(config.volume_hub_overrides, BTreeMap::from([("volume-a".into(), "HUB B".into())]));
+    }
+
+    #[test]
     fn plan2_stage4_hub_wiring_applies_groups_to_opened_members() {
         const STRIPE: usize = 64 * 1024;
         let temp = tempfile::tempdir().unwrap();
@@ -242,17 +300,24 @@ mod tests {
         PoolEngine::remove_member(&meta, &roots, MemberTarget::Id(1), |_| {}).unwrap();
         let removed = roots.remove(1);
         roots.rotate_right(1);
+        let resolved: Vec<_> = roots
+            .iter()
+            .map(|root| root.canonicalize().unwrap())
+            .collect();
         let engine = PoolEngine::open(&roots).unwrap();
-        apply_windows_member_hub_groups(&engine, &roots, |members| {
+        apply_windows_member_usb_topology(&engine, &BTreeMap::new(), |members| {
             assert_eq!(
                 members,
                 [
-                    (3, roots[0].clone()),
-                    (0, roots[1].clone()),
-                    (2, roots[2].clone())
+                    (0, resolved[1].clone()),
+                    (2, resolved[2].clone()),
+                    (3, resolved[0].clone())
                 ]
             );
-            BTreeMap::from([(0, 1), (2, 1), (3, 2)])
+            MemberUsbTopology {
+                member_hub_groups: BTreeMap::from([(0, 1), (2, 1), (3, 2)]),
+                ..MemberUsbTopology::default()
+            }
         });
         let id = engine.create_file("placement.bin", 0).unwrap().id;
         engine.write_at(id, 0, &vec![0x57; 2 * STRIPE]).unwrap();
@@ -276,9 +341,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(engine.missing_members(), [2]);
-        apply_windows_member_hub_groups(&engine, &candidates, |members| {
-            assert_eq!(members, [(3, roots[0].clone()), (0, roots[1].clone())]);
-            BTreeMap::from([(0, 1), (3, 2)])
+        apply_windows_member_usb_topology(&engine, &BTreeMap::new(), |members| {
+            assert_eq!(
+                members,
+                [(0, resolved[1].clone()), (3, resolved[0].clone())]
+            );
+            MemberUsbTopology {
+                member_hub_groups: BTreeMap::from([(0, 1), (3, 2)]),
+                ..MemberUsbTopology::default()
+            }
         });
         engine.shutdown_with_mode(false).unwrap();
     }

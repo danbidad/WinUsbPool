@@ -32,7 +32,7 @@ pub(crate) struct DirtyEntry {
     pub dirty_since: Instant,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CleanStageEntry {
     pub source: StripeExtent,
     pub write_gen: u64,
@@ -71,10 +71,34 @@ pub(crate) fn path(root: &Path, id: u64) -> PathBuf {
         .join(format!("{id:016x}.stg"))
 }
 
+pub(crate) struct CleanStageRead {
+    file: Result<File, PathBuf>,
+    mask: Option<PayloadMask>,
+}
+
+impl CleanStageRead {
+    pub(crate) fn verify(
+        self,
+        pool_id: &str,
+        key: StripeKey,
+        entry: CleanStageEntry,
+        buf: &mut [u8],
+    ) -> io::Result<(File, bool)> {
+        let file = match self.file {
+            Ok(file) => file,
+            Err(path) => File::open(path)?,
+        };
+        read_payload(&file, self.mask, key.0, key.1 * buf.len() as u64, buf)?;
+        let valid = CleanStageEntry::checksum(pool_id, key, entry.write_gen, buf) == entry.crc32;
+        Ok((file, valid))
+    }
+}
+
 pub(crate) struct StageStore {
     root: PathBuf,
     mask: Option<PayloadMask>,
     files: LruCache<u64, File>,
+    clean_read_file: Option<(u64, File)>,
     dirty: BTreeSet<u64>,
     read_only: bool,
     verify_buf: Vec<u8>,
@@ -101,6 +125,7 @@ impl StageStore {
             root,
             mask,
             files: LruCache::new(NonZeroUsize::new(64).unwrap()),
+            clean_read_file: None,
             dirty: BTreeSet::new(),
             read_only: false,
             verify_buf: Vec::new(),
@@ -142,19 +167,32 @@ impl StageStore {
     pub(crate) fn read(&mut self, id: u64, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         let mask = self.mask;
         let file = self.file(id, false)?;
-        let mut filled = 0;
-        while filled < buf.len() {
-            match read_positioned(file, &mut buf[filled..], offset + filled as u64) {
-                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-                Ok(len) => filled += len,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err),
-            }
+        read_payload(file, mask, id, offset, buf)
+    }
+
+    pub(crate) fn snapshot_clean_read(&mut self, id: u64) -> CleanStageRead {
+        // This handle has its own cursor and is opened read-only. Open on a
+        // cache miss only after releasing State.
+        let file = if self.clean_read_file.as_ref().is_some_and(|&(file_id, _)| file_id == id) {
+            Ok(self.clean_read_file.take().unwrap().1)
+        } else {
+            Err(path(&self.root, id))
+        };
+        CleanStageRead { file, mask: self.mask }
+    }
+
+    pub(crate) fn keep_clean_read_file(&mut self, id: u64, file: File) {
+        self.clean_read_file = Some((id, file));
+    }
+
+    pub(crate) fn take_verify_buf(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.verify_buf)
+    }
+
+    pub(crate) fn keep_verify_buf(&mut self, buf: Vec<u8>) {
+        if buf.capacity() > self.verify_buf.capacity() {
+            self.verify_buf = buf;
         }
-        if let Some(mask) = mask {
-            mask.apply(DOMAIN_STAGE, id, 0, offset, buf);
-        }
-        Ok(())
     }
 
     pub(crate) fn read_verified(
@@ -413,6 +451,9 @@ impl StageStore {
             self.invalidate_verified_indices(id, used_end / file.stripe_size as u64, u64::MAX);
         }
         if used_end == 0 {
+            if self.clean_read_file.as_ref().is_some_and(|&(file_id, _)| file_id == id) {
+                self.clean_read_file = None;
+            }
             self.files.pop(&id);
             remove_if_present(&path(&self.root, id))?;
             self.dirty.remove(&id);
@@ -444,7 +485,30 @@ impl StageStore {
     pub(crate) fn close(&mut self) {
         self.clear_verified_cache();
         self.files.clear();
+        self.clean_read_file = None;
     }
+}
+
+fn read_payload(
+    file: &File,
+    mask: Option<PayloadMask>,
+    id: u64,
+    offset: u64,
+    buf: &mut [u8],
+) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match read_positioned(file, &mut buf[filled..], offset + filled as u64) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(len) => filled += len,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    if let Some(mask) = mask {
+        mask.apply(DOMAIN_STAGE, id, 0, offset, buf);
+    }
+    Ok(())
 }
 
 #[cfg(windows)]

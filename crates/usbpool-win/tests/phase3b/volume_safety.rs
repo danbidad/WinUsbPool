@@ -22,6 +22,8 @@ fn volume(guid: &str) -> VolumeInfo {
         drive_type: DriveKind::Removable,
         bus_type: BusKind::Unknown,
         usb_hub_id: None,
+        usb_hub_name: None,
+        usb_hub_is_external: false,
         usb_speed: UsbLinkSpeed::Unknown,
         usb_speed_warning: None,
         product_name: String::new(),

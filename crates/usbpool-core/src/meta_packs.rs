@@ -75,6 +75,12 @@ pub(super) fn ensure_pack_schema(conn: &Connection) -> Result<()> {
             last_backup_gen INTEGER NOT NULL DEFAULT 0
         );
         INSERT OR IGNORE INTO pack_state VALUES (1, 1, 1, 0);
+        CREATE TABLE IF NOT EXISTS pending_delete_log (
+            write_gen INTEGER PRIMARY KEY CHECK(write_gen > 0),
+            target INTEGER NOT NULL,
+            second_target INTEGER CHECK(second_target <> target),
+            frame BLOB NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS small_packs (
             pack_id INTEGER PRIMARY KEY,
             disk_idx INTEGER NOT NULL REFERENCES members(member_id),
@@ -173,24 +179,26 @@ pub(super) fn load_entries(conn: &Connection) -> Result<HashMap<u64, SmallPackEn
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+pub(super) fn allocate_write_gens(conn: &Connection, count: usize) -> Result<u64> {
+    let count = i64::try_from(count)
+        .map_err(|_| PoolError::InvalidPoolState("write generation exhausted".into()))?;
+    let mut stmt = conn.prepare_cached(
+        "UPDATE pack_state SET next_write_gen = next_write_gen + ?1
+         WHERE id = 1 AND next_write_gen BETWEEN 1 AND (9223372036854775807 - ?1)
+         RETURNING next_write_gen - ?1",
+    )?;
+    let mut rows = stmt.query([count])?;
+    let generation = rows.next()?
+        .ok_or_else(|| PoolError::InvalidPoolState("write generation exhausted".into()))?
+        .get(0)?;
+    // Step to completion so SQLite can report an autocommit failure.
+    rows.next()?;
+    Ok(generation)
+}
+
 impl MetaStore {
     pub(crate) fn allocate_write_gens(&mut self, count: usize) -> Result<u64> {
-        let first: i64 = self.conn.query_row(
-            "SELECT next_write_gen FROM pack_state WHERE id = 1",
-            [],
-            |row| row.get(0),
-        )?;
-        let next = i64::try_from(count)
-            .ok()
-            .and_then(|count| first.checked_add(count));
-        let next = next
-            .filter(|_| first > 0)
-            .ok_or_else(|| PoolError::InvalidPoolState("write generation exhausted".into()))?;
-        self.conn.execute(
-            "UPDATE pack_state SET next_write_gen = ?1 WHERE id = 1",
-            [next],
-        )?;
-        Ok(first as u64)
+        allocate_write_gens(&self.conn, count)
     }
 
     pub(crate) fn allocate_pack_id_and_gens(&mut self, entry_count: usize) -> Result<(u64, u64)> {
@@ -411,7 +419,8 @@ impl MetaStore {
     pub(crate) fn list_empty_packs(&self) -> Result<Vec<SmallPackRecord>> {
         // Drain an interrupted relocation's cleanup before queuing the remaining copies.
         self.packs(
-            "WHERE live_count = 0 AND NOT EXISTS (
+            "WHERE live_count = 0 AND NOT EXISTS (SELECT 1 FROM pending_delete_log)
+            AND NOT EXISTS (
                 SELECT 1 FROM pending_pack_cleanup c WHERE c.pack_id = small_packs.pack_id
             )",
             [],
@@ -420,7 +429,7 @@ impl MetaStore {
 
     pub(crate) fn list_gc_candidate_packs(&self) -> Result<Vec<SmallPackRecord>> {
         self.packs(
-            "WHERE live_count > 0 AND (
+            "WHERE live_count > 0 AND NOT EXISTS (SELECT 1 FROM pending_delete_log) AND (
                 (total_count > 0 AND live_count < total_count
                     AND (live_bytes * 2 <= total_bytes OR live_count * 2 <= total_count))
                 OR (total_count = 0 AND live_bytes * 2 <= raw_len)
@@ -523,7 +532,8 @@ impl MetaStore {
         let mut stmt = self
             .conn
             .prepare("SELECT pack_id, p.disk_idx, r.disk_idx
-                FROM pending_pack_cleanup p LEFT JOIN pending_pack_replica_cleanup r USING (pack_id)")?;
+                FROM pending_pack_cleanup p LEFT JOIN pending_pack_replica_cleanup r USING (pack_id)
+                WHERE NOT EXISTS (SELECT 1 FROM pending_delete_log)")?;
         let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }

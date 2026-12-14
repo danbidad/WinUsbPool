@@ -27,6 +27,8 @@ export function membershipBadge(membership: NonNullable<Volume['pool_membership'
   return badge(t(`${identity} · 멤버 ${member}`, `${identity} · member ${member}`));
 }
 
+const assignedDiskFormatReason = 'remove all volumes on the disk from their pools before formatting';
+
 function mergeBlockText(reason: string): string {
   switch (reason) {
     case 'Windows could not verify boot, system and pagefile safety':
@@ -39,8 +41,6 @@ function mergeBlockText(reason: string): string {
       return t('디스크에 USB나 이동식 장치로 인식되지 않는 볼륨이 있어요.', 'The disk contains a volume that is neither USB nor removable.');
     case 'the disk is read-only or offline':
       return t('디스크가 읽기 전용이거나 오프라인 상태예요.', 'The disk is read-only or offline.');
-    case 'remove all volumes on the disk from their pools before formatting':
-      return t('포맷하기 전에 이 디스크의 모든 볼륨을 소속 풀에서 제거해 주세요.', 'Remove all volumes on the disk from their pools before formatting.');
     default:
       return reason;
   }
@@ -50,8 +50,81 @@ function isPoolUnmounted(snap: PoolSnapshot): boolean {
   return !snap.drain && snap.detail?.status === 'offline';
 }
 
+function sortPartitions(items: Volume[]): Volume[] {
+  return [...items].sort((a, b) => {
+    const partA = a.partition_number ?? Number.MAX_SAFE_INTEGER;
+    const partB = b.partition_number ?? Number.MAX_SAFE_INTEGER;
+    if (partA !== partB) return partA - partB;
+    const letterA = a.drive_letter ?? '\uffff';
+    const letterB = b.drive_letter ?? '\uffff';
+    if (letterA !== letterB) return letterA.localeCompare(letterB);
+    return a.volume_guid.localeCompare(b.volume_guid);
+  });
+}
+
+type VolumeGroup =
+  | { kind: 'single'; volume: Volume; partitionCount: number }
+  | { kind: 'disk'; diskNumber: number; volumes: Volume[]; partitionCount: number };
+
+function groupVolumes(volumes: Volume[]): VolumeGroup[] {
+  const byDisk = new Map<number, Volume[]>();
+  for (const v of volumes) {
+    if (v.disk_number == null) continue;
+    const list = byDisk.get(v.disk_number);
+    if (list) list.push(v);
+    else byDisk.set(v.disk_number, [v]);
+  }
+  const seenDisks = new Set<number>();
+  const groups: VolumeGroup[] = [];
+  for (const v of volumes) {
+    if (v.disk_number == null) {
+      groups.push({ kind: 'single', volume: v, partitionCount: 0 });
+      continue;
+    }
+    if (seenDisks.has(v.disk_number)) continue;
+    seenDisks.add(v.disk_number);
+    const items = sortPartitions(byDisk.get(v.disk_number)!);
+    const partitionCount = Math.max(items.length, ...items.map(item => item.disk_partition_count));
+    if (items.length >= 2 || partitionCount >= 2 || items.some(item => item.disk_only)) {
+      groups.push({ kind: 'disk', diskNumber: v.disk_number, volumes: items, partitionCount });
+    } else {
+      groups.push({ kind: 'single', volume: items[0], partitionCount });
+    }
+  }
+  return groups;
+}
+
+function diskGroupHeaderRow(group: Extract<VolumeGroup, { kind: 'disk' }>, preview: boolean, colCount: number,
+  inHub: boolean, diskTitle: string, hubSelect: string): string {
+  const totalBytes = Math.max(...group.volumes.map(v => v.disk_total_bytes));
+  const summary = t(`디스크 ${group.diskNumber} · 파티션 ${group.partitionCount}개 · 전체 ${size(totalBytes)}`,
+    `Disk ${group.diskNumber} · ${group.partitionCount} partitions · ${size(totalBytes)} total`);
+  const canMerge = group.volumes.some(v => v.can_merge_disk_format);
+  const blockReason = group.volumes.find(v => v.merge_block_reason &&
+    v.merge_block_reason !== assignedDiskFormatReason)?.merge_block_reason ?? null;
+  return `<tr class="volume-group-row${inHub ? ' in-hub' : ''}" role="row">
+    <td role="cell" colspan="${colCount}">
+      <div class="volume-group-head">
+        <div class="volume-group-title">
+          <strong>${html(diskTitle)}</strong>
+          <span class="small muted">${html(summary)}</span>
+        </div>
+        ${hubSelect || canMerge || blockReason ? `<div class="volume-group-actions">
+          ${hubSelect}
+          ${canMerge ? button(t('합쳐서 exFAT 포맷', 'Merge and format as exFAT'),
+            'merge-disk', String(group.diskNumber), 'mini danger', preview) : ''}
+          ${blockReason ? `<span class="small muted">${html(mergeBlockText(blockReason))}</span>` : ''}
+        </div>` : ''}
+      </div>
+    </td>
+  </tr>`;
+}
+
 function volumeRow(v: Volume, partitionCount: number, preview: boolean, pools: RegisteredPool[],
-  snapshot: (poolId: string) => PoolSnapshot, hasOfflinePool: boolean, columns: string[]): string {
+  snapshot: (poolId: string) => PoolSnapshot, hasOfflinePool: boolean, columns: string[],
+  inHub: boolean, hubSelect: string, groupPos?: { isLast: boolean }): string {
+  const grouped = groupPos !== undefined;
+  const blockReason = v.merge_block_reason === assignedDiskFormatReason ? null : v.merge_block_reason;
   const editable = formattable(v);
   const switchable = v.has_media && !v.is_system_protected && !v.disk_only;
   const membership = v.pool_membership;
@@ -64,18 +137,28 @@ function volumeRow(v: Volume, partitionCount: number, preview: boolean, pools: R
     : '';
   const addHint = hasOfflinePool ? '' : t('멤버를 추가하려면 오프라인 상태인 풀이 있어야 해요.',
     'At least one pool must be offline to add a member.');
-  const diskInfo = v.disk_number != null && (partitionCount >= 2 || v.disk_only)
-    ? t(`디스크 ${v.disk_number} · 파티션 ${partitionCount}개 · 전체 ${size(v.disk_total_bytes)}`,
-        `Disk ${v.disk_number} · ${partitionCount} partitions · ${size(v.disk_total_bytes)} total`)
-    : '';
+  const diskInfo = grouped
+    ? (v.partition_number != null && !v.disk_only ? t(`파티션 ${v.partition_number}`, `Partition ${v.partition_number}`) : '')
+    : v.disk_number != null && (partitionCount >= 2 || v.disk_only)
+      ? v.partition_number != null && !v.disk_only
+        ? t('디스크 {disk} · 파티션 {partition}/{count} · 전체 {size}',
+            'Disk {disk} · Partition {partition}/{count} · {size} total')
+            .replace('{disk}', String(v.disk_number))
+            .replace('{partition}', String(v.partition_number))
+            .replace('{count}', String(partitionCount))
+            .replace('{size}', size(v.disk_total_bytes))
+        : t(`디스크 ${v.disk_number} · 파티션 ${partitionCount}개 · 전체 ${size(v.disk_total_bytes)}`,
+            `Disk ${v.disk_number} · ${partitionCount} partitions · ${size(v.disk_total_bytes)} total`)
+      : '';
   const status = membership
     ? membershipBadge(membership, pools)
     : v.is_system_protected ? badge(t('보호됨', 'Protected'), 'amber')
       : v.disk_only ? badge(t('Windows 볼륨 없음', 'No Windows volume'), 'amber')
       : v.has_media ? badge(t('미할당', 'Unassigned'), 'emerald') : badge(t('미디어 없음', 'No media'));
-  return `<tr class="volume-row" role="row">
-    <td role="cell"><strong>${html(volumeName(v))}</strong><div class="small muted">${html(v.product_name)}</div>
-      ${diskInfo ? `<div class="small muted">${html(diskInfo)}</div>` : ''}</td>
+  const rowClass = grouped ? `volume-row is-grouped${groupPos.isLast ? ' is-group-end' : ''}` : 'volume-row';
+  return `<tr class="${rowClass}${inHub ? ' in-hub' : ''}" role="row">
+    <td role="cell"><strong>${html(volumeName(v))}</strong>${!grouped ? `<div class="small muted">${html(v.product_name)}</div>` : ''}
+      ${diskInfo ? `<div class="small muted">${html(diskInfo)}</div>` : ''}${hubSelect}</td>
     <td role="cell" data-label="${columns[1]}"><div class="path">${volumePaths(v).map(path => `<div>${html(path)}</div>`).join('') || '—'}</div>
       ${switchable ? button(v.drive_letter ? t('폴더 마운트', 'Mount in folder') : t('문자 복원', 'Restore letter'),
         v.drive_letter ? 'folder' : 'restore', v.volume_guid, 'mini', preview || ownerLocked, ownerHint) : ''}</td>
@@ -83,9 +166,9 @@ function volumeRow(v: Volume, partitionCount: number, preview: boolean, pools: R
       ${v.disk_only ? `<div class="small muted">${t('Linux 등 Windows 미인식 포맷', 'Unrecognized by Windows (e.g. Linux)')}</div>` : ''}
       ${editable ? button(isExfat(v) ? t('데이터 지우기', 'Clear data') : t('exFAT 포맷', 'Format as exFAT'),
         'format', v.volume_guid, 'mini danger', preview) : ''}
-      ${v.can_merge_disk_format && v.disk_number != null ? `<div>${button(t('합쳐서 exFAT 포맷', 'Merge and format as exFAT'),
+      ${!grouped && v.can_merge_disk_format && v.disk_number != null ? `<div>${button(t('합쳐서 exFAT 포맷', 'Merge and format as exFAT'),
         'merge-disk', String(v.disk_number), 'mini danger', preview)}</div>` : ''}
-      ${v.merge_block_reason ? `<div class="small muted">${html(mergeBlockText(v.merge_block_reason))}</div>` : ''}</td>
+      ${!grouped && blockReason ? `<div class="small muted">${html(mergeBlockText(blockReason))}</div>` : ''}</td>
     <td role="cell" data-label="${columns[3]}"><span class="mono">${v.has_media ? size(v.total_bytes) : '—'}</span>${v.has_media && !v.disk_only
       ? `<div class="small muted">${t('여유', 'Free')} ${size(v.free_bytes)}</div>` : ''}</td>
     <td role="cell" data-label="${columns[4]}">${status}
@@ -98,18 +181,129 @@ function volumeRow(v: Volume, partitionCount: number, preview: boolean, pools: R
   </tr>`;
 }
 
+function hubHeaderRow(name: string, deviceCount: number, colCount: number,
+  hub?: { key: string; powered: boolean }, hasDisconnectedHub = false): string {
+  const limit = hub && !hub.powered
+    ? badge(t('동시 쓰기 최대 2개', 'Max 2 concurrent writes'), 'amber')
+    : badge(t('동시 쓰기 제한 없음', 'No write limit'), hub ? 'emerald' : '');
+  const powerLabel = t('별도 전원 공급', 'External power');
+  return `<tr class="volume-hub-row${hub ? '' : ' is-direct'}" role="row">
+    <td role="cell" colspan="${colCount}">
+      <div class="volume-hub-head">
+        <div class="volume-hub-title">
+          <strong>${html(name)}</strong>
+          <span class="small muted">${html(t(`USB ${deviceCount}대`, `${deviceCount} USB devices`))}</span>
+          ${hasDisconnectedHub ? '' : limit}
+        </div>
+        ${hub ? `<div class="volume-hub-controls">
+          <span class="small">${html(powerLabel)}</span>
+          <button type="button" class="button mini hub-power-toggle" data-action="toggle-hub-power"
+            data-key="${html(hub.key)}" aria-label="${html(`${name} · ${powerLabel}`)}"
+            aria-pressed="${hub.powered}">${hub.powered ? 'ON' : 'OFF'}</button>
+        </div>` : ''}
+      </div>
+    </td>
+  </tr>`;
+}
+
+type DetectedHub = { key: string; title: string };
+type HubVolumeGroup = { group: VolumeGroup; selectedHub: string; targetGuids: string[] };
+
+function detectedHubKey(volume: Volume): string {
+  return volume.usb_hub_is_external ? volume.usb_hub_id?.trim().toUpperCase() ?? '' : '';
+}
+
+function hubTargetGuids(volumes: Volume[]): string[] {
+  const withGuids = volumes.filter(v => v.volume_guid.trim());
+  const partitions = withGuids.filter(v => !v.disk_only);
+  return (partitions.length ? partitions : withGuids).map(v => v.volume_guid);
+}
+
+function volumeHubSelect(deviceName: string, deviceKey: string, guids: string[], hubs: DetectedHub[],
+  selectedHub: string, directTitle: string): string {
+  if (!guids.length || (!hubs.length && !selectedHub)) return '';
+  const options = hubs.map(({ key, title }) =>
+    `<option value="${html(key)}"${key === selectedHub ? ' selected' : ''}>${html(title)}</option>`);
+  if (selectedHub && !hubs.some(hub => hub.key === selectedHub)) {
+    const title = t('연결되지 않은 허브', 'Disconnected hub');
+    options.push(`<option value="${html(selectedHub)}" selected>${html(`${title} (${selectedHub})`)}</option>`);
+  }
+  const label = t('연결된 USB 허브', 'Connected USB hub');
+  return `<select class="volume-hub-select" data-action="set-volume-hub" data-key="${html(deviceKey)}"
+    data-guids="${html(JSON.stringify(guids))}" aria-label="${html(`${deviceName} · ${label}`)}">
+    <option value="">${html(directTitle)}</option>${options.join('')}
+  </select>`;
+}
+
 export function volumesView(volumes: Volume[], showEmpty: boolean, preview: boolean, pools: RegisteredPool[],
-  snapshot: (poolId: string) => PoolSnapshot): string {
+  snapshot: (poolId: string) => PoolSnapshot, hubExternalPower: Record<string, boolean>,
+  volumeHubOverrides: Record<string, string>): string {
   const hasOfflinePool = pools.some(p => poolStatus(snapshot(p.pool_id)) === 'offline');
   const connected = volumes.filter(v => v.has_media).length;
-  const connectedByDisk = new Map<number, number>();
-  for (const v of volumes) {
-    if (v.has_media && v.disk_number != null) {
-      connectedByDisk.set(v.disk_number, (connectedByDisk.get(v.disk_number) ?? 0) + 1);
-    }
-  }
   const columns = [t('장치', 'Device'), t('액세스 경로', 'Access paths'), t('파일시스템', 'File system'),
     t('용량', 'Capacity'), t('상태', 'Status')];
+  const directTitle = t('직접 연결 (PC 본체)', 'Direct connection (PC)');
+  const hubVolumes = new Map<string, Volume[]>();
+  for (const volume of volumes) {
+    const key = detectedHubKey(volume);
+    if (!key) continue;
+    const items = hubVolumes.get(key);
+    if (items) items.push(volume);
+    else hubVolumes.set(key, [volume]);
+  }
+
+  const hubs = [...hubVolumes].map(([key, items]) => ({
+    key, items,
+    name: items.find(v => v.usb_hub_name?.trim())?.usb_hub_name?.trim() || t('USB 허브', 'USB Hub'),
+  }));
+  const nameCounts = new Map<string, number>();
+  for (const { name } of hubs) nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+  const nameIndexes = new Map<string, number>();
+  const detectedHubs: DetectedHub[] = hubs.map(({ key, name }) => {
+    const index = (nameIndexes.get(name) ?? 0) + 1;
+    nameIndexes.set(name, index);
+    const title = nameCounts.get(name)! > 1 ? `${name} #${index}` : name;
+    return { key, title };
+  });
+  const groupsByHub = new Map(detectedHubs.map(({ key }) => [key, [] as HubVolumeGroup[]]));
+  const directGroups: HubVolumeGroup[] = [];
+  for (const group of groupVolumes(volumes)) {
+    const items = group.kind === 'disk' ? group.volumes : [group.volume];
+    const detectedHub = items.map(detectedHubKey).find(Boolean) ?? '';
+    const targetGuids = detectedHub ? [] : hubTargetGuids(items);
+    const selectedHub = targetGuids
+      .map(guid => volumeHubOverrides[guid.trim().toLowerCase()]?.trim().toUpperCase())
+      .find(Boolean) ?? '';
+    (groupsByHub.get(detectedHub || selectedHub) ?? directGroups).push({ group, selectedHub, targetGuids });
+  }
+  const renderGroups = (groups: HubVolumeGroup[], inHub: boolean): string => groups.map(({ group, selectedHub, targetGuids }) => {
+    const row = (v: Volume, hubSelect: string, groupPos?: { isLast: boolean }): string =>
+      volumeRow(v, group.partitionCount, preview, pools, snapshot, hasOfflinePool, columns, inHub,
+        hubSelect, groupPos);
+    if (group.kind === 'single') {
+      const { volume } = group;
+      const hubSelect = volumeHubSelect(volumeName(volume), volume.volume_guid,
+        targetGuids, detectedHubs, selectedHub, directTitle);
+      return row(volume, hubSelect);
+    }
+    const diskTitle = group.volumes.find(v => v.product_name)?.product_name || t(`디스크 ${group.diskNumber}`, `Disk ${group.diskNumber}`);
+    const hubSelect = volumeHubSelect(diskTitle, `disk:${group.diskNumber}`,
+      targetGuids, detectedHubs, selectedHub, directTitle);
+    return diskGroupHeaderRow(group, preview, columns.length, inHub, diskTitle, hubSelect) + group.volumes.map((v, i) =>
+      row(v, '', { isLast: i === group.volumes.length - 1 })).join('');
+  }).join('');
+  const renderSection = (name: string, groups: HubVolumeGroup[], hub?: { key: string; powered: boolean },
+    hasDisconnectedHub = false): string => {
+    const deviceCount = groups.filter(({ group }) => group.kind === 'single'
+      ? group.volume.has_media : group.volumes.some(v => v.has_media)).length;
+    return hubHeaderRow(name, deviceCount, columns.length, hub, hasDisconnectedHub) + renderGroups(groups, Boolean(hub));
+  };
+  const hubRows = detectedHubs.map(({ key, title }) =>
+    renderSection(title, groupsByHub.get(key)!, { key, powered: Boolean(hubExternalPower[key]) })).join('');
+  const hasDisconnectedHub = directGroups.some(({ selectedHub }) => Boolean(selectedHub));
+  const directRows = directGroups.length && (detectedHubs.length || hasDisconnectedHub)
+    ? renderSection(directTitle, directGroups, undefined, hasDisconnectedHub)
+    : renderGroups(directGroups, false);
   return header(t('USB 볼륨', 'USB volumes'), t('연결된 볼륨의 용량, 액세스 경로 및 풀 소속을 확인하세요.', 'Check capacity, access paths, and pool membership.'),
     button(t('새로고침', 'Refresh'), 'refresh-volumes', '', '', preview)) +
     `<section class="panel"><header class="panel-head">
@@ -117,10 +311,7 @@ export function volumesView(volumes: Volume[], showEmpty: boolean, preview: bool
       ${button(showEmpty ? t('빈 카드리더기 숨기기', 'Hide empty readers') : t('빈 카드리더기 표시', 'Show empty readers'), 'toggle-empty', '', 'mini')}
     </header>
     ${volumes.length ? `<div class="table-wrap"><table class="volume-table" role="table"><thead role="rowgroup"><tr role="row">${columns.map(c => `<th scope="col" role="columnheader">${c}</th>`).join('')}</tr></thead>
-      <tbody role="rowgroup">${volumes.map(v => {
-        const count = v.disk_number == null ? 0 : Math.max(v.disk_partition_count, connectedByDisk.get(v.disk_number) ?? 0);
-        return volumeRow(v, count, preview, pools, snapshot, hasOfflinePool, columns);
-      }).join('')}</tbody></table></div>`
+      <tbody role="rowgroup">${hubRows}${directRows}</tbody></table></div>`
       : `<div class="panel-body">${empty(t('표시할 USB 볼륨이 없어요.', 'No USB volumes to display.'))}</div>`}
     </section>`;
 }

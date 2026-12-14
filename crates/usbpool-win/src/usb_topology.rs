@@ -13,7 +13,7 @@ use windows_sys::{
         Foundation::GENERIC_WRITE,
         System::{
             Ioctl::{FILE_DEVICE_UNKNOWN, GUID_DEVINTERFACE_DISK},
-            Registry::REG_DWORD,
+            Registry::{REG_DWORD, REG_SZ},
             IO::DeviceIoControl,
         },
     },
@@ -44,9 +44,22 @@ impl UsbLinkSpeed {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsbTopologyInfo {
     pub hub_id: Option<String>,
+    #[serde(default)]
+    pub hub_name: Option<String>,
+    #[serde(default)]
+    pub hub_is_root: bool,
     pub port_number: Option<u32>,
     pub link_speed: UsbLinkSpeed,
     pub speed_warning: Option<String>,
+}
+
+/// Identify the root hub built into a USB host controller.
+pub fn is_root_hub_instance_id(instance_id: &str) -> bool {
+    const PREFIX: &str = "USB\\ROOT_HUB";
+    instance_id
+        .trim()
+        .get(..PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
 }
 
 pub fn usb_speed_warning(speed: UsbLinkSpeed, supports_usb3: bool) -> Option<String> {
@@ -54,13 +67,13 @@ pub fn usb_speed_warning(speed: UsbLinkSpeed, supports_usb3: bool) -> Option<Str
         .then(|| "This USB 3.x device is connected at USB 2.0 HighSpeed (480 Mb/s).".into())
 }
 
-fn hub_groups(volumes: &[VolumeInfo]) -> BTreeMap<String, Vec<&VolumeInfo>> {
+fn hub_groups<'a>(
+    volumes: &'a [VolumeInfo],
+    mut hub_id: impl FnMut(&'a VolumeInfo) -> Option<&'a str>,
+) -> BTreeMap<String, Vec<&'a VolumeInfo>> {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
-    for volume in volumes
-        .iter()
-        .filter(|volume| volume.bus_type == BusKind::Usb)
-    {
-        if let Some(hub) = volume.usb_hub_id.as_deref().filter(|hub| !hub.is_empty()) {
+    for volume in volumes {
+        if let Some(hub) = hub_id(volume) {
             groups
                 .entry(hub.to_ascii_uppercase())
                 .or_default()
@@ -70,9 +83,23 @@ fn hub_groups(volumes: &[VolumeInfo]) -> BTreeMap<String, Vec<&VolumeInfo>> {
     groups
 }
 
+fn detected_usb_hub_id(volume: &VolumeInfo) -> Option<&str> {
+    if volume.bus_type != BusKind::Usb {
+        return None;
+    }
+    volume.usb_hub_id.as_deref().filter(|hub| !hub.is_empty())
+}
+
 /// Map volume GUIDs to group IDs assigned in hub instance ID order.
 pub fn analyze_usb_hub_groups(volumes: &[VolumeInfo]) -> HashMap<String, u32> {
-    hub_groups(volumes)
+    analyze_usb_hub_groups_by(volumes, detected_usb_hub_id)
+}
+
+pub(crate) fn analyze_usb_hub_groups_by<'a>(
+    volumes: &'a [VolumeInfo],
+    hub_id: impl FnMut(&'a VolumeInfo) -> Option<&'a str>,
+) -> HashMap<String, u32> {
+    hub_groups(volumes, hub_id)
         .into_values()
         .zip(1..)
         .flat_map(|(volumes, group)| {
@@ -86,7 +113,7 @@ pub fn analyze_usb_hub_groups(volumes: &[VolumeInfo]) -> HashMap<String, u32> {
 /// Return a warning for each volume on a hub shared by multiple USB disks.
 pub fn detect_shared_hub_warnings(volumes: &[VolumeInfo]) -> Vec<(String, String)> {
     let mut warnings = Vec::new();
-    for (hub, volumes) in hub_groups(volumes) {
+    for (hub, volumes) in hub_groups(volumes, detected_usb_hub_id) {
         let disks = volumes
             .iter()
             .map(|volume| volume.disk_number.ok_or(volume.volume_guid.as_str()))
@@ -143,6 +170,7 @@ struct DeviceInventory {
 
 struct Hub {
     instance_id: String,
+    name: Option<String>,
     interface: Vec<u16>,
 }
 
@@ -165,6 +193,7 @@ impl DeviceInventory {
                     devinst,
                     Hub {
                         instance_id,
+                        name: hub_name(devinst),
                         interface,
                     },
                 ))
@@ -185,6 +214,8 @@ impl DeviceInventory {
             if let Some(hub) = self.hubs.get(&parent) {
                 let mut info = UsbTopologyInfo {
                     hub_id: Some(hub.instance_id.clone()),
+                    hub_name: hub.name.clone(),
+                    hub_is_root: is_root_hub_instance_id(&hub.instance_id),
                     port_number: usb_port_number(child),
                     ..Default::default()
                 };
@@ -310,6 +341,39 @@ fn interface_instance(path: &[u16]) -> Option<(DevInst, String)> {
     Some((instance, from_wide(&id).to_string_lossy().into_owned()))
 }
 
+fn hub_name(instance: DevInst) -> Option<String> {
+    const CM_DRP_FRIENDLYNAME: u32 = 0x0d;
+    const CM_DRP_DEVICEDESC: u32 = 0x01;
+    device_registry_string(instance, CM_DRP_FRIENDLYNAME)
+        .or_else(|| device_registry_string(instance, CM_DRP_DEVICEDESC))
+}
+
+fn device_registry_string(instance: DevInst, property: u32) -> Option<String> {
+    let mut length = 0;
+    let mut data_type = 0;
+    let status = unsafe {
+        CM_Get_DevNode_Registry_PropertyW(
+            instance, property, &mut data_type, null_mut(), &mut length, 0,
+        )
+    };
+    if !matches!(status, CR_SUCCESS | CR_BUFFER_SMALL) || length == 0 || length % 2 != 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; (length / 2) as usize];
+    let status = unsafe {
+        CM_Get_DevNode_Registry_PropertyW(
+            instance, property, &mut data_type, buffer.as_mut_ptr().cast(), &mut length, 0,
+        )
+    };
+    if status != CR_SUCCESS || data_type != REG_SZ || length % 2 != 0 {
+        return None;
+    }
+    let name = from_wide(buffer.get(..(length / 2) as usize)?);
+    let name = name.to_string_lossy();
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 fn usb_port_number(instance: DevInst) -> Option<u32> {
     // The USB bus reports the one-based hub port as the child's device address.
     const CM_DRP_ADDRESS: u32 = 0x1d;
@@ -421,7 +485,17 @@ fn probe_port(hub: &Handle, port: u32) -> Option<(UsbLinkSpeed, bool)> {
 
 #[cfg(test)]
 mod tests {
-    use super::UsbLinkSpeed;
+    use super::{is_root_hub_instance_id, UsbLinkSpeed};
+
+    #[test]
+    fn root_hub_instance_ids_match_trimmed_ascii_prefix() {
+        assert!(is_root_hub_instance_id(r"USB\ROOT_HUB"));
+        assert!(is_root_hub_instance_id(r"  usb\root_hub30\4&abc  "));
+        assert!(!is_root_hub_instance_id(r"USB\VID_1234&PID_5678\0123"));
+        assert!(!is_root_hub_instance_id(r"PCI\USB\ROOT_HUB"));
+        assert!(!is_root_hub_instance_id(" "));
+        assert!(!is_root_hub_instance_id("usb\\root_hüb"));
+    }
 
     #[test]
     fn is_usb3_matches_only_super_speed_variants() {

@@ -7,12 +7,14 @@ use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rusqlite::{ffi, params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{
+    ffi, params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::io::{rename_durable, sync_parent, write_atomic};
 use crate::mask::{PayloadMask, DOMAIN_META_BACKUP};
-use crate::meta::{read_pool_id, remove_if_present, DB_NAME};
+use crate::meta::{read_pool_id, remove_if_present, MetaStore, DB_NAME};
 use crate::pack::crc32_update;
 use crate::pool::disk_space;
 use crate::rebuild::{verify_snapshot_database, PreservationSha256};
@@ -174,6 +176,25 @@ pub(crate) fn open_metadata_writer(meta_dir: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+fn has_unpublished_deletions(conn: &Connection) -> Result<bool> {
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+         WHERE type = 'table' AND name = 'pending_delete_log')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(has_table && MetaStore::has_pending_delete_log(conn)?)
+}
+
+fn ensure_deletions_published(conn: &Connection) -> Result<()> {
+    if has_unpublished_deletions(conn)? {
+        return Err(PoolError::InvalidPoolState(
+            "unpublished file deletion".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn snapshot(
     meta_dir: &Path,
     copy: impl FnOnce(&Connection) -> Result<()>,
@@ -182,8 +203,9 @@ fn snapshot(
     let compressed = (|| -> Result<_> {
         let dest = Connection::open(&path)?;
         copy(&dest)?;
-        // SQLite can restart an online copy when a writer commits. Read both
-        // counters from the same finished copy.
+        // SQLite can restart an online copy when a writer commits. Check the
+        // finished copy that supplies both counters and the published pages.
+        ensure_deletions_published(&dest)?;
         let (generation, next_write_gen) = dest.query_row(
             "SELECT generation, next_write_gen FROM meta_state CROSS JOIN pack_state
              WHERE meta_state.id = 1 AND pack_state.id = 1",
@@ -424,6 +446,9 @@ fn safe_log_prune_write_gen(
     members: &[MemberBackup],
     target_replicas: usize,
 ) -> Result<u64> {
+    if has_unpublished_deletions(conn)? {
+        return Ok(0);
+    }
     let tracked: bool = conn.query_row(
         "SELECT count(*) = 2 FROM sqlite_schema WHERE type = 'table'
          AND name IN ('snapshot_write_gen', 'member_snapshot_write_gen')",
@@ -501,7 +526,7 @@ pub(crate) fn cap_recovery_prune_by_member(
     meta_dir: &Path,
     mask: Option<&PayloadMask>,
 ) -> Result<u64> {
-    if cutoff == 0 {
+    if cutoff == 0 || has_unpublished_deletions(conn)? {
         return Ok(0);
     }
     let member = read_member_backup(conn, meta_dir, id, root, mask);
@@ -810,6 +835,7 @@ pub(crate) fn retry_snapshot(
     generation: u64,
     mask: Option<&PayloadMask>,
 ) -> Result<SnapshotPublishReport> {
+    ensure_deletions_published(conn)?;
     let members = member_backups(conn, meta_dir, member_roots, mask)?;
     init_snapshot_write_gens(conn)?;
     let name = snapshot_name(generation);
@@ -839,7 +865,7 @@ pub(crate) fn retry_snapshot(
 }
 
 pub(crate) fn backup_before_retirement(
-    meta: &crate::meta::MetaStore,
+    meta: &MetaStore,
     meta_dir: &Path,
     member_roots: &[(u32, PathBuf)],
     retired_id: u32,
@@ -851,6 +877,7 @@ pub(crate) fn backup_before_retirement(
         ));
     }
     let conn = &meta.conn;
+    ensure_deletions_published(conn)?;
     init_backup_state(conn)?;
     let generation = meta.generation() as u64;
     let pool_id = read_pool_id(conn)?;
@@ -1011,6 +1038,7 @@ pub(crate) fn flush_meta_delta_to_members(
 ) -> Result<DeltaPublishReport> {
     let mut members = member_backups(conn, meta_dir, member_roots, mask)?;
     let tx = conn.unchecked_transaction()?;
+    ensure_deletions_published(&tx)?;
     let pruned: u64 = tx.query_row(
         "SELECT generation FROM meta_delta_prune_state WHERE id = 1",
         [],
@@ -1206,7 +1234,8 @@ pub(crate) fn prune_meta_delta(conn: &Connection, generation: u64) -> Result<()>
         return Ok(());
     }
     loop {
-        let tx = conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        ensure_deletions_published(&tx)?;
         // Persist the highest generation actually removed, including on a
         // restart between batches. Empty generations need no journal prefix.
         tx.execute(

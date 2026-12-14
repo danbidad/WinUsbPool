@@ -28,7 +28,7 @@ use windows_sys::{
 };
 
 use crate::{
-    usb_topology::UsbTopologyProbe,
+    usb_topology::{UsbTopologyInfo, UsbTopologyProbe},
     win::{
         existing_ancestor, from_wide, ok, path_with_slash, powershell_with_timeout, wide, Handle,
         QuietVolumes,
@@ -103,6 +103,10 @@ pub struct VolumeInfo {
     pub bus_type: BusKind,
     #[serde(default)]
     pub usb_hub_id: Option<String>,
+    #[serde(default)]
+    pub usb_hub_name: Option<String>,
+    #[serde(default)]
+    pub usb_hub_is_external: bool,
     #[serde(default)]
     pub usb_speed: UsbLinkSpeed,
     #[serde(default)]
@@ -297,7 +301,9 @@ fn enumerate_volumes(protection: &ProtectionInventory) -> Result<Vec<VolumeInfo>
             filesystem: disk.partition_style.clone(),
             drive_type: DriveKind::Removable,
             bus_type,
+            usb_hub_is_external: is_external_hub(&topology),
             usb_hub_id: topology.hub_id,
+            usb_hub_name: topology.hub_name,
             usb_speed: topology.link_speed,
             usb_speed_warning: topology.speed_warning,
             product_name: disk.friendly_name.trim().to_owned(),
@@ -410,6 +416,7 @@ pub fn usb3_member_roots_with_volumes(
 pub struct MemberUsbTopology {
     pub usb3_member_roots: BTreeSet<PathBuf>,
     pub member_hub_groups: BTreeMap<u32, u32>,
+    pub member_external_hubs: BTreeMap<u32, String>,
 }
 
 impl MemberUsbTopology {
@@ -417,11 +424,46 @@ impl MemberUsbTopology {
     pub fn from_volumes(
         members: &[(u32, PathBuf)],
         volumes: &[VolumeInfo],
+        resolve_guid: impl FnMut(&Path) -> Option<String>,
+    ) -> Self {
+        Self::from_volumes_with_overrides(members, volumes, &BTreeMap::new(), resolve_guid)
+    }
+
+    /// Match members and apply manual external hub assignments to direct connections.
+    pub fn from_volumes_with_overrides(
+        members: &[(u32, PathBuf)],
+        volumes: &[VolumeInfo],
+        volume_hub_overrides: &BTreeMap<String, String>,
         mut resolve_guid: impl FnMut(&Path) -> Option<String>,
     ) -> Self {
-        collect_member_usb_topology(members, volumes, |root| {
+        collect_member_usb_topology(members, volumes, volume_hub_overrides, |root| {
             member_volume(root, volumes, &mut resolve_guid)
         })
+    }
+
+    /// Build write limits for external hubs whose separate power is off or unset.
+    pub fn unpowered_hub_write_limits(
+        &self,
+        hub_external_power: &BTreeMap<String, bool>,
+        max_concurrent: usize,
+    ) -> (BTreeMap<u32, u32>, BTreeMap<u32, usize>) {
+        let mut member_hubs = BTreeMap::new();
+        let mut hub_limits = BTreeMap::new();
+        if max_concurrent == 0 {
+            return (member_hubs, hub_limits);
+        }
+
+        let mut groups = BTreeMap::<&str, Vec<u32>>::new();
+        for (&member_id, hub_id) in &self.member_external_hubs {
+            if !hub_external_power.get(hub_id).copied().unwrap_or(false) {
+                groups.entry(hub_id).or_default().push(member_id);
+            }
+        }
+        for (group_id, members) in (1u32..).zip(groups.into_values()) {
+            member_hubs.extend(members.into_iter().map(|member_id| (member_id, group_id)));
+            hub_limits.insert(group_id, max_concurrent);
+        }
+        (member_hubs, hub_limits)
     }
 }
 
@@ -447,7 +489,16 @@ pub fn inspect_member_usb_topology_with_volumes(
     members: &[(u32, PathBuf)],
     volumes: &[VolumeInfo],
 ) -> MemberUsbTopology {
-    collect_member_usb_topology(members, volumes, |root| {
+    inspect_member_usb_topology_with_overrides(members, volumes, &BTreeMap::new())
+}
+
+/// Inspect member topology and apply stored external hub assignments.
+pub fn inspect_member_usb_topology_with_overrides(
+    members: &[(u32, PathBuf)],
+    volumes: &[VolumeInfo],
+    volume_hub_overrides: &BTreeMap<String, String>,
+) -> MemberUsbTopology {
+    collect_member_usb_topology(members, volumes, volume_hub_overrides, |root| {
         let resolved = resolved_member_root(root);
         member_volume(&resolved, volumes, |path| containing_volume_guid(path).ok())
     })
@@ -460,13 +511,56 @@ pub fn member_hub_groups_for_members(members: &[(u32, PathBuf)]) -> BTreeMap<u32
 fn collect_member_usb_topology<'a>(
     members: &[(u32, PathBuf)],
     volumes: &[VolumeInfo],
+    volume_hub_overrides: &BTreeMap<String, String>,
     mut find_volume: impl FnMut(&Path) -> Option<&'a VolumeInfo>,
 ) -> MemberUsbTopology {
     let mut topology = MemberUsbTopology::default();
     if volumes.is_empty() {
         return topology;
     }
-    let groups = analyze_usb_hub_groups(volumes);
+    let overrides: BTreeMap<_, _> = volume_hub_overrides
+        .iter()
+        .filter_map(|(guid, hub_id)| {
+            nonempty_hub_id(Some(hub_id)).map(|hub_id| (guid.trim().to_ascii_lowercase(), hub_id))
+        })
+        .collect();
+    let mut detected_hubs_by_disk = HashMap::new();
+    let mut overrides_by_disk = HashMap::new();
+    for volume in volumes {
+        let Some(disk) = volume.disk_number else {
+            continue;
+        };
+        if let Some(hub) = detected_external_hub_id(volume) {
+            detected_hubs_by_disk.entry(disk).or_insert(hub);
+        }
+        if let Some(hub) = manual_external_hub_id(volume, &overrides) {
+            overrides_by_disk.entry(disk).or_insert(hub);
+        }
+    }
+    let external_hubs: HashMap<_, _> = volumes
+        .iter()
+        .filter_map(|volume| {
+            let disk = volume.disk_number;
+            let hub = detected_external_hub_id(volume)
+                .or_else(|| disk.and_then(|disk| detected_hubs_by_disk.get(&disk).copied()))
+                .or_else(|| manual_external_hub_id(volume, &overrides))
+                .or_else(|| disk.and_then(|disk| overrides_by_disk.get(&disk).copied()));
+            hub.map(|hub_id| (volume.volume_guid.as_str(), hub_id))
+        })
+        .collect();
+    let groups = crate::usb_topology::analyze_usb_hub_groups_by(volumes, |volume| {
+        external_hubs
+            .get(volume.volume_guid.as_str())
+            .copied()
+            .or_else(|| {
+                // Keep the detected USB root hub for placement when there is no override.
+                if volume.bus_type == BusKind::Usb {
+                    nonempty_hub_id(volume.usb_hub_id.as_deref())
+                } else {
+                    None
+                }
+            })
+    });
     for (id, root) in members {
         let Some(volume) = find_volume(root) else {
             continue;
@@ -477,12 +571,226 @@ fn collect_member_usb_topology<'a>(
         if let Some(&group) = groups.get(&volume.volume_guid) {
             topology.member_hub_groups.insert(*id, group);
         }
+        if let Some(hub_id) = external_hubs.get(volume.volume_guid.as_str()) {
+            topology
+                .member_external_hubs
+                .insert(*id, hub_id.to_ascii_uppercase());
+        }
     }
     topology
 }
 
+fn detected_external_hub_id(volume: &VolumeInfo) -> Option<&str> {
+    if volume.bus_type == BusKind::Usb && volume.usb_hub_is_external {
+        return nonempty_hub_id(volume.usb_hub_id.as_deref());
+    }
+    None
+}
+
+fn manual_external_hub_id<'a>(
+    volume: &VolumeInfo,
+    overrides: &BTreeMap<String, &'a str>,
+) -> Option<&'a str> {
+    if !volume.disk_only
+        && (matches!(volume.bus_type, BusKind::Usb | BusKind::Sd | BusKind::Mmc)
+            || volume.drive_type == DriveKind::Removable)
+    {
+        return overrides
+            .get(&volume.volume_guid.trim().to_ascii_lowercase())
+            .copied();
+    }
+    None
+}
+
 fn is_usb3_volume(volume: &VolumeInfo) -> bool {
     volume.bus_type == BusKind::Usb && volume.usb_speed.is_usb3()
+}
+
+fn nonempty_hub_id(hub_id: Option<&str>) -> Option<&str> {
+    hub_id.map(str::trim).filter(|id| !id.is_empty())
+}
+
+fn is_external_hub(topology: &UsbTopologyInfo) -> bool {
+    nonempty_hub_id(topology.hub_id.as_deref()).is_some() && !topology.hub_is_root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use usbpool_core::UNPOWERED_HUB_MAX_CONCURRENT_WRITES;
+
+    fn volume(id: u32, bus: BusKind, hub_id: Option<&str>, is_root: bool) -> VolumeInfo {
+        // Deserialize an older inventory entry to exercise the defaults for both new fields.
+        let mut volume: VolumeInfo = serde_json::from_value(serde_json::json!({
+            "volume_guid": id.to_string(),
+            "mount_folders": [],
+            "access_paths": [format!("C:\\member{id}")],
+            "label": "",
+            "filesystem": "NTFS",
+            "drive_type": "Fixed",
+            "bus_type": bus,
+            "product_name": "",
+            "total_bytes": 0,
+            "free_bytes": 0,
+            "has_media": true,
+            "is_system_protected": false
+        }))
+        .unwrap();
+        assert_eq!(volume.usb_hub_name, None);
+        assert!(!volume.usb_hub_is_external);
+        let topology = UsbTopologyInfo {
+            hub_id: hub_id.map(str::to_owned),
+            hub_is_root: is_root,
+            ..Default::default()
+        };
+        volume.usb_hub_is_external = is_external_hub(&topology);
+        volume.usb_hub_id = topology.hub_id;
+        volume
+    }
+
+    #[test]
+    fn unpowered_hub_write_limits_cover_only_external_usb_hubs() {
+        let volumes = [
+            volume(1, BusKind::Usb, Some(" hub-b "), false),
+            volume(2, BusKind::Usb, Some("HUB-B"), false),
+            volume(7, BusKind::Usb, Some("hub-a"), false),
+            volume(8, BusKind::Usb, Some(r"USB\ROOT_HUB30"), true),
+            volume(9, BusKind::Usb, None, false),
+            volume(10, BusKind::Usb, Some("  "), false),
+            volume(11, BusKind::Nvme, Some("hub-a"), false),
+        ];
+        let members = volumes
+            .iter()
+            .map(|volume| {
+                (volume.volume_guid.parse().unwrap(), PathBuf::from(&volume.access_paths[0]))
+            })
+            .collect::<Vec<_>>();
+        let topology = MemberUsbTopology::from_volumes(&members, &volumes, |_| None);
+        let max = UNPOWERED_HUB_MAX_CONCURRENT_WRITES;
+
+        assert_eq!(
+            topology.unpowered_hub_write_limits(&BTreeMap::new(), max),
+            (BTreeMap::from([(1, 2), (2, 2), (7, 1)]), BTreeMap::from([(1, 2), (2, 2)]))
+        );
+        let power = BTreeMap::from([("HUB-A".into(), true), ("HUB-B".into(), false)]);
+        assert_eq!(
+            topology.unpowered_hub_write_limits(&power, max),
+            (BTreeMap::from([(1, 1), (2, 1)]), BTreeMap::from([(1, 2)]))
+        );
+        assert_eq!(
+            topology.unpowered_hub_write_limits(&power, 0),
+            (BTreeMap::new(), BTreeMap::new())
+        );
+    }
+
+    #[test]
+    fn manual_hubs_share_groups_and_limits_with_automatically_detected_hubs() {
+        let mut removable = volume(3, BusKind::Unknown, None, false);
+        removable.drive_type = DriveKind::Removable;
+        let mut direct = volume(2, BusKind::Usb, Some(r"USB\ROOT_HUB30"), true);
+        direct.volume_guid = "Volume-GUID".into();
+        let volumes = [
+            volume(1, BusKind::Usb, Some(" hub-a "), false),
+            direct,
+            removable,
+            volume(4, BusKind::Usb, None, false),
+            volume(5, BusKind::Usb, Some(r"USB\ROOT_HUB30"), true),
+            volume(6, BusKind::Nvme, None, false),
+        ];
+        let members: Vec<_> = (1..)
+            .zip(volumes.iter().map(|volume| PathBuf::from(&volume.access_paths[0])))
+            .collect();
+        let overrides = BTreeMap::from([
+            ("1".into(), "ignored hub".into()),
+            (" VOLUME-guid ".into(), " HUB-a ".into()),
+            ("3".into(), "hub-a".into()),
+            ("4".into(), "disconnected hub".into()),
+            ("5".into(), "  ".into()),
+            ("6".into(), "hub-a".into()),
+        ]);
+        let topology =
+            MemberUsbTopology::from_volumes_with_overrides(&members, &volumes, &overrides, |_| None);
+        assert_eq!(
+            topology.member_external_hubs,
+            BTreeMap::from([
+                (1, "HUB-A".into()),
+                (2, "HUB-A".into()),
+                (3, "HUB-A".into()),
+                (4, "DISCONNECTED HUB".into()),
+            ])
+        );
+        let groups = &topology.member_hub_groups;
+        assert_eq!(groups[&1], groups[&2]);
+        assert_eq!(groups[&1], groups[&3]);
+        assert_ne!(groups[&1], groups[&4]);
+        assert_ne!(groups[&1], groups[&5]);
+        assert!(!groups.contains_key(&6));
+
+        let max = UNPOWERED_HUB_MAX_CONCURRENT_WRITES;
+        assert_eq!(
+            topology.unpowered_hub_write_limits(&BTreeMap::new(), max),
+            (
+                BTreeMap::from([(1, 2), (2, 2), (3, 2), (4, 1)]),
+                BTreeMap::from([(1, 2), (2, 2)]),
+            )
+        );
+        let power = BTreeMap::from([("HUB-A".into(), true)]);
+        assert_eq!(
+            topology.unpowered_hub_write_limits(&power, max),
+            (BTreeMap::from([(4, 1)]), BTreeMap::from([(1, 2)]))
+        );
+
+        let direct = MemberUsbTopology::from_volumes(&members, &volumes, |_| None);
+        assert!(!direct.member_external_hubs.contains_key(&2));
+        assert_eq!(direct.member_hub_groups[&2], direct.member_hub_groups[&5]);
+    }
+
+    #[test]
+    fn manual_hub_is_shared_with_other_partitions_on_the_same_disk() {
+        let mut volumes = [
+            volume(1, BusKind::Usb, Some(r"USB\ROOT_HUB30"), true),
+            volume(2, BusKind::Usb, None, false),
+            volume(3, BusKind::Usb, Some(r"USB\ROOT_HUB30"), true),
+        ];
+        volumes[0].disk_number = Some(0);
+        volumes[1].disk_number = Some(0);
+        volumes[2].disk_number = Some(1);
+        let members: Vec<_> = (1..)
+            .zip(volumes.iter().map(|v| PathBuf::from(&v.access_paths[0])))
+            .collect();
+        let mut overrides = BTreeMap::from([("2".into(), "hub-a".into())]);
+        let topology =
+            MemberUsbTopology::from_volumes_with_overrides(&members, &volumes, &overrides, |_| None);
+
+        assert_eq!(topology.member_hub_groups[&1], topology.member_hub_groups[&2]);
+        assert_ne!(topology.member_hub_groups[&1], topology.member_hub_groups[&3]);
+        let max = UNPOWERED_HUB_MAX_CONCURRENT_WRITES;
+        assert_eq!(
+            topology.unpowered_hub_write_limits(&BTreeMap::new(), max),
+            (BTreeMap::from([(1, 1), (2, 1)]), BTreeMap::from([(1, max)]))
+        );
+
+        overrides.insert("1".into(), "hub-b".into());
+        let topology =
+            MemberUsbTopology::from_volumes_with_overrides(&members, &volumes, &overrides, |_| None);
+        assert_eq!(topology.member_external_hubs[&1], "HUB-B");
+        assert_eq!(topology.member_external_hubs[&2], "HUB-A");
+    }
+
+    #[test]
+    fn detected_hub_on_a_sibling_takes_precedence_over_a_manual_override() {
+        let mut volumes = [
+            volume(1, BusKind::Usb, None, false),
+            volume(2, BusKind::Usb, Some("automatic"), false),
+        ];
+        volumes[0].disk_number = Some(0);
+        volumes[1].disk_number = Some(0);
+        let members = [(1, PathBuf::from(&volumes[0].access_paths[0]))];
+        let overrides = BTreeMap::from([("1".into(), "manual".into())]);
+        let topology =
+            MemberUsbTopology::from_volumes_with_overrides(&members, &volumes, &overrides, |_| None);
+        assert_eq!(topology.member_external_hubs[&1], "AUTOMATIC");
+    }
 }
 
 fn resolved_member_root(root: &Path) -> PathBuf {
@@ -919,7 +1227,9 @@ fn inspect_volume(
         filesystem: from_wide(&filesystem).to_string_lossy().into_owned(),
         drive_type,
         bus_type: storage.bus,
+        usb_hub_is_external: is_external_hub(&topology),
         usb_hub_id: topology.hub_id,
+        usb_hub_name: topology.hub_name,
         usb_speed: topology.link_speed,
         usb_speed_warning: topology.speed_warning,
         product_name: storage.product,

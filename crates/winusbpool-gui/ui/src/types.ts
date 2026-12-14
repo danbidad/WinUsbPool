@@ -29,6 +29,8 @@ export type RegisteredPool = {
 };
 export type Config = Settings & {
   pools: RegisteredPool[];
+  hub_external_power?: Record<string, boolean>;
+  volume_hub_overrides?: Record<string, string>;
   volume_registry: Record<string, {
     original_drive_letter: string | null;
     managed_mount_path: string | null;
@@ -46,6 +48,11 @@ export type Volume = {
   drive_type: string;
   bus_type: string | { Other: number };
   product_name: string;
+  usb_hub_id?: string | null;
+  usb_hub_name?: string | null;
+  usb_hub_is_external?: boolean;
+  usb_speed?: string;
+  usb_speed_warning?: string | null;
   disk_number: number | null;
   partition_number: number | null;
   disk_partition_count: number;
@@ -143,6 +150,7 @@ export type Telemetry = {
   hot_tier_bytes: number;
   hot_files_count: number;
   compression_saved_bytes: number;
+  compressed_original_bytes: number;
   faulted: boolean;
   space: Space | null;
 };

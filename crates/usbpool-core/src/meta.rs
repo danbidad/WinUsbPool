@@ -1,9 +1,10 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -12,9 +13,11 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 
 use crate::compress::StoredCodec;
 use crate::io::shard_path;
+use crate::mask::PayloadMask;
+use crate::recovery_log::{Operation as RecoveryOperation, Record as RecoveryRecord};
 use crate::shard_frame::{self, STRIPE_HEADER_LEN};
 use crate::stage::StripeKey;
-use crate::stats::PoolStatsSnapshot;
+use crate::stats::{MetadataCostStats, PoolStatsSnapshot};
 use crate::{MemberRecord, MemberState, PoolError, PoolManifest, RaidMode, Result};
 
 #[path = "meta_packs.rs"]
@@ -29,6 +32,11 @@ const DIR_LISTING_MAX_ENTRIES: usize = 250_000;
 const CURRENT_META_SCHEMA_VERSION: i32 = 1;
 pub(crate) const DB_NAME: &str = "meta.db";
 pub const MAX_NAME_UTF16_UNITS: usize = 255;
+
+pub(crate) struct PendingDeleteLog {
+    pub targets: (u32, Option<u32>),
+    pub frames: Vec<Vec<u8>>,
+}
 
 pub(crate) fn validate_schema_version(user_version: i32) -> Result<()> {
     if user_version > CURRENT_META_SCHEMA_VERSION {
@@ -289,6 +297,8 @@ pub(crate) struct MetaPhysicalUsage {
     pub pack_overhead_usb_bytes: u64,
     pub active_protected_usb_bytes: u64,
     pub pending_reclaim_usb_bytes: u64,
+    pub compressed_original_bytes: u64,
+    pub compressed_physical_bytes: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -444,6 +454,7 @@ impl MetaUsageCounters {
 }
 
 pub struct MetaStore {
+    cost_stats: Arc<MetadataCostStats>,
     pub(crate) conn: Connection,
     _snapshot: Option<MetadataSnapshot>,
     nodes: HashMap<u64, FileEntry>,
@@ -1216,6 +1227,7 @@ impl MetaStore {
             defer_meta_commits: false,
             deferred_ops: Vec::new(),
             deferred_since: None,
+            cost_stats: Arc::default(),
             deferred_creates: HashMap::new(),
             deferred_attrs: HashMap::new(),
         };
@@ -1759,16 +1771,131 @@ impl MetaStore {
         &mut self,
         entry: FileEntry,
     ) -> Result<(FileEntry, bool)> {
+        let (entry, cleanup, ()) = self.delete_entry_and(entry, |_| Ok(()))?;
+        Ok((entry, cleanup))
+    }
+
+    pub(crate) fn delete_file_with_log(
+        &mut self,
+        entry: FileEntry,
+        prior_directories: &VecDeque<(u64, RecoveryOperation)>,
+        targets: (u32, Option<u32>),
+        mask: Option<PayloadMask>,
+        append_to_batch: bool,
+    ) -> Result<(FileEntry, bool, Vec<Vec<u8>>)> {
+        debug_assert_eq!(entry.kind, NodeKind::File);
+        let id = entry.id;
+        self.with_full_sync(|meta| {
+            meta.delete_entry_and(entry, |tx| {
+                if append_to_batch {
+                    let previous = tx.query_row(
+                        "SELECT target, second_target FROM pending_delete_log ORDER BY write_gen LIMIT 1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    ).optional()?;
+                    if previous.is_some_and(|previous| previous != targets) {
+                        return Err(PoolError::InvalidPoolState("inconsistent deletion targets".into()));
+                    }
+                } else if Self::has_pending_delete_log(tx)? {
+                    return Err(PoolError::InvalidPoolState("unpublished file deletion".into()));
+                }
+                let first = packs::allocate_write_gens(tx, prior_directories.len() + 1)?;
+                let mut insert = tx.prepare_cached(
+                    "INSERT INTO pending_delete_log VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                let records = prior_directories.iter().cloned()
+                    .chain([(id, RecoveryOperation::Delete)]);
+                let mut frames = Vec::new();
+                for (write_gen, (file_id, op)) in (first..).zip(records) {
+                    let record = RecoveryRecord { file_id, write_gen, op };
+                    // Directory records and tombstones each fit in one frame.
+                    let encoded = record.encode_frames(mask)?;
+                    let [frame]: [Vec<u8>; 1] = encoded.try_into().map_err(|_| {
+                        PoolError::InvalidPoolState("multi-frame deletion record".into())
+                    })?;
+                    insert.execute(params![write_gen, targets.0, targets.1, frame])?;
+                    if !append_to_batch {
+                        frames.push(frame);
+                    }
+                }
+                Ok(frames)
+            })
+        })
+    }
+
+    pub(crate) fn has_pending_delete_log(conn: &Connection) -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_delete_log)",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn pending_delete_targets(&self) -> Result<Option<(u32, Option<u32>)>> {
+        let mut query = self.conn.prepare(
+            "SELECT DISTINCT target, second_target FROM pending_delete_log LIMIT 2",
+        )?;
+        let mut rows = query.query([])?;
+        let Some(row) = rows.next()? else { return Ok(None) };
+        let targets = (row.get(0)?, row.get(1)?);
+        if rows.next()?.is_some() {
+            return Err(PoolError::InvalidPoolState("inconsistent deletion targets".into()));
+        }
+        Ok(Some(targets))
+    }
+
+    pub(crate) fn retarget_pending_delete_log(&mut self, failed: u32, replacement: u32) -> Result<()> {
+        self.with_full_sync(|meta| {
+            // This statement is one transaction and leaves frame bytes and generations intact.
+            meta.conn.execute(
+                "UPDATE pending_delete_log
+                 SET target = CASE WHEN target = ?1 THEN ?2 ELSE target END,
+                     second_target = CASE WHEN second_target = ?1 THEN ?2 ELSE second_target END
+                 WHERE target = ?1 OR second_target = ?1",
+                params![failed, replacement],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn pending_delete_log(&self) -> Result<Option<PendingDeleteLog>> {
+        let mut query = self.conn.prepare(
+            "SELECT target, second_target, frame FROM pending_delete_log ORDER BY write_gen",
+        )?;
+        let mut rows = query.query([])?;
+        let Some(row) = rows.next()? else { return Ok(None) };
+        let targets = (row.get(0)?, row.get(1)?);
+        let mut frames = vec![row.get(2)?];
+        while let Some(row) = rows.next()? {
+            if (row.get(0)?, row.get(1)?) != targets {
+                return Err(PoolError::InvalidPoolState("inconsistent deletion targets".into()));
+            }
+            frames.push(row.get(2)?);
+        }
+        Ok(Some(PendingDeleteLog { targets, frames }))
+    }
+
+    pub(crate) fn clear_pending_delete_log(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM pending_delete_log", [])?;
+        Ok(())
+    }
+
+    fn delete_entry_and<T>(
+        &mut self,
+        entry: FileEntry,
+        action: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<(FileEntry, bool, T)> {
         self.require_removable(&entry)?;
         let has_extents = self.extents(entry.id).next().is_some();
         let mut changes = UsageSqlChanges::default();
         let stripe = self.stripe_size;
-        let needs_cleanup = self.commit(self.next_file_id, |tx| {
-            remove(tx, entry.id, has_extents, stripe, &mut changes)
+        let (needs_cleanup, value) = self.commit(self.next_file_id, |tx| {
+            let cleanup = remove(tx, entry.id, has_extents, stripe, &mut changes)?;
+            Ok((cleanup, action(tx)?))
         })?;
         self.remove_entry(&entry);
         self.invalidate_sql_usage(changes);
-        Ok((entry, needs_cleanup))
+        Ok((entry, needs_cleanup, value))
     }
 
     pub fn can_delete_path(&self, path: &str) -> Result<()> {
@@ -2298,9 +2425,15 @@ impl MetaStore {
         let parity_usb_bytes = crate::parity::total_live_bytes(&self.conn)?;
         let pack_overhead_usb_bytes = packs.pack_physical_bytes.saturating_sub(packs.payload_bytes);
         let mut payload_usb_bytes = packs.payload_bytes;
+        let mut compressed_original_bytes = 0u64;
+        let mut compressed_physical_bytes = 0u64;
         let mut shards = BTreeMap::<_, Vec<_>>::new();
         for ((file, stripe), extent) in self.all_extents().filter(|(_, ex)| ex.stored_len != 0) {
             payload_usb_bytes += extent.stored_len as u64;
+            if matches!(extent.codec, StoredCodec::Lz4 | StoredCodec::Zstd) {
+                compressed_original_bytes += self.stripe_size;
+                compressed_physical_bytes += extent.stored_len as u64;
+            }
             shards.entry((file, extent.disk_idx)).or_default().push((stripe, extent));
         }
         let ready: BTreeSet<_> = if roots.is_empty() {
@@ -2354,6 +2487,8 @@ impl MetaStore {
             active_protected_usb_bytes: payload_usb_bytes + stripe_header_usb_bytes
                 + parity_usb_bytes + pack_overhead_usb_bytes,
             pending_reclaim_usb_bytes,
+            compressed_original_bytes,
+            compressed_physical_bytes,
         };
         Ok((usage, probes))
     }
@@ -2948,7 +3083,10 @@ impl MetaStore {
             }
             tx.commit()?;
             Ok(())
-        })
+        })?;
+        let bytes = undo.iter().map(|record| record.data.len() as u64).sum();
+        self.cost_stats.save_undo_bytes.fetch_add(bytes, Relaxed);
+        Ok(())
     }
 
     pub(crate) fn undo(&self) -> Result<Vec<SsdUndo>> {
@@ -3119,8 +3257,12 @@ impl MetaStore {
         Ok(())
     }
 
+    pub(crate) fn cost_stats(&self) -> Arc<MetadataCostStats> {
+        Arc::clone(&self.cost_stats)
+    }
+
     fn commit_full(&mut self, action: impl FnOnce(&Transaction<'_>) -> Result<()>) -> Result<()> {
-        self.with_full_sync(|meta| meta.commit(meta.next_file_id, action))
+        self.with_full_sync(|meta| meta.commit_transaction(meta.next_file_id, true, action))
     }
 
     fn commit<T>(
@@ -3128,11 +3270,21 @@ impl MetaStore {
         next: u64,
         action: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
+        self.commit_transaction(next, false, action)
+    }
+
+    fn commit_transaction<T>(
+        &mut self,
+        next: u64,
+        full_path: bool,
+        action: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
         let next = next.max(self.next_file_id);
         let generation = self
             .generation
             .checked_add(1)
             .ok_or_else(|| PoolError::InvalidPoolState("metadata generation exhausted".into()))?;
+        let started = Instant::now();
         let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // The caller may refer to a deferred node. Publish the queue and
         // the dependent mutation in the same transaction.
@@ -3143,6 +3295,11 @@ impl MetaStore {
             params![next, generation],
         )?;
         tx.commit()?;
+        let elapsed = started.elapsed();
+        self.cost_stats.commit.record(elapsed);
+        if full_path {
+            self.cost_stats.commit_full_path.record(elapsed);
+        }
         self.next_file_id = next;
         self.generation = generation;
         self.deferred_ops.clear();
@@ -3187,19 +3344,23 @@ impl MetaStore {
 
     pub(crate) fn checkpoint_passive(&mut self) -> Result<bool> {
         self.flush_deferred()?;
-        let (busy, frames, checkpointed) =
-            self.conn
-                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
-                })?;
+        let started = Instant::now();
+        let result = self.conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+        });
+        self.cost_stats.checkpoint_passive.record(started.elapsed());
+        let (busy, frames, checkpointed) = result?;
         Ok(busy == 0 && frames == checkpointed)
     }
 
     pub fn sync(&mut self) -> Result<()> {
         self.flush_deferred()?;
-        let busy: i64 = self
+        let started = Instant::now();
+        let result = self
             .conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0));
+        self.cost_stats.checkpoint_truncate.record(started.elapsed());
+        let busy: i64 = result?;
         if busy != 0 {
             return Err(PoolError::InvalidPoolState(
                 "metadata WAL checkpoint was busy".into(),

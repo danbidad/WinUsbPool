@@ -81,6 +81,8 @@ export const previewConfig: Config = {
   launch_on_startup: false,
   pools: [pool, archive, media],
   volume_registry: {},
+  hub_external_power: {},
+  volume_hub_overrides: {},
 };
 
 const previewProtectionPaths = [previewConfig.mount_root, previewConfig.pool_root, previewConfig.pools[0].meta_dir];
@@ -126,6 +128,7 @@ export const previewHistory: Telemetry[] = Array.from({ length: 60 }, (_, i) => 
   hot_tier_bytes: 410 * MB,
   hot_files_count: 12,
   compression_saved_bytes: 48.2 * GB,
+  compressed_original_bytes: 120.5 * GB,
   faulted: false,
   space,
 }));
@@ -140,6 +143,9 @@ export const previewVolumes: Volume[] = [
     drive_type: 'Removable',
     bus_type: 'Usb',
     product_name: 'USB Flash Storage',
+    ...(owner.pool_id === pool.pool_id ? {
+      usb_hub_id: 'PREVIEW-USB-HUB', usb_hub_name: 'USB 3.0 Hub', usb_hub_is_external: true,
+    } : {}),
     disk_number: null,
     partition_number: null,
     disk_partition_count: 0,
@@ -159,6 +165,7 @@ export const previewVolumes: Volume[] = [
   ].map((usb, i) => ({
     volume_guid: `preview-free-${usb.letter}`, drive_letter: usb.letter, mount_folders: [], label: usb.name,
     filesystem: usb.filesystem, drive_type: 'Removable', bus_type: 'Usb', product_name: usb.name,
+    usb_hub_id: null, usb_hub_name: null, usb_hub_is_external: false,
     total_bytes: usb.capacity * GB, free_bytes: usb.free * GB, disk_number: i + 5, partition_number: 1,
     disk_partition_count: 1, disk_total_bytes: usb.capacity * GB, can_merge_disk_format: false, merge_block_reason: null,
     has_media: true, is_system_protected: false, protection_reason: null, pool_membership: null,

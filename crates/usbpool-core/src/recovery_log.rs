@@ -304,18 +304,42 @@ fn path(root: &Path) -> PathBuf {
     root.join("data/file_meta.log")
 }
 
-pub(crate) fn append(root: &Path, frame: &[u8], mask: Option<PayloadMask>) -> io::Result<()> {
+pub(crate) fn append_batch<'a>(
+    root: &Path,
+    frames: impl IntoIterator<Item = &'a [u8]>,
+    mask: Option<PayloadMask>,
+) -> io::Result<()> {
     let path = path(root);
-    match fs::metadata(&path) {
-        Ok(info) if info.len() >= SEGMENT_ROTATE_BYTES => rotate_segment(&path, mask)?,
-        Ok(_) => (),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-        Err(error) => return Err(error),
+    let mut frames = frames.into_iter().peekable();
+    if frames.peek().is_none() {
+        return Ok(());
     }
-    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-    file.write_all(frame)?;
-    file.sync_all()?;
-    sync_parent(&path)
+    let mut len = match fs::metadata(&path) {
+        Ok(info) if info.len() >= SEGMENT_ROTATE_BYTES => {
+            rotate_segment(&path, mask)?;
+            0
+        }
+        Ok(info) => info.len(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error),
+    };
+    while frames.peek().is_some() {
+        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        while len < SEGMENT_ROTATE_BYTES {
+            let Some(frame) = frames.next() else { break };
+            file.write_all(frame)?;
+            len += frame.len() as u64;
+        }
+        file.sync_all()?;
+        sync_parent(&path)?;
+
+        if frames.peek().is_some() {
+            drop(file);
+            rotate_segment(&path, mask)?;
+            len = 0;
+        }
+    }
+    Ok(())
 }
 
 fn rotate_segment(active: &Path, mask: Option<PayloadMask>) -> io::Result<()> {

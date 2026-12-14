@@ -21,8 +21,8 @@ use crate::config::{
 use crate::device_id::{inspect_member_devices_with_overrides, resolve_member_identity};
 use crate::error::member_io;
 use crate::io::{
-    member_timeout, rename_durable, shard_path, CompactRange, DiskBackend, FsDiskBackend, PendingIo,
-    UsbSpeedLimitConfig,
+    member_io_with_context, member_timeout, rename_durable, shard_path, CompactRange, DiskBackend,
+    FsDiskBackend, IoFlightSnapshot, PendingIo, PoolFaultInfo, UsbSpeedLimitConfig,
 };
 use crate::layout::{DiskReadOp, DiskWriteOp};
 use crate::mask::{PayloadMask, DOMAIN_STRIPE};
@@ -38,13 +38,18 @@ use crate::recovery_log::{
     self, DirectoryState, FileState as RecoveryFileState, Operation as RecoveryOperation,
     Record as RecoveryRecord, RenameState as RecoveryRenameState, StateMetadata,
 };
-use crate::stats::{CodecCompressionStatsSnapshot, PoolStatsSnapshot};
+use crate::stats::{
+    duration_us, CodecCompressionStatsSnapshot, MetadataCostStats, PoolCostStats, PoolStatsSnapshot,
+};
 use crate::tail::{self, TailCache};
 use crate::{
     AutoTierConfig, CacheMode, CompressionCodec, DeviceFaultDomainReport, MemberDeviceIdentity,
     MemberRecord, MemberState, PoolError, PoolInitOptions, PoolManifest, PoolOpenOptions, RaidMode,
     Result,
 };
+
+#[path = "pool_delete.rs"]
+mod delete;
 
 #[path = "pool_packs.rs"]
 mod packs;
@@ -341,6 +346,7 @@ pub struct PoolEngine {
 
 struct Lifecycle {
     worker: Option<JoinHandle<()>>,
+    delete_worker: Option<JoinHandle<()>>,
     member_locks: Vec<Arc<fs::File>>,
     shutdown_error: Option<String>,
     shutdown_report: ShutdownReport,
@@ -364,6 +370,7 @@ struct Shared {
     read_only: bool,
     ram_cap: u64,
     stage_cap: u64,
+    unlocked_clean_read: bool,
     grace: Duration,
     pack_grace: Duration,
     pack_short_grace: bool,
@@ -380,6 +387,8 @@ struct Shared {
     compression_level: i32,
     reserve_percent: u8,
     placement: Mutex<PlacementState>,
+    destage_batch_bytes: usize,
+    destage_batch_stripes: usize,
     destage_bytes_per_sec: u64,
     cooldown: Duration,
     auto_tier: AutoTierConfig,
@@ -391,13 +400,32 @@ struct Shared {
     faulted: Arc<AtomicBool>,
     cancel_compaction: Arc<AtomicBool>,
     destage_buffers: Mutex<Vec<Vec<u8>>>,
-    // Lock before State, and release State before touching member logs.
+    // Acquire in this order before State, then release State for member I/O.
     recovery_log_lock: Mutex<()>,
+    delete_backup_lock: Mutex<()>,
+    batch_file_deletes: bool,
+    delete_batch_changed: Condvar,
     state: Mutex<State>,
+    costs: PoolCostStats,
+    metadata_costs: Arc<MetadataCostStats>,
     stats_refresh: Mutex<()>,
+    space_snapshot: Mutex<SpaceSnapshotState>,
+    stats_snapshot_refresh: Mutex<StatsRefreshState>,
     #[cfg(test)]
     member_probe_hook: Mutex<Option<Arc<dyn Fn(usize) + Send + Sync>>>,
     changed: Condvar,
+}
+
+#[derive(Default)]
+struct SpaceSnapshotState {
+    snapshot: Option<(Instant, VolumeSpace)>,
+    refresh_in_flight: bool,
+}
+
+#[derive(Default)]
+struct StatsRefreshState {
+    last_refresh: Option<Instant>,
+    refresh_in_flight: bool,
 }
 
 struct PlacementState {
@@ -472,11 +500,16 @@ struct State {
     mutating_files: BTreeSet<u64>,
     concurrent_writes: HashMap<u64, usize>,
     pending_deletes: BTreeSet<u64>,
+    durable_pending_deletes: BTreeSet<u64>,
+    delete_publication_pending: bool,
+    delete_batch: Option<delete::DeleteBatch>,
     pending_files: BTreeMap<u64, PendingFile>,
     // New stripes are written to stage immediately. Overwrites of indexed
     // stripes remain in memory until a durable undo record protects them.
     pending_stripes: BTreeMap<StripeKey, Option<Vec<u8>>>,
-    destaged: BTreeSet<StripeKey>,
+    // Keep each key until publication cleanup. Its flag tracks whether the
+    // transferred stripe still counts toward the first successful publish.
+    destaged: BTreeMap<StripeKey, bool>,
     destaged_stage: BTreeMap<StripeKey, Option<CleanStageEntry>>,
     pending_extents: BTreeMap<StripeKey, StripeExtent>,
     pending_parity: Vec<Group>,
@@ -1039,6 +1072,13 @@ impl State {
         self.mutating_files.contains(&id) || self.concurrent_writes.contains_key(&id)
     }
 
+    fn has_read_ahead(&self, id: u64, offset: u64, data_epoch: u64) -> bool {
+        self.reads
+            .peek(&id)
+            .and_then(|read| read.ahead.as_ref())
+            .is_some_and(|ahead| ahead.covers(offset, data_epoch))
+    }
+
     fn checked_extent(&self, id: u64, idx: u64) -> Result<Option<StripeExtent>> {
         let extent = self.extent(id, idx);
         if extent.is_none() && self.meta().explicit_zero_coverage && !self.dirty.contains_key(&(id, idx))
@@ -1139,6 +1179,12 @@ struct ReadAhead {
     offset: u64,
     len: usize,
     data: Arc<Mutex<ReadAheadData>>,
+}
+
+impl ReadAhead {
+    fn covers(&self, offset: u64, data_epoch: u64) -> bool {
+        self.data_epoch == data_epoch && (self.offset..self.offset + self.len as u64).contains(&offset)
+    }
 }
 
 enum ReadAheadData {
@@ -1360,10 +1406,15 @@ impl PoolEngine {
         let member_paths = member_roots
             .iter()
             .enumerate()
-            .map(|(idx, root)| absolute_directory_path(root).map_err(|err| member_io(idx, err)))
+            .map(|(idx, root)| absolute_directory_path(root).map_err(|err| member_io_with_context(idx, err)))
             .collect::<Result<Vec<_>>>()?;
         let prospective_meta = prospective_canonical_path(&meta_dir)?;
-        let prospective_roots = collect_member_paths(&member_paths, prospective_canonical_path)?;
+        let prospective_roots = collect_member_paths(&member_paths, |id, root| {
+            prospective_canonical_path(root).map_err(|error| match error {
+                PoolError::Io(source) => member_io_with_context(id, source),
+                error => error,
+            })
+        })?;
         check_meta_dir_overlap(&prospective_meta, &prospective_roots)?;
         validate_device_fault_domains(
             &prospective_roots,
@@ -1375,11 +1426,11 @@ impl PoolEngine {
 
         let mut prior_pools = BTreeSet::new();
         for (idx, root) in prospective_roots.iter().enumerate() {
-            if !root.try_exists().map_err(|err| member_io(idx, err))? {
+            if !root.try_exists().map_err(|err| member_io_with_context(idx, err))? {
                 continue;
             }
             if let Some(pool_id) = preflight_init_owner(root, opts.force).map_err(|err| match err {
-                PoolError::Io(source) => member_io(idx, source),
+                PoolError::Io(source) => member_io_with_context(idx, source),
                 err => err,
             })? {
                 prior_pools.insert(pool_id);
@@ -1388,7 +1439,7 @@ impl PoolEngine {
         preflight_init_meta(&prospective_meta, opts.force, &prior_pools)?;
 
         for (idx, root) in member_paths.iter().enumerate() {
-            fs::create_dir_all(root).map_err(|err| member_io(idx, err))?;
+            fs::create_dir_all(root).map_err(|err| member_io_with_context(idx, err))?;
         }
         fs::create_dir_all(&meta_dir)?;
         let roots = resolve_roots(&member_paths, false)?;
@@ -1427,7 +1478,7 @@ impl PoolEngine {
             payload_mask_key: opts.payload_mask.then(|| PayloadMask::random().to_hex()),
         };
         for (idx, root) in roots.iter().enumerate() {
-            prepare_root(root, opts.force).map_err(|err| member_io(idx, err))?;
+            prepare_root(root, opts.force).map_err(|err| member_io_with_context(idx, err))?;
         }
         if opts.force {
             for name in META_ARTIFACTS {
@@ -1654,6 +1705,18 @@ impl PoolEngine {
                 .usb_speed_cool_delay_ms_override
                 .map_or(defaults.idle_cool_delay, Duration::from_millis),
         };
+        let payload_mask = manifest
+            .payload_mask_key
+            .as_deref()
+            .map(PayloadMask::from_hex)
+            .transpose()?;
+        let member_io_timeout = opts.member_io_timeout_override
+            .unwrap_or(Duration::from_millis(DEFAULT_MEMBER_IO_TIMEOUT_MS));
+        if !rescue {
+            delete::replay_pending_delete_log(
+                &mut meta, &members, &member_locks, payload_mask, member_io_timeout,
+            )?;
+        }
         let member_locks: Vec<_> = member_locks.into_iter().map(Arc::new).collect();
         let weak_member_locks: Vec<_> = member_locks.iter().map(Arc::downgrade).collect();
         let backend = FsDiskBackend::with_members_and_speed_limit(
@@ -1664,16 +1727,10 @@ impl PoolEngine {
             usb3_flags,
             speed_config,
             Some(&manifest.pool_id),
-            opts.member_io_timeout_override
-                .unwrap_or(Duration::from_millis(DEFAULT_MEMBER_IO_TIMEOUT_MS)),
+            member_io_timeout,
             &weak_member_locks,
         )?;
         let size = manifest.stripe_size as u64;
-        let payload_mask = manifest
-            .payload_mask_key
-            .as_deref()
-            .map(PayloadMask::from_hex)
-            .transpose()?;
         if !rescue && !meta.checkpoint_passive()? {
             // A process crash can leave readable NORMAL commits in the WAL.
             // If a reader pin prevents checkpointing them, sync the WAL before
@@ -1768,6 +1825,12 @@ impl PoolEngine {
         );
         let mut placement = CapacityPlacement::new(manifest.stripe_size, &active_free(&volume));
         placement.set_throughput_weighting(opts.throughput_placement.unwrap_or(false));
+        let (destage_batch_bytes, destage_batch_stripes) =
+            match (mode, std::env::var("WINUSBPOOL_DESTAGE_BATCH_MIB").as_deref()) {
+                (CacheMode::WriteBack, Ok("8")) => (8 * 1024 * 1024, 32),
+                (CacheMode::WriteBack, Ok("16")) => (16 * 1024 * 1024, 64),
+                _ => (DESTAGE_BATCH_BYTES, DESTAGE_BATCH_STRIPES),
+            };
         let shared = Arc::new(Shared {
             pool_id: manifest.pool_id.clone(),
             frame_pool: shard_frame::pool_fingerprint(&manifest.pool_id),
@@ -1799,6 +1862,10 @@ impl PoolEngine {
             read_only,
             ram_cap,
             stage_cap,
+            unlocked_clean_read: matches!(
+                std::env::var("WINUSBPOOL_UNLOCKED_CLEAN_READ").as_deref(),
+                Ok("1")
+            ),
             grace: opts.destage_grace_ms.map_or_else(
                 || Duration::from_secs(manifest.destage_grace_secs),
                 Duration::from_millis,
@@ -1820,6 +1887,8 @@ impl PoolEngine {
             compression: opts.compression_override.unwrap_or(manifest.compression),
             compression_level: manifest.compression_level,
             reserve_percent: manifest.reserve_percent,
+            destage_batch_bytes,
+            destage_batch_stripes,
             destage_bytes_per_sec: u64::from(
                 opts.destage_limit_mbps_override
                     .unwrap_or(manifest.destage_limit_mbps),
@@ -1839,6 +1908,12 @@ impl PoolEngine {
             cancel_compaction: Arc::new(AtomicBool::new(false)),
             destage_buffers: Mutex::new(Vec::new()),
             recovery_log_lock: Mutex::new(()),
+            delete_backup_lock: Mutex::new(()),
+            costs: PoolCostStats::default(),
+            metadata_costs: meta.cost_stats(),
+            batch_file_deletes: !rescue && mode == CacheMode::WriteBack
+                && std::env::var_os("WINUSBPOOL_DELETE_BATCH").is_some_and(|value| value == "1"),
+            delete_batch_changed: Condvar::new(),
             state: Mutex::new(State {
                 checkpoint_at: Instant::now(),
                 checkpoint_generation: meta.generation(),
@@ -1874,9 +1949,12 @@ impl PoolEngine {
                 concurrent_writes: HashMap::new(),
                 data_epoch: HashMap::new(),
                 pending_deletes: BTreeSet::new(),
+                durable_pending_deletes: BTreeSet::new(),
+                delete_publication_pending: false,
+                delete_batch: None,
                 pending_files: BTreeMap::new(),
                 pending_stripes: BTreeMap::new(),
-                destaged: BTreeSet::new(),
+                destaged: BTreeMap::new(),
                 destaged_stage: BTreeMap::new(),
                 pending_extents: BTreeMap::new(),
                 pending_parity: Vec::new(),
@@ -1907,6 +1985,8 @@ impl PoolEngine {
                 tail_stats_rev: 0,
             }),
             stats_refresh: Mutex::new(()),
+            space_snapshot: Mutex::new(SpaceSnapshotState::default()),
+            stats_snapshot_refresh: Mutex::new(StatsRefreshState::default()),
             #[cfg(test)]
             member_probe_hook: Mutex::new(None),
             changed: Condvar::new(),
@@ -1953,17 +2033,26 @@ impl PoolEngine {
                 .name("usbpool-destager".into())
                 .spawn(move || core.destage_loop())?)
         };
-        Ok(Self {
+        let mut pool = Self {
             manifest,
             members,
             shared,
             lifecycle: Mutex::new(Lifecycle {
                 worker,
+                delete_worker: None,
                 member_locks,
                 shutdown_error: None,
                 shutdown_report: ShutdownReport::default(),
             }),
-        })
+        };
+        if pool.shared.batch_file_deletes {
+            let shared = Arc::clone(&pool.shared);
+            let worker = thread::Builder::new()
+                .name("usbpool-delete-batch".into())
+                .spawn(move || shared.delete_batch_loop())?;
+            pool.lifecycle.get_mut().unwrap().delete_worker = Some(worker);
+        }
+        Ok(pool)
     }
 
     pub fn manifest(&self) -> &PoolManifest {
@@ -2009,7 +2098,7 @@ impl PoolEngine {
     }
 
     pub fn can_delete_path(&self, path: &str) -> Result<()> {
-        self.with_meta(|meta| meta.can_delete_path(path))
+        self.shared.lock_write()?.meta().can_delete_path(path)
     }
 
     fn with_meta<T>(&self, op: impl FnOnce(&MetaStore) -> Result<T>) -> Result<T> {
@@ -2331,6 +2420,7 @@ impl PoolEngine {
         loop {
             let (mutation, mut state) = self.shared.begin_file_mutation(file_ids)?;
             let source = state.meta().stat_path(old_path)?;
+            state = self.shared.flush_delete_batch(state)?;
             if source.kind == NodeKind::File && state.pending_files.contains_key(&source.id) {
                 drop(state);
                 self.shared.persist_file_data(source.id, false)?;
@@ -2350,7 +2440,8 @@ impl PoolEngine {
             }
             drop(state);
             let log = self.shared.recovery_log_lock.lock().unwrap();
-            let mut state = self.shared.lock_write()?;
+            let mut state = self.shared.flush_delete_batch_under_log(self.shared.lock_write()?)?;
+            self.shared.ensure_waiting_pool_open(&state)?;
             // Recheck the paths and descendant pins after releasing State.
             if state.meta().stat_path(old_path)?.id != source.id
                 || file_ids(&state)?.iter().any(|&id| !mutation.ids.contains(id))
@@ -2402,7 +2493,7 @@ impl PoolEngine {
             if let Some((id, needs_cleanup)) = replaced_file {
                 state = self.shared.append_recovery_operation(state, id, RecoveryOperation::Delete)?;
                 drop(log);
-                self.shared.finish_delete(state, id, needs_cleanup)?;
+                self.shared.queue_delete_cleanup(&mut state, id, needs_cleanup);
             }
             return Ok(());
         }
@@ -2413,21 +2504,18 @@ impl PoolEngine {
             let (mutation, state) = self.shared.begin_file_mutation(|state| {
                 Ok(vec![state.meta().stat_path(path)?.id])
             })?;
+            let file = state.meta().stat_path(path)?.kind == NodeKind::File;
             drop(state);
-            let log = self.shared.recovery_log_lock.lock().unwrap();
+            let (_log, _backup) = self.shared.lock_delete_publication(file);
             let mut state = self.shared.lock_write()?;
             let entry = state.meta().stat_path(path)?;
             if !mutation.ids.contains(entry.id) {
                 continue;
             }
-            let (entry, needs_cleanup) = state.meta_mut().delete_entry_with_cleanup(entry)?;
-            if entry.kind == NodeKind::File {
-                let needs_cleanup = self.shared.detach_deleted_file(&mut state, entry.id, needs_cleanup);
-                self.shared.cancel_file_reservations(entry.id);
-                state = self.shared.append_recovery_operation(state, entry.id, RecoveryOperation::Delete)?;
-                drop(log);
-                self.shared.finish_delete(state, entry.id, needs_cleanup)?;
+            if file {
+                self.shared.delete_file_and_publish(state, entry)?;
             } else {
+                let (entry, _) = state.meta_mut().delete_entry_with_cleanup(entry)?;
                 state.directory_recovery_pending.push_back((entry.id, RecoveryOperation::DirDelete));
             }
             return Ok(());
@@ -2451,7 +2539,7 @@ impl PoolEngine {
             false
         };
         state.explicit_recovery.insert(file_id);
-        drop(state);
+        drop(self.shared.flush_delete_batch(state)?);
         if !already_durable {
             self.shared.observe(self.shared.flush_file_data(file_id))?;
         }
@@ -2480,24 +2568,63 @@ impl PoolEngine {
     }
 
     pub fn volume_space(&self) -> Result<VolumeSpace> {
-        self.shared.observe((|| {
-            let members = self.shared.probe_member_space(true)?;
+        let volume = self.shared.observe(self.shared.measure_volume_space(true, true))?;
+        self.shared.space_snapshot.lock().unwrap().snapshot =
+            Some((Instant::now(), volume.clone()));
+        Ok(volume)
+    }
+
+    /// Return a non-blocking in-memory volume space snapshot for OS/UI display,
+    /// triggering at most one background non-faulting refresh when `refresh_interval` elapses.
+    pub fn volume_space_snapshot(&self, refresh_interval: Duration) -> Result<VolumeSpace> {
+        self.shared.ensure_healthy()?;
+        let (cached, should_spawn) = {
+            let mut snap = self.shared.space_snapshot.lock().unwrap();
+            let result = snap
+                .snapshot
+                .as_ref()
+                .map(|(refreshed_at, volume)| (volume.clone(), refreshed_at.elapsed() >= refresh_interval));
+            match result {
+                Some((volume, due)) => {
+                    let spawn = due && !snap.refresh_in_flight;
+                    if spawn {
+                        snap.refresh_in_flight = true;
+                    }
+                    (Some(volume), spawn)
+                }
+                None => (None, false),
+            }
+        };
+        if should_spawn {
+            let weak = Arc::downgrade(&self.shared);
+            if thread::Builder::new()
+                .name("usbpool-space-refresh".into())
+                .spawn(move || {
+                    if let Some(shared) = weak.upgrade() {
+                        if let Ok(volume) = shared.measure_volume_space(false, false) {
+                            let mut snap = shared.space_snapshot.lock().unwrap();
+                            snap.snapshot = Some((Instant::now(), volume));
+                            snap.refresh_in_flight = false;
+                        } else {
+                            shared.space_snapshot.lock().unwrap().refresh_in_flight = false;
+                        }
+                    }
+                })
+                .is_err()
+            {
+                self.shared.space_snapshot.lock().unwrap().refresh_in_flight = false;
+            }
+        }
+        if let Some(mut volume) = cached {
             let mut ledger = self.shared.space_reservations.lock().unwrap();
             ledger.expire();
-            let held = ledger.held_bytes(None, None);
-            let (mut volume, capacity) = self.reservation_space(members, &held)?;
-            volume.reserved_write_bytes = sum_space_bytes(&held);
-            if !self.is_degraded() {
-                let stripe = self.shared.stripe();
-                let limit = volume.physical_usable_free_bytes / stripe;
-                let plan =
-                    plan_write_space(capacity, self.manifest.raid_mode, stripe, limit, |_| {
-                        MAX_SHARD_HINT_BYTES
-                    });
-                volume.conservative_writable_bytes = plan.stripes * stripe;
-            }
-            Ok(volume)
-        })())
+            volume.reserved_write_bytes = sum_space_bytes(&ledger.held_bytes(None, None));
+            return Ok(volume);
+        }
+        let volume = self.shared.measure_volume_space(false, false)?;
+        self.shared.space_snapshot.lock().unwrap().snapshot =
+            Some((Instant::now(), volume.clone()));
+        Ok(volume)
     }
 
     /// Estimate the raw frames needed for an append, including one hint on each new data shard.
@@ -2762,16 +2889,54 @@ impl PoolEngine {
             self.shared.state.lock().unwrap()
         } else {
             let _refresh = self.shared.stats_refresh.lock().unwrap();
-            self.shared.refresh_stats(self.shared.state.lock().unwrap())
+            self.shared
+                .refresh_stats_with_fault(self.shared.state.lock().unwrap(), true)
         };
-        let mut stats = self.shared.stats_snapshot(&state);
-        if let Some(warning) = &state.metadata_backup.last_warning {
-            stats.last_stats_error = Some(match stats.last_stats_error {
-                Some(error) => format!("{error}. {warning}"),
-                None => warning.clone(),
-            });
+        self.shared.finish_stats_snapshot(&state)
+    }
+
+    /// Return a non-blocking stats snapshot for periodic UI polling, triggering at most one
+    /// background non-faulting physical-usage refresh when `refresh_interval` elapses.
+    pub fn stats_snapshot(&self, refresh_interval: Duration) -> PoolStatsSnapshot {
+        let snapshot = {
+            let state = self.shared.state.lock().unwrap();
+            self.shared.finish_stats_snapshot(&state)
+        };
+        if !self.is_faulted() {
+            let should_spawn = {
+                let mut refresh = self.shared.stats_snapshot_refresh.lock().unwrap();
+                let due = refresh
+                    .last_refresh
+                    .is_none_or(|at| at.elapsed() >= refresh_interval);
+                if due && !refresh.refresh_in_flight {
+                    refresh.refresh_in_flight = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_spawn {
+                let weak = Arc::downgrade(&self.shared);
+                if thread::Builder::new()
+                    .name("usbpool-stats-refresh".into())
+                    .spawn(move || {
+                        if let Some(shared) = weak.upgrade() {
+                            if let Ok(_guard) = shared.stats_refresh.try_lock() {
+                                let state = shared.state.lock().unwrap();
+                                drop(shared.refresh_stats_with_fault(state, false));
+                            }
+                            let mut refresh = shared.stats_snapshot_refresh.lock().unwrap();
+                            refresh.last_refresh = Some(Instant::now());
+                            refresh.refresh_in_flight = false;
+                        }
+                    })
+                    .is_err()
+                {
+                    self.shared.stats_snapshot_refresh.lock().unwrap().refresh_in_flight = false;
+                }
+            }
         }
-        stats
+        snapshot
     }
 
     /// Cumulative destage seed visits and time spent selecting under the state lock.
@@ -2784,6 +2949,14 @@ impl PoolEngine {
     /// Return the member IDs in the same order as `stats().disks`.
     pub fn member_ids(&self) -> impl ExactSizeIterator<Item = u32> + '_ {
         self.members.iter().map(|&(id, _, _)| id)
+    }
+
+    /// Return the mounted member IDs and their roots.
+    pub fn member_roots_with_ids(&self) -> Vec<(u32, PathBuf)> {
+        self.members
+            .iter()
+            .map(|(id, root, _)| (*id, root.clone()))
+            .collect()
     }
 
     pub fn is_degraded(&self) -> bool {
@@ -2803,6 +2976,18 @@ impl PoolEngine {
         self.shared.faulted.load(Ordering::Acquire)
     }
 
+    /// Capture recent member I/O, or return the history fixed at the first pool fault.
+    pub fn io_flight_snapshot(&self) -> IoFlightSnapshot {
+        self.shared.backend.io_flight_snapshot()
+    }
+
+    pub fn last_fault(&self) -> Option<PoolFaultInfo> {
+        self.shared.backend.last_fault().or_else(|| {
+            let state = self.shared.state.lock().unwrap();
+            state.worker_error.as_ref().map(PoolFaultInfo::from_error)
+        })
+    }
+
     /// Drain Normal stripes and tails to USB and clear clean write-back caches.
     /// Hot files remain in the local cache.
     pub fn drain_cache(&self) -> Result<()> {
@@ -2815,7 +3000,8 @@ impl PoolEngine {
     /// Move all Hot files to Normal and drain their staged stripes to the members.
     pub fn drain_all(&self) -> Result<()> {
         let _mutation = self.shared.mutations.write().unwrap();
-        let mut state = self.shared.lock_write()?;
+        let mut state = self.shared.flush_delete_batch(self.shared.lock_write()?)?;
+        self.shared.ensure_waiting_pool_open(&state)?;
         let ids: Vec<_> = state.meta().hot_entries().map(|entry| entry.id).collect();
         state.meta_mut().demote(&ids)?;
         for id in ids {
@@ -2833,6 +3019,15 @@ impl PoolEngine {
     /// Set the USB hub group for each known member ID. Missing IDs have unknown topology.
     pub fn set_member_hub_groups(&self, groups: BTreeMap<u32, u32>) {
         self.shared.placement.lock().unwrap().hub_groups = groups;
+    }
+
+    /// Replace the write concurrency limits for members on unpowered USB hubs.
+    pub fn set_hub_write_limits(
+        &self,
+        member_hubs: BTreeMap<u32, u32>,
+        hub_limits: BTreeMap<u32, usize>,
+    ) {
+        self.shared.backend.set_hub_write_limits(member_hubs, hub_limits);
     }
 
     /// Set intervals for periodic full snapshots and delta journal publication.
@@ -2894,19 +3089,29 @@ impl PoolEngine {
             let mut state = self.shared.state.lock().unwrap();
             let flushed = state.meta_mut().flush_deferred().map(|_| ());
             let generation = state.meta().generation() as u64;
+            let pending_delete = MetaStore::has_pending_delete_log(&state.meta().conn);
             drop(state);
-            let publications = self.shared.with_backup_timeout(move |shared| {
-                use crate::meta_backup;
-                let roots = shared.backup_roots();
-                let conn = meta_backup::open_metadata_writer(&shared.meta_dir)?;
-                let mask = shared.payload_mask.as_ref();
-                let snapshot = meta_backup::snapshot_status(&conn, &shared.meta_dir, &roots, mask)?;
-                let delta = meta_backup::delta_status(&conn, &shared.meta_dir, &roots, mask)?;
-                Ok(ShutdownReport::from_publications(generation, &snapshot, delta))
+            let unpublished = matches!(pending_delete, Ok(true)).then(|| {
+                PoolError::InvalidPoolState("unpublished file deletion".into())
             });
+            let publications = if let Some(error) = &unpublished {
+                Err(error.to_string())
+            } else {
+                pending_delete.and_then(|_| {
+                    self.shared.with_backup_timeout(move |shared| {
+                        use crate::meta_backup;
+                        let roots = shared.backup_roots();
+                        let conn = meta_backup::open_metadata_writer(&shared.meta_dir)?;
+                        let mask = shared.payload_mask.as_ref();
+                        let snapshot = meta_backup::snapshot_status(&conn, &shared.meta_dir, &roots, mask)?;
+                        let delta = meta_backup::delta_status(&conn, &shared.meta_dir, &roots, mask)?;
+                        Ok(ShutdownReport::from_publications(generation, &snapshot, delta))
+                    })
+                }).map_err(|error| error.to_string())
+            };
             let mut state = self.shared.state.lock().unwrap();
-            let mut report = publications.unwrap_or_else(|error| ShutdownReport {
-                member_errors: self.shared.backup_errors(error.to_string()),
+            let mut report = publications.unwrap_or_else(|reason| ShutdownReport {
+                member_errors: self.shared.backup_errors(reason),
                 ..Default::default()
             });
             report.local_synced = flushed.is_ok();
@@ -2925,11 +3130,13 @@ impl PoolEngine {
             state.stage.close();
             state.meta.take();
             drop(state);
-            let result = flushed.and(self.shared.backend.shutdown());
+            let result = flushed
+                .and(self.shared.backend.shutdown())
+                .and(unpublished.map_or(Ok(()), Err));
             lifecycle.member_locks.clear();
             lifecycle.shutdown_error = result.as_ref().err().map(ToString::to_string);
-            result?;
             lifecycle.shutdown_report = report;
+            result?;
             return lifecycle
                 .shutdown_report
                 .clone()
@@ -2938,6 +3145,7 @@ impl PoolEngine {
         {
             let mut state = self.shared.state.lock().unwrap();
             state.closing = true;
+            self.shared.delete_batch_changed.notify_one();
             state.stop = !drain || self.is_faulted();
             if state.stop {
                 self.shared.cancel_compaction.store(true, Ordering::Release);
@@ -2952,8 +3160,13 @@ impl PoolEngine {
         let result = if drain {
             self.shared.drain(true)
         } else {
-            Ok(())
+            self.shared.flush_delete_batch(self.shared.state.lock().unwrap()).map(drop)
         };
+        let result = result.and(lifecycle.delete_worker.take().map_or(Ok(()), |worker| {
+            worker.join().map_err(|_| {
+                PoolError::InvalidPoolState("delete batch worker stopped unexpectedly".into())
+            })
+        }));
         {
             let mut state = self.shared.state.lock().unwrap();
             state.stop = true;
@@ -2963,15 +3176,23 @@ impl PoolEngine {
         let joined = lifecycle.worker.take().map_or(Ok(()), |worker| {
             if !wait_for_thread(&worker, self.shared.backend.shutdown_timeout()) {
                 detached = true;
-                self.shared.backend.mark_faulted();
-                return Err(PoolError::PoolFaulted("destager shutdown timed out".into()));
+                let error = PoolError::PoolFaulted("destager shutdown timed out".into());
+                self.shared.backend.mark_faulted_with_error(&error);
+                return Err(error);
             }
             worker.join()
                 .map_err(|_| PoolError::InvalidPoolState("destager stopped unexpectedly".into()))
         });
         self.shared.pack_loads.wait_until_empty(self.shared.backend.shutdown_timeout());
         let mut state = self.shared.state.lock().unwrap();
-        let deleted = if !drain && joined.is_ok() && !self.is_faulted() {
+        let published = MetaStore::has_pending_delete_log(&state.meta().conn).and_then(|pending| {
+            if pending {
+                Err(PoolError::InvalidPoolState("unpublished file deletion".into()))
+            } else {
+                Ok(())
+            }
+        });
+        let deleted = if !drain && published.is_ok() && joined.is_ok() && !self.is_faulted() {
             let result = (|| {
                 while !state.pending_deletes.is_empty() {
                     (state, _) = self.shared.process_pending_deletes(state)?;
@@ -3054,7 +3275,7 @@ impl PoolEngine {
             synced
         } else {
             synced.and_then(|()| {
-                drop(self.shared.publish_ready_recovery(state)?);
+                drop(self.shared.publish_ready_recovery_with_barrier(state, true)?);
                 Ok(())
             })
         };
@@ -3075,7 +3296,7 @@ impl PoolEngine {
         };
         let stopped = self.shared.backend.shutdown();
         let mut backup_timeout = Ok(());
-        if synced.is_ok() && !self.is_faulted() {
+        if synced.is_ok() && published.is_ok() && !self.is_faulted() {
             let mut meta = meta.expect("metadata open until shutdown");
             let result = self.shared.with_backup_timeout(move |shared| {
                 use crate::meta_backup;
@@ -3111,7 +3332,7 @@ impl PoolEngine {
             );
         }
         lifecycle.member_locks.clear();
-        let result = result.and(joined).and(synced).and(stopped).and(backup_timeout);
+        let result = result.and(joined).and(synced).and(published).and(stopped).and(backup_timeout);
         lifecycle.shutdown_error = result.as_ref().err().map(ToString::to_string);
         lifecycle.shutdown_report = shutdown_report;
         result?;
@@ -3324,24 +3545,28 @@ fn hold_manifest_with_access(path: &Path, read_only: bool) -> std::io::Result<fs
 }
 
 pub(crate) fn resolve_roots(roots: &[PathBuf], create: bool) -> Result<Vec<PathBuf>> {
-    collect_member_paths(roots, |root| {
+    collect_member_paths(roots, |_, root| {
         if create {
-            fs::create_dir_all(root)?;
+            fs::create_dir_all(root).map_err(|error| member_path_io(root, error))?;
         }
-        Ok(canonicalize(root)?)
+        canonicalize(root).map_err(|error| member_path_io(root, error))
     })
+}
+
+fn member_path_io(path: &Path, source: std::io::Error) -> PoolError {
+    PoolError::Io(std::io::Error::new(
+        source.kind(),
+        format!("{}: {source}", path.display()),
+    ))
 }
 
 fn collect_member_paths(
     roots: &[PathBuf],
-    resolve: impl Fn(&Path) -> Result<PathBuf>,
+    resolve: impl Fn(usize, &Path) -> Result<PathBuf>,
 ) -> Result<Vec<PathBuf>> {
     let mut resolved = Vec::with_capacity(roots.len());
     for (idx, root) in roots.iter().enumerate() {
-        let root = resolve(root).map_err(|err| match err {
-            PoolError::Io(source) => member_io(idx, source),
-            err => err,
-        })?;
+        let root = resolve(idx, root)?;
         if resolved
             .iter()
             .any(|other: &PathBuf| paths_overlap(&root, other))
@@ -3405,8 +3630,10 @@ fn load_members_inner(
 ) -> Result<(Vec<ManifestRoot>, Vec<PathBuf>)> {
     let roots = resolve_roots(input, false)?;
     let mut manifests = Vec::with_capacity(roots.len());
-    for (idx, root) in roots.iter().enumerate() {
-        let bytes = fs::read(root.join(MANIFEST_NAME)).map_err(|err| member_io(idx, err))?;
+    for root in &roots {
+        let path = root.join(MANIFEST_NAME);
+        // The input position is independent of the persistent member ID.
+        let bytes = fs::read(&path).map_err(|error| member_path_io(&path, error))?;
         manifests.push(read_manifest(bytes.as_slice())?);
     }
     if !manifests.is_empty() || !allow_empty {
@@ -3425,16 +3652,27 @@ pub(crate) struct LockedPool {
     pub meta: MetaStore,
 }
 
-pub(crate) fn lock_pool(input: &[PathBuf], override_dir: Option<&Path>) -> Result<LockedPool> {
-    lock_pool_inner(input, override_dir, false)
+impl LockedPool {
+    pub(crate) fn replay_pending_deletes(&mut self) -> Result<()> {
+        let mask = self.manifest.payload_mask_key.as_deref()
+            .map(PayloadMask::from_hex).transpose()?;
+        delete::replay_pending_delete_log(
+            &mut self.meta, &self.members, &self.locks, mask,
+            Duration::from_millis(DEFAULT_MEMBER_IO_TIMEOUT_MS),
+        )
+    }
 }
 
-pub(crate) fn lock_pool_inner(
-    input: &[PathBuf],
-    override_dir: Option<&Path>,
-    allow_missing: bool,
-) -> Result<LockedPool> {
-    lock_pool_with_access(input, override_dir, allow_missing, false)
+pub(crate) fn lock_pool(input: &[PathBuf], override_dir: Option<&Path>) -> Result<LockedPool> {
+    let mut pool = lock_pool_with_access(input, override_dir, false, false)?;
+    pool.replay_pending_deletes()?;
+    Ok(pool)
+}
+
+pub(crate) fn lock_pool_for_replacement(input: &[PathBuf], meta_dir: &Path) -> Result<LockedPool> {
+    // The failed member can still be a required target of unpublished deletions.
+    // Replacement replays them after validating and enrolling its destination.
+    lock_pool_with_access(input, Some(meta_dir), true, false)
 }
 
 fn lock_pool_with_access(
@@ -3471,13 +3709,13 @@ fn lock_pool_with_access(
     for (expected, root) in &manifests {
         let id = expected.member_id as usize;
         let file = hold_manifest_with_access(&root.join(MANIFEST_NAME), read_only)
-            .map_err(|err| member_io(id, err))?;
+            .map_err(|err| member_io_with_context(id, err))?;
         if read_manifest(&file)? != *expected {
             return Err(PoolError::MemberMismatch(
                 "member changed during open".into(),
             ));
         }
-        let data = fs::symlink_metadata(root.join("data")).map_err(|err| member_io(id, err))?;
+        let data = fs::symlink_metadata(root.join("data")).map_err(|err| member_io_with_context(id, err))?;
         if !data.is_dir() {
             return Err(PoolError::InvalidPoolState(format!(
                 "member {id} data path is not a directory"
@@ -3561,12 +3799,12 @@ pub(crate) fn write_manifest(root: &Path, manifest: &PoolManifest) -> Result<()>
         .write(true)
         .create_new(true)
         .open(root.join(MANIFEST_TEMP))
-        .map_err(|err| member_io(id, err))?;
+        .map_err(|err| member_io_with_context(id, err))?;
     serde_json::to_writer_pretty(&mut file, manifest)?;
-    file.sync_all().map_err(|err| member_io(id, err))?;
+    file.sync_all().map_err(|err| member_io_with_context(id, err))?;
     drop(file);
     rename_durable(&root.join(MANIFEST_TEMP), &root.join(MANIFEST_NAME), false)
-        .map_err(|err| member_io(id, err))?;
+        .map_err(|err| member_io_with_context(id, err))?;
     #[cfg(unix)]
     fs::File::open(root)?.sync_all()?;
     Ok(())
@@ -4062,7 +4300,7 @@ fn space_with_identities(
 
 fn check_member_manifest((id, root, state): &MemberRoot) -> Result<()> {
     if *state == MemberState::Active
-        && !root.join(MANIFEST_NAME).try_exists().map_err(|err| member_io(*id as usize, err))?
+        && !root.join(MANIFEST_NAME).try_exists().map_err(|err| member_io_with_context(*id as usize, err))?
     {
         return Err(member_io(*id as usize, std::io::Error::new(
             std::io::ErrorKind::NotConnected, "member manifest missing",
@@ -4077,7 +4315,7 @@ fn measure_member_space(roots: &[MemberRoot], reserve_percent: u8) -> Result<Vec
 
 fn measure_one_member((member_id, root, state): &MemberRoot, reserve_percent: u8) -> Result<MemberSpace> {
     let (total_bytes, free_bytes) =
-        disk_space(root).map_err(|err| member_io(*member_id as usize, err))?;
+        disk_space(root).map_err(|err| member_io_with_context(*member_id as usize, err))?;
     let reserved_bytes = reserved(total_bytes, reserve_percent);
     Ok(MemberSpace {
         member_id: *member_id,
@@ -4405,7 +4643,92 @@ impl Shared {
         ledger.entries.retain(|_, entry| entry.file_id != Some(file_id));
     }
 
-    fn refresh_stats<'a>(&'a self, mut state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+    fn finish_stats_snapshot(&self, state: &State) -> PoolStatsSnapshot {
+        let mut stats = self.stats_snapshot(state);
+        stats.costs = self.costs.snapshot(self.metadata_costs.snapshot());
+        if let Some(warning) = &state.metadata_backup.last_warning {
+            stats.last_stats_error = Some(match stats.last_stats_error {
+                Some(error) => format!("{error}. {warning}"),
+                None => warning.clone(),
+            });
+        }
+        stats
+    }
+
+    fn measure_volume_space(
+        &self,
+        manifests: bool,
+        fault_on_timeout: bool,
+    ) -> Result<VolumeSpace> {
+        let members = self.probe_member_space_with_fault(manifests, fault_on_timeout)?;
+        let mut ledger = self.space_reservations.lock().unwrap();
+        ledger.expire();
+        let held = ledger.held_bytes(None, None);
+        let (mut volume, capacity) = self.reservation_space_for(members, &held)?;
+        volume.reserved_write_bytes = sum_space_bytes(&held);
+        if self.missing_members.is_empty() {
+            let stripe = self.stripe();
+            let limit = volume.physical_usable_free_bytes / stripe;
+            let plan = plan_write_space(capacity, self.raid_mode, stripe, limit, |_| {
+                MAX_SHARD_HINT_BYTES
+            });
+            volume.conservative_writable_bytes = plan.stripes * stripe;
+        }
+        Ok(volume)
+    }
+
+    fn reservation_space_for(
+        &self,
+        mut members: Vec<MemberSpace>,
+        held: &BTreeMap<u32, u64>,
+    ) -> Result<(VolumeSpace, CapacityPlacement)> {
+        self.ensure_healthy()?;
+        let placement = self.placement.lock().unwrap();
+        let mut capacity = placement.capacity.clone();
+        let mut limits = Vec::new();
+        for (member, available) in members
+            .iter_mut()
+            .filter(|m| m.state == MemberState::Active)
+            .zip(placement.capacity.feedback())
+        {
+            debug_assert_eq!(member.member_id, available.member_id);
+            #[cfg(debug_assertions)]
+            if placement.test_space {
+                member.usable_free_bytes = available.usable_free_bytes;
+                member.free_bytes = member.reserved_bytes + member.usable_free_bytes;
+            }
+            let id = member.member_id;
+            let bytes = if self.space_domains.get(&id) == Some(&id) {
+                let pending = placement
+                    .shared_bytes_pending
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(0);
+                member
+                    .usable_free_bytes
+                    .saturating_sub(pending)
+                    .min(available.usable_free_bytes)
+                    .saturating_sub(held.get(&id).copied().unwrap_or(0))
+            } else {
+                0
+            };
+            limits.push((id, bytes));
+        }
+        capacity.refresh(&limits);
+        let volume = volume_from_domains(
+            members,
+            self.raid_mode,
+            self.stripe(),
+            &self.space_domains,
+        );
+        Ok((volume, capacity))
+    }
+
+    fn refresh_stats_with_fault<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State>,
+        fault_on_timeout: bool,
+    ) -> MutexGuard<'a, State> {
         if self.faulted.load(Ordering::Acquire) || state.closing || state.meta.is_none() {
             return state;
         }
@@ -4436,7 +4759,12 @@ impl Shared {
         let result: Result<_> = match result {
             Ok((mut cached, Some(probes))) => {
                 drop(state);
-                let measured = self.run_member_probes(self.probe_timeout(), probes, |probe| probe.measure());
+                let measured = self.run_member_probes_with_fault(
+                    self.probe_timeout(),
+                    probes,
+                    fault_on_timeout,
+                    |probe| probe.measure(),
+                );
                 state = self.state.lock().unwrap();
                 measured.map(|members| {
                     for (headers, pending) in members {
@@ -4480,9 +4808,21 @@ impl Shared {
         inputs: impl IntoIterator<Item = (usize, I)>,
         probe: impl Fn(I) -> Result<T> + Send + Sync + 'static,
     ) -> Result<Vec<T>> {
+        self.run_member_probes_with_fault(timeout, inputs, true, probe)
+    }
+
+    fn run_member_probes_with_fault<I: Send + 'static, T: Send + 'static>(
+        &self,
+        timeout: Duration,
+        inputs: impl IntoIterator<Item = (usize, I)>,
+        fault_on_timeout: bool,
+        probe: impl Fn(I) -> Result<T> + Send + Sync + 'static,
+    ) -> Result<Vec<T>> {
         let mut measured = Vec::new();
         let mut error = None;
-        for (_, result) in self.run_member_operations(timeout, inputs, probe) {
+        for (_, result) in
+            self.run_member_operations_with_fault(timeout, inputs, fault_on_timeout, probe)
+        {
             match result {
                 Ok(value) => measured.push(value),
                 Err(err) if error.is_none() || crate::io::is_member_timeout(&err) => error = Some(err),
@@ -4496,6 +4836,16 @@ impl Shared {
         &self,
         timeout: Duration,
         inputs: impl IntoIterator<Item = (usize, I)>,
+        operation: impl Fn(I) -> Result<T> + Send + Sync + 'static,
+    ) -> Vec<(usize, Result<T>)> {
+        self.run_member_operations_with_fault(timeout, inputs, true, operation)
+    }
+
+    fn run_member_operations_with_fault<I: Send + 'static, T: Send + 'static>(
+        &self,
+        timeout: Duration,
+        inputs: impl IntoIterator<Item = (usize, I)>,
+        fault_on_timeout: bool,
         operation: impl Fn(I) -> Result<T> + Send + Sync + 'static,
     ) -> Vec<(usize, Result<T>)> {
         let operation = Arc::new(operation);
@@ -4512,14 +4862,16 @@ impl Shared {
             let member_lock = self.member_locks.get(&id).and_then(Weak::upgrade);
             #[cfg(test)]
             let hook = self.member_probe_hook.lock().unwrap().clone();
-            match thread::Builder::new().name(format!("usbpool-probe-{id}")).spawn(move || {
-                let _member_lock = member_lock;
-                #[cfg(test)]
-                if let Some(hook) = hook {
-                    hook(id);
-                }
-                let _ = send.send(operation(input));
-            }) {
+            match thread::Builder::new()
+                .name(format!("usbpool-probe-{id}"))
+                .spawn(move || {
+                    let _member_lock = member_lock;
+                    #[cfg(test)]
+                    if let Some(hook) = hook {
+                        hook(id);
+                    }
+                    let _ = send.send(operation(input));
+                }) {
                 Ok(_) => replies.push((id, receive)),
                 Err(error) => results.push((id, Err(error.into()))),
             }
@@ -4528,11 +4880,16 @@ impl Shared {
             let result = match receive.recv_timeout(timeout.saturating_sub(started.elapsed())) {
                 Ok(result) => result,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    self.backend.mark_member_unresponsive(id);
-                    Err(member_timeout(id, "member probe timed out"))
+                    let reason = "member probe timed out";
+                    if fault_on_timeout {
+                        self.backend.mark_member_unresponsive(id, reason);
+                    }
+                    Err(member_timeout(id, reason))
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    Err(PoolError::InvalidPoolState("member probe stopped unexpectedly".into()))
+                    Err(PoolError::InvalidPoolState(
+                        "member probe stopped unexpectedly".into(),
+                    ))
                 }
             };
             results.push((id, result));
@@ -4553,11 +4910,20 @@ impl Shared {
     }
 
     fn probe_member_space(&self, manifests: bool) -> Result<Vec<MemberSpace>> {
+        self.probe_member_space_with_fault(manifests, true)
+    }
+
+    fn probe_member_space_with_fault(
+        &self,
+        manifests: bool,
+        fault_on_timeout: bool,
+    ) -> Result<Vec<MemberSpace>> {
         self.ensure_healthy()?;
         let reserve = self.reserve_percent;
-        self.run_member_probes(
+        self.run_member_probes_with_fault(
             self.probe_timeout(),
             self.members.iter().cloned().map(|member| (member.0 as usize, member)),
+            fault_on_timeout,
             move |member| {
                 if manifests {
                     check_member_manifest(&member)?;
@@ -4619,6 +4985,8 @@ impl Shared {
             snapshot.allocated_usb_bytes = usage.active_protected_usb_bytes
                 .saturating_add(usage.pending_reclaim_usb_bytes);
             snapshot.physical_usb_bytes = usage.active_protected_usb_bytes;
+            snapshot.compressed_original_bytes = usage.compressed_original_bytes;
+            snapshot.compressed_physical_bytes = usage.compressed_physical_bytes;
             snapshot.hot_files_count = cached.summary.hot_files_count;
             snapshot.hot_tier_bytes = cached.hot_tier_bytes;
             snapshot.incompressible_files_skipped = cached.summary.incompressible_files_skipped;
@@ -4631,12 +4999,16 @@ impl Shared {
         if self.faulted.load(Ordering::Acquire) {
             snapshot.stats_incomplete = true;
             if snapshot.last_stats_error.is_none() {
-                snapshot.last_stats_error = self.backend.member_ids().iter()
-                    .find(|&&id| self.backend.member_unresponsive(id))
-                    .map(|&id| member_timeout(id, "member I/O unresponsive").to_string());
-            }
-            if snapshot.last_stats_error.is_none() {
-                snapshot.last_stats_error = Some("pool faulted".into());
+                snapshot.last_stats_error = Some(match self.backend.last_fault() {
+                    Some(PoolFaultInfo { member_id: Some(id), reason }) => {
+                        format!("pool faulted: member {id}: {reason}")
+                    }
+                    Some(PoolFaultInfo { reason, .. }) if !reason.starts_with("pool faulted") => {
+                        format!("pool faulted: {reason}")
+                    }
+                    Some(PoolFaultInfo { reason, .. }) => reason,
+                    None => "pool faulted".into(),
+                });
             }
         }
     }
@@ -4662,7 +5034,7 @@ impl Shared {
                 .sum();
             persisted + dirty
         };
-        let pending_stripes = state.dirty.keys().chain(&state.destaged)
+        let pending_stripes = state.dirty.keys().chain(state.destaged.keys())
             .filter(|key| !meta.is_hot(key.0))
             .count() as u64;
         Ok(CachedMetaStats {
@@ -4682,7 +5054,9 @@ impl Shared {
     }
 
     fn lock_open(&self) -> Result<MutexGuard<'_, State>> {
+        let started = Instant::now();
         let state = self.state.lock().unwrap();
+        self.costs.state_lock.record(started.elapsed());
         if state.closing {
             return Err(closed());
         }
@@ -4716,9 +5090,13 @@ impl Shared {
     }
 
     fn observe<T>(&self, result: Result<T>) -> Result<T> {
-        if self.missing_members.is_empty() && matches!(result, Err(PoolError::MemberDisconnected { .. })) {
+        if let Some(error @ PoolError::MemberDisconnected { .. }) = result
+            .as_ref()
+            .err()
+            .filter(|_| self.missing_members.is_empty())
+        {
             let _state = self.state.lock().unwrap();
-            self.backend.mark_faulted();
+            self.backend.mark_faulted_with_error(error);
             self.changed.notify_all();
         }
         result
@@ -5088,6 +5466,82 @@ impl Shared {
         Ok(true)
     }
 
+    fn clean_read_candidate(&self, state: &State, key: StripeKey) -> Option<CleanStageEntry> {
+        let entry = *state.clean_cache.peek(&key)?;
+        let (id, idx) = key;
+        if self.faulted.load(Ordering::Acquire)
+            || state.is_file_mutating(id)
+            || state.in_flight.contains(&key)
+            || state.dirty.contains_key(&key)
+            || state.ram_dirty.contains_key(&key)
+            || state.ram_clean.contains(&key)
+            || state.destaged_stage.contains_key(&key)
+            || state.rescue_undo.contains_key(&(id, idx as i64))
+        {
+            return None;
+        }
+        (state.extent(id, idx) == Some(entry.source)).then_some(entry)
+    }
+
+    fn read_clean_unlocked<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State>,
+        key: StripeKey,
+        entry: CleanStageEntry,
+        file_size: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> (MutexGuard<'a, State>, bool) {
+        let id = key.0;
+        let stripe = self.stripe();
+        let data_epoch = state.data_epoch(id);
+        let read = state.stage.snapshot_clean_read(id);
+        let mut data = state.stage.take_verify_buf();
+        drop(state);
+
+        let start = Instant::now();
+        data.resize(stripe as usize, 0);
+        let checked = read.verify(&self.pool_id, key, entry, &mut data);
+        let elapsed_us = start.elapsed().as_micros() as u64;
+
+        let mut state = self.state.lock().unwrap();
+        let end = offset + buf.len() as u64;
+        let accepted = matches!(checked, Ok((_, true)))
+            && !state.closing
+            && state.data_epoch(id) == data_epoch
+            && state.meta().entry(id).is_ok_and(|file| {
+                file.size == file_size && file.kind == NodeKind::File
+            })
+            && self.clean_read_candidate(&state, key) == Some(entry)
+            && !state.has_read_ahead(id, offset, data_epoch)
+            && !state.meta().live_lost_ranges(id).iter().any(|&(start, size)| {
+                start < end && offset < start + size
+            });
+        if checked.is_ok() {
+            self.backend.stats_counters().record_ssd_read(
+                if accepted { buf.len() as u64 } else { 0 }, stripe, stripe, 0,
+            );
+        }
+        if accepted {
+            // Publish bytes and touch the LRU only while the snapshot still matches.
+            let within = (offset % stripe) as usize;
+            buf.copy_from_slice(&data[within..][..buf.len()]);
+            state.clean_cache.promote(&key);
+            state.stage.keep_clean_read_file(id, checked.unwrap().0);
+            state.stats.clean_cache_hits += 1;
+            state.stats.stage_bytes_read += buf.len() as u64;
+            state.stats.unlocked_clean_read_count += 1;
+            state.stats.unlocked_clean_read_us += elapsed_us;
+        } else {
+            // Let the locked path decide whether the current entry needs eviction.
+            state.stats.unlocked_clean_read_retries += 1;
+        }
+        if !state.closing {
+            state.stage.keep_verify_buf(data);
+        }
+        (state, accepted)
+    }
+
     fn read_stage(
         &self,
         state: &mut State,
@@ -5213,7 +5667,8 @@ impl Shared {
     ) -> Result<usize> {
         let (ahead, pending, raid_reads, packed_tail, len) = {
             let mut state = self.lock_open()?;
-            let (entry, len, end, stripe, full_end, full_len) = loop {
+            let mut try_unlocked = self.unlocked_clean_read && check_loss && use_ahead;
+            let (entry, len, stripe, full_end, full_len, clean_hit) = loop {
                 let entry = state.meta().stat_id(id)?;
                 require_file(&entry)?;
                 let len = entry.size.saturating_sub(offset).min(buf.len() as u64) as usize;
@@ -5240,28 +5695,49 @@ impl Shared {
                         continue;
                     }
                 }
-                break (entry, len, end, stripe, full_end, full_len);
+                if check_loss && state.meta().live_lost_ranges(id).iter().any(|&(start, size)| {
+                    start < end && offset < start + size
+                }) {
+                    return Err(PoolError::InvalidPoolState(format!(
+                        "file {id} has unrecovered lost data in range {offset}..{end}"
+                    )));
+                }
+                let key = (id, offset / stripe);
+                if try_unlocked
+                    && full_len == len
+                    && (end - 1) / stripe == key.1
+                    && !state.has_read_ahead(id, offset, state.data_epoch(id))
+                {
+                    if let Some(clean) = self.clean_read_candidate(&state, key) {
+                        try_unlocked = false;
+                        let (relocked, accepted) = self.read_clean_unlocked(
+                            state, key, clean, entry.size, offset, &mut buf[..len],
+                        );
+                        state = relocked;
+                        if accepted {
+                            break (entry, len, stripe, full_end, full_len, true);
+                        }
+                        if state.closing {
+                            return Err(closed());
+                        }
+                        continue;
+                    }
+                }
+                break (entry, len, stripe, full_end, full_len, false);
             };
-            if check_loss && state.meta().live_lost_ranges(id).iter().any(|&(start, size)| {
-                start < end && offset < start + size
-            })
-            {
-                return Err(PoolError::InvalidPoolState(format!(
-                    "file {id} has unrecovered lost data in range {offset}..{end}"
-                )));
-            }
             let previous = state.reads.pop(&id);
             let sequential = use_ahead && previous.as_ref().is_some_and(|read| read.end == offset);
             let data_epoch = state.data_epoch(id);
             let ahead = previous
                 .and_then(|read| read.ahead)
-                .filter(|ahead| {
-                    use_ahead && ahead.data_epoch == data_epoch
-                        && (ahead.offset..ahead.offset + ahead.len as u64).contains(&offset)
-                });
-            let cached = ahead.as_ref().map_or(0, |ahead| {
-                full_len.min(ahead.len - (offset - ahead.offset) as usize)
-            });
+                .filter(|ahead| use_ahead && ahead.covers(offset, data_epoch));
+            let cached = if clean_hit {
+                len
+            } else {
+                ahead.as_ref().map_or(0, |ahead| {
+                    full_len.min(ahead.len - (offset - ahead.offset) as usize)
+                })
+            };
             let mut clean = ReadPlan::default();
             let mut raid_reads = Vec::new();
             let mut copied = cached;
@@ -6261,7 +6737,7 @@ impl Shared {
             .zip(&encoded)
             .zip(buffer.data.chunks_exact(self.stripe() as usize))
             .map(|((idx, (codec, data)), plain)| (idx, *codec, data.as_ref(), plain));
-        let appended = self.append_stripes(id, &hint, first_gen, stripes);
+        let appended = self.append_stripes(id, &hint, first_gen, stripes, false);
 
         let mut state = self.state.lock().unwrap();
         in_flight.clear(&mut state);
@@ -6274,7 +6750,7 @@ impl Shared {
                 return Err(error);
             }
             Err(error) => {
-                self.backend.mark_faulted();
+                self.backend.mark_faulted_with_error(&error);
                 self.changed.notify_all();
                 return Err(error);
             }
@@ -6326,6 +6802,9 @@ impl Shared {
             state.remove_raid5_cache_entry(key);
             let previous = state.extent(id, key.1);
             state.queue_overwrite(id, extent, previous);
+            if let Some(count_on_publish) = state.destaged.get_mut(&key) {
+                *count_on_publish = false;
+            }
             state.pending_extents.insert(key, extent);
             let start = key.1 * self.stripe();
             state.meta_mut().clear_lost_range(id, written.start.max(start), written.end.min(start + self.stripe()));
@@ -6456,6 +6935,7 @@ impl Shared {
         hint: &FileHint,
         first_gen: u64,
         stripes: impl IntoIterator<Item = (u64, StoredCodec, &'a [u8], &'a [u8])>,
+        overlap_parity: bool,
     ) -> Result<AppendedStripes> {
         struct StripeWrite<'a> {
             index: u64,
@@ -6476,7 +6956,7 @@ impl Shared {
         let mut written_space = BTreeMap::<u32, u64>::new();
         let mut touched_disks = Vec::new();
         let reservation_cutoff;
-        let pending_write;
+        let mut pending_write;
         let length: usize;
         self.refresh_placement_space()?;
         {
@@ -6739,10 +7219,14 @@ impl Shared {
         }
 
         let result = (|| {
-            if let Some(pending) = pending_write {
-                pending.finish_write()?;
+            if !overlap_parity {
+                if let Some(pending) = pending_write.take() {
+                    pending.finish_write()?;
+                }
             }
 
+            // WriteBack can prepare parity while the flushed data writes are in flight.
+            let parity_started = (!groups.is_empty()).then(Instant::now);
             let mut bytes = length as u64;
             let mut parity = Vec::with_capacity(groups.len());
             let mut frames = BTreeMap::<usize, Vec<Vec<u8>>>::new();
@@ -6755,6 +7239,13 @@ impl Shared {
                 bytes += frame.len() as u64;
                 frames.entry(group.disk as usize).or_default().push(frame);
                 parity.push(group);
+            }
+            if let Some(started) = parity_started {
+                self.costs.parity_prepare_us
+                    .fetch_add(duration_us(started.elapsed()), Ordering::Relaxed);
+            }
+            if let Some(pending) = pending_write {
+                pending.finish_write()?;
             }
             let offsets = self.backend.append_parity_batch(frames.into_iter().collect())?;
             let mut offsets: BTreeMap<_, _> = offsets
@@ -6881,9 +7372,9 @@ impl Shared {
     }
 
     fn commit_result<T>(&self, state: &mut State, result: Result<T>) -> Result<T> {
-        result.inspect_err(|_| {
+        result.inspect_err(|error| {
             state.commit_failed = true;
-            self.backend.mark_faulted();
+            self.backend.mark_faulted_with_error(error);
             self.changed.notify_all();
         })
     }
@@ -6924,12 +7415,17 @@ impl Shared {
         let mask = self.payload_mask;
         let targets = targets.into_iter()
             .map(|(disk, root)| (disk as usize, (disk as usize, root.to_owned())));
-        self.run_member_operations(self.backend.io_timeout(), targets, move |(disk, root)| {
-            for frame in &frames {
-                recovery_log::append(&root, frame, mask).map_err(|error| member_io(disk, error))?;
-            }
-            Ok(())
-        })
+        let frame_count = frames.len() as u64;
+        let started = Instant::now();
+        let results = self.run_member_operations(self.backend.io_timeout(), targets, move |(disk, root)| {
+            recovery_log::append_batch(&root, frames.iter().map(Vec::as_slice), mask)
+                .map_err(|error| member_io(disk, error))
+        });
+        self.costs.recovery_replication_wait_us
+            .fetch_add(duration_us(started.elapsed()), Ordering::Relaxed);
+        self.costs.recovery_replication_input_frames
+            .fetch_add(frame_count, Ordering::Relaxed);
+        results
     }
 
     // The caller owns recovery_log_lock. Keep each entry queued until it
@@ -6964,6 +7460,7 @@ impl Shared {
         id: u64,
         op: RecoveryOperation,
     ) -> Result<MutexGuard<'a, State>> {
+        state = self.flush_delete_batch_under_log(state)?;
         let count = state.directory_recovery_pending.len();
         state = self.publish_directory_recovery(state, count)?;
         let frames = self.recovery_frame(&mut state, id, op);
@@ -7029,16 +7526,42 @@ impl Shared {
         &'a self,
         state: MutexGuard<'a, State>,
     ) -> Result<MutexGuard<'a, State>> {
-        if state.directory_recovery_pending.is_empty() && !state
+        self.publish_ready_recovery_with_barrier(state, false)
+    }
+
+    fn publish_ready_recovery_with_barrier<'a>(
+        &'a self,
+        state: MutexGuard<'a, State>,
+        flush_deletes: bool,
+    ) -> Result<MutexGuard<'a, State>> {
+        let defer = self.batch_file_deletes && !flush_deletes;
+        if defer && state.delete_publication_pending {
+            return Ok(state);
+        }
+        let ready = !state.directory_recovery_pending.is_empty() || state
             .recovery_ready
             .iter()
-            .any(|id| !state.explicit_recovery.contains(id))
-        {
+            .any(|id| !state.explicit_recovery.contains(id));
+        if !ready && !(flush_deletes && state.delete_publication_pending) {
             return Ok(state);
         }
         drop(state);
-        let _log = self.recovery_log_lock.lock().unwrap();
+        let _log = if defer {
+            // The batch worker may be waiting for member I/O. Leave ready
+            // records queued so stripe transfer can keep freeing RAM.
+            match self.recovery_log_lock.try_lock() {
+                Ok(log) => log,
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(self.state.lock().unwrap()),
+                Err(error) => panic!("recovery log lock poisoned: {error}"),
+            }
+        } else {
+            self.recovery_log_lock.lock().unwrap()
+        };
         let mut state = self.state.lock().unwrap();
+        if defer && state.delete_publication_pending {
+            return Ok(state);
+        }
+        state = self.flush_delete_batch_under_log(state)?;
         let count = state.directory_recovery_pending.len();
         state = self.publish_directory_recovery(state, count)?;
         let ids: Vec<_> = state
@@ -7060,6 +7583,7 @@ impl Shared {
         id: u64,
         explicit: bool,
     ) -> Result<MutexGuard<'a, State>> {
+        state = self.flush_delete_batch_under_log(state)?;
         while !state.directory_recovery_pending.is_empty() {
             let count = state.directory_recovery_pending.len();
             state = self.publish_directory_recovery(state, count)?;
@@ -7149,7 +7673,7 @@ impl Shared {
         self.sync_metadata(&mut state)?;
         let ids = std::mem::take(&mut state.recovery_pending);
         state.recovery_ready.extend(ids);
-        drop(self.publish_ready_recovery(state)?);
+        drop(self.publish_ready_recovery_with_barrier(state, true)?);
         Ok(())
     }
 
@@ -7440,6 +7964,9 @@ impl Shared {
         if shrink.is_some() {
             state.invalidate_raid5_range(id, full);
             state.remove_dirty_range(id, full, stripe);
+            for (_, count_on_publish) in state.destaged.range_mut((id, full)..=(id, u64::MAX)) {
+                *count_on_publish = false;
+            }
             state.remove_clean_range(id, full);
             state.remove_ram_clean_range(id, full);
         }
@@ -7499,7 +8026,8 @@ impl Shared {
 
     fn remove_tail(&self, id: u64) -> Result<()> {
         remove_if_present(&tail::path(&self.meta_dir, id))
-            .inspect_err(|_| self.backend.mark_faulted())?;
+            .map_err(PoolError::from)
+            .inspect_err(|error| self.backend.mark_faulted_with_error(error))?;
         Ok(())
     }
 
@@ -7611,7 +8139,7 @@ impl Shared {
         state.tail_backoff.remove(&id);
         state.pending_files.remove(&id);
         state.pending_stripes.retain(|&(file, _), _| file != id);
-        state.destaged.retain(|&(file, _)| file != id);
+        state.destaged.retain(|&(file, _), _| file != id);
         state.destaged_stage.retain(|&(file, _), _| file != id);
         state.pending_extents.retain(|&(file, _), _| file != id);
         state.pending_parity.retain(|group| group.file_id() != id);
@@ -7622,44 +8150,25 @@ impl Shared {
         (had_local_backing, active_io)
     }
 
-    fn finish_delete(
+    fn queue_delete_cleanup(
         &self,
-        mut state: MutexGuard<'_, State>,
+        state: &mut State,
         id: u64,
         (had_local_backing, had_active_io): (bool, bool),
-    ) -> Result<()> {
-        if had_active_io || self.has_active_file_io(&state, id) {
-            let inserted = state.mutating_files.insert(id);
-            state.pending_deletes.insert(id);
-            state = self.wait_for_file_io(state, id);
-            let result = (|| {
-                self.ensure_waiting_pool_open(&state)?;
-                state.meta_mut().flush_wal()?;
-                self.remove_tail(id)?;
-                self.trim_stage(&mut state, id)?;
-                state.invalidate_physical_stats();
-                self.clear_shard_append_offsets(id);
-                self.backend.delete_shards(id)?;
-                state.meta().clear_cleanup(id)
-            })();
-            if inserted {
-                state.mutating_files.remove(&id);
+    ) {
+        let active_io = had_active_io || self.has_active_file_io(state, id);
+        if active_io {
+            if let Some((_, cancel)) = state.compacting.as_ref().filter(|(file, _)| *file == id) {
+                cancel.store(true, Ordering::Release);
             }
-            if result.is_ok() {
-                state.pending_deletes.remove(&id);
-            } else if !state.closing {
-                self.backend.mark_faulted();
-            }
-            state.parity_reclaim_needed |= self.raid_mode == RaidMode::Raid5;
-            self.changed.notify_all();
-            return result;
         }
-        if had_local_backing {
+        // The foreground has confirmed the recovery record. Leave physical
+        // tail, stage and shard removal to process_pending_deletes.
+        if active_io || had_local_backing {
             state.pending_deletes.insert(id);
             state.parity_reclaim_needed |= self.raid_mode == RaidMode::Raid5;
             self.changed.notify_all();
         }
-        Ok(())
     }
 
     fn has_active_file_io(&self, state: &State, id: u64) -> bool {
@@ -7705,8 +8214,8 @@ impl Shared {
                 }
                 Ok(())
             });
-        if result.is_err() {
-            self.backend.mark_faulted();
+        if let Err(error) = &result {
+            self.backend.mark_faulted_with_error(error);
         }
         self.changed.notify_all();
         result
@@ -7716,6 +8225,9 @@ impl Shared {
         &'a self,
         mut state: MutexGuard<'a, State>,
     ) -> Result<(MutexGuard<'a, State>, bool)> {
+        if state.delete_publication_pending {
+            return Ok((state, false));
+        }
         let ready_ids: Vec<_> = state
             .pending_deletes
             .iter()
@@ -7726,7 +8238,9 @@ impl Shared {
         if ready_ids.is_empty() {
             return Ok((state, false));
         }
-        state.meta_mut().flush_wal()?;
+        if ready_ids.iter().any(|id| !state.durable_pending_deletes.contains(id)) {
+            state.meta_mut().flush_wal()?;
+        }
         for &id in &ready_ids {
             self.remove_tail(id)?;
             self.trim_stage(&mut state, id)?;
@@ -7744,6 +8258,7 @@ impl Shared {
         state.meta_mut().clear_cleanups(&ready_ids)?;
         for id in ready_ids {
             state.pending_deletes.remove(&id);
+            state.durable_pending_deletes.remove(&id);
         }
         self.changed.notify_all();
         Ok((state, true))
@@ -7765,7 +8280,7 @@ impl Shared {
     ) -> Result<MutexGuard<'a, State>> {
         // A destager can be appending frames before publishing their offsets.
         if state.parity_compacting || !state.in_flight.is_empty() || !state.pending_parity.is_empty()
-            || !state.pending_deletes.is_empty()
+            || !state.pending_deletes.is_empty() || state.delete_publication_pending
         {
             state.parity_reclaim_needed = true;
             return Ok(state);
@@ -7775,7 +8290,7 @@ impl Shared {
         }
         state.parity_reclaim_needed = false;
         for &member in self.backend.member_ids() {
-            if !state.pending_deletes.is_empty() {
+            if !state.pending_deletes.is_empty() || state.delete_publication_pending {
                 state.parity_reclaim_needed = true;
                 break;
             }
@@ -7855,8 +8370,8 @@ impl Shared {
                 }
                 parity::clear_compaction(&state.meta().conn, disk)
             })();
-            if result.is_err() {
-                self.backend.mark_faulted();
+            if let Err(error) = &result {
+                self.backend.mark_faulted_with_error(error);
             }
             result?;
             if state.stop || self.faulted.load(Ordering::Acquire) {
@@ -7911,6 +8426,10 @@ impl Shared {
 
     fn spill_for_flush(&self, file: Option<u64>, durable: bool) -> Result<()> {
         let mut state = self.lock_write()?;
+        if file.is_none() {
+            state = self.flush_delete_batch(state)?;
+            self.ensure_waiting_pool_open(&state)?;
+        }
         loop {
             self.commit_destaged(&mut state)?;
             self.update_stage_bypass(&mut state);
@@ -7937,7 +8456,7 @@ impl Shared {
                     self.commit_result(&mut state, result)?;
                 }
                 state.urgent = false;
-                drop(self.publish_ready_recovery(state)?);
+                drop(self.publish_ready_recovery_with_barrier(state, durable)?);
                 return Ok(());
             };
             if !self.can_spill_to_stage(&state, key.0) {
@@ -8002,7 +8521,7 @@ impl Shared {
     }
 
     fn drain(&self, closing: bool) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.flush_delete_batch(self.state.lock().unwrap())?;
         state.draining = true;
         state.space_error = None;
         self.changed.notify_all();
@@ -8049,7 +8568,7 @@ impl Shared {
         self.changed.notify_all();
         result?;
         self.flush_pending(&mut state, None, true)?;
-        state = self.publish_ready_recovery(state)?;
+        state = self.publish_ready_recovery_with_barrier(state, true)?;
         state = self.cleanup_empty_packs(state)?;
         self.clear_clean_cache(&mut state)?;
         if self.raid_mode == RaidMode::Raid5 {
@@ -8226,8 +8745,9 @@ impl Shared {
                 Ok(result) => return result,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if let Some(id) = activity.cancel_if_timed_out(self.backend.io_timeout()) {
-                        self.backend.mark_member_unresponsive(id as usize);
-                        return Err(member_timeout(id as usize, "USB metadata backup timed out"));
+                        let reason = "USB metadata backup timed out";
+                        self.backend.mark_member_unresponsive(id as usize, reason);
+                        return Err(member_timeout(id as usize, reason));
                     }
                     if let Err(error) = self.ensure_healthy() {
                         activity.cancel();
@@ -8242,13 +8762,24 @@ impl Shared {
     }
 
     fn run_metadata_backup(self: &Arc<Self>, snapshot: bool, retry: bool) {
+        // Do not let a snapshot/delta or log pruning overtake a durable tombstone.
+        // Keep this outside the timed I/O worker. A timeout faults the pool before
+        // removing the exclusion and the next deletion rechecks pool health.
+        let Ok(guard) = self.delete_backup_lock.try_lock() else {
+            return;
+        };
+        if self.state.lock().unwrap().delete_publication_pending {
+            return;
+        }
         let result = self.with_backup_timeout(move |shared| {
+            shared.ensure_healthy()?;
             use crate::meta_backup;
             let conn = meta_backup::open_metadata_writer(&shared.meta_dir)?;
             shared.publish_metadata_backup(&conn, snapshot, false, retry, |roots, mask| {
                 meta_backup::backup_meta_online_report(&conn, &shared.meta_dir, roots, mask)
             })
         });
+        drop(guard);
         let mut state = self.state.lock().unwrap();
         match result {
             Ok((snapshot, report)) => {
@@ -8378,6 +8909,7 @@ impl Shared {
         let result = (|| {
             let mut state = self.state.lock().unwrap();
             let mut pause = Duration::ZERO;
+            let mut rate_pause = None;
             let mut pause_started = Instant::now();
             let mut next_pack_tick = Instant::now();
             let pack_interval = if self.pack_short_grace {
@@ -8388,6 +8920,10 @@ impl Shared {
                 Duration::from_secs(1)
             };
             while !state.stop && !self.faulted.load(Ordering::Acquire) {
+                if state.delete_publication_pending && !self.batch_file_deletes {
+                    state = self.wait_for_change(state);
+                    continue;
+                }
                 if state.meta().deferred_since().is_some_and(|since| {
                     since.elapsed() >= META_BATCH_FLUSH_INTERVAL
                 }) {
@@ -8400,7 +8936,9 @@ impl Shared {
                         continue;
                     }
                 }
-                let metadata_delay = if !state.closing && !state.draining {
+                let metadata_delay = if !state.closing && !state.draining
+                    && !state.delete_publication_pending
+                {
                     self.metadata_backup_tick(&mut state, &mut metadata_worker)?;
                     let schedule = &state.metadata_backup;
                     let next = schedule
@@ -8429,7 +8967,8 @@ impl Shared {
                 }
                 state = self.publish_ready_recovery(state)?;
                 let paused = pause.saturating_sub(pause_started.elapsed());
-                if state.compacting.is_none() && state.destaged.is_empty()
+                if !state.delete_publication_pending
+                    && state.compacting.is_none() && state.destaged.is_empty()
                     && (state.draining || paused.is_zero())
                 {
                     state = self.compact_ready(state)?;
@@ -8438,6 +8977,7 @@ impl Shared {
                     }
                 }
                 if self.raid_mode == RaidMode::Raid5 && state.parity_reclaim_needed
+                    && !state.delete_publication_pending
                     && !state.parity_compacting && state.in_flight.is_empty()
                     && state.pending_parity.is_empty() && state.pending_deletes.is_empty()
                 {
@@ -8448,22 +8988,26 @@ impl Shared {
                     let urgent_stripes = (state.urgent || state.ram_waiters > 0) && !state.ram_dirty.is_empty();
                     let urgent_tails = state.urgent && !urgent_stripes;
                     let tail_pack_limit = (self.ram_cap / 8).max(self.stripe());
-                    if state.tail_waiters > 0
+                    if !state.delete_publication_pending && (state.tail_waiters > 0
                         || state.tail_cache.dirty_bytes() >= tail_pack_limit
                         || urgent_tails
-                        || (!urgent_stripes && Instant::now() >= next_pack_tick)
+                        || (!urgent_stripes && Instant::now() >= next_pack_tick))
                     {
                         let more;
                         (state, more) = self.maintain_packs(state)?;
                         next_pack_tick =
                             Instant::now() + if more { Duration::ZERO } else { pack_interval };
                     }
-                    let pack_delay = if urgent_stripes {
-                        pack_interval
+                    if state.delete_publication_pending {
+                        cold
                     } else {
-                        next_pack_tick.saturating_duration_since(Instant::now())
-                    };
-                    Some(cold.map_or(pack_delay, |delay| delay.min(pack_delay)))
+                        let pack_delay = if urgent_stripes {
+                            pack_interval
+                        } else {
+                            next_pack_tick.saturating_duration_since(Instant::now())
+                        };
+                        Some(cold.map_or(pack_delay, |delay| delay.min(pack_delay)))
+                    }
                 } else {
                     None
                 };
@@ -8471,10 +9015,11 @@ impl Shared {
                     break;
                 }
                 let force = state.draining;
-                let paused = pause.saturating_sub(pause_started.elapsed());
-                let (batch, delay) = if !state.draining && !state.urgent
-                    && state.ram_waiters == 0 && state.tail_waiters == 0 && !paused.is_zero()
-                {
+                let pause_elapsed = pause_started.elapsed();
+                let paused = pause.saturating_sub(pause_elapsed);
+                let waiting_for_pause = !state.draining && !state.urgent
+                    && state.ram_waiters == 0 && state.tail_waiters == 0 && !paused.is_zero();
+                let (batch, delay) = if waiting_for_pause {
                     (None, Some(paused))
                 } else {
                     self.select_batch(&mut state, force)?
@@ -8494,12 +9039,13 @@ impl Shared {
                     }
                 }
                 if let Some(batch) = batch {
-                    let background = !state.draining;
+                    let background = !batch.draining;
                     drop(state);
                     let started = Instant::now();
                     let result = self.transfer_batch(batch);
                     state = self.state.lock().unwrap();
                     pause_started = Instant::now();
+                    rate_pause = None;
                     pause = match result {
                         Ok(_) if !background || state.draining => {
                             state.space_error = None;
@@ -8515,6 +9061,7 @@ impl Shared {
                                 )
                                 .saturating_sub(started.elapsed())
                             };
+                            rate_pause = Some(rate_delay);
                             rate_delay.saturating_add(self.cooldown)
                         }
                         Err(PoolError::OutOfSpace(error)) => {
@@ -8542,6 +9089,14 @@ impl Shared {
                     )
                     .min()
                 {
+                    if let Some(rate) = rate_pause.filter(|_| waiting_for_pause) {
+                        let rate_wait = delay.min(rate.saturating_sub(pause_elapsed));
+                        let cooldown_wait = delay.saturating_sub(rate_wait);
+                        self.costs.destage_rate_wait_requested_us
+                            .fetch_add(duration_us(rate_wait), Ordering::Relaxed);
+                        self.costs.destage_cooldown_wait_requested_us
+                            .fetch_add(duration_us(cooldown_wait), Ordering::Relaxed);
+                    }
                     state = self.changed.wait_timeout(state, delay).unwrap().0;
                 } else {
                     state = self.wait_for_change(state);
@@ -8559,7 +9114,7 @@ impl Shared {
         let mut state = self.state.lock().unwrap();
         state.compacting = None;
         if let Err(err) = result {
-            self.backend.mark_faulted();
+            self.backend.mark_faulted_with_error(&err);
             state.worker_error = Some(err);
         }
         self.changed.notify_all();
@@ -8677,7 +9232,12 @@ impl Shared {
         let mut publish = false;
         let seed_location = state.dirty[&(id, first)].location;
         let bucket = state.dirty_scheduler.files[&id].class.bucket(seed_location).unwrap();
-        let limit = DESTAGE_BATCH_STRIPES.min((DESTAGE_BATCH_BYTES / size).max(1));
+        let (max_bytes, max_stripes) = if file.is_none() {
+            (self.destage_batch_bytes, self.destage_batch_stripes)
+        } else {
+            (DESTAGE_BATCH_BYTES, DESTAGE_BATCH_STRIPES)
+        };
+        let limit = max_stripes.min((max_bytes / size).max(1));
         for (&key, entry) in state.dirty.range((id, first)..=(id, u64::MAX)).take(limit) {
             if entry.location != seed_location || key.1 - first != items.len() as u64
                 || !eligibility(bucket, entry.dirty_since).0
@@ -8720,6 +9280,7 @@ impl Shared {
         let adaptive_state = state.compress_state(&entry, extension_skip);
         Ok((
             Some(DestageBatch {
+                draining: state.draining,
                 items,
                 data,
                 hint,
@@ -8811,11 +9372,15 @@ impl Shared {
         let mut adaptive_state = batch.adaptive_state;
         let transferred = (|| {
             let len = batch.items.len() * self.stripe() as usize;
+            let started = Instant::now();
             let encoded = self.encode_destage(
                 &batch.data[..len],
                 batch.extension_skip,
                 &mut adaptive_state,
-            )?;
+            );
+            self.costs.destage_compression_us
+                .fetch_add(duration_us(started.elapsed()), Ordering::Relaxed);
+            let encoded = encoded?;
             self.append_stripes(
                 id,
                 &batch.hint,
@@ -8826,6 +9391,7 @@ impl Shared {
                     .zip(&encoded)
                     .zip(batch.data[..len].chunks_exact(self.stripe() as usize))
                     .map(|((item, (codec, data)), plain)| (item.key.1, *codec, data.as_ref(), plain)),
+                self.mode == CacheMode::WriteBack,
             )
         })();
         {
@@ -8838,6 +9404,8 @@ impl Shared {
         // Keep the SSD copy and its SQLite entry until the USB copy is durable.
         let mut state = self.state.lock().unwrap();
         in_flight.clear(&mut state);
+        state.stats.destage_batches += 1;
+        state.stats.destage_drain_batches += u64::from(batch.draining);
         if !state.commit_failed {
             state.stats.destaged_bytes += batch.items.len() as u64 * self.stripe();
             let mut accepted = 0;
@@ -8852,7 +9420,7 @@ impl Shared {
                 {
                     let (completed, ram_data) = state.remove_dirty(key);
                     state.pending_stripes.remove(&key);
-                    state.destaged.insert(key);
+                    state.destaged.insert(key, true);
                     if completed.location == DirtyLocation::Stage {
                         let stripe = self.stripe();
                         state.stage.invalidate_verified_range(
@@ -8881,6 +9449,8 @@ impl Shared {
                     state.queue_compaction(id, extent);
                 }
             }
+            state.stats.destage_superseded_bytes +=
+                (batch.items.len() - accepted) as u64 * self.stripe();
             appended.parity.retain(|group| {
                 group.stripes.iter().any(|(key, extent)| state.pending_extents.get(key) == Some(extent))
             });
@@ -8916,7 +9486,7 @@ impl Shared {
 
     fn commit_destaged(&self, state: &mut State) -> Result<()> {
         self.update_stage_bypass(state);
-        let completed: Vec<_> = state.destaged.iter().copied().collect();
+        let completed: Vec<_> = state.destaged.keys().copied().collect();
         if completed.is_empty() {
             state.reclaim_at = None;
             return Ok(());
@@ -8950,6 +9520,11 @@ impl Shared {
             }
             let removed: Vec<_> = state.destaged_stage.keys().copied().collect();
             state.meta_mut().publish_cache(&entries, &[], &removed, &extents, &groups, &unpacked, &[])?;
+            let mut committed = 0;
+            for count_on_publish in state.destaged.values_mut() {
+                committed += u64::from(std::mem::take(count_on_publish));
+            }
+            state.stats.destage_committed_bytes += committed * self.stripe();
             for id in files {
                 state.publish_data_change(id);
             }
@@ -8984,7 +9559,7 @@ impl Shared {
         mut state: MutexGuard<'a, State>,
     ) -> Result<MutexGuard<'a, State>> {
         // Do not trim or replace shards while an append has unpublished offsets.
-        while state.in_flight.is_empty() {
+        while state.in_flight.is_empty() && !state.delete_publication_pending {
             let Some(((id, disk), end_hint)) = state.compact.pop_first() else {
                 break;
             };
@@ -9188,7 +9763,7 @@ impl Shared {
                 .and_then(|()| self.backend.install_compact(id, disk, len));
             if let Err(err) = installed {
                 state.compaction_failed = Some(id);
-                self.backend.mark_faulted();
+                self.backend.mark_faulted_with_error(&err);
                 return Err(err);
             }
             state.publish_data_change(id);
@@ -9256,6 +9831,7 @@ impl WriteBuffer {
 }
 
 struct DestageBatch {
+    draining: bool,
     hint: FileHint,
     first_gen: u64,
     items: Vec<DestageStripe>,
@@ -9906,7 +10482,12 @@ mod tests {
         pool.write_at(id, 0, &vec![1; SIZE]).unwrap();
         let batch = snapshot_batch(&pool);
         thread::scope(|scope| {
-            let delete = scope.spawn(|| pool.delete_path("deleted"));
+            // Namespace removal can return before the dispatched batch does.
+            // The physical cleanup barrier must wait for that batch.
+            let delete = scope.spawn(|| {
+                pool.delete_path("deleted")?;
+                pool.drain_cache()
+            });
             let deadline = Instant::now() + Duration::from_secs(5);
             while pool.stat_id(id).is_ok() && Instant::now() < deadline {
                 thread::yield_now();
@@ -9917,6 +10498,8 @@ mod tests {
             delete.join().unwrap().unwrap();
             assert!(pending_delete && already_removed);
         });
+        assert!(matches!(pool.stat_id(id), Err(PoolError::NotFound)));
+        assert_eq!(pool.stats().destage_superseded_bytes, SIZE as u64);
         assert!(!crate::io::shard_path(&pool.members[0].1, id).exists());
         assert!(!stage::path(&pool.shared.meta_dir, id).exists());
         assert_eq!(pool.stats().pending_dirty_stripes, 0);
@@ -10151,5 +10734,43 @@ mod tests {
             "shutdown took {shutdown_elapsed:?} while interrupting a {pending_pause:?} pause"
         );
         write_in_flight.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn can_delete_path_rejects_read_only_and_faulted_pools() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [dir.path().join("member")];
+        PoolEngine::init(
+            &roots,
+            PoolInitOptions {
+                stripe_size: SIZE,
+                cache_mode: CacheMode::WriteThrough,
+                reserve_percent: 0,
+                meta_dir: Some(dir.path().join("ssd")),
+                ..PoolInitOptions::default()
+            },
+        )
+        .unwrap();
+
+        let pool = PoolEngine::open(&roots).unwrap();
+        pool.create_file("target.txt", 0).unwrap();
+        pool.can_delete_path("target.txt").unwrap();
+        pool.shared.backend.mark_faulted();
+        assert!(matches!(
+            pool.can_delete_path("target.txt"),
+            Err(PoolError::PoolFaulted(_))
+        ));
+        pool.shutdown_with_mode(false).unwrap();
+
+        let ro_pool = PoolEngine::open_with_options(
+            &roots,
+            PoolOpenOptions::default().with_read_only(true),
+        )
+        .unwrap();
+        assert!(matches!(
+            ro_pool.can_delete_path("target.txt"),
+            Err(PoolError::InvalidPoolState(_))
+        ));
+        ro_pool.shutdown_with_mode(false).unwrap();
     }
 }

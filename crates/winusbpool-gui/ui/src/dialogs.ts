@@ -377,9 +377,18 @@ function describeReport(report: DataReport): string {
     ${report.sample_entries.length ? `<div class="small muted path">${html(report.sample_entries.join(' · '))}</div>` : ''}</div>`;
 }
 
+function partitionDescription(v: Volume): string {
+  return v.disk_number != null && v.partition_number != null && v.disk_partition_count >= 2
+    ? t('디스크 {disk} · 파티션 {partition}', 'Disk {disk} · Partition {partition}')
+      .replace('{disk}', String(v.disk_number))
+      .replace('{partition}', String(v.partition_number))
+    : '';
+}
+
 function targetDescription(v: Volume): string {
+  const partition = partitionDescription(v);
   return `<strong>${html(volumeName(v))}</strong>
-    <div class="small muted path">${html(volumePaths(v).join(' · ') || v.volume_guid)} · ${html(v.filesystem)} · ${size(v.total_bytes)}</div>`;
+    <div class="small muted path">${html(volumePaths(v).join(' · ') || v.volume_guid)} · ${html(v.filesystem)} · ${size(v.total_bytes)}${partition ? ` · ${html(partition)}` : ''}</div>`;
 }
 
 async function inspectRaw(v: Volume, jobId?: string): Promise<DataReport> {
@@ -700,16 +709,20 @@ export async function mergeDiskDialog(diskNumber: number, diskVolumes: Volume[],
 }
 
 function mergeDiskHint(volumes: Volume[]): string {
-  return volumes.some(v => v.can_merge_disk_format)
-    ? `<p class="small muted">${t('파티션이 여러 개로 나뉜 USB는 USB 볼륨 화면에서 하나로 합쳐 포맷한 뒤 선택할 수 있어요.',
-      'To select a USB device with multiple partitions, merge and format it as a single volume on the USB volumes screen.')}</p>`
+  return volumes.some(v => v.disk_partition_count >= 2 || v.can_merge_disk_format)
+    ? `<p class="small muted">${t('파티션이 여러 개로 나뉜 USB에서도 각 데이터 파티션을 개별적으로 선택할 수 있어요. 전체를 하나로 합치려면 USB 볼륨 화면에서 병합 포맷을 사용하세요.',
+      'On a USB device with multiple partitions, you can select individual data partitions directly. To combine the whole drive into one volume, use merge and format on the USB volumes screen.')}</p>`
     : '';
 }
 
 export function chooseVolume(volumes: Volume[], choose: (volume: Volume) => Promise<void>): void {
   const available = volumes.filter(formattable);
   const picker = available.length ? field(t('대상 USB', 'Target USB'), select('volume',
-    available.map(v => choice(v.volume_guid, volumeName(v) + ' · ' + size(v.total_bytes), '')).join('')))
+    available.map(v => {
+      const partition = partitionDescription(v);
+      const label = `${volumeName(v)} · ${size(v.total_bytes)}${partition ? ` · ${partition}` : ''}`;
+      return choice(v.volume_guid, label, '');
+    }).join('')))
     : empty(t('풀에 추가할 수 있는 USB가 없어요.', 'No USB volumes are available to add.'));
   show(t('추가할 USB 선택', 'Choose a USB volume'), picker + mergeDiskHint(volumes),
     available.length ? submitButton(t('데이터 검사', 'Inspect existing data')) : '', async values => {
@@ -1136,14 +1149,16 @@ export function reviewPool(values: FormData, cfg: Config, volumes: Volume[], ref
       'Select at least 2 USB volumes on different disks for RAID 5.'));
   }
   if (!chosen.length) throw new Error(t('USB를 한 대 이상 선택해 주세요.', 'Select at least one USB volume.'));
-  const disks = new Set<number>();
-  for (const { disk_number } of chosen) {
-    if (disk_number == null) continue;
-    if (disks.has(disk_number)) {
-      throw new Error(t(`디스크 ${disk_number}의 볼륨을 두 개 이상 선택했어요. 물리 디스크마다 볼륨을 하나만 선택해 주세요.`,
-        `You selected multiple volumes on disk ${disk_number}. Select one volume per physical disk.`));
+  if (raidMode === 'raid5') {
+    const disks = new Set<number>();
+    for (const { disk_number } of chosen) {
+      if (disk_number == null) continue;
+      if (disks.has(disk_number)) {
+        throw new Error(t(`디스크 ${disk_number}의 볼륨을 두 개 이상 선택했어요. 물리 디스크마다 볼륨을 하나만 선택해 주세요.`,
+          `You selected multiple volumes on disk ${disk_number}. Select one volume per physical disk.`));
+      }
+      disks.add(disk_number);
     }
-    disks.add(disk_number);
   }
   const name = str(values, 'name');
   const drive_letter = str(values, 'letter');

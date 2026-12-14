@@ -22,7 +22,7 @@ use crate::{
     config::{GuiConfig, RegisteredPool},
     fallible,
     i18n::t,
-    log::{log, Level, LogEntry},
+    log::{dump_io_flight_log, log, Level, LogEntry},
     tray, Result,
 };
 
@@ -50,9 +50,11 @@ pub struct ActiveMount {
     pub host: MountedPool,
     pub engine: Arc<PoolEngine>,
     pub mount_point: String,
+    pub member_labels: Arc<BTreeMap<u32, String>>,
     pub previous: PoolStatsSnapshot,
     pub sampled_at: Instant,
     pub fault_reported: bool,
+    pub core_fault_dumped: bool,
 }
 
 pub struct AppState {
@@ -454,6 +456,7 @@ struct Telemetry {
     hot_tier_bytes: u64,
     hot_files_count: u64,
     compression_saved_bytes: u64,
+    compressed_original_bytes: u64,
     faulted: bool,
     space: Option<SpaceSnapshot>,
 }
@@ -489,15 +492,15 @@ fn telemetry_rates(
 
 fn sample_space(
     is_faulted: impl Fn() -> bool,
-    volume_space: impl FnOnce() -> Option<VolumeSpace>,
-) -> (Option<SpaceSnapshot>, bool) {
-    let already_faulted = is_faulted();
-    if already_faulted {
-        return (None, true);
+    volume_space: impl FnOnce() -> usbpool_core::Result<VolumeSpace>,
+) -> (Option<SpaceSnapshot>, bool, Option<String>) {
+    if is_faulted() {
+        return (None, true, None);
     }
-    let space = volume_space().map(SpaceSnapshot::from);
-    let faulted = is_faulted() || space.is_none();
-    (space, faulted)
+    match volume_space() {
+        Ok(space) => (Some(SpaceSnapshot::from(space)), is_faulted(), None),
+        Err(error) => (None, true, Some(error.to_string())),
+    }
 }
 
 fn sample(app: &AppHandle) {
@@ -510,9 +513,11 @@ fn sample(app: &AppHandle) {
         .collect();
     for (pool_id, engine) in engines {
         let now = Instant::now();
-        let stats = engine.stats();
-        let (space, faulted) =
-            sample_space(|| engine.is_faulted(), || engine.volume_space().ok());
+        let stats = engine.stats_snapshot(std::time::Duration::from_secs(10));
+        let (space, faulted, space_error) = sample_space(
+            || engine.is_faulted(),
+            || engine.volume_space_snapshot(std::time::Duration::from_secs(5)),
+        );
         let mut mounts = state.mounts.lock_recover();
         let Some(active) = mounts
             .get_mut(&pool_id)
@@ -542,23 +547,42 @@ fn sample(app: &AppHandle) {
             hot_tier_bytes: stats.hot_tier_bytes,
             hot_files_count: stats.hot_files_count,
             compression_saved_bytes: stats
-                .logical_usb_bytes
-                .saturating_sub(stats.physical_usb_bytes),
+                .compressed_original_bytes
+                .saturating_sub(stats.compressed_physical_bytes),
+            compressed_original_bytes: stats.compressed_original_bytes,
             faulted,
             space,
         };
+        let core_faulted = engine.is_faulted();
         let notify = faulted && !active.fault_reported;
+        let dump_flight = notify || (core_faulted && !active.core_fault_dumped);
+        let member_labels = notify.then(|| Arc::clone(&active.member_labels));
         active.fault_reported = faulted;
+        if core_faulted && dump_flight {
+            active.core_fault_dumped = true;
+        }
         active.previous = stats;
         active.sampled_at = now;
         drop(mounts);
-        if notify {
-            log(
-                app,
-                Level::Error,
-                t("풀 I/O 오류가 발생했어요.", "Pool I/O error."),
-            );
-            let _ = app.emit("pool://fault", &pool_id);
+        if member_labels.is_some() || dump_flight {
+            let name = state.pool(&pool_id).map_or_else(|_| pool_id.clone(), |pool| pool.name);
+            if let Some(member_labels) = member_labels {
+                let fault = core_faulted.then(|| engine.last_fault()).flatten();
+                let cause = commands::pool_fault_message(
+                    fault,
+                    space_error.unwrap_or_else(commands::generic_pool_fault),
+                    &member_labels,
+                );
+                let message = format!("{name} · {cause}");
+                log(app, Level::Error, &message);
+                let _ = app.emit("pool://fault", serde_json::json!({ "pool_id": pool_id, "message": message }));
+            }
+            if dump_flight {
+                let snapshot = engine.io_flight_snapshot().format_text();
+                if let Some(path) = dump_io_flight_log(app, &name, &snapshot) {
+                    log(app, Level::Info, format!("{name} · I/O 상세 로그 저장: {}", path.display()));
+                }
+            }
         }
         let _ = app.emit("pool://telemetry", data);
     }
@@ -652,9 +676,10 @@ mod tests {
 
     #[test]
     fn telemetry_skips_space_probe_for_already_faulted_pool() {
-        let (space, faulted) = sample_space(|| true, || panic!("faulted pool was probed"));
+        let (space, faulted, error) = sample_space(|| true, || panic!("faulted pool was probed"));
         assert!(space.is_none());
         assert!(faulted);
+        assert!(error.is_none());
     }
 
     #[test]

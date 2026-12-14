@@ -1,4 +1,117 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Duration;
+
+pub(crate) fn duration_us(duration: Duration) -> u64 {
+    duration.as_micros().min(u128::from(u64::MAX)) as u64
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TimedCount {
+    total_us: AtomicU64,
+    count: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TimedCountSnapshot {
+    pub total_us: u64,
+    pub count: u64,
+}
+
+impl TimedCount {
+    pub(crate) fn record(&self, elapsed: Duration) {
+        self.total_us.fetch_add(duration_us(elapsed), Relaxed);
+        self.count.fetch_add(1, Relaxed);
+    }
+
+    fn snapshot(&self) -> TimedCountSnapshot {
+        TimedCountSnapshot {
+            total_us: self.total_us.load(Relaxed),
+            count: self.count.load(Relaxed),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct MetadataCostStats {
+    pub commit: TimedCount,
+    pub commit_full_path: TimedCount,
+    pub checkpoint_passive: TimedCount,
+    pub checkpoint_truncate: TimedCount,
+    pub save_undo_bytes: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MetadataCostStatsSnapshot {
+    /// Successful MetaStore commit helper transactions, from BEGIN through COMMIT.
+    pub commit: TimedCountSnapshot,
+    /// Subset invoked by commit_full, excluding synchronous PRAGMA changes.
+    /// Other transactions can also use SQLite synchronous=FULL.
+    pub commit_full_path: TimedCountSnapshot,
+    /// PASSIVE PRAGMA attempts, including busy, partial and failed checkpoints.
+    pub checkpoint_passive: TimedCountSnapshot,
+    /// TRUNCATE PRAGMA attempts in sync, including busy and failed checkpoints.
+    pub checkpoint_truncate: TimedCountSnapshot,
+    /// Payload bytes passed to successful save_undo calls.
+    pub save_undo_bytes: u64,
+}
+
+impl MetadataCostStats {
+    pub(crate) fn snapshot(&self) -> MetadataCostStatsSnapshot {
+        MetadataCostStatsSnapshot {
+            commit: self.commit.snapshot(),
+            commit_full_path: self.commit_full_path.snapshot(),
+            checkpoint_passive: self.checkpoint_passive.snapshot(),
+            checkpoint_truncate: self.checkpoint_truncate.snapshot(),
+            save_undo_bytes: self.save_undo_bytes.load(Relaxed),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PoolCostStats {
+    pub state_lock: TimedCount,
+    pub destage_compression_us: AtomicU64,
+    pub parity_prepare_us: AtomicU64,
+    pub recovery_replication_wait_us: AtomicU64,
+    pub recovery_replication_input_frames: AtomicU64,
+    pub destage_rate_wait_requested_us: AtomicU64,
+    pub destage_cooldown_wait_requested_us: AtomicU64,
+}
+
+/// Cumulative costs for this pool instance. Counters are read independently.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PoolCostStatsSnapshot {
+    pub metadata: MetadataCostStatsSnapshot,
+    /// State mutex acquisitions through lock_open, including lock_write calls.
+    pub state_lock: TimedCountSnapshot,
+    /// Time in transfer_batch's encoder, including raw and zero-stripe handling.
+    pub destage_compression_us: u64,
+    /// XOR and parity frame preparation for all append_stripes callers.
+    pub parity_prepare_us: u64,
+    /// Caller wall time for dispatching and awaiting recovery log replication.
+    pub recovery_replication_wait_us: u64,
+    /// Frames submitted for replication, counted once per call across members.
+    pub recovery_replication_input_frames: u64,
+    /// Rate-limit portion of the destager's requested wait timeouts.
+    pub destage_rate_wait_requested_us: u64,
+    /// Cooldown portion of the destager's requested wait timeouts.
+    pub destage_cooldown_wait_requested_us: u64,
+}
+
+impl PoolCostStats {
+    pub(crate) fn snapshot(&self, metadata: MetadataCostStatsSnapshot) -> PoolCostStatsSnapshot {
+        PoolCostStatsSnapshot {
+            metadata,
+            state_lock: self.state_lock.snapshot(),
+            destage_compression_us: self.destage_compression_us.load(Relaxed),
+            parity_prepare_us: self.parity_prepare_us.load(Relaxed),
+            recovery_replication_wait_us: self.recovery_replication_wait_us.load(Relaxed),
+            recovery_replication_input_frames: self.recovery_replication_input_frames.load(Relaxed),
+            destage_rate_wait_requested_us: self.destage_rate_wait_requested_us.load(Relaxed),
+            destage_cooldown_wait_requested_us: self.destage_cooldown_wait_requested_us.load(Relaxed),
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct DiskStats {
@@ -6,6 +119,12 @@ pub struct DiskStats {
     pub bytes_written: AtomicU64,
     pub read_ops: AtomicU64,
     pub write_ops: AtomicU64,
+    pub shard_write_us: AtomicU64,
+    pub shard_sync_us: AtomicU64,
+    pub shard_sync_count: AtomicU64,
+    pub parity_write_us: AtomicU64,
+    pub parity_sync_us: AtomicU64,
+    pub parity_sync_count: AtomicU64,
     pub write_latency_ewma_us: AtomicU64,
     pub read_latency_ewma_us: AtomicU64,
     pub write_throughput_ewma_bps: AtomicU64,
@@ -19,6 +138,16 @@ pub struct DiskStatsSnapshot {
     pub bytes_written: u64,
     pub read_ops: u64,
     pub write_ops: u64,
+    /// Cumulative microseconds spent in successful shard file writes.
+    pub shard_write_us: u64,
+    /// Cumulative microseconds spent in successful shard file syncs.
+    pub shard_sync_us: u64,
+    pub shard_sync_count: u64,
+    /// Cumulative microseconds spent in successful parity batch frame writes.
+    pub parity_write_us: u64,
+    /// Cumulative microseconds spent in successful parity batch file syncs.
+    pub parity_sync_us: u64,
+    pub parity_sync_count: u64,
     pub write_latency_ewma_us: u64,
     pub read_latency_ewma_us: u64,
     pub write_throughput_ewma_bps: u64,
@@ -101,6 +230,7 @@ pub struct PoolStats {
 
 #[derive(Clone, Debug, Default, Eq)]
 pub struct PoolStatsSnapshot {
+    pub costs: PoolCostStatsSnapshot,
     pub disks: Vec<DiskStatsSnapshot>,
     pub compression: CompressionStatsSnapshot,
     pub tail_bytes_read: u64,
@@ -122,6 +252,14 @@ pub struct PoolStatsSnapshot {
     /// Logical bytes accepted from filesystem clients through pool writes.
     pub client_bytes_written: u64,
     pub destaged_bytes: u64,
+    /// Destage batches successfully transferred to USB.
+    pub destage_batches: u64,
+    /// Successfully transferred batches selected during drain.
+    pub destage_drain_batches: u64,
+    /// Logical stripe bytes whose USB mappings were committed in SQLite.
+    pub destage_committed_bytes: u64,
+    /// Transferred logical stripe bytes excluded from commit, such as stale generations.
+    pub destage_superseded_bytes: u64,
     pub ram_cache_cap_bytes: u64,
     pub ram_dirty_bytes: u64,
     pub ram_clean_bytes: u64,
@@ -136,6 +274,12 @@ pub struct PoolStatsSnapshot {
     pub pending_stage_bytes: u64,
     pub clean_cache_bytes: u64,
     pub clean_cache_hits: u64,
+    /// Single-stripe clean stage reads accepted after rechecking State.
+    pub unlocked_clean_read_count: u64,
+    /// Total time outside State for accepted reads, including SSD I/O and CRC.
+    pub unlocked_clean_read_us: u64,
+    /// Attempts that returned to the locked read path.
+    pub unlocked_clean_read_retries: u64,
     pub pending_dirty_stripes: u64,
     pub logical_usb_bytes: u64,
     /// Active stripe and single-copy pack payload bytes used for compression metrics.
@@ -154,6 +298,8 @@ pub struct PoolStatsSnapshot {
     pub allocated_usb_bytes: u64,
     /// Compatibility alias for `active_protected_usb_bytes` in pool engine stats.
     pub physical_usb_bytes: u64,
+    pub compressed_original_bytes: u64,
+    pub compressed_physical_bytes: u64,
     pub zero_stripes_skipped: u64,
     pub incompressible_files_skipped: u64,
     pub hot_files_count: u64,
@@ -183,6 +329,7 @@ impl PartialEq for PoolStatsSnapshot {
             }};
         }
         compare!(
+            costs,
             disks,
             compression,
             tail_bytes_read,
@@ -197,6 +344,10 @@ impl PartialEq for PoolStatsSnapshot {
             client_bytes_read,
             client_bytes_written,
             destaged_bytes,
+            destage_batches,
+            destage_drain_batches,
+            destage_committed_bytes,
+            destage_superseded_bytes,
             ram_cache_cap_bytes,
             ram_dirty_bytes,
             ram_clean_bytes,
@@ -210,6 +361,9 @@ impl PartialEq for PoolStatsSnapshot {
             pending_stage_bytes,
             clean_cache_bytes,
             clean_cache_hits,
+            unlocked_clean_read_count,
+            unlocked_clean_read_us,
+            unlocked_clean_read_retries,
             pending_dirty_stripes,
             logical_usb_bytes,
             payload_usb_bytes,
@@ -220,6 +374,8 @@ impl PartialEq for PoolStatsSnapshot {
             pending_reclaim_usb_bytes,
             allocated_usb_bytes,
             physical_usb_bytes,
+            compressed_original_bytes,
+            compressed_physical_bytes,
             zero_stripes_skipped,
             incompressible_files_skipped,
             hot_files_count,
@@ -314,6 +470,12 @@ impl PoolStats {
                     bytes_written: disk.bytes_written.load(Relaxed),
                     read_ops: disk.read_ops.load(Relaxed),
                     write_ops: disk.write_ops.load(Relaxed),
+                    shard_write_us: disk.shard_write_us.load(Relaxed),
+                    shard_sync_us: disk.shard_sync_us.load(Relaxed),
+                    shard_sync_count: disk.shard_sync_count.load(Relaxed),
+                    parity_write_us: disk.parity_write_us.load(Relaxed),
+                    parity_sync_us: disk.parity_sync_us.load(Relaxed),
+                    parity_sync_count: disk.parity_sync_count.load(Relaxed),
                     write_latency_ewma_us: disk.write_latency_ewma_us.load(Relaxed),
                     read_latency_ewma_us: disk.read_latency_ewma_us.load(Relaxed),
                     write_throughput_ewma_bps: disk.write_throughput_ewma_bps.load(Relaxed),

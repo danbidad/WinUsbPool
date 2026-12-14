@@ -1,6 +1,7 @@
 //! Per-member blocking I/O workers and shard storage.
 
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroUsize;
@@ -11,7 +12,7 @@ use std::sync::{
 };
 use std::thread::{self, JoinHandle};
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lru::LruCache;
 
@@ -39,9 +40,539 @@ pub trait DiskBackend: Send + Sync {
     fn shutdown(&self) -> Result<()>;
 }
 
+/// The first error that caused an open pool to become faulted.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PoolFaultInfo {
+    pub member_id: Option<u32>,
+    pub reason: String,
+}
+
+impl PoolFaultInfo {
+    pub(crate) fn from_error(error: &PoolError) -> Self {
+        let (member_id, reason) = match error {
+            PoolError::MemberDisconnected { member_index, source } => {
+                (Some(*member_index as u32), source.to_string())
+            }
+            PoolError::Io(source) => source
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<MemberIoError>())
+                .map_or_else(
+                    || (None, source.to_string()),
+                    |context| (Some(context.id as u32), context.source.to_string()),
+                ),
+            _ => (None, error.to_string()),
+        };
+        Self { member_id, reason }
+    }
+}
+
 const HANDLE_CACHE_SIZE: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 pub const DEFAULT_MAX_CONSECUTIVE_REALTIME: usize = 4;
 pub const DEFAULT_MAX_BACKGROUND_WAIT: Duration = Duration::from_millis(25);
+pub const UNPOWERED_HUB_MAX_CONCURRENT_WRITES: usize = 2;
+pub const DEFAULT_IO_FLIGHT_CAPACITY: usize = 65_536;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoTracePhase {
+    Enqueue,
+    HubWaitStart,
+    HubWaitDone,
+    Start,
+    Done,
+    Retry,
+    Error,
+    Timeout,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IoTraceEvent {
+    pub seq: u64,
+    pub unix_ms: u64,
+    pub member_id: usize,
+    pub hub_id: Option<u32>,
+    pub phase: IoTracePhase,
+    pub priority: &'static str,
+    pub op: &'static str,
+    pub file_id: Option<u64>,
+    pub offset: Option<u64>,
+    pub bytes: usize,
+    pub op_count: usize,
+    pub sync: bool,
+    pub pending_ops: usize,
+    pub queue_wait_ms: u64,
+    pub hub_wait_ms: u64,
+    pub throttle_ms: u64,
+    pub io_ms: u64,
+    pub active_members_mask: u64,
+    pub hub_active_members_mask: u64,
+    pub detail: Option<String>,
+}
+
+impl IoTraceEvent {
+    fn new(member_id: usize, hub_id: Option<u32>) -> Self {
+        Self {
+            seq: 0,
+            unix_ms: 0,
+            member_id,
+            hub_id,
+            phase: IoTracePhase::Enqueue,
+            priority: "bg",
+            op: "other",
+            file_id: None,
+            offset: None,
+            bytes: 0,
+            op_count: 0,
+            sync: false,
+            pending_ops: 0,
+            queue_wait_ms: 0,
+            hub_wait_ms: 0,
+            throttle_ms: 0,
+            io_ms: 0,
+            active_members_mask: 0,
+            hub_active_members_mask: 0,
+            detail: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InFlightIoSnapshot {
+    pub member_id: usize,
+    pub hub_id: Option<u32>,
+    pub priority: &'static str,
+    pub op: &'static str,
+    pub file_id: Option<u64>,
+    pub offset: Option<u64>,
+    pub bytes: usize,
+    pub op_count: usize,
+    pub sync: bool,
+    pub started_unix_ms: u64,
+    pub elapsed_ms: u64,
+    pub queue_wait_ms: u64,
+    pub hub_wait_ms: u64,
+    pub throttle_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IoFlightSnapshot {
+    pub captured_unix_ms: u64,
+    pub fault_reason: Option<String>,
+    pub in_flight: Vec<InFlightIoSnapshot>,
+    pub events: Vec<IoTraceEvent>,
+}
+
+#[derive(Default)]
+struct IoMemberSummary {
+    completed: usize,
+    completed_jobs: usize,
+    errors: usize,
+    timeouts: usize,
+    io_total_ms: u128,
+    io_max_ms: u64,
+    hub_max_ms: u64,
+    queue_max_ms: u64,
+    read_bytes: u128,
+    write_bytes: u128,
+}
+
+impl IoFlightSnapshot {
+    pub fn format_text(&self) -> String {
+        let mut output = String::new();
+        let _ = writeln!(
+            output,
+            "capture_unix_ms={} (UTC) fault={:?} events={}",
+            self.captured_unix_ms,
+            self.fault_reason,
+            self.events.len()
+        );
+        output.push_str("\n[IN-FLIGHT AT FAULT]\n");
+        for io in &self.in_flight {
+            let _ = writeln!(output,
+                "member={} hub={:?} priority={} op={} file_id={:?} offset={:?} bytes={} op_count={} sync={} started_unix_ms={} elapsed_ms={} q_ms={} hub_ms={} thr_ms={}",
+                io.member_id, io.hub_id, io.priority, io.op, io.file_id, io.offset, io.bytes,
+                io.op_count, io.sync, io.started_unix_ms, io.elapsed_ms, io.queue_wait_ms,
+                io.hub_wait_ms, io.throttle_ms);
+        }
+        if self.in_flight.is_empty() {
+            output.push_str("(none)\n");
+        }
+
+        let mut summaries = BTreeMap::<usize, IoMemberSummary>::new();
+        for event in &self.events {
+            let summary = summaries.entry(event.member_id).or_default();
+            summary.io_max_ms = summary.io_max_ms.max(event.io_ms);
+            summary.hub_max_ms = summary.hub_max_ms.max(event.hub_wait_ms);
+            summary.queue_max_ms = summary.queue_max_ms.max(event.queue_wait_ms);
+            match event.phase {
+                IoTracePhase::Done => {
+                    summary.completed += event.op_count;
+                    summary.completed_jobs += 1;
+                    summary.io_total_ms += u128::from(event.io_ms);
+                    match event.op {
+                        "read" | "pack_read" | "parity_read" => {
+                            summary.read_bytes += event.bytes as u128
+                        }
+                        "write"
+                        | "pack_write"
+                        | "parity_append"
+                        | "parity_append_batch"
+                        | "parity_compact" => {
+                            summary.write_bytes += event.bytes as u128;
+                        }
+                        "compact" => {
+                            summary.read_bytes += event.bytes as u128;
+                            summary.write_bytes += event.bytes as u128;
+                        }
+                        _ => {}
+                    }
+                }
+                IoTracePhase::Error => summary.errors += 1,
+                IoTracePhase::Timeout => summary.timeouts += 1,
+                _ => {}
+            }
+        }
+        output.push_str("\n[MEMBER SUMMARY]\n");
+        for (id, summary) in summaries {
+            let _ = writeln!(output,
+                "member={id} completed_ops={} errors={} timeouts={} avg_io_ms={} max_io_ms={} max_hub_wait_ms={} max_queue_wait_ms={} read_bytes={} write_bytes={}",
+                summary.completed, summary.errors, summary.timeouts,
+                summary.io_total_ms / summary.completed_jobs.max(1) as u128, summary.io_max_ms,
+                summary.hub_max_ms, summary.queue_max_ms, summary.read_bytes, summary.write_bytes);
+        }
+
+        output.push_str("\n[RECENT EVENTS]\n");
+        for event in &self.events {
+            let _ = write!(output,
+                "seq={} unix_ms={} member={} hub={:?} phase={:?} priority={} op={} file_id={:?} offset={:?} bytes={} op_count={} sync={} pending={} q_ms={} hub_ms={} thr_ms={} io_ms={} active=",
+                event.seq, event.unix_ms, event.member_id, event.hub_id, event.phase, event.priority,
+                event.op, event.file_id, event.offset, event.bytes, event.op_count, event.sync,
+                event.pending_ops, event.queue_wait_ms, event.hub_wait_ms, event.throttle_ms, event.io_ms);
+            format_member_mask(&mut output, event.active_members_mask);
+            output.push_str(" hub_active=");
+            format_member_mask(&mut output, event.hub_active_members_mask);
+            let _ = writeln!(output, " detail={:?}", event.detail);
+        }
+        output
+    }
+}
+
+fn format_member_mask(output: &mut String, mut mask: u64) {
+    output.push('[');
+    while mask != 0 {
+        let _ = write!(output, "m{}", mask.trailing_zeros());
+        mask &= mask - 1;
+        if mask != 0 {
+            output.push(',');
+        }
+    }
+    output.push(']');
+}
+
+fn milliseconds(duration: Duration) -> u64 {
+    duration.as_millis().min(u64::MAX.into()) as u64
+}
+
+fn unix_ms() -> u64 {
+    milliseconds(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default(),
+    )
+}
+
+struct InFlightIo {
+    event: IoTraceEvent,
+    started_at: Instant,
+}
+
+impl InFlightIo {
+    fn snapshot(&self, now: Instant) -> InFlightIoSnapshot {
+        let event = &self.event;
+        InFlightIoSnapshot {
+            member_id: event.member_id,
+            hub_id: event.hub_id,
+            priority: event.priority,
+            op: event.op,
+            file_id: event.file_id,
+            offset: event.offset,
+            bytes: event.bytes,
+            op_count: event.op_count,
+            sync: event.sync,
+            started_unix_ms: event.unix_ms,
+            elapsed_ms: milliseconds(now.saturating_duration_since(self.started_at)),
+            queue_wait_ms: event.queue_wait_ms,
+            hub_wait_ms: event.hub_wait_ms,
+            throttle_ms: event.throttle_ms,
+        }
+    }
+}
+
+struct IoFlightRecorder {
+    capacity: usize,
+    state: Mutex<IoFlightState>,
+}
+
+// The ring stores an index into this sorted list and compact optional fields.
+// Public snapshots reconstruct the full field types.
+const TRACE_OPS: &[&str] = &[
+    "compact",
+    "delete",
+    "flush",
+    "flush_all",
+    "other",
+    "pack_delete",
+    "pack_read",
+    "pack_scan",
+    "pack_write",
+    "parity_append",
+    "parity_append_batch",
+    "parity_compact",
+    "parity_delete",
+    "parity_len",
+    "parity_read",
+    "read",
+    "truncate",
+    "write",
+];
+
+struct StoredIoTraceEvent {
+    seq: u64,
+    unix_ms: u64,
+    member_id: usize,
+    hub_id: Option<u32>,
+    phase: IoTracePhase,
+    file_id: u64,
+    offset: u64,
+    bytes: usize,
+    op_count: usize,
+    sync: bool,
+    pending_ops: usize,
+    queue_wait_ms: u64,
+    hub_wait_ms: u64,
+    throttle_ms: u64,
+    io_ms: u64,
+    active_members_mask: u64,
+    hub_active_members_mask: u64,
+    detail: Option<Box<str>>,
+    op: u8,
+    realtime: bool,
+    has_file_id: bool,
+    has_offset: bool,
+}
+
+impl From<IoTraceEvent> for StoredIoTraceEvent {
+    fn from(event: IoTraceEvent) -> Self {
+        Self {
+            seq: event.seq,
+            unix_ms: event.unix_ms,
+            member_id: event.member_id,
+            hub_id: event.hub_id,
+            phase: event.phase,
+            file_id: event.file_id.unwrap_or_default(),
+            offset: event.offset.unwrap_or_default(),
+            bytes: event.bytes,
+            op_count: event.op_count,
+            sync: event.sync,
+            pending_ops: event.pending_ops,
+            queue_wait_ms: event.queue_wait_ms,
+            hub_wait_ms: event.hub_wait_ms,
+            throttle_ms: event.throttle_ms,
+            io_ms: event.io_ms,
+            active_members_mask: event.active_members_mask,
+            hub_active_members_mask: event.hub_active_members_mask,
+            detail: event.detail.map(String::into_boxed_str),
+            op: TRACE_OPS.binary_search(&event.op).expect("known trace operation") as u8,
+            realtime: event.priority == "rt",
+            has_file_id: event.file_id.is_some(),
+            has_offset: event.offset.is_some(),
+        }
+    }
+}
+
+impl StoredIoTraceEvent {
+    fn snapshot(&self) -> IoTraceEvent {
+        IoTraceEvent {
+            seq: self.seq,
+            unix_ms: self.unix_ms,
+            member_id: self.member_id,
+            hub_id: self.hub_id,
+            phase: self.phase,
+            file_id: self.has_file_id.then_some(self.file_id),
+            offset: self.has_offset.then_some(self.offset),
+            bytes: self.bytes,
+            op_count: self.op_count,
+            sync: self.sync,
+            pending_ops: self.pending_ops,
+            queue_wait_ms: self.queue_wait_ms,
+            hub_wait_ms: self.hub_wait_ms,
+            throttle_ms: self.throttle_ms,
+            io_ms: self.io_ms,
+            active_members_mask: self.active_members_mask,
+            hub_active_members_mask: self.hub_active_members_mask,
+            detail: self.detail.as_deref().map(str::to_owned),
+            priority: if self.realtime { "rt" } else { "bg" },
+            op: TRACE_OPS[usize::from(self.op)],
+        }
+    }
+}
+
+struct IoFlightState {
+    events: VecDeque<StoredIoTraceEvent>,
+    in_flight: BTreeMap<usize, InFlightIo>,
+    frozen: Option<IoFaultCapture>,
+}
+
+struct IoFaultCapture {
+    captured_unix_ms: u64,
+    fault_reason: String,
+    in_flight: Vec<InFlightIoSnapshot>,
+}
+
+static IO_TRACE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+impl Default for IoFlightRecorder {
+    fn default() -> Self {
+        Self::with_capacity(DEFAULT_IO_FLIGHT_CAPACITY)
+    }
+}
+
+impl IoFlightRecorder {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity,
+            state: Mutex::new(IoFlightState {
+                events: VecDeque::with_capacity(capacity),
+                in_flight: BTreeMap::new(),
+                frozen: None,
+            }),
+        }
+    }
+
+    fn record(&self, event: IoTraceEvent) {
+        let mut state = self.state.lock().unwrap();
+        self.record_locked(&mut state, event, Instant::now(), unix_ms());
+    }
+
+    fn record_locked(
+        &self,
+        state: &mut IoFlightState,
+        mut event: IoTraceEvent,
+        now: Instant,
+        utc: u64,
+    ) {
+        if state.frozen.is_some() {
+            return;
+        }
+        event.seq = IO_TRACE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        event.unix_ms = utc;
+        match event.phase {
+            IoTracePhase::Start => {
+                state.in_flight.insert(
+                    event.member_id,
+                    InFlightIo {
+                        event: event.clone(),
+                        started_at: now,
+                    },
+                );
+            }
+            IoTracePhase::Done | IoTracePhase::Retry | IoTracePhase::Error => {
+                if let Some(io) = state.in_flight.remove(&event.member_id) {
+                    event.io_ms = milliseconds(now.saturating_duration_since(io.started_at));
+                }
+            }
+            _ => {}
+        }
+        for (&member, active) in state.in_flight.range(..64) {
+            event.active_members_mask |= 1u64 << member;
+            if event.hub_id.is_some() && active.event.hub_id == event.hub_id {
+                event.hub_active_members_mask |= 1u64 << member;
+            }
+        }
+        if self.capacity != 0 {
+            if state.events.len() == self.capacity {
+                state.events.pop_front();
+            }
+            state.events.push_back(event.into());
+        }
+    }
+
+    fn record_timeout(
+        &self,
+        state: &mut IoFlightState,
+        timeout: TimeoutTrace<'_>,
+        reason: &str,
+        now: Instant,
+        utc: u64,
+    ) {
+        let mut event = state.in_flight.get(&timeout.member_id).map_or_else(
+            || IoTraceEvent::new(timeout.member_id, timeout.hub_id),
+            |io| {
+                let mut event = io.event.clone();
+                event.io_ms = milliseconds(now.saturating_duration_since(io.started_at));
+                event
+            },
+        );
+        event.phase = IoTracePhase::Timeout;
+        event.pending_ops = timeout.disk.pending_ops.load(Ordering::Relaxed) as usize;
+        event.detail = Some(reason.to_owned());
+        timeout.unresponsive.store(true, Ordering::Release);
+        self.record_locked(state, event, now, utc);
+    }
+
+    fn timeout_without_fault(&self, timeout: TimeoutTrace<'_>, reason: &str) {
+        let mut state = self.state.lock().unwrap();
+        self.record_timeout(&mut state, timeout, reason, Instant::now(), unix_ms());
+    }
+
+    fn freeze_on_fault(&self, reason: &str, timeout: Option<TimeoutTrace<'_>>) {
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        let utc = unix_ms();
+        if let Some(timeout) = timeout {
+            self.record_timeout(&mut state, timeout, reason, now, utc);
+        }
+        if state.frozen.is_none() {
+            state.frozen = Some(IoFaultCapture {
+                captured_unix_ms: utc,
+                fault_reason: reason.to_owned(),
+                in_flight: state
+                    .in_flight
+                    .values()
+                    .map(|io| io.snapshot(now))
+                    .collect(),
+            });
+            state.in_flight.clear();
+        }
+    }
+
+    fn snapshot(&self) -> IoFlightSnapshot {
+        let state = self.state.lock().unwrap();
+        let (captured_unix_ms, fault_reason, in_flight) = if let Some(frozen) = &state.frozen {
+            (
+                frozen.captured_unix_ms,
+                Some(frozen.fault_reason.clone()),
+                frozen.in_flight.clone(),
+            )
+        } else {
+            let now = Instant::now();
+            let in_flight = state.in_flight.values().map(|io| io.snapshot(now)).collect();
+            (unix_ms(), None, in_flight)
+        };
+        IoFlightSnapshot {
+            captured_unix_ms,
+            fault_reason,
+            in_flight,
+            events: state.events.iter().map(StoredIoTraceEvent::snapshot).collect(),
+        }
+    }
+}
+
+struct TimeoutTrace<'a> {
+    member_id: usize,
+    hub_id: Option<u32>,
+    disk: &'a DiskStats,
+    unresponsive: &'a AtomicBool,
+}
 
 /// Longest enqueue-to-dequeue waits and the number of times background work
 /// was selected while realtime work was also waiting.
@@ -99,6 +630,8 @@ struct MemberIoState {
     degraded: bool,
     faulted: Arc<AtomicBool>,
     retry_control: Arc<RetryControl>,
+    hub_write_limiter: Arc<HubWriteLimiter>,
+    stats: Arc<PoolStats>,
 }
 
 pub struct FsDiskBackend {
@@ -108,7 +641,6 @@ pub struct FsDiskBackend {
     worker_indices: BTreeMap<usize, usize>,
     writable: Vec<bool>,
     missing_members: BTreeSet<u32>,
-    stats: Arc<PoolStats>,
     queue_metrics: Vec<Arc<DiskQueueMetrics>>,
     retry_delays: Arc<Vec<Duration>>,
     #[cfg(test)]
@@ -121,6 +653,122 @@ pub struct FsDiskBackend {
     parity_batch_write_hook: Mutex<Option<ParityBatchWriteHook>>,
     #[cfg(test)]
     pub(crate) speed_limit_test_hook: Arc<Mutex<Option<SpeedLimitTestHook>>>,
+}
+
+#[derive(Default)]
+struct HubWriteLimiter {
+    state: Mutex<HubWriteLimiterState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct HubWriteLimiterState {
+    member_hubs: BTreeMap<usize, u32>,
+    hub_limits: BTreeMap<u32, usize>,
+    in_flight: BTreeMap<u32, usize>,
+    // One worker per member. Include unrestricted writes so a new limit can count them.
+    active_members: BTreeSet<usize>,
+}
+
+impl HubWriteLimiterState {
+    fn limited_hub(&self, member_id: usize) -> Option<(u32, usize)> {
+        let &hub_id = self.member_hubs.get(&member_id)?;
+        let &limit = self.hub_limits.get(&hub_id)?;
+        (limit != 0 && limit != usize::MAX).then_some((hub_id, limit))
+    }
+}
+
+impl HubWriteLimiter {
+    fn member_hub(&self, member_id: usize) -> Option<u32> {
+        self.state
+            .lock()
+            .unwrap()
+            .member_hubs
+            .get(&member_id)
+            .copied()
+    }
+
+    fn begin_write(
+        &self,
+        member_id: usize,
+        faulted: &AtomicBool,
+        unresponsive: &AtomicBool,
+        on_wait: impl FnOnce(u32),
+    ) -> Option<HubWritePermit<'_>> {
+        let mut state = self.state.lock().unwrap();
+        let mut on_wait = Some(on_wait);
+        loop {
+            if unresponsive.load(Ordering::Acquire)
+                || (on_wait.is_none() && faulted.load(Ordering::Acquire))
+            {
+                return None;
+            }
+            let Some((hub_id, limit)) = state.limited_hub(member_id) else {
+                state.active_members.insert(member_id);
+                return Some(HubWritePermit {
+                    limiter: self,
+                    member_id,
+                });
+            };
+            if state.in_flight.get(&hub_id).copied().unwrap_or(0) < limit {
+                *state.in_flight.entry(hub_id).or_default() += 1;
+                state.active_members.insert(member_id);
+                return Some(HubWritePermit {
+                    limiter: self,
+                    member_id,
+                });
+            }
+            if faulted.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(on_wait) = on_wait.take() {
+                on_wait(hub_id);
+            }
+            (state, _) = self
+                .changed
+                .wait_timeout(state, Duration::from_millis(50))
+                .unwrap();
+        }
+    }
+
+    fn set_limits(&self, member_hubs: BTreeMap<u32, u32>, hub_limits: BTreeMap<u32, usize>) {
+        let mut state = self.state.lock().unwrap();
+        state.member_hubs = member_hubs
+            .into_iter()
+            .map(|(member, hub)| (member as usize, hub))
+            .collect();
+        state.hub_limits = hub_limits;
+        // Group IDs may change when a hub's separate power setting changes.
+        let mut in_flight = BTreeMap::new();
+        for &member_id in &state.active_members {
+            if let Some((hub_id, _)) = state.limited_hub(member_id) {
+                *in_flight.entry(hub_id).or_default() += 1;
+            }
+        }
+        state.in_flight = in_flight;
+        self.changed.notify_all();
+    }
+}
+
+struct HubWritePermit<'a> {
+    limiter: &'a HubWriteLimiter,
+    member_id: usize,
+}
+
+impl Drop for HubWritePermit<'_> {
+    fn drop(&mut self) {
+        let mut state = self.limiter.state.lock().unwrap();
+        state.active_members.remove(&self.member_id);
+        if let Some((hub_id, _)) = state.limited_hub(self.member_id) {
+            if let Entry::Occupied(mut count) = state.in_flight.entry(hub_id) {
+                *count.get_mut() -= 1;
+                if *count.get() == 0 {
+                    count.remove();
+                }
+            }
+        }
+        self.limiter.changed.notify_all();
+    }
 }
 
 enum JobPriority {
@@ -336,10 +984,12 @@ impl UsbSpeedLimiter {
 
 #[derive(Default)]
 struct RetryControl {
+    recorder: Arc<IoFlightRecorder>,
     #[cfg(test)]
     before_retry: Option<Box<dyn Fn() + Send + Sync>>,
     closing: Mutex<bool>,
     identity_faults: Mutex<BTreeSet<usize>>,
+    last_fault: Mutex<Option<PoolFaultInfo>>,
     on_fault: Mutex<Option<FaultCallback>>,
     changed: Condvar,
 }
@@ -350,9 +1000,32 @@ impl RetryControl {
         self.changed.notify_all();
     }
 
-    fn mark_faulted(&self, faulted: &AtomicBool) {
+    fn mark_faulted_with_reason(
+        &self,
+        faulted: &AtomicBool,
+        member_id: Option<u32>,
+        reason: impl Into<String>,
+    ) {
+        self.mark_fault(faulted, member_id, reason, None);
+    }
+
+    fn mark_fault(
+        &self,
+        faulted: &AtomicBool,
+        member_id: Option<u32>,
+        reason: impl Into<String>,
+        timeout: Option<TimeoutTrace<'_>>,
+    ) {
         {
             let _closing = self.closing.lock().unwrap();
+            let mut last_fault = self.last_fault.lock().unwrap();
+            if last_fault.is_none() {
+                let reason = reason.into();
+                self.recorder.freeze_on_fault(&reason, timeout);
+                *last_fault = Some(PoolFaultInfo { member_id, reason });
+            } else if let Some(timeout) = timeout {
+                timeout.unresponsive.store(true, Ordering::Release);
+            }
             faulted.store(true, Ordering::Release);
             self.changed.notify_all();
         }
@@ -438,6 +1111,127 @@ enum Command {
 }
 
 impl Command {
+    fn trace_event(&self, member_id: usize, hub_id: Option<u32>) -> IoTraceEvent {
+        let mut event = IoTraceEvent::new(member_id, hub_id);
+        event.priority = match self.priority() {
+            JobPriority::Realtime => "rt",
+            JobPriority::Background => "bg",
+        };
+        event.op_count = 1;
+        event.op = match self {
+            Self::Read(id, ops, _) => {
+                event.file_id = Some(*id);
+                event.offset = ops.first().map(|op| op.shard_offset);
+                event.bytes = ops.iter().map(|op| op.len).sum();
+                event.op_count = ops.len();
+                "read"
+            }
+            Self::Write(id, ops, _, flush) => {
+                event.file_id = Some(*id);
+                event.offset = ops.first().map(|op| op.shard_offset);
+                event.bytes = ops.iter().map(|op| op.len).sum();
+                event.op_count = ops.len();
+                event.sync = *flush;
+                "write"
+            }
+            Self::Truncate(id, size) => {
+                event.file_id = Some(*id);
+                event.offset = Some(*size);
+                "truncate"
+            }
+            Self::Delete(id) | Self::Flush(id) | Self::PackDelete(id) => {
+                event.file_id = Some(*id);
+                event.sync = true;
+                match self {
+                    Self::Delete(_) => "delete",
+                    Self::Flush(_) => "flush",
+                    _ => "pack_delete",
+                }
+            }
+            Self::FlushAll => {
+                event.sync = true;
+                "flush_all"
+            }
+            Self::PackRead(id) => {
+                event.file_id = Some(*id);
+                event.offset = Some(0);
+                "pack_read"
+            }
+            Self::PackWrite(id, data, _) => {
+                event.file_id = Some(*id);
+                event.offset = Some(0);
+                event.bytes = data.len();
+                event.sync = true;
+                "pack_write"
+            }
+            Self::PackScan(_) => "pack_scan",
+            Self::ParityAppend(data, _) => {
+                event.bytes = data.len();
+                event.sync = true;
+                "parity_append"
+            }
+            Self::ParityAppendBatch { frames, .. } => {
+                event.bytes = frames.iter().map(Vec::len).sum();
+                event.op_count = frames.len();
+                event.sync = true;
+                "parity_append_batch"
+            }
+            Self::ParityRead(offset, len) => {
+                event.offset = Some(*offset);
+                event.bytes = *len;
+                "parity_read"
+            }
+            Self::ParityLen(_) => "parity_len",
+            Self::ParityDelete => {
+                event.sync = true;
+                "parity_delete"
+            }
+            Self::ParityWriteCompact(data) => {
+                event.offset = Some(0);
+                event.bytes = data.len();
+                event.sync = true;
+                "parity_compact"
+            }
+            Self::ParityInstallCompact | Self::ParityDiscardCompact | Self::ParityUseCompact => {
+                event.sync = !matches!(self, Self::ParityUseCompact);
+                "parity_compact"
+            }
+            Self::PrepareCompact(id, ranges, _) => {
+                event.file_id = Some(*id);
+                event.offset = ranges.first().map(|range| range.offset);
+                event.bytes = ranges.iter().fold(0usize, |bytes, range| {
+                    bytes.saturating_add(usize::try_from(range.len).unwrap_or(usize::MAX))
+                });
+                event.op_count = ranges.len();
+                event.sync = true;
+                "compact"
+            }
+            Self::OpenCompact(id, _)
+            | Self::InstallCompact(id, _)
+            | Self::DiscardCompact(id)
+            | Self::UsePendingCompaction(id, _) => {
+                event.file_id = Some(*id);
+                event.sync = matches!(self, Self::InstallCompact(..) | Self::DiscardCompact(..));
+                "compact"
+            }
+        };
+        event
+    }
+
+    fn is_write_io(&self) -> bool {
+        matches!(
+            self,
+            Self::Write(..)
+                | Self::PackWrite(..)
+                | Self::ParityAppend(..)
+                | Self::ParityAppendBatch { .. }
+                | Self::ParityWriteCompact(..)
+                | Self::PrepareCompact(..)
+                | Self::Flush(..)
+                | Self::FlushAll
+        )
+    }
+
     fn is_data_io(&self) -> bool {
         matches!(
             self,
@@ -502,6 +1296,34 @@ struct ReadChunk {
     data: Vec<u8>,
 }
 
+struct IoJobTrace<'a> {
+    recorder: &'a IoFlightRecorder,
+    disk: &'a DiskStats,
+    event: IoTraceEvent,
+}
+
+impl IoJobTrace<'_> {
+    fn record(&self, phase: IoTracePhase, detail: Option<String>) {
+        let mut event = self.event.clone();
+        event.phase = phase;
+        event.detail = detail;
+        event.pending_ops = self.disk.pending_ops.load(Ordering::Relaxed) as usize;
+        self.recorder.record(event);
+    }
+
+    fn finish(&mut self, result: &Result<Vec<ReadChunk>>) {
+        match result {
+            Ok(chunks) => {
+                if self.event.priority == "rt" {
+                    self.event.bytes = chunks.iter().map(|chunk| chunk.data.len()).sum();
+                }
+                self.record(IoTracePhase::Done, None);
+            }
+            Err(error) => self.record(IoTracePhase::Error, Some(error.to_string())),
+        }
+    }
+}
+
 struct IoReply {
     member_id: usize,
     worker_index: usize,
@@ -557,10 +1379,24 @@ fn update_ewma(counter: &AtomicU64, sample: u128) {
 }
 
 impl MemberIoState {
-    fn mark_unresponsive(&self, index: usize) {
-        self.unresponsive[index].store(true, Ordering::Release);
-        if !self.degraded {
-            self.retry_control.mark_faulted(&self.faulted);
+    fn mark_unresponsive(&self, member_id: usize, index: usize, reason: &str) {
+        let timeout = TimeoutTrace {
+            member_id,
+            hub_id: self.hub_write_limiter.member_hub(member_id),
+            disk: &self.stats.disks[index],
+            unresponsive: &self.unresponsive[index],
+        };
+        if self.degraded {
+            self.retry_control
+                .recorder
+                .timeout_without_fault(timeout, reason);
+        } else {
+            self.retry_control.mark_fault(
+                &self.faulted,
+                Some(member_id as u32),
+                reason,
+                Some(timeout),
+            );
         }
     }
 
@@ -574,8 +1410,9 @@ impl MemberIoState {
         match receive.recv_timeout(timeout) {
             Ok(value) => Ok(value),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                self.mark_unresponsive(worker_index);
-                Err(member_timeout(member_id, "member I/O timed out"))
+                let reason = "member I/O timed out";
+                self.mark_unresponsive(member_id, worker_index, reason);
+                Err(member_timeout(member_id, reason))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if self.unresponsive[worker_index].load(Ordering::Acquire) {
@@ -678,6 +1515,8 @@ impl FsDiskBackend {
                 degraded: !missing_members.is_empty(),
                 faulted,
                 retry_control: Arc::new(RetryControl::default()),
+                hub_write_limiter: Arc::new(HubWriteLimiter::default()),
+                stats: Arc::new(PoolStats::new(members.len())),
             }),
             member_ids,
             worker_indices,
@@ -687,7 +1526,6 @@ impl FsDiskBackend {
                 .map(|(_, _, state)| *state == MemberState::Active)
                 .collect(),
             workers: Mutex::new(Some(Vec::new())),
-            stats: Arc::new(PoolStats::new(members.len())),
             queue_metrics: Vec::with_capacity(members.len()),
             retry_delays: Arc::new(retry_delays),
             #[cfg(test)]
@@ -709,8 +1547,9 @@ impl FsDiskBackend {
             let receive = QueueReceiver(Arc::clone(&queue));
             let retry_delays = Arc::clone(&backend.retry_delays);
             let retry_control = Arc::clone(&backend.io.retry_control);
-            let stats = Arc::clone(&backend.stats);
+            let stats = Arc::clone(&backend.io.stats);
             let faulted = Arc::clone(&backend.io.faulted);
+            let hub_write_limiter = Arc::clone(&backend.io.hub_write_limiter);
             let degraded = !backend.missing_members.is_empty();
             let mut limiter = UsbSpeedLimiter::new(speed_limit, usb3_members[idx]);
             #[cfg(test)]
@@ -740,11 +1579,27 @@ impl FsDiskBackend {
                 .name(format!("usbpool-member-{id}"))
                 .spawn(move || {
                     let mut last_active_end = None;
-                    while let Some(Job { command, reply, .. }) = receive.next() {
+                    let mut last_throttle: Option<(Instant, Instant)> = None;
+                    while let Some(Job { command, reply, enqueued_at, .. }) = receive.next() {
                         let disk = &stats.disks[idx];
+                        let queue_wait_ms = milliseconds(enqueued_at.elapsed());
+                        let mut trace = IoJobTrace {
+                            recorder: &retry_control.recorder,
+                            disk,
+                            event: command.trace_event(id, hub_write_limiter.member_hub(id)),
+                        };
+                        trace.event.queue_wait_ms = queue_wait_ms;
+                        // The speed limiter sleeps after I/O. Attribute only the portion
+                        // of that sleep during which this job was queued.
+                        if let Some((start, end)) = last_throttle.take() {
+                            trace.event.throttle_ms =
+                                milliseconds(end.saturating_duration_since(start.max(enqueued_at)));
+                        }
                         if unresponsive.load(Ordering::Acquire) {
+                            let error = member_timeout(id, "member I/O unresponsive");
+                            trace.record(IoTracePhase::Error, Some(error.to_string()));
                             disk.pending_ops.fetch_sub(1, Ordering::Relaxed);
-                            let _ = reply.send(Err(member_timeout(id, "member I/O unresponsive")));
+                            let _ = reply.send(Err(error));
                             continue;
                         }
                         // A timed-out write may still be running in the kernel.
@@ -769,10 +1624,47 @@ impl FsDiskBackend {
                                 limiter.cool_for_idle(Instant::now().saturating_duration_since(end));
                             }
                         }
+                        let hub_write_permit = if command.is_write_io() {
+                            let mut hub_wait_started = None;
+                            let permit = hub_write_limiter.begin_write(
+                                id,
+                                &faulted,
+                                &unresponsive,
+                                |hub_id| {
+                                    hub_wait_started = Some(Instant::now());
+                                    trace.event.hub_id = Some(hub_id);
+                                    trace.record(IoTracePhase::HubWaitStart, None);
+                                },
+                            );
+                            trace.event.hub_id = hub_write_limiter.member_hub(id);
+                            if let Some(started) = hub_wait_started {
+                                trace.event.hub_wait_ms = milliseconds(started.elapsed());
+                                trace.record(IoTracePhase::HubWaitDone, None);
+                            }
+                            let error = if unresponsive.load(Ordering::Acquire) {
+                                Some(member_timeout(id, "member I/O unresponsive"))
+                            } else if permit.is_none() {
+                                Some(PoolError::PoolFaulted(
+                                    "pool faulted while waiting to write".into(),
+                                ))
+                            } else {
+                                None
+                            };
+                            if let Some(error) = error {
+                                trace.record(IoTracePhase::Error, Some(error.to_string()));
+                                disk.pending_ops.fetch_sub(1, Ordering::Relaxed);
+                                let _ = reply.send(Err(error));
+                                continue;
+                            }
+                            permit
+                        } else {
+                            None
+                        };
                         let measurement = telemetry.map(|(latency, throughput, bytes)| {
                             let before = bytes.load(Ordering::Relaxed);
                             (latency, throughput, bytes, before, Instant::now())
                         });
+                        trace.record(IoTracePhase::Start, None);
                         #[cfg(test)]
                         match &command {
                             Command::Read(file, ..) => {
@@ -801,14 +1693,14 @@ impl FsDiskBackend {
                             }
                         }
                         let result = worker.run_with_retry(
-                            id,
                             &command,
-                            disk,
+                            &mut trace,
                             &faulted,
                             &retry_control,
                             if degraded { &[] } else { &retry_delays },
                         );
                         let io_elapsed = io_started.map(|start| start.elapsed());
+                        drop(hub_write_permit);
                         if let Some((latency, throughput, bytes, before, started)) = measurement {
                             let elapsed_us = started.elapsed().as_micros().max(1);
                             update_ewma(latency, elapsed_us.min(u64::MAX.into()));
@@ -827,7 +1719,9 @@ impl FsDiskBackend {
                                 if let Some(hook) = &speed_hook {
                                     hook(id, SpeedLimitTestEvent::Throttle(pause));
                                 }
+                                let started = Instant::now();
                                 let slept = retry_control.wait_throttle(pause, &faulted);
+                                last_throttle = Some((started, started + slept));
                                 limiter.record_sleep(slept);
                             }
                             last_active_end = Some(Instant::now());
@@ -852,6 +1746,15 @@ impl FsDiskBackend {
 
     pub(crate) fn member_ids(&self) -> &[usize] {
         &self.member_ids
+    }
+
+    /// Replace the configured per-hub write limits and wake waiting workers.
+    pub fn set_hub_write_limits(
+        &self,
+        member_hubs: BTreeMap<u32, u32>,
+        hub_limits: BTreeMap<u32, usize>,
+    ) {
+        self.io.hub_write_limiter.set_limits(member_hubs, hub_limits);
     }
 
     fn worker_index(&self, id: usize) -> Result<usize> {
@@ -889,8 +1792,21 @@ impl FsDiskBackend {
         self.io.retry_control.cancel();
     }
 
+    pub(crate) fn mark_faulted_with_error(&self, error: &PoolError) {
+        let PoolFaultInfo { member_id, reason } = PoolFaultInfo::from_error(error);
+        self.io.retry_control.mark_faulted_with_reason(&self.io.faulted, member_id, reason);
+    }
+
     pub(crate) fn mark_faulted(&self) {
-        self.io.retry_control.mark_faulted(&self.io.faulted);
+        self.io.retry_control.mark_faulted_with_reason(&self.io.faulted, None, "pool faulted");
+    }
+
+    pub fn last_fault(&self) -> Option<PoolFaultInfo> {
+        self.io.retry_control.last_fault.lock().unwrap().clone()
+    }
+
+    pub(crate) fn io_flight_snapshot(&self) -> IoFlightSnapshot {
+        self.io.retry_control.recorder.snapshot()
     }
 
     pub(crate) fn set_on_fault(&self, on_fault: FaultCallback) {
@@ -910,9 +1826,9 @@ impl FsDiskBackend {
             .is_some_and(|&index| self.io.unresponsive[index].load(Ordering::Acquire))
     }
 
-    pub(crate) fn mark_member_unresponsive(&self, id: usize) {
+    pub(crate) fn mark_member_unresponsive(&self, id: usize, reason: &str) {
         if let Some(&index) = self.worker_indices.get(&id) {
-            self.io.mark_unresponsive(index);
+            self.io.mark_unresponsive(id, index, reason);
         }
     }
 
@@ -921,11 +1837,11 @@ impl FsDiskBackend {
     }
 
     pub fn stats(&self) -> PoolStatsSnapshot {
-        self.stats.snapshot()
+        self.io.stats.snapshot()
     }
 
     pub(crate) fn stats_counters(&self) -> &PoolStats {
-        &self.stats
+        &self.io.stats
     }
 
     /// Return lifetime queue wait metrics in the member order given at construction.
@@ -958,8 +1874,15 @@ impl FsDiskBackend {
             if queue.closed {
                 pending.dispatch_error = Some(worker_stopped());
             } else {
-                self.stats.disks[idx].pending_ops.fetch_add(1, Ordering::Relaxed);
-                queue.push(command, reply, Instant::now());
+                let id = self.member_ids[idx];
+                let mut event = command.trace_event(id, self.io.hub_write_limiter.member_hub(id));
+                let enqueued_at = Instant::now();
+                let prior_pending = self.io.stats.disks[idx]
+                    .pending_ops
+                    .fetch_add(1, Ordering::Relaxed);
+                event.pending_ops = prior_pending as usize + 1;
+                self.io.retry_control.recorder.record(event);
+                queue.push(command, reply, enqueued_at);
                 pending.replies.push(IoReply {
                     member_id: self.member_ids[idx],
                     worker_index: idx,
@@ -997,7 +1920,7 @@ impl FsDiskBackend {
         buf_len: usize,
         disk_ends: &BTreeMap<usize, u64>,
     ) -> Result<PendingIo> {
-        let mut by_disk = vec![Vec::new(); self.stats.disks.len()];
+        let mut by_disk = vec![Vec::new(); self.io.stats.disks.len()];
         for op in ops {
             validate_op(op.buf_offset, op.len, buf_len, op.shard_offset)?;
             by_disk[self.worker_index(op.disk_idx)?].push(*op);
@@ -1046,7 +1969,7 @@ impl FsDiskBackend {
         data: Arc<Vec<u8>>,
         flush: bool,
     ) -> Result<PendingIo> {
-        let mut by_disk = vec![Vec::new(); self.stats.disks.len()];
+        let mut by_disk = vec![Vec::new(); self.io.stats.disks.len()];
         for (file_id, ops) in writes {
             for op in ops {
                 validate_op(op.buf_offset, op.len, data.len(), op.shard_offset)?;
@@ -1116,7 +2039,7 @@ impl FsDiskBackend {
         self.dispatch([(index, Command::OpenCompact(id, send))])?
             .finish(|_| {})?;
         self.receive_aux(disk, receive)?
-            .copy(ranges, &self.stats.disks[index], cancel)
+            .copy(ranges, &self.io.stats.disks[index], cancel)
             .map_err(|error| member_io(disk, error))
     }
 
@@ -1289,7 +2212,7 @@ impl FsDiskBackend {
 
     fn all(&self, command: impl Fn(usize) -> Command) -> Result<()> {
         self.dispatch(
-            (0..self.stats.disks.len())
+            (0..self.io.stats.disks.len())
                 .filter(|&idx| self.writable[idx])
                 .map(|idx| (idx, command(idx))),
         )?
@@ -1307,7 +2230,7 @@ impl DiskBackend for FsDiskBackend {
     }
 
     fn truncate_shards(&self, file_id: u64, sizes: &[u64]) -> Result<()> {
-        if sizes.len() != self.stats.disks.len() {
+        if sizes.len() != self.io.stats.disks.len() {
             return Err(PoolError::InvalidConfig(
                 "incorrect number of shard sizes".into(),
             ));
@@ -1364,9 +2287,10 @@ impl DiskBackend for FsDiskBackend {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let id = self.member_ids[index];
-                    self.mark_member_unresponsive(id);
+                    let reason = "disk worker shutdown timed out";
+                    self.mark_member_unresponsive(id, reason);
                     if result.as_ref().err().is_none_or(|error| !is_member_timeout(error)) {
-                        result = Err(member_timeout(id, "disk worker shutdown timed out"));
+                        result = Err(member_timeout(id, reason));
                     }
                 }
             }
@@ -1385,6 +2309,23 @@ pub(crate) fn member_timeout(member_index: usize, reason: &str) -> PoolError {
     PoolError::MemberDisconnected {
         member_index,
         source: io::Error::new(ErrorKind::TimedOut, reason),
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("member {id} I/O error: {source}")]
+struct MemberIoError {
+    id: usize,
+    source: io::Error,
+}
+
+pub(crate) fn member_io_with_context(id: usize, source: io::Error) -> PoolError {
+    match member_io(id, source) {
+        PoolError::Io(source) => PoolError::Io(io::Error::new(
+            source.kind(),
+            MemberIoError { id, source },
+        )),
+        error => error,
     }
 }
 
@@ -1435,7 +2376,7 @@ impl MemberIdentity {
                 // The low-level backend also serves standalone, manifest-free callers.
                 return Ok(None);
             }
-            Err(error) => return Err(member_io(id as usize, error)),
+            Err(error) => return Err(member_io_with_context(id as usize, error)),
         };
         if manifest.member_id != id || pool_id.is_some_and(|pool| pool != manifest.pool_id) {
             return Err(PoolError::MemberMismatch(format!(
@@ -1447,7 +2388,7 @@ impl MemberIdentity {
             pool_id: manifest.pool_id,
             member_id: manifest.member_id,
             data: data_directory_identity(&root.join("data"))
-                .map_err(|error| member_io(id as usize, error))?,
+                .map_err(|error| member_io_with_context(id as usize, error))?,
         }))
     }
 
@@ -1524,38 +2465,45 @@ impl Worker {
 
     fn run_with_retry(
         &mut self,
-        id: usize,
         command: &Command,
-        stats: &DiskStats,
+        trace: &mut IoJobTrace<'_>,
         faulted: &AtomicBool,
         control: &RetryControl,
         delays: &[Duration],
     ) -> Result<Vec<ReadChunk>> {
+        let id = trace.event.member_id;
+        let stats = trace.disk;
         if let Some(reason) = &self.identity_fault {
-            return Err(identity_failure(id, reason));
+            let result = Err(identity_failure(id, reason));
+            trace.finish(&result);
+            return result;
         }
         let mut result = if self.reconnect_pending {
             Err(member_io(id, ErrorKind::NotConnected.into()))
         } else {
-            self.run(command, stats, false).map_err(|error| self.map_error(id, error))
+            self.run(command, stats, false)
+                .map_err(|error| self.map_error(id, error))
         };
         let mut delays = delays.iter();
-        while matches!(result, Err(PoolError::MemberDisconnected { .. })) {
+        while let Err(PoolError::MemberDisconnected { source, .. }) = &result {
             self.reconnect_pending = self.identity.is_some();
             self.files.clear();
             // Reopen handles on recovery and preserve the IDs awaiting sync.
             let dirty = std::mem::take(&mut self.dirty);
             let retry = command.retryable()
-                && delays
-                    .next()
-                    .is_some_and(|&delay| control.wait(delay, faulted));
+                && delays.next().is_some_and(|&delay| {
+                    trace.record(IoTracePhase::Retry, Some(source.to_string()));
+                    control.wait(delay, faulted)
+                });
             self.dirty = dirty;
             if !retry {
+                trace.finish(&result);
                 if !self.degraded {
-                    control.mark_faulted(faulted);
+                    control.mark_faulted_with_reason(faulted, Some(id as u32), source.to_string());
                 }
-                break;
+                return result;
             }
+            trace.record(IoTracePhase::Start, None);
             #[cfg(test)]
             if let Some(hook) = &control.before_retry {
                 hook();
@@ -1579,8 +2527,10 @@ impl Worker {
                         );
                         self.identity_fault = Some(reason.clone());
                         control.identity_faults.lock().unwrap().insert(id);
-                        control.mark_faulted(faulted);
-                        return Err(identity_failure(id, &reason));
+                        let result = Err(identity_failure(id, &reason));
+                        trace.finish(&result);
+                        control.mark_faulted_with_reason(faulted, Some(id as u32), reason.as_str());
+                        return result;
                     }
                 }
             }
@@ -1589,6 +2539,7 @@ impl Worker {
                 .run(command, stats, true)
                 .map_err(|error| self.map_error(id, error));
         }
+        trace.finish(&result);
         result
     }
 
@@ -1598,7 +2549,7 @@ impl Worker {
         } else if error.kind() == ErrorKind::NotFound && self.check_data_root().is_err() {
             member_io(id, io::Error::new(ErrorKind::NotConnected, error))
         } else {
-            member_io(id, error)
+            member_io_with_context(id, error)
         }
     }
 
@@ -1659,11 +2610,20 @@ impl Worker {
                     let end = offset
                         .checked_add(frame.len() as u64)
                         .ok_or(ErrorKind::InvalidInput)?;
+                    let started = Instant::now();
                     file.write_all(frame)?;
+                    stats
+                        .parity_write_us
+                        .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
                     offsets.push(offset);
                     offset = end;
                 }
+                let started = Instant::now();
                 file.sync_all()?;
+                stats
+                    .parity_sync_us
+                    .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                stats.parity_sync_count.fetch_add(1, Ordering::Relaxed);
                 // A previous failed append may have created the file before syncing its parent.
                 sync_parent(&path)?;
                 let _ = reply.send(offsets);
@@ -1794,11 +2754,15 @@ impl Worker {
                     let mut data = &data[op.buf_offset..op.buf_offset + op.len];
                     let mut offset = op.shard_offset;
                     while !data.is_empty() {
+                        let started = Instant::now();
                         let n = match write_positioned(file, data, offset) {
                             Ok(0) => return Err(ErrorKind::WriteZero.into()),
                             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                             result => result?,
                         };
+                        stats
+                            .shard_write_us
+                            .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
                         stats.bytes_written.fetch_add(n as u64, Ordering::Relaxed);
                         stats.write_ops.fetch_add(1, Ordering::Relaxed);
                         offset += n as u64;
@@ -1806,7 +2770,7 @@ impl Worker {
                     }
                 }
                 if *flush {
-                    self.flush(id)?;
+                    self.flush(id, stats)?;
                 }
             }
             Command::Truncate(id, size) => {
@@ -1840,13 +2804,13 @@ impl Worker {
             }
             Command::Flush(id) => {
                 self.check_data_root()?;
-                self.flush(*id)?;
+                self.flush(*id, stats)?;
             }
             Command::FlushAll => {
                 self.check_data_root()?;
                 let ids: Vec<_> = self.dirty.iter().copied().collect();
                 for id in ids {
-                    self.flush(id)?;
+                    self.flush(id, stats)?;
                 }
             }
         }
@@ -1863,9 +2827,15 @@ impl Worker {
         })
     }
 
-    fn flush(&mut self, id: u64) -> io::Result<()> {
+    fn flush(&mut self, id: u64, stats: &DiskStats) -> io::Result<()> {
         if self.dirty.contains(&id) {
-            self.file(id, true, false)?.sync_all()?;
+            let file = self.file(id, true, false)?;
+            let started = Instant::now();
+            file.sync_all()?;
+            stats
+                .shard_sync_us
+                .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            stats.shard_sync_count.fetch_add(1, Ordering::Relaxed);
             sync_parent(&path_in_data(&self.data_root, id))?;
             self.dirty.remove(&id);
         }
@@ -2197,6 +3167,365 @@ mod tests {
     use super::*;
 
     #[test]
+    fn flight_recorder_overwrites_oldest_events_in_order() {
+        let recorder = IoFlightRecorder::with_capacity(3);
+        for id in 0..5 {
+            recorder.record(IoTraceEvent::new(id, None));
+        }
+        let snapshot = recorder.snapshot();
+        assert!(snapshot.events.iter().map(|event| event.member_id).eq(2..5));
+        assert!(snapshot
+            .events
+            .windows(2)
+            .all(|events| events[0].seq < events[1].seq));
+        assert_eq!(DEFAULT_IO_FLIGHT_CAPACITY, 65_536);
+        #[cfg(target_pointer_width = "64")]
+        assert!((8..=10).contains(
+            &(DEFAULT_IO_FLIGHT_CAPACITY * std::mem::size_of::<StoredIoTraceEvent>() / (1024 * 1024))
+        ));
+    }
+
+    #[test]
+    fn flight_recorder_traces_member_write_and_read() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("data")).unwrap();
+        let backend = FsDiskBackend::new_with_members(&[(3, dir.path().to_path_buf())]).unwrap();
+        backend.set_hub_write_limits(BTreeMap::from([(3, 9)]), BTreeMap::from([(9, 1)]));
+        backend
+            .dispatch_write_owned_flushed(
+                5,
+                &[DiskWriteOp {
+                    disk_idx: 3,
+                    shard_offset: 10,
+                    buf_offset: 0,
+                    len: 2,
+                }],
+                Arc::new(vec![1, 2]),
+            )
+            .unwrap()
+            .finish_write()
+            .unwrap();
+        let mut buf = [0; 2];
+        backend
+            .execute_reads(
+                5,
+                &[DiskReadOp {
+                    disk_idx: 3,
+                    shard_offset: 10,
+                    buf_offset: 0,
+                    len: 2,
+                }],
+                &mut buf,
+            )
+            .unwrap();
+        assert_eq!(buf, [1, 2]);
+
+        let snapshot = backend.io_flight_snapshot();
+        assert!(snapshot.in_flight.is_empty());
+        assert_eq!(snapshot.events.len(), 6);
+        for (events, op, priority, sync) in [
+            (&snapshot.events[..3], "write", "bg", true),
+            (&snapshot.events[3..], "read", "rt", false),
+        ] {
+            let [enqueue, start, done] = events else {
+                unreachable!()
+            };
+            assert_eq!(
+                [enqueue.phase, start.phase, done.phase],
+                [
+                    IoTracePhase::Enqueue,
+                    IoTracePhase::Start,
+                    IoTracePhase::Done
+                ]
+            );
+            assert_eq!(
+                [
+                    enqueue.active_members_mask,
+                    start.active_members_mask,
+                    done.active_members_mask
+                ],
+                [0, 1 << 3, 0]
+            );
+            assert_eq!(
+                [
+                    enqueue.hub_active_members_mask,
+                    start.hub_active_members_mask,
+                    done.hub_active_members_mask
+                ],
+                [0, 1 << 3, 0]
+            );
+            for event in events {
+                assert_eq!(
+                    (event.member_id, event.hub_id, event.op, event.priority),
+                    (3, Some(9), op, priority)
+                );
+                assert_eq!(
+                    (
+                        event.file_id,
+                        event.offset,
+                        event.bytes,
+                        event.op_count,
+                        event.sync
+                    ),
+                    (Some(5), Some(10), 2, 1, sync)
+                );
+                assert_eq!(event.pending_ops, 1);
+                assert!(event.detail.is_none());
+            }
+        }
+        let text = snapshot.format_text();
+        assert!(text.contains("[IN-FLIGHT AT FAULT]"));
+        assert!(text.contains("[MEMBER SUMMARY]"));
+        assert!(text.contains("[RECENT EVENTS]"));
+        assert!(text.contains("completed_ops=2 errors=0 timeouts=0"));
+        assert!(text.contains("read_bytes=2 write_bytes=2"));
+        assert!(text.contains("active=[m3] hub_active=[m3]"));
+    }
+
+    #[test]
+    fn flight_recorder_freezes_timed_out_member_before_worker_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("data")).unwrap();
+        let faulted = Arc::new(AtomicBool::new(false));
+        let backend = FsDiskBackend::with_members_and_speed_limit(
+            &[(3, dir.path().to_path_buf(), MemberState::Active)],
+            Arc::clone(&faulted),
+            vec![],
+            BTreeSet::new(),
+            vec![false],
+            UsbSpeedLimitConfig::default(),
+            None,
+            Duration::from_millis(50),
+            &[],
+        )
+        .unwrap();
+        backend.set_hub_write_limits(BTreeMap::from([(3, 9)]), BTreeMap::new());
+        let (started, entered) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let blocked = Mutex::new(blocked);
+        *backend.write_test_hook.lock().unwrap() = Some(Arc::new(move |_, _| {
+            started.send(()).unwrap();
+            let _ = blocked.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        }));
+        let pending = backend
+            .dispatch_write_owned_flushed(
+                5,
+                &[DiskWriteOp {
+                    disk_idx: 3,
+                    shard_offset: 10,
+                    buf_offset: 0,
+                    len: 2,
+                }],
+                Arc::new(vec![1, 2]),
+            )
+            .unwrap();
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(is_member_timeout(&pending.finish_write().unwrap_err()));
+        assert!(faulted.load(Ordering::Acquire));
+        let frozen = backend.io_flight_snapshot();
+        assert_eq!(frozen.fault_reason.as_deref(), Some("member I/O timed out"));
+        assert!(frozen.events.iter().map(|event| event.phase).eq([
+            IoTracePhase::Enqueue,
+            IoTracePhase::Start,
+            IoTracePhase::Timeout,
+        ]));
+        let timeout = frozen.events.last().unwrap();
+        assert_eq!(timeout.detail.as_deref(), frozen.fault_reason.as_deref());
+        assert_eq!(timeout.active_members_mask, 1 << 3);
+        assert_eq!(timeout.hub_active_members_mask, 1 << 3);
+        let [io] = frozen.in_flight.as_slice() else {
+            panic!("one blocked write expected")
+        };
+        assert_eq!(
+            (io.member_id, io.hub_id, io.file_id, io.offset, io.bytes),
+            (3, Some(9), Some(5), Some(10), 2)
+        );
+        assert_eq!(io.elapsed_ms, timeout.io_ms);
+        assert!(io.elapsed_ms > 0);
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while backend.stats().disks[0].pending_ops != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "worker did not complete released I/O"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        backend.mark_faulted();
+        assert_eq!(backend.io_flight_snapshot(), frozen);
+    }
+
+    fn run_test_worker(
+        worker: &mut Worker,
+        id: usize,
+        command: &Command,
+        disk: &DiskStats,
+        faulted: &AtomicBool,
+        control: &RetryControl,
+        delays: &[Duration],
+    ) -> Result<Vec<ReadChunk>> {
+        let mut trace = IoJobTrace {
+            recorder: &control.recorder,
+            disk,
+            event: command.trace_event(id, None),
+        };
+        trace.record(IoTracePhase::Start, None);
+        worker.run_with_retry(command, &mut trace, faulted, control, delays)
+    }
+
+    fn with_hub_writes(
+        groups: BTreeMap<u32, u32>,
+        limits: BTreeMap<u32, usize>,
+        check: impl FnOnce(&FsDiskBackend, &mpsc::Receiver<u32>, &BTreeMap<u32, mpsc::Sender<()>>),
+    ) {
+        let ids = [3, 8, 13, 21, 34];
+        let dir = tempfile::tempdir().unwrap();
+        let members = ids.map(|id| {
+            let root = dir.path().join(id.to_string());
+            fs::create_dir_all(root.join("data")).unwrap();
+            (id, root)
+        });
+        let backend = FsDiskBackend::new_with_members(&members).unwrap();
+        backend.set_hub_write_limits(groups, limits);
+
+        let (entered, entries) = mpsc::channel();
+        let mut resume = BTreeMap::new();
+        let mut pauses = BTreeMap::new();
+        for id in ids {
+            let (sender, receiver) = mpsc::channel();
+            resume.insert(id, sender);
+            pauses.insert(id, Mutex::new(receiver));
+        }
+        *backend.write_test_hook.lock().unwrap() = Some(Arc::new(move |id, _| {
+            let _ = entered.send(id);
+            let _ = pauses[&id].lock().unwrap().recv_timeout(Duration::from_secs(10));
+        }));
+
+        let ops = ids.map(|id| DiskWriteOp {
+            disk_idx: id as usize,
+            shard_offset: 0,
+            buf_offset: 0,
+            len: 1,
+        });
+        let pending = backend
+            .dispatch_write_owned_flushed(1, &ops, Arc::new(vec![7]))
+            .unwrap();
+        check(&backend, &entries, &resume);
+        drop(resume);
+        pending.finish(|_| {}).unwrap();
+        backend.shutdown().unwrap();
+    }
+
+    fn next_hub_write(entries: &mpsc::Receiver<u32>) -> u32 {
+        entries.recv_timeout(Duration::from_secs(3)).unwrap()
+    }
+
+    fn assert_no_more_hub_writes(entries: &mpsc::Receiver<u32>) {
+        assert_eq!(
+            entries.recv_timeout(Duration::from_millis(150)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+    }
+
+    #[test]
+    fn hub_write_limits_four_members_and_allows_direct_member() {
+        with_hub_writes(
+            BTreeMap::from([(3, 1), (8, 1), (13, 1), (21, 1)]),
+            BTreeMap::from([(1, UNPOWERED_HUB_MAX_CONCURRENT_WRITES)]),
+            |backend, entries, resume| {
+                let mut active: BTreeSet<_> = (0..3).map(|_| next_hub_write(entries)).collect();
+                assert!(active.remove(&34), "direct member must be able to write");
+                assert_eq!(active.len(), 2);
+                assert_no_more_hub_writes(entries);
+
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let waiting = loop {
+                    let waiting: Vec<_> = backend
+                        .io_flight_snapshot()
+                        .events
+                        .into_iter()
+                        .filter(|event| event.phase == IoTracePhase::HubWaitStart)
+                        .collect();
+                    if waiting.len() == 2 {
+                        break waiting;
+                    }
+                    assert!(Instant::now() < deadline, "missing hub wait events");
+                    thread::sleep(Duration::from_millis(1));
+                };
+                let same_hub_mask = active.iter().fold(0, |mask, &id| mask | (1u64 << id));
+                for event in waiting {
+                    assert_eq!(event.hub_active_members_mask, same_hub_mask);
+                    assert_eq!(event.active_members_mask & !(1 << 34), same_hub_mask);
+                }
+
+                resume[&active.pop_first().unwrap()].send(()).unwrap();
+                let resumed = next_hub_write(entries);
+                assert!(active.insert(resumed));
+                let snapshot = backend.io_flight_snapshot();
+                assert!(snapshot.events.iter().any(|event| {
+                    event.member_id == resumed as usize && event.phase == IoTracePhase::HubWaitDone
+                }));
+                assert_no_more_hub_writes(entries);
+
+                resume[&active.pop_first().unwrap()].send(()).unwrap();
+                assert!(active.insert(next_hub_write(entries)));
+            },
+        );
+    }
+
+    #[test]
+    fn hub_write_limits_are_independent_between_hubs() {
+        with_hub_writes(
+            BTreeMap::from([(3, 1), (8, 1), (13, 2), (21, 2)]),
+            BTreeMap::from([(1, 2), (2, 2)]),
+            |_, entries, _| {
+                let active: BTreeSet<_> = (0..5).map(|_| next_hub_write(entries)).collect();
+                assert_eq!(active, BTreeSet::from([3, 8, 13, 21, 34]));
+            },
+        );
+    }
+
+    #[test]
+    fn hub_write_waiters_resume_when_runtime_limits_are_cleared() {
+        with_hub_writes(
+            BTreeMap::from([(3, 1), (8, 1), (13, 1), (21, 1)]),
+            BTreeMap::from([(1, 2)]),
+            |backend, entries, _| {
+                let mut active: BTreeSet<_> = (0..3).map(|_| next_hub_write(entries)).collect();
+                assert!(active.contains(&34));
+                assert_no_more_hub_writes(entries);
+
+                backend.set_hub_write_limits(BTreeMap::new(), BTreeMap::new());
+                active.insert(next_hub_write(entries));
+                active.insert(next_hub_write(entries));
+                assert_eq!(active, BTreeSet::from([3, 8, 13, 21, 34]));
+            },
+        );
+    }
+
+    #[test]
+    fn hub_write_limits_recount_active_members_after_reconfiguration() {
+        let limiter = HubWriteLimiter::default();
+        let faulted = AtomicBool::new(false);
+        let unresponsive = AtomicBool::new(false);
+        limiter.set_limits(BTreeMap::from([(3, 1)]), BTreeMap::from([(1, 2)]));
+        let first = limiter.begin_write(3, &faulted, &unresponsive, |_| {}).unwrap();
+        let previously_unlimited = limiter.begin_write(8, &faulted, &unresponsive, |_| {}).unwrap();
+
+        limiter.set_limits(
+            BTreeMap::from([(3, 2), (8, 2), (13, 1), (21, 2)]),
+            BTreeMap::from([(1, 1), (2, 2)]),
+        );
+        assert_eq!(limiter.state.lock().unwrap().in_flight, BTreeMap::from([(2, 2)]));
+        let other_hub = limiter.begin_write(13, &faulted, &unresponsive, |_| {}).unwrap();
+        drop(first);
+        let new_write = limiter.begin_write(21, &faulted, &unresponsive, |_| {}).unwrap();
+        assert_eq!(limiter.state.lock().unwrap().in_flight, BTreeMap::from([(1, 1), (2, 2)]));
+        drop((previously_unlimited, other_hub, new_write));
+        assert!(limiter.state.lock().unwrap().in_flight.is_empty());
+    }
+
+    #[test]
     fn parity_batch_appends_on_three_members_in_parallel() {
         let dirs = [(); 3].map(|_| {
             let dir = tempfile::tempdir().unwrap();
@@ -2337,7 +3666,7 @@ mod tests {
         let read = Command::PackRead(1);
         let write = Command::PackWrite(1, Arc::new(vec![7]), false);
         assert!(matches!(
-            worker.run_with_retry(2, &read, &stats, &faulted, &control, &[]),
+            run_test_worker(&mut worker, 2, &read, &stats, &faulted, &control, &[]),
             Err(PoolError::Io(error)) if error.kind() == ErrorKind::NotFound
         ));
         assert!(!faulted.load(Ordering::Acquire));
@@ -2354,7 +3683,7 @@ mod tests {
         ));
         for command in [read, write] {
             assert!(matches!(
-                worker.run_with_retry(2, &command, &stats, &faulted, &control, &[]),
+                run_test_worker(&mut worker, 2, &command, &stats, &faulted, &control, &[]),
                 Err(PoolError::MemberDisconnected {
                     member_index: 2,
                     ..
@@ -2433,19 +3762,25 @@ mod tests {
         let faulted = AtomicBool::new(false);
         let stats = DiskStats::default();
         let id = id as usize;
-        let result = worker.run_with_retry(id, &write, &stats, &faulted, &control, &[Duration::ZERO]);
+        let result = run_test_worker(&mut worker, id, &write, &stats, &faulted, &control, &[Duration::ZERO]);
         if matches!(replacement, ReconnectedMember::Original) {
             result.unwrap();
             assert!(!faulted.load(Ordering::Acquire));
             assert_eq!(stats.bytes_written.load(Ordering::Relaxed), 1);
             assert_eq!(fs::read(target).unwrap(), [9]);
+            assert!(control.recorder.snapshot().events.iter().map(|event| event.phase).eq([
+                IoTracePhase::Start, IoTracePhase::Retry, IoTracePhase::Start, IoTracePhase::Done,
+            ]));
         } else {
             let message = result.err().expect("wrong member must fail").to_string();
             assert!(message.contains("expected MemberIdentity"), "{message}");
             assert!(message.contains("observed Ok(MemberIdentity"), "{message}");
             assert!(faulted.load(Ordering::Acquire));
+            let fault = control.last_fault.lock().unwrap().clone().unwrap();
+            assert_eq!(fault.member_id, Some(id as u32));
+            assert!(fault.reason.contains("member identity changed after disconnect"));
             assert_eq!(stats.bytes_written.load(Ordering::Relaxed), 0);
-            assert!(worker.run_with_retry(id, &Command::Delete(file), &stats, &faulted, &control, &[]).is_err());
+            assert!(run_test_worker(&mut worker, id, &Command::Delete(file), &stats, &faulted, &control, &[]).is_err());
             assert_eq!(fs::read(target).unwrap(), [5]);
         }
     }
@@ -2463,6 +3798,16 @@ mod tests {
     #[test]
     fn retry_faults_on_a_replaced_data_directory_without_writing() {
         check_reconnected_member(ReconnectedMember::ReplacedData);
+    }
+
+    #[test]
+    fn member_io_context_keeps_the_member_and_underlying_error() {
+        let error = member_io_with_context(7, io::Error::new(ErrorKind::PermissionDenied, "access denied"));
+        assert_eq!(error.to_string(), "member 7 I/O error: access denied");
+        assert_eq!(
+            PoolFaultInfo::from_error(&error),
+            PoolFaultInfo { member_id: Some(7), reason: "access denied".into() },
+        );
     }
 
     #[test]

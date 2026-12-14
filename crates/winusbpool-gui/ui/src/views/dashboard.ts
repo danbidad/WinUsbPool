@@ -401,12 +401,17 @@ export function updateDashboard(data: Dashboard, changedPool?: string): void {
       `${size(missing ? null : member.total_bytes)} · ${t('여유', 'Free')} ${size(missing ? null : member.usable_free_bytes)}`;
   }
   const reserved = detail?.reserve_percent;
+  const saved = sample?.compression_saved_bytes;
+  const compressedOrig = sample?.compressed_original_bytes ?? 0;
+  const compressionText = compressedOrig > 0 && saved != null
+    ? `${size(saved)} <small>/ ${size(compressedOrig)} (${Math.round((saved / compressedOrig) * 100)}%)</small>`
+    : size(saved);
   const capacityRows: Array<[string, string, string?]> = [
     [t('풀 총용량', 'Pool capacity'), size(space?.total_bytes)],
     [t('사용 중', 'Used'), size(space ? usedBytes(space) : undefined)],
     [t('가용 여유', 'Free'), size(space?.free_bytes)],
     [t('수명 보호 예약', 'Endurance reserve'), `${size(space?.reserved_bytes)}${reserved == null ? '' : ` <small>${reserved}%</small>`}`],
-    [t('압축 절감량', 'Compression savings'), size(sample?.compression_saved_bytes)],
+    [t('압축 절감량', 'Compression savings'), compressionText],
     [t('USB 쓰기 대기', 'Pending USB writes'), size(drain?.remaining_bytes ?? sample?.pending_drain_bytes)],
   ];
   if (space && (space.physical_total_bytes !== space.total_bytes || space.physical_free_bytes !== space.free_bytes)) {

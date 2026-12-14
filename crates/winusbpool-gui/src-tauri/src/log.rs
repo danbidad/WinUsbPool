@@ -2,7 +2,7 @@ use std::{
     collections::VecDeque,
     fs::{self, OpenOptions},
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -79,7 +79,51 @@ fn push(buffer: &mut VecDeque<LogEntry>, entry: LogEntry) {
     buffer.push_back(entry);
 }
 
-fn iso8601(ts_ms: u64) -> io::Result<String> {
+pub fn dump_io_flight_log(_app: &AppHandle, pool_name: &str, content: &str) -> Option<PathBuf> {
+    let config = GuiConfig::path().ok()?;
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    write_io_flight_log(config.parent()?, ts_ms, pool_name, content).ok()
+}
+
+fn write_io_flight_log(
+    directory: &Path,
+    ts_ms: u64,
+    pool_name: &str,
+    content: &str,
+) -> io::Result<PathBuf> {
+    let utc = utc_system_time(ts_ms)?;
+    let stem = format!(
+        "io-flight-{:04}{:02}{:02}-{:02}{:02}{:02}",
+        utc.wYear, utc.wMonth, utc.wDay, utc.wHour, utc.wMinute, utc.wSecond
+    );
+    fs::create_dir_all(directory)?;
+    for attempt in 0.. {
+        let filename = match attempt {
+            0 => format!("{stem}.log"),
+            1 => format!("{stem}-{:03}.log", utc.wMilliseconds),
+            _ => format!("{stem}-{:03}-{}.log", utc.wMilliseconds, attempt - 1),
+        };
+        let path = directory.join(filename);
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            result => result?,
+        };
+        let result =
+            writeln!(file, "pool={pool_name:?}").and_then(|()| file.write_all(content.as_bytes()));
+        drop(file);
+        if let Err(error) = result {
+            let _ = fs::remove_file(&path);
+            return Err(error);
+        }
+        return Ok(path);
+    }
+    unreachable!()
+}
+
+fn utc_system_time(ts_ms: u64) -> io::Result<SYSTEMTIME> {
     const WINDOWS_TO_UNIX_EPOCH_MS: u64 = 11_644_473_600_000;
     let ticks = (ts_ms + WINDOWS_TO_UNIX_EPOCH_MS) * 10_000;
     let filetime = FILETIME {
@@ -90,6 +134,11 @@ fn iso8601(ts_ms: u64) -> io::Result<String> {
     // Both pointers refer to initialized values of the types expected by Win32.
     unsafe { FileTimeToSystemTime(&filetime, &mut utc) }
         .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok(utc)
+}
+
+fn iso8601(ts_ms: u64) -> io::Result<String> {
+    let utc = utc_system_time(ts_ms)?;
     Ok(format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
         utc.wYear, utc.wMonth, utc.wDay, utc.wHour, utc.wMinute, utc.wSecond, utc.wMilliseconds
@@ -119,6 +168,27 @@ fn append(path: &Path, entry: &LogEntry) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writes_distinct_io_flight_logs_for_same_timestamp() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("WinUsbPool");
+        let first = write_io_flight_log(&directory, 1234, "Pool", "snapshot\n").unwrap();
+        let second = write_io_flight_log(&directory, 1234, "Pool", "second\n").unwrap();
+        let third = write_io_flight_log(&directory, 1234, "Pool", "third\n").unwrap();
+        assert_eq!(first, directory.join("io-flight-19700101-000001.log"));
+        assert_eq!(second, directory.join("io-flight-19700101-000001-234.log"));
+        assert_eq!(third, directory.join("io-flight-19700101-000001-234-1.log"));
+        assert_eq!(
+            fs::read_to_string(first).unwrap(),
+            "pool=\"Pool\"\nsnapshot\n"
+        );
+        assert_eq!(
+            fs::read_to_string(second).unwrap(),
+            "pool=\"Pool\"\nsecond\n"
+        );
+        assert_eq!(fs::read_to_string(third).unwrap(), "pool=\"Pool\"\nthird\n");
+    }
 
     #[test]
     fn buffer_retains_latest_500_in_order() {

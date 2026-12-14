@@ -787,11 +787,9 @@ fn run(cli: Cli) -> Result<()> {
                 },
             )?;
             #[cfg(windows)]
-            mount::apply_windows_member_hub_groups(
-                &engine,
-                &members,
-                usbpool_win::volumes::member_hub_groups_for_members,
-            );
+            engine.set_member_hub_groups(usbpool_win::volumes::member_hub_groups_for_members(
+                &engine.member_roots_with_ids(),
+            ));
             let report = engine.scrub_cancellable(
                 ScrubOptions {
                     include_local_cache,
@@ -1152,7 +1150,52 @@ fn print_stats(
         } else {
             println!("Member {id}: read {read:.2} MiB, wrote {written:.2} MiB");
         }
+        if disk.shard_sync_count != 0 || disk.parity_sync_count != 0 {
+            println!(
+                "  Cumulative shard write/sync: {}/{} us ({} syncs), parity write/sync: {}/{} us ({} syncs)",
+                disk.shard_write_us, disk.shard_sync_us, disk.shard_sync_count,
+                disk.parity_write_us, disk.parity_sync_us, disk.parity_sync_count,
+            );
+        }
     }
+    println!(
+        "Destage batches: {} ({} during drain), committed: {:.2} MiB, superseded on transfer: {:.2} MiB",
+        current.destage_batches,
+        current.destage_drain_batches,
+        to_mib(current.destage_committed_bytes),
+        to_mib(current.destage_superseded_bytes),
+    );
+    let costs = &current.costs;
+    let metadata = &costs.metadata;
+    println!(
+        "Cumulative metadata commits: {} in {} us (commit_full path: {} in {} us), save_undo input: {} bytes",
+        metadata.commit.count,
+        metadata.commit.total_us,
+        metadata.commit_full_path.count,
+        metadata.commit_full_path.total_us,
+        metadata.save_undo_bytes,
+    );
+    println!(
+        "Cumulative WAL checkpoint attempts: PASSIVE {} in {} us, TRUNCATE {} in {} us",
+        metadata.checkpoint_passive.count,
+        metadata.checkpoint_passive.total_us,
+        metadata.checkpoint_truncate.count,
+        metadata.checkpoint_truncate.total_us,
+    );
+    println!(
+        "Cumulative state-lock acquisition: {} in {} us, destage compression: {} us, parity preparation: {} us",
+        costs.state_lock.count,
+        costs.state_lock.total_us,
+        costs.destage_compression_us,
+        costs.parity_prepare_us,
+    );
+    println!(
+        "Cumulative recovery replication wait: {} us ({} input frames), destage wait requested: {} us rate limit, {} us cooldown",
+        costs.recovery_replication_wait_us,
+        costs.recovery_replication_input_frames,
+        costs.destage_rate_wait_requested_us,
+        costs.destage_cooldown_wait_requested_us,
+    );
     let destaged_rate = previous.map_or_else(String::new, |(before, interval)| {
         let rate = to_mib(current.destaged_bytes.saturating_sub(before.destaged_bytes))
             / interval.as_secs_f64().max(f64::EPSILON);

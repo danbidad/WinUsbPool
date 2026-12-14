@@ -240,7 +240,10 @@ impl FileSystemContext for UsbPoolFs {
     type FileContext = FileContext;
 
     fn get_volume_info(&self, info: &mut VolumeInfo) -> Result<()> {
-        let space = self.pool.volume_space().map_err(pool_error)?;
+        let space = self
+            .pool
+            .volume_space_snapshot(std::time::Duration::from_secs(5))
+            .map_err(pool_error)?;
         info.total_size = space.effective_total_bytes;
         info.free_size = space.effective_free_bytes;
         info.set_volume_label(&self.label);

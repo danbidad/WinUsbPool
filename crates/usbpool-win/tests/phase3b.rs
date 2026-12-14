@@ -40,6 +40,8 @@ fn volume(volume_guid: &str, disk_number: Option<u32>, usb_hub_id: Option<&str>)
         disk_path: None,
         pool_membership: None,
         usb_hub_id: usb_hub_id.map(str::to_owned),
+        usb_hub_name: None,
+        usb_hub_is_external: false,
         usb_speed: UsbLinkSpeed::SuperSpeed,
         usb_speed_warning: None,
     }

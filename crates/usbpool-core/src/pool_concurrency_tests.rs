@@ -98,6 +98,9 @@ fn p01_delete_and_shrink_cancel_compaction_before_touching_the_shard() {
             let cleanup = scope.spawn(|| {
                 if delete {
                     pool.delete_path("target").unwrap();
+                    // Physical cleanup is asynchronous. Check its completion
+                    // barrier while compaction still owns the shard.
+                    pool.drain_cache().unwrap();
                 } else {
                     pool.set_file_size(file.id, STRIPE as u64).unwrap();
                 }
@@ -125,6 +128,9 @@ fn p01_delete_and_shrink_cancel_compaction_before_touching_the_shard() {
             read(&pool, file.id, &data[..STRIPE]);
         }
         let path = shard_path(pool.shared.root(disk), file.id);
+        if delete {
+            assert!(!path.exists(), "drain must finish the deferred removal");
+        }
         assert!(!path.with_extension("shd.compact").exists());
         pool.shutdown().unwrap();
     }
@@ -620,6 +626,11 @@ fn hung_member_worker_faults_pool_and_rejects_new_work() {
     assert_eq!(started.recv_timeout(HANG_TEST_BOUND).unwrap(), 0);
     assert_member_timeout(result.recv_timeout(HANG_TEST_BOUND).unwrap());
     assert!(pool.is_faulted());
+    let fault = pool.last_fault().unwrap();
+    assert_eq!(fault.member_id, Some(0));
+    assert_eq!(fault.reason, "member I/O timed out");
+    pool.shared.backend.mark_faulted();
+    assert_eq!(pool.last_fault(), Some(fault));
     assert!(matches!(pool.volume_space(), Err(PoolError::PoolFaulted(_))));
     assert_member_timeout(pool.shared.backend.flush_all());
     pool.shutdown_with_mode(false).unwrap();
@@ -677,6 +688,72 @@ fn hung_capacity_probe_releases_reservation_and_placement_locks() {
     pool.shutdown_with_mode(false).unwrap();
     drop(release);
     volume.join().unwrap();
+}
+
+#[test]
+fn volume_space_snapshot_is_non_blocking_single_flight_and_non_faulting() {
+    let (_dir, pool) = timeout_pool();
+    let pool = Arc::new(pool);
+    let initial = pool.volume_space_snapshot(Duration::from_secs(5)).unwrap();
+
+    let (block, started, release) = block_member();
+    let probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&probe_calls);
+    *pool.shared.member_probe_hook.lock().unwrap() = Some(Arc::new(move |id| {
+        counter.fetch_add(1, Ordering::AcqRel);
+        block(id);
+    }));
+
+    // Trigger background refresh: callers return immediately with the cached snapshot
+    // and repeated calls while refresh_in_flight is set must not spawn duplicate probes.
+    let t0 = Instant::now();
+    let first = pool.volume_space_snapshot(Duration::ZERO).unwrap();
+    let second = pool.volume_space_snapshot(Duration::ZERO).unwrap();
+    assert!(t0.elapsed() < Duration::from_millis(50));
+    assert_eq!(first, initial);
+    assert_eq!(second, initial);
+
+    assert_eq!(started.recv_timeout(HANG_TEST_BOUND).unwrap(), 0);
+    // Wait past probe timeout so the background refresh times out without faulting the pool.
+    let deadline = Instant::now() + HANG_TEST_BOUND;
+    while pool.shared.space_snapshot.lock().unwrap().refresh_in_flight {
+        assert!(Instant::now() < deadline, "background space refresh did not finish");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(probe_calls.load(Ordering::Acquire), 1);
+    assert!(!pool.is_faulted());
+
+    drop(release);
+    *pool.shared.member_probe_hook.lock().unwrap() = None;
+    pool.shutdown_with_mode(false).unwrap();
+}
+
+#[test]
+fn stats_snapshot_is_non_blocking_and_non_faulting() {
+    let (_dir, pool) = timeout_pool();
+    let pool = Arc::new(pool);
+    let file = pool.create_file("stats.bin", 0).unwrap().id;
+    pool.write_at(file, 0, &vec![7; STRIPE]).unwrap();
+    pool.shared.state.lock().unwrap().invalidate_physical_stats();
+
+    let (block, started, release) = block_member();
+    *pool.shared.member_probe_hook.lock().unwrap() = Some(block);
+
+    let t0 = Instant::now();
+    let _snap = pool.stats_snapshot(Duration::ZERO);
+    assert!(t0.elapsed() < Duration::from_millis(50));
+    assert_eq!(started.recv_timeout(HANG_TEST_BOUND).unwrap(), 0);
+
+    let deadline = Instant::now() + HANG_TEST_BOUND;
+    while pool.shared.stats_snapshot_refresh.lock().unwrap().refresh_in_flight {
+        assert!(Instant::now() < deadline, "background stats refresh did not finish");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!pool.is_faulted());
+
+    drop(release);
+    *pool.shared.member_probe_hook.lock().unwrap() = None;
+    pool.shutdown_with_mode(false).unwrap();
 }
 
 #[test]

@@ -81,6 +81,10 @@ pub struct GuiConfig {
     pub pools: Vec<RegisteredPool>,
     pub volume_registry: BTreeMap<String, ManagedVolumeRecord>,
     #[serde(default)]
+    pub hub_external_power: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub volume_hub_overrides: BTreeMap<String, String>,
+    #[serde(default)]
     pub verified_defender_paths: BTreeSet<String>,
 }
 
@@ -97,6 +101,8 @@ impl Default for GuiConfig {
             launch_on_startup: false,
             pools: Vec::new(),
             volume_registry: BTreeMap::new(),
+            hub_external_power: BTreeMap::new(),
+            volume_hub_overrides: BTreeMap::new(),
             verified_defender_paths: BTreeSet::new(),
         }
     }
@@ -130,6 +136,12 @@ impl GuiConfig {
                     if !has_close_action {
                         config.close_action = if minimize { "tray" } else { "exit" }.into();
                     }
+                }
+                for (hub_id, powered) in std::mem::take(&mut config.hub_external_power) {
+                    config.set_hub_external_power(&hub_id, powered);
+                }
+                for (volume_guid, hub_id) in std::mem::take(&mut config.volume_hub_overrides) {
+                    config.set_volume_hub_override(&volume_guid, Some(&hub_id));
                 }
                 Ok(config)
             }
@@ -166,6 +178,26 @@ impl GuiConfig {
 
     pub fn volume_record(&self, guid: &str) -> Option<&ManagedVolumeRecord> {
         self.volume_registry.get(&guid.to_ascii_lowercase())
+    }
+
+    pub fn hub_has_external_power(&self, hub_id: &str) -> bool {
+        self.hub_external_power
+            .get(&hub_id.trim().to_ascii_uppercase())
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub fn set_hub_external_power(&mut self, hub_id: &str, powered: bool) {
+        self.hub_external_power
+            .insert(hub_id.trim().to_ascii_uppercase(), powered);
+    }
+
+    pub fn set_volume_hub_override(&mut self, volume_guid: &str, hub_id: Option<&str>) {
+        let key = volume_guid.trim().to_ascii_lowercase();
+        match hub_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => self.volume_hub_overrides.insert(key, id.to_ascii_uppercase()),
+            None => self.volume_hub_overrides.remove(&key),
+        };
     }
 }
 
@@ -218,6 +250,71 @@ mod tests {
         assert_eq!(restored.theme, "light");
         assert_eq!(restored.language, "en");
         assert_eq!(restored.close_action, "tray");
+    }
+
+    #[test]
+    fn legacy_config_defaults_hub_external_power_to_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("gui-config.json");
+        fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+
+        for config in [GuiConfig::default(), GuiConfig::load(&path).unwrap()] {
+            assert!(config.hub_external_power.is_empty());
+            assert!(!config.hub_has_external_power("USB hub"));
+        }
+    }
+
+    #[test]
+    fn hub_external_power_normalizes_keys_and_round_trips() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("gui-config.json");
+        fs::write(&path, r#"{"hub_external_power":{" Hub A ":true}}"#).unwrap();
+        let mut config = GuiConfig::load(&path).unwrap();
+        assert!(config.hub_has_external_power(" hub a "));
+
+        config.set_hub_external_power("hub A", false);
+        config.set_hub_external_power(" Hub B ", true);
+        config.save(&path).unwrap();
+
+        let expected = BTreeMap::from([("HUB A".to_owned(), false), ("HUB B".to_owned(), true)]);
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["hub_external_power"], serde_json::json!(expected));
+        let restored = GuiConfig::load(&path).unwrap();
+        assert_eq!(restored.hub_external_power, expected);
+        assert!(!restored.hub_has_external_power("HUB a"));
+        assert!(restored.hub_has_external_power(" hub b "));
+    }
+
+    #[test]
+    fn manual_volume_hub_config_normalizes_ids_and_clears_assignments() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(CONFIG_FILE);
+        fs::write(&path, "{}").unwrap();
+        assert!(GuiConfig::load(&path)
+            .unwrap()
+            .volume_hub_overrides
+            .is_empty());
+        fs::write(
+            &path,
+            r#"{"volume_hub_overrides":{" Volume-A ":" Hub A ","volume-b":"  "}}"#,
+        )
+        .unwrap();
+        let mut config = GuiConfig::load(&path).unwrap();
+        assert_eq!(
+            config.volume_hub_overrides,
+            BTreeMap::from([("volume-a".into(), "HUB A".into())])
+        );
+        config.set_volume_hub_override(" VOLUME-A", Some("hub B "));
+        config.set_volume_hub_override("volume-b", Some("hub C"));
+        config.set_volume_hub_override(" Volume-B ", None);
+        config.save(&path).unwrap();
+        let mut config = GuiConfig::load(&path).unwrap();
+        assert_eq!(
+            config.volume_hub_overrides,
+            BTreeMap::from([("volume-a".into(), "HUB B".into())])
+        );
+        config.set_volume_hub_override(" VOLUME-A ", Some("  "));
+        assert!(config.volume_hub_overrides.is_empty());
     }
 
     #[test]

@@ -16,7 +16,7 @@ use crate::pack;
 use crate::parity::{self, Group};
 use crate::placement::CapacityPlacement;
 use crate::pool::{
-    active_free, canonicalize, compaction_plan, hold_manifest, lock_pool, lock_pool_inner,
+    active_free, canonicalize, compaction_plan, hold_manifest, lock_pool, lock_pool_for_replacement,
     preflight_init, prepare_root, prospective_canonical_path, read_manifest,
     recover_parity_compactions, recover_usb, resolve_roots, shard_len,
     space, validate_device_fault_domains, validate_extents, write_manifest, LockedPool, MemberRoot,
@@ -196,6 +196,7 @@ impl PoolEngine {
         let (pool, disk, _lock) = lock_replacement(meta_dir, member_roots, new_disk)?;
         let (id, _) = evacuation_target(&pool, &target)?;
         let (remaining, preferred, _) = replacement_members(&pool, id, &disk)?;
+        pool.validate_replacement_delete_targets(id, preferred)?;
         let volume = maintenance_space(&pool, &remaining)?;
         Ok(plan_evacuation(&pool, id, &volume, Some(preferred), &AtomicBool::new(false))?.report)
     }
@@ -270,6 +271,7 @@ impl PoolEngine {
                 ));
             }
             check_cancel(cancel)?;
+            pool.replay_pending_deletes()?;
             pool.meta.durable_maintenance()?;
             cleanup_retired(&pool, id, &root)?;
             return Ok(TransferReport {
@@ -280,12 +282,18 @@ impl PoolEngine {
         let (id, source_root) = evacuation_target(&pool, &target)?;
         let (remaining, preferred, registered) = replacement_members(&pool, id, &disk)?;
         validate_replacement_devices(&pool, &remaining, preferred, allow_shared_device_for_test)?;
+        let retarget = pool.validate_replacement_delete_targets(id, preferred)?;
         if !registered {
             let volume = maintenance_space(&pool, &remaining)?;
             check_evacuation(&plan_evacuation(&pool, id, &volume, Some(preferred), cancel)?.report)?;
             check_cancel(cancel)?;
             Self::register_maintenance_member(&mut pool, &disk, force)?;
         }
+        check_cancel(cancel)?;
+        if retarget {
+            pool.meta.retarget_pending_delete_log(id, preferred)?;
+        }
+        pool.replay_pending_deletes()?;
         let progress = evacuate_member_to(
             &mut pool,
             id,
@@ -411,6 +419,9 @@ impl PoolEngine {
             return Err(PoolError::MemberMismatch(
                 "new member manifest changed".into(),
             ));
+        }
+        if !fs::symlink_metadata(root.join("data"))?.is_dir() {
+            return Err(PoolError::MemberMismatch("new member data path changed".into()));
         }
         pool.meta.register_member(id)?;
         let index = pool.members.partition_point(|(member, _, _)| *member < id);
@@ -730,7 +741,7 @@ fn lock_replacement(
                 m.pool_id == pool_id && records.iter().any(|record| record.member_id == m.member_id)
             })
     });
-    Ok((lock_pool_inner(&input, Some(meta_dir), true)?, disk, lock))
+    Ok((lock_pool_for_replacement(&input, meta_dir)?, disk, lock))
 }
 
 fn evacuation_target(pool: &LockedPool, target: &MemberTarget) -> Result<(u32, Option<PathBuf>)> {
@@ -2304,6 +2315,137 @@ mod tests {
         assert_eq!(PoolEngine::add_member(&meta, &roots, &root, true).unwrap(), id);
         assert!(!temporary.exists());
         assert!(root.join(MANIFEST_NAME).is_file());
+    }
+
+    #[test]
+    fn replacement_replays_pending_deletes_before_evacuating() {
+        for failed in [0u32, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let (meta, roots) = init(dir.path(), 2);
+            let pool = PoolEngine::open(&roots).unwrap();
+            let victim = write(&pool, "victim", &vec![37; 4 * STRIPE]);
+            pool.shutdown().unwrap();
+
+            let survivor = roots[1 - failed as usize].clone();
+            let survivor_shard = shard_path(&survivor, victim);
+            assert!(survivor_shard.is_file());
+            let replacement = dir.path().join("new");
+            let survivor_log = survivor.join("data/file_meta.log");
+            let mut offline = lock_pool(&roots, Some(&meta)).unwrap();
+            let entry = offline.meta.stat_path("victim").unwrap();
+            let mask = offline.manifest.payload_mask_key.as_deref()
+                .map(PayloadMask::from_hex).transpose().unwrap();
+            let (_, cleanup, frames) = offline.meta.delete_file_with_log(
+                entry, &Default::default(), (0, Some(1)), mask, false,
+            ).unwrap();
+            assert!(cleanup);
+            if failed == 1 {
+                // The manifest was published, but the member row was never committed.
+                prepare_replacement_intent(&offline, &replacement);
+            }
+            drop(offline);
+
+            let target = MemberTarget::Id(failed);
+            let connected = [survivor.clone()];
+            assert!(matches!(
+                lock_pool_for_replacement(&connected, &meta).unwrap().replay_pending_deletes(),
+                Err(PoolError::MemberMismatch(message))
+                    if message == format!("unpublished deletion requires member {failed}")
+            ));
+            let prior_log = fs::read(&survivor_log).unwrap();
+            PoolEngine::preflight_replace_member(&meta, &connected, target.clone(), &replacement)
+                .unwrap();
+            {
+                let (pool, _, _) = lock_replacement(&meta, &connected, &replacement).unwrap();
+                let pending = pool.meta.pending_delete_log().unwrap().unwrap();
+                assert_eq!(pending.targets, (0, Some(1)));
+                assert_eq!(pending.frames, frames);
+                assert_eq!(pool.meta.members().unwrap().len(), 2);
+                assert_eq!(fs::read(&survivor_log).unwrap(), prior_log);
+            }
+
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt as _;
+
+                // Permit the version scan, then fail the survivor's append.
+                let read_only = fs::OpenOptions::new().read(true).share_mode(1)
+                    .open(&survivor_log).unwrap();
+                assert!(matches!(
+                    PoolEngine::replace_member(
+                        &meta, &connected, target.clone(), &replacement, false,
+                        |_| panic!("evacuation ran before log publication"),
+                    ),
+                    Err(PoolError::Io(error)) if error.raw_os_error() == Some(32)
+                ));
+                drop(read_only);
+
+                let (pool, _, _) = lock_replacement(&meta, &connected, &replacement).unwrap();
+                let pending = pool.meta.pending_delete_log().unwrap().unwrap();
+                let targets = if failed == 0 { (2, Some(1)) } else { (0, Some(2)) };
+                assert_eq!(pending.targets, targets);
+                assert_eq!(pending.frames, frames);
+                assert_eq!(pool.meta.members().unwrap().len(), 3);
+                assert!(pool.meta.retirements().unwrap().is_empty());
+                assert!(survivor_shard.is_file());
+                assert_eq!(fs::read(&survivor_log).unwrap(), prior_log);
+                assert!(fs::read(replacement.join("data/file_meta.log")).unwrap()
+                    .ends_with(&frames.concat()));
+            }
+
+            let report = PoolEngine::replace_member(
+                &meta, &connected, target, &replacement, false, |_| {},
+            ).unwrap();
+            assert_eq!(report.removed_member_id, Some(failed));
+            for root in [&survivor, &replacement] {
+                let (records, _) = crate::recovery_log::scan_recovery_log(root, mask).unwrap();
+                assert!(records.iter().any(|record| record.file_id == victim
+                    && matches!(record.op, crate::recovery_log::Operation::Delete)));
+            }
+            let roots = [survivor, replacement];
+            let pool = lock_pool_for_replacement(&roots, &meta).unwrap();
+            assert!(pool.meta.pending_delete_log().unwrap().is_none());
+            drop(pool);
+            PoolEngine::open(&roots).unwrap().shutdown().unwrap();
+            assert!(!survivor_shard.exists());
+        }
+    }
+
+    fn prepare_replacement_intent(pool: &LockedPool, replacement: &Path) {
+        pool.meta.durable_maintenance().unwrap();
+        prepare_root(replacement, false).unwrap();
+        let root = canonicalize(replacement).unwrap();
+        let mut manifest = pool.manifest.clone();
+        manifest.member_id = pool.meta.next_member_id().unwrap();
+        pool.meta.begin_add(manifest.member_id, &root).unwrap();
+        write_manifest(&root, &manifest).unwrap();
+    }
+
+    #[test]
+    fn replacement_rejects_an_unavailable_delete_target_before_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let (meta, roots) = init(dir.path(), 2);
+        let mut pool = lock_pool(&roots, Some(&meta)).unwrap();
+        let victim = pool.meta.create("victim", crate::NodeKind::File, 0).unwrap();
+        // An unavailable publication target other than the selected failed ID.
+        pool.meta.delete_file_with_log(
+            victim, &Default::default(), (0, Some(99)), None, false,
+        ).unwrap();
+        drop(pool);
+
+        let replacement = dir.path().join("new");
+        let connected = &roots[1..];
+        assert!(matches!(
+            PoolEngine::replace_member(
+                &meta, connected, MemberTarget::Id(0), &replacement, false, |_| {},
+            ),
+            Err(PoolError::MemberMismatch(message))
+                if message == "unpublished deletion requires member 99"
+        ));
+        assert!(!replacement.exists());
+        let (pool, _, _) = lock_replacement(&meta, connected, &replacement).unwrap();
+        assert_eq!(pool.meta.pending_delete_targets().unwrap(), Some((0, Some(99))));
+        assert_eq!(pool.meta.members().unwrap().len(), 2);
     }
 
     fn capacity(id: u32, root: &Path, total: u64, used: u64) -> MemberSpace {

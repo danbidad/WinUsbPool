@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     io,
     os::windows::{
@@ -22,7 +22,8 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
 use usbpool_core::{
     AutoTierConfig, CacheMode, CompressionCodec, MemberTarget, NodeKind, PoolEngine,
-    PoolInitOptions, PoolManifest, PoolOpenOptions, RaidMode, ScannedPool, TransferProgress,
+    PoolFaultInfo, PoolInitOptions, PoolManifest, PoolOpenOptions, RaidMode, ScannedPool,
+    TransferProgress,
 };
 use usbpool_fs::{MountOptions, MountedPool};
 use usbpool_win::{
@@ -104,20 +105,28 @@ fn log_result<T>(
 ) {
     match result {
         Ok(_) => log(app, Level::Info, success),
-        Err(error)
-            if matches!(
-                error.as_str(),
-                "operation cancelled"
-                    | "UAC elevation was cancelled"
-                    | "Job canceled."
-                    | "작업을 취소했어요."
-                    | "Background task canceled."
-                    | "백그라운드 작업이 취소됐어요."
-            ) =>
-        {
-            log(app, Level::Canceled, error)
-        }
+        Err(error) if is_canceled_error(error) => log(app, Level::Canceled, error),
         Err(error) => log(app, Level::Error, format!("{failure}: {error}")),
+    }
+}
+
+fn is_canceled_error(error: &str) -> bool {
+    matches!(
+        error,
+        "operation cancelled"
+            | "UAC elevation was cancelled"
+            | "Job canceled."
+            | "작업을 취소했어요."
+            | "Background task canceled."
+            | "백그라운드 작업이 취소됐어요."
+    )
+}
+
+fn member_error(label: &str, error: String) -> String {
+    if is_canceled_error(&error) {
+        error
+    } else {
+        format!("{label} · {error}")
     }
 }
 
@@ -244,6 +253,129 @@ pub async fn save_config(app: AppHandle, settings: Settings) -> Result<GuiConfig
         Ok(saved)
     })
     .await
+}
+
+#[tauri::command]
+pub async fn set_hub_external_power(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hub_id: String,
+    powered: bool,
+) -> Result<GuiConfig> {
+    require_unexpired()?;
+    let hub_id = hub_id.trim().to_ascii_uppercase();
+    if hub_id.is_empty() {
+        return diagnostics::command(
+            "set_hub_external_power",
+            Err(t("USB 허브 ID가 필요해요.", "A USB hub ID is required.").into_owned()),
+        );
+    }
+    state.ensure_not_exiting()?;
+    background("set_hub_external_power", move || {
+        let state = app.state::<AppState>();
+        update_hub_config(&state, |config| {
+            if config.hub_external_power.contains_key(&hub_id)
+                && config.hub_has_external_power(&hub_id) == powered
+            {
+                return false;
+            }
+            config.set_hub_external_power(&hub_id, powered);
+            true
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_volume_hub_override(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    volume_guid: String,
+    hub_id: Option<String>,
+) -> Result<GuiConfig> {
+    update_volume_hub_overrides(app, state, vec![volume_guid], hub_id, "set_volume_hub_override")
+        .await
+}
+
+#[tauri::command]
+pub async fn set_volume_hub_overrides(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    volume_guids: Vec<String>,
+    hub_id: Option<String>,
+) -> Result<GuiConfig> {
+    update_volume_hub_overrides(app, state, volume_guids, hub_id, "set_volume_hub_overrides").await
+}
+
+async fn update_volume_hub_overrides(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    volume_guids: Vec<String>,
+    hub_id: Option<String>,
+    command: &'static str,
+) -> Result<GuiConfig> {
+    require_unexpired()?;
+    let volume_guids: Vec<_> = volume_guids
+        .iter()
+        .map(|guid| guid.trim().to_ascii_lowercase())
+        .collect();
+    if volume_guids.is_empty() || volume_guids.iter().any(String::is_empty) {
+        return diagnostics::command(
+            command,
+            Err(t("볼륨 GUID가 필요해요.", "A volume GUID is required.").into_owned()),
+        );
+    }
+    state.ensure_not_exiting()?;
+    background(command, move || {
+        let state = app.state::<AppState>();
+        let hub_id = hub_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_ascii_uppercase);
+        update_hub_config(&state, |config| {
+            let mut changed = false;
+            for guid in &volume_guids {
+                if config.volume_hub_overrides.get(guid) != hub_id.as_ref() {
+                    config.set_volume_hub_override(guid, hub_id.as_deref());
+                    changed = true;
+                }
+            }
+            changed
+        })
+    })
+    .await
+}
+
+fn update_hub_config(
+    state: &AppState,
+    update: impl FnOnce(&mut GuiConfig) -> bool,
+) -> Result<GuiConfig> {
+    // Serialize with mount registration and other hub settings updates.
+    let _guard = state.operation.lock_recover();
+    state.ensure_not_exiting()?;
+    let engines: Vec<_> = state
+        .mounts
+        .lock_recover()
+        .values()
+        .map(|mount| Arc::clone(&mount.engine))
+        .collect();
+    let inventory = if engines.is_empty() {
+        Vec::new()
+    } else {
+        // Keep the existing configuration and limits if enumeration fails.
+        fallible(volumes::list_volumes(true))?
+    };
+    let config = state.update_config_if_changed(update)?;
+    for engine in engines {
+        apply_hub_topology_to_engine(
+            &engine,
+            &config.hub_external_power,
+            &config.volume_hub_overrides,
+            &inventory,
+        );
+    }
+    Ok(config)
 }
 
 fn save_config_inner(state: &AppState, settings: Settings) -> Result<GuiConfig> {
@@ -1032,20 +1164,25 @@ fn record_managed_mount(
     cfg.record(guid, letter, label).managed_mount_path = Some(folder.to_path_buf());
 }
 
-fn folder_target(cfg: &GuiConfig, root: &Path, name: &str, v: &VolumeInfo) -> Result<PathBuf> {
+fn folder_target_with(
+    cfg: &GuiConfig,
+    root: &Path,
+    name: &str,
+    v: &VolumeInfo,
+    mount_guid: impl Fn(&Path) -> Option<String>,
+    volume_exists: impl Fn(&str) -> Result<bool>,
+) -> Result<std::result::Result<PathBuf, String>> {
     let folder = root.join(folder_name(name)?);
-    if let Ok(guid) = volumes::mount_point_volume_guid(&folder) {
-        return if folder_mount_available_with(cfg, &folder, &guid, &v.volume_guid, |guid| {
-            fallible(volumes::volume_guid_exists(guid))
-        })? {
-            Ok(folder)
+    if let Some(guid) = mount_guid(&folder) {
+        return if folder_mount_available_with(cfg, &folder, &guid, &v.volume_guid, volume_exists)? {
+            Ok(Ok(folder))
         } else {
             let path = folder.display();
-            Err(if is_ko() {
+            Ok(Err(if is_ko() {
                 format!("다른 볼륨이 사용 중인 폴더예요. {path}")
             } else {
                 format!("Another volume is using this folder. {path}")
-            })
+            }))
         };
     }
     match fs::symlink_metadata(&folder) {
@@ -1054,19 +1191,86 @@ fn folder_target(cfg: &GuiConfig, root: &Path, name: &str, v: &VolumeInfo) -> Re
                 && !meta.is_symlink()
                 && fallible(fs::read_dir(&folder))?.next().is_none() =>
         {
-            Ok(folder)
+            Ok(Ok(folder))
         }
         Ok(_) => {
             let path = folder.display();
-            Err(if is_ko() {
+            Ok(Err(if is_ko() {
                 format!("비어 있는 일반 폴더가 필요해요. {path}")
             } else {
                 format!("An empty regular folder is required. {path}")
-            })
+            }))
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(folder),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Ok(folder)),
         Err(error) => Err(error.to_string()),
     }
+}
+
+fn folder_target(cfg: &GuiConfig, root: &Path, name: &str, v: &VolumeInfo) -> Result<PathBuf> {
+    match folder_target_with(
+        cfg,
+        root,
+        name,
+        v,
+        |folder| volumes::mount_point_volume_guid(folder).ok(),
+        |guid| fallible(volumes::volume_guid_exists(guid)),
+    )? {
+        Ok(folder) => Ok(folder),
+        Err(reason) => Err(reason),
+    }
+}
+
+/// Picks a pool-managed mount folder for a new member, falling back to a unique suffix when the
+/// preferred `<pool>_m<n>` path is still mounted to another volume or holds existing files.
+fn allocate_member_folder_with(
+    cfg: &GuiConfig,
+    root: &Path,
+    preferred_name: &str,
+    v: &VolumeInfo,
+    reserved: &mut BTreeSet<String>,
+    mount_guid: impl Fn(&Path) -> Option<String>,
+    volume_exists: impl Fn(&str) -> Result<bool>,
+) -> Result<PathBuf> {
+    let base_prefix: String = preferred_name.chars().take(60).collect();
+    let base_prefix = base_prefix.trim_end_matches([' ', '.']);
+    for attempt in 0..16 {
+        let candidate = if attempt == 0 {
+            preferred_name.to_owned()
+        } else {
+            let suffix = Uuid::new_v4().simple().to_string();
+            format!("{base_prefix}_{}", &suffix[..8])
+        };
+        let path = root.join(folder_name(&candidate)?);
+        let key = managed_mount_path_key(&path);
+        if reserved.contains(&key) {
+            continue;
+        }
+        if let Ok(folder) = folder_target_with(cfg, root, &candidate, v, &mount_guid, &volume_exists)?
+        {
+            reserved.insert(key);
+            return Ok(folder);
+        }
+    }
+    folder_target_with(cfg, root, preferred_name, v, &mount_guid, &volume_exists)?
+        .map_err(std::convert::identity)
+}
+
+fn allocate_member_folder(
+    cfg: &GuiConfig,
+    root: &Path,
+    preferred_name: &str,
+    v: &VolumeInfo,
+    reserved: &mut BTreeSet<String>,
+) -> Result<PathBuf> {
+    allocate_member_folder_with(
+        cfg,
+        root,
+        preferred_name,
+        v,
+        reserved,
+        |folder| volumes::mount_point_volume_guid(folder).ok(),
+        |guid| fallible(volumes::volume_guid_exists(guid)),
+    )
 }
 
 #[tauri::command]
@@ -2418,6 +2622,7 @@ pub async fn apply_protection(app: AppHandle) -> Result<GuiProtectionStatus> {
 const CLUSTER_BYTES: u32 = 131_072;
 
 struct NewMember {
+    member_id: Option<u32>,
     volume: VolumeInfo,
     folder: PathBuf,
     label: String,
@@ -2537,6 +2742,13 @@ fn execute_members(
         }
     })?;
     for (m, pair) in members.iter().zip(member_results) {
+        let device = describe_member(
+            m.member_id,
+            Some(&m.volume),
+            &m.label,
+            Some(&m.folder),
+            Some(&m.volume.volume_guid),
+        );
         if !matches!(
             pair,
             [AdminOpResult::FormatExfat, AdminOpResult::MountToFolder(_)]
@@ -2551,25 +2763,25 @@ fn execute_members(
                 })
                 .collect::<Vec<_>>()
                 .join(" / ");
-            let guid = &m.volume.volume_guid;
             let total = members.len();
             return Err(if is_ko() {
-                format!("포맷 {formatted}/{total}대, 폴더 마운트 {mounted}/{total}대 완료. {guid}의 결과와 백업을 확인해 주세요. {errors}")
+                format!("포맷 {formatted}/{total}대, 폴더 마운트 {mounted}/{total}대 완료. {device}의 결과와 백업을 확인해 주세요. {errors}")
             } else {
                 format!(
-                    "Formatted {formatted}/{total} and mounted {mounted}/{total} volumes. Check the results and backup for {guid}. {errors}"
+                    "Formatted {formatted}/{total} and mounted {mounted}/{total} volumes. Check the results and backup for {device}. {errors}"
                 )
             });
         }
-        if !volumes::mount_point_volume_guid(&m.folder)
-            .is_ok_and(|guid| guid.eq_ignore_ascii_case(&m.volume.volume_guid))
-        {
-            let path = m.folder.display();
-            return Err(if is_ko() {
-                format!("폴더의 볼륨 연결이 바뀌었어요. {path}")
-            } else {
-                format!("The volume mounted at this folder changed. {path}")
-            });
+        match volumes::mount_point_volume_guid(&m.folder) {
+            Ok(guid) if guid.eq_ignore_ascii_case(&m.volume.volume_guid) => {}
+            Ok(guid) => {
+                let error = t(
+                    "폴더에 다른 볼륨이 연결되어 있어요.",
+                    "A different volume is mounted at this folder.",
+                );
+                return Err(format!("{device} · {error} ({guid})"));
+            }
+            Err(error) => return Err(format!("{device} · {error}")),
         }
     }
     Ok(protection_warning)
@@ -2743,7 +2955,13 @@ pub async fn update_pool_cache(
     .await
 }
 
-fn ensure_distinct_member_disks(disk_numbers: impl IntoIterator<Item = Option<u32>>) -> Result<()> {
+fn validate_member_disks(
+    raid_mode: RaidMode,
+    disk_numbers: impl IntoIterator<Item = Option<u32>>,
+) -> Result<()> {
+    if raid_mode != RaidMode::Raid5 {
+        return Ok(());
+    }
     let mut seen = BTreeSet::new();
     for number in disk_numbers.into_iter().flatten() {
         if !seen.insert(number) {
@@ -2814,7 +3032,13 @@ pub async fn create_pool_wizard(app: AppHandle, req: CreatePool) -> Result<Value
             let selected: Vec<_> = req
                 .members
                 .iter()
-                .map(|m| volume(&m.volume_guid))
+                .enumerate()
+                .map(|(index, m)| {
+                    volume(&m.volume_guid).map_err(|error| {
+                        let label = describe_member(Some(index as u32), None, "", None, Some(&m.volume_guid));
+                        member_error(&label, error)
+                    })
+                })
                 .collect::<Result<_>>()?;
             ensure_unassigned_members(&selected)?;
             if selected
@@ -2830,14 +3054,24 @@ pub async fn create_pool_wizard(app: AppHandle, req: CreatePool) -> Result<Value
                 )
                 .into_owned());
             }
-            ensure_distinct_member_disks(selected.iter().map(|v| v.disk_number))?;
+            validate_member_disks(req.raid_mode, selected.iter().map(|v| v.disk_number))?;
             fallible(volumes::ensure_storage_paths_outside(&selected, &paths))?;
             let mut members = Vec::new();
+            let mut reserved_folders = BTreeSet::new();
             for (index, (v, input)) in selected.into_iter().zip(req.members).enumerate() {
-                let folder = folder_target(&cfg, &root, &format!("{name}_m{}", index + 1), &v)?;
-                let fingerprint = prepare_format(&app, &job, &v, &cfg.backup_root, &input)?;
+                let label = describe_member(Some(index as u32), Some(&v), "", None, Some(&v.volume_guid));
+                let folder = allocate_member_folder(
+                    &cfg,
+                    &root,
+                    &format!("{name}_m{}", index + 1),
+                    &v,
+                    &mut reserved_folders,
+                ).map_err(|error| member_error(&label, error))?;
+                let fingerprint = prepare_format(&app, &job, &v, &cfg.backup_root, &input)
+                    .map_err(|error| member_error(&label, error))?;
                 let target = reviewed_volume(&v, fingerprint, &paths);
                 members.push(NewMember {
+                    member_id: Some(index as u32),
                     volume: v,
                     folder,
                     label: format!("WUP{}", index + 1),
@@ -2872,7 +3106,16 @@ pub async fn create_pool_wizard(app: AppHandle, req: CreatePool) -> Result<Value
                     },
                     ..PoolInitOptions::default()
                 },
-            ))?;
+            )).map_err(|error| {
+                let labels = members.iter().enumerate().map(|(index, member)| {
+                    let id = index as u32;
+                    (id, describe_member(
+                        Some(id), Some(&member.volume), &member.label, Some(&member.folder),
+                        Some(&member.volume.volume_guid),
+                    ))
+                }).collect();
+                enrich_pool_error(error, &labels)
+            })?;
             let pool = registration(&manifest, mount_point, req.auto_mount, req.mount_mode);
             state.update_config(|cfg| {
                 for (index, m) in members.iter().enumerate() {
@@ -2908,6 +3151,153 @@ struct MountTimings {
     winfsp_ms: u128,
 }
 
+fn member_label(id: u32) -> String {
+    let number = u64::from(id) + 1;
+    t(&format!("멤버 {number}"), &format!("Member {number}")).into_owned()
+}
+
+fn describe_member(
+    id: Option<u32>,
+    volume: Option<&VolumeInfo>,
+    saved_label: &str,
+    path: Option<&Path>,
+    guid: Option<&str>,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(volume) = volume {
+        if !volume.product_name.trim().is_empty() {
+            parts.push(volume.product_name.clone());
+        }
+    }
+    let label = volume
+        .map(|volume| volume.label.as_str())
+        .filter(|label| !label.trim().is_empty())
+        .unwrap_or(saved_label);
+    if !label.trim().is_empty() && !parts.iter().any(|part| part == label) {
+        parts.push(label.to_owned());
+    }
+    if let Some(disk) = volume.and_then(|volume| volume.disk_number) {
+        parts.push(t(&format!("디스크 {disk}"), &format!("Disk {disk}")).into_owned());
+    }
+    if let Some(path) = path {
+        parts.push(path.display().to_string());
+    } else if let Some(path) = volume.and_then(|volume| volume.access_paths.first()) {
+        parts.push(path.clone());
+    }
+    if parts.is_empty() {
+        parts.extend(guid.map(str::to_owned));
+    }
+    match id {
+        Some(id) if parts.is_empty() => member_label(id),
+        Some(id) => format!("{} ({})", member_label(id), parts.join(" / ")),
+        None => parts.join(" / "),
+    }
+}
+
+fn pool_member_labels(
+    pool: &RegisteredPool,
+    config: &GuiConfig,
+    inventory: &[VolumeInfo],
+    roots: &[(u32, PathBuf)],
+) -> BTreeMap<u32, String> {
+    let mut live = BTreeMap::new();
+    for volume in inventory {
+        if let Some(member) = volume.pool_membership.as_ref().filter(|m| m.pool_id == pool.pool_id) {
+            // Duplicate manifests do not establish which connected device belongs to this ID.
+            live.entry(member.member_id)
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(volume));
+        }
+    }
+    let records: Vec<_> = config
+        .volume_registry
+        .iter()
+        .filter_map(|(guid, record)| {
+            let id = record.last_member_id?;
+            (record.last_pool_id.as_deref() == Some(pool.pool_id.as_str()))
+                .then_some((id, guid, record))
+        })
+        .collect();
+    let ids: BTreeSet<_> = live
+        .keys()
+        .copied()
+        .chain(roots.iter().map(|(id, _)| *id))
+        .chain(records.iter().map(|(id, _, _)| *id))
+        .collect();
+    ids.into_iter().map(|id| {
+        let volume = live.get(&id).copied().flatten();
+        let mut saved = records.iter().filter(|(member, guid, _)| {
+            *member == id && volume.is_none_or(|volume| volume.volume_guid.eq_ignore_ascii_case(guid))
+        });
+        let record = saved.next().filter(|_| saved.next().is_none());
+        let volume = volume.or_else(|| {
+            let (_, guid, _) = record?;
+            inventory.iter().find(|volume| {
+                volume.volume_guid.eq_ignore_ascii_case(guid) && volume.pool_membership.is_none()
+            })
+        });
+        let root = roots.iter().find(|(member, _)| *member == id).map(|(_, path)| path.as_path());
+        let path = root.or_else(|| record.and_then(|(_, _, record)| record.managed_mount_path.as_deref()));
+        let label = describe_member(
+            Some(id),
+            volume,
+            record.map_or("", |(_, _, record)| record.last_label.as_str()),
+            path,
+            volume.map(|v| v.volume_guid.as_str()).or_else(|| record.map(|(_, guid, _)| guid.as_str())),
+        );
+        (id, label)
+    }).collect()
+}
+
+fn error_member_ids(error: &str) -> BTreeSet<u32> {
+    let words = error.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'));
+    let mut ids_found = BTreeSet::new();
+    let mut previous = "";
+    for word in words.filter(|word| !word.is_empty()) {
+        if previous == "member" {
+            ids_found.extend(word.parse::<u32>());
+        }
+        previous = word;
+    }
+    if let Some((_, rest)) = error.split_once("missing member IDs [") {
+        if let Some((list, _)) = rest.split_once(']') {
+            ids_found.extend(list.split(',').filter_map(|id| id.trim().parse::<u32>().ok()));
+        }
+    }
+    ids_found
+}
+
+fn enrich_pool_error(error: String, members: &BTreeMap<u32, String>) -> String {
+    let ids_found = error_member_ids(&error);
+    if ids_found.is_empty() {
+        error
+    } else {
+        let labels: Vec<_> = ids_found.into_iter()
+            .map(|id| members.get(&id).cloned().unwrap_or_else(|| member_label(id)))
+            .collect();
+        format!("{} · {error}", labels.join(", "))
+    }
+}
+
+pub(crate) fn pool_fault_message(
+    fault: Option<PoolFaultInfo>,
+    fallback: String,
+    members: &BTreeMap<u32, String>,
+) -> String {
+    match fault {
+        Some(PoolFaultInfo { member_id: Some(id), reason }) => {
+            let label = members.get(&id).cloned().unwrap_or_else(|| member_label(id));
+            format!("{label} · {reason}")
+        }
+        Some(PoolFaultInfo { reason, .. }) => enrich_pool_error(reason, members),
+        None => enrich_pool_error(fallback, members),
+    }
+}
+
+pub(crate) fn generic_pool_fault() -> String {
+    t("풀 I/O 오류가 발생했어요.", "Pool I/O error.").into_owned()
+}
+
 fn pool_op_name(state: &AppState, id: &str, ko: &str, en: &str) -> String {
     let name = state
         .pool(id)
@@ -2920,20 +3310,44 @@ fn pool_op_name(state: &AppState, id: &str, ko: &str, en: &str) -> String {
     }
 }
 
-fn open(p: &RegisteredPool) -> Result<PoolEngine> {
-    open_with_roots(p, &roots(p)?)
+fn apply_hub_topology_to_engine(
+    engine: &PoolEngine,
+    hub_external_power: &BTreeMap<String, bool>,
+    volume_hub_overrides: &BTreeMap<String, String>,
+    volumes: &[VolumeInfo],
+) {
+    let members = engine.member_roots_with_ids();
+    let topology =
+        volumes::inspect_member_usb_topology_with_overrides(&members, volumes, volume_hub_overrides);
+    let (member_hubs, hub_limits) = topology.unpowered_hub_write_limits(
+        hub_external_power,
+        usbpool_core::UNPOWERED_HUB_MAX_CONCURRENT_WRITES,
+    );
+    engine.set_member_hub_groups(topology.member_hub_groups);
+    engine.set_hub_write_limits(member_hubs, hub_limits);
 }
 
-fn open_with_roots(p: &RegisteredPool, member_roots: &[PathBuf]) -> Result<PoolEngine> {
-    open_with_roots_timed(p, member_roots).map(|(engine, _, _)| engine)
+fn open(p: &RegisteredPool, config: &GuiConfig) -> Result<PoolEngine> {
+    open_with_roots(p, &roots(p)?, config)
+}
+
+fn open_with_roots(
+    p: &RegisteredPool,
+    member_roots: &[PathBuf],
+    config: &GuiConfig,
+) -> Result<PoolEngine> {
+    let inventory = volumes::list_volumes(true).unwrap_or_default();
+    open_with_roots_timed(p, member_roots, config, &inventory).map(|(engine, _, _)| engine)
 }
 
 fn open_with_roots_timed(
     p: &RegisteredPool,
     member_roots: &[PathBuf],
+    config: &GuiConfig,
+    inventory: &[VolumeInfo],
 ) -> Result<(PoolEngine, u128, u128)> {
     let usb3_started = Instant::now();
-    let usb3_member_roots = volumes::usb3_member_roots(member_roots);
+    let usb3_member_roots = volumes::usb3_member_roots_with_volumes(member_roots, inventory);
     let usb3_ms = usb3_started.elapsed().as_millis();
     let open_started = Instant::now();
     let engine = fallible(PoolEngine::open_with_options(
@@ -2953,24 +3367,24 @@ fn open_with_roots_timed(
             ..PoolOpenOptions::default()
         },
     ))?;
+    apply_hub_topology_to_engine(
+        &engine,
+        &config.hub_external_power,
+        &config.volume_hub_overrides,
+        inventory,
+    );
     let open_ms = open_started.elapsed().as_millis();
     Ok((engine, usb3_ms, open_ms))
-}
-
-fn start_mount(
-    pool: RegisteredPool,
-    member_roots: &[PathBuf],
-    mount: impl FnOnce(Arc<PoolEngine>, MountOptions) -> Result<MountedPool>,
-) -> Result<ActiveMount> {
-    start_mount_timed(pool, member_roots, mount).map(|(active, _)| active)
 }
 
 fn start_mount_timed(
     pool: RegisteredPool,
     member_roots: &[PathBuf],
+    config: &GuiConfig,
     mount: impl FnOnce(Arc<PoolEngine>, MountOptions) -> Result<MountedPool>,
 ) -> Result<(ActiveMount, MountTimings)> {
     let mut pending_engine = None;
+    let mut labels = Arc::new(pool_member_labels(&pool, config, &[], &[]));
     let result = catch_unwind(AssertUnwindSafe(|| {
         let (resolved_roots, resolve_ms) = if member_roots.is_empty() {
             let started = Instant::now();
@@ -2979,7 +3393,32 @@ fn start_mount_timed(
         } else {
             (member_roots.to_vec(), 0)
         };
-        let (engine, usb3_ms, open_ms) = open_with_roots_timed(&pool, &resolved_roots)?;
+        let inventory_started = Instant::now();
+        let inventory = volumes::list_volumes(true).unwrap_or_default();
+        let inventory_ms = inventory_started.elapsed().as_millis();
+        let (engine, usb3_ms, open_ms) = open_with_roots_timed(
+            &pool, &resolved_roots, config, &inventory,
+        ).map_err(|error| {
+            // The resolver and the creation wizard supply roots in member ID order.
+            let roots = usbpool_core::inspect_meta_dir(&pool.meta_dir)
+                .ok()
+                .filter(|meta| meta.pool_id == pool.pool_id && meta.expected_member_ids.len() == resolved_roots.len())
+                .map(|meta| meta.expected_member_ids.into_iter().zip(resolved_roots.iter().cloned()).collect::<Vec<_>>())
+                .unwrap_or_default();
+            labels = Arc::new(pool_member_labels(&pool, config, &inventory, &roots));
+            let error_path = error.trim_start_matches(r"\\?\").to_lowercase();
+            let member = roots.iter().find_map(|(id, root)| {
+                let key = normalize_protection_key(root);
+                error_path.strip_prefix(&key)
+                    .filter(|rest| rest.starts_with(['\\', '/', ':']))
+                    .and_then(|_| labels.get(id))
+            });
+            match member {
+                Some(label) => format!("{label} · {error}"),
+                None => error,
+            }
+        })?;
+        labels = Arc::new(pool_member_labels(&pool, config, &inventory, &engine.member_roots_with_ids()));
         let engine = Arc::new(engine);
         pending_engine = Some(Arc::clone(&engine));
         let previous = engine.stats();
@@ -3000,12 +3439,14 @@ fn start_mount_timed(
                 previous,
                 engine,
                 mount_point: pool.mount_point,
+                member_labels: Arc::clone(&labels),
                 sampled_at: Instant::now(),
                 fault_reported: false,
+                core_fault_dumped: false,
             },
             MountTimings {
                 resolve_ms,
-                usb3_ms,
+                usb3_ms: inventory_ms + usb3_ms,
                 open_ms,
                 winfsp_ms,
             },
@@ -3019,17 +3460,42 @@ fn start_mount_timed(
             format!("Mount stopped unexpectedly. {message}")
         })
     });
-    match (result, pending_engine) {
+    let result = match (result, pending_engine) {
         // A failed mount can leave recovered writes on the SSD. Close without draining to USB.
-        (Err(error), Some(engine)) => match engine.shutdown_with_mode(false) {
-            Ok(()) => Err(error),
-            Err(cleanup) => Err(if is_ko() {
-                format!("{error} / 풀 엔진 종료 실패: {cleanup}")
-            } else {
-                format!("{error} / Pool engine shutdown failed: {cleanup}")
-            }),
-        },
+        (Err(error), Some(engine)) => {
+            let error = match engine.shutdown_with_mode(false) {
+                Ok(()) => error,
+                Err(cleanup) => {
+                    let message = t("풀 엔진 종료 실패", "Pool engine shutdown failed");
+                    format!("{error} / {message}: {cleanup}")
+                }
+            };
+            return Err(describe_engine_error(error, &engine, &labels));
+        }
         (result, _) => result,
+    };
+    result.map_err(|error| enrich_pool_error(error, &labels))
+}
+
+fn describe_engine_error(
+    error: String,
+    engine: &PoolEngine,
+    members: &BTreeMap<u32, String>,
+) -> String {
+    let ids = error_member_ids(&error);
+    let fault = engine.last_fault().filter(|fault| {
+        fault.reason != "pool faulted"
+            && (!error.contains(&fault.reason) || fault.member_id.is_some_and(|id| !ids.contains(&id)))
+    });
+    if fault.as_ref().is_some_and(|fault| fault.reason == error) {
+        return pool_fault_message(fault, error, members);
+    }
+    let error = enrich_pool_error(error, members);
+    if let Some(fault) = fault {
+        let cause = pool_fault_message(Some(fault), String::new(), members);
+        format!("{error} / {cause}")
+    } else {
+        error
     }
 }
 
@@ -3067,7 +3533,9 @@ fn mount_locked_with_notify(
     };
     let mounting_guard = state.begin_mounting(id);
     notify();
-    let result = start_mount_timed(pool, member_roots, mount_host);
+    let config = state.config();
+    let name = pool.name.clone();
+    let result = start_mount_timed(pool, member_roots, &config, mount_host);
     match result {
         Ok((active, timings)) => {
             let point = active.mount_point.clone();
@@ -3090,6 +3558,7 @@ fn mount_locked_with_notify(
         Err(error) => {
             drop(mounting_guard);
             notify();
+            let error = format!("{name} · {error}");
             diagnostics::log(
                 "mount",
                 format_args!(
@@ -3121,6 +3590,7 @@ pub fn try_auto_mount_registered(app: &AppHandle) {
     let state = app.state::<AppState>();
     let mounted = auto_mount_ready(&state, roots, |id, member_roots| {
         mount_locked_with_notify(&state, id, member_roots, || changed(app))
+            .inspect_err(|error| log(app, Level::Error, error))
     });
     if mounted.is_empty() || state.exiting.load(Ordering::Acquire) {
         return;
@@ -3172,6 +3642,8 @@ fn auto_mount_ready(
         let member_roots = match resolve(&pool) {
             Ok(roots) => roots,
             Err(error) => {
+                let labels = pool_member_labels(&pool, &state.config(), &[], &[]);
+                let error = enrich_pool_error(error, &labels);
                 diagnostics::log(
                     "auto_mount",
                     format_args!(
@@ -3248,7 +3720,7 @@ pub async fn mount_pool(app: AppHandle, pool_id: String) -> Result<()> {
 
 pub fn unmount_registered(app: &AppHandle, id: &str, fast: bool) -> Result<()> {
     let state = app.state::<AppState>();
-    unmount_with_log(app, || {
+    unmount_with_log(app, &state, id, || {
         let op_name = pool_op_name(&state, id, "안전 언마운트", "Safely unmounting pool");
         let _guard = state.begin_operation_named(op_name)?;
         drain_mount(app, &state, id, fast)
@@ -3257,10 +3729,11 @@ pub fn unmount_registered(app: &AppHandle, id: &str, fast: bool) -> Result<()> {
 
 pub fn unmount_locked(app: &AppHandle, state: &AppState, id: &str, drain: bool) -> Result<()> {
     if drain {
-        return unmount_with_log(app, || drain_mount(app, state, id, false));
+        return unmount_with_log(app, state, id, || drain_mount(app, state, id, false));
     }
     let mount = take_mount(state, id)?;
     fallible(mount.host.unmount_with_mode(false))
+        .map_err(|error| describe_engine_error(error, &mount.engine, &mount.member_labels))
 }
 
 fn take_mount(state: &AppState, id: &str) -> Result<ActiveMount> {
@@ -3271,7 +3744,12 @@ fn take_mount(state: &AppState, id: &str) -> Result<ActiveMount> {
         .ok_or_else(|| t("마운트된 풀을 찾을 수 없어요.", "Mounted pool not found.").into_owned())
 }
 
-fn unmount_with_log(app: &AppHandle, unmount: impl FnOnce() -> Result<()>) -> Result<()> {
+fn unmount_with_log(
+    app: &AppHandle,
+    state: &AppState,
+    id: &str,
+    unmount: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     log(
         app,
         Level::Info,
@@ -3282,7 +3760,7 @@ fn unmount_with_log(app: &AppHandle, unmount: impl FnOnce() -> Result<()>) -> Re
         app,
         &result,
         t("풀을 언마운트했어요.", "Pool unmounted."),
-        t("풀 언마운트 실패", "Unable to unmount pool"),
+        Cow::Owned(pool_op_name(state, id, "언마운트 실패", "Unable to unmount pool")),
     );
     result
 }
@@ -3397,7 +3875,7 @@ fn drain_mount(app: &AppHandle, state: &AppState, id: &str, fast: bool) -> Resul
         false,
     );
     changed(app);
-    result
+    result.map_err(|error| describe_engine_error(error, &engine, &mount.member_labels))
 }
 
 #[tauri::command]
@@ -3415,7 +3893,12 @@ pub fn unmount_all_locked(
 ) -> Vec<String> {
     let ids: Vec<_> = state.mounts.lock_recover().keys().cloned().collect();
     ids.into_iter()
-        .filter_map(|id| unmount(&id).err().map(|error| format!("{id}: {error}")))
+        .filter_map(|id| {
+            unmount(&id).err().map(|error| {
+                let name = state.pool(&id).map_or(id, |pool| pool.name);
+                format!("{name} · {error}")
+            })
+        })
         .collect()
 }
 
@@ -3467,24 +3950,24 @@ pub async fn get_pool_detail(app: AppHandle, pool_id: String) -> Result<Value> {
 
 fn pool_detail_for_state(state: &AppState, pool_id: &str) -> Result<Value> {
     let pool = state.pool(pool_id)?;
-    let engine = state
+    let active = state
         .mounts
         .lock_recover()
         .get(pool_id)
-        .map(|m| Arc::clone(&m.engine));
+        .map(|m| (Arc::clone(&m.engine), Arc::clone(&m.member_labels)));
     let draining = state.draining.lock_recover().contains(pool_id);
     let mounting = state.mounting.lock_recover().contains(pool_id);
     let status = if draining {
         "draining"
     } else if mounting {
         "mounting"
-    } else if engine.is_some() {
+    } else if active.is_some() {
         "mounted"
     } else {
         "offline"
     };
     let mut detail = json!({ "pool": pool, "status": status, "space": null, "masking": null });
-    let raid_mode = engine.as_ref().map(|engine| engine.manifest().raid_mode)
+    let raid_mode = active.as_ref().map(|(engine, _)| engine.manifest().raid_mode)
         .or(pool.raid_mode)
         .or_else(|| {
             let metadata = usbpool_core::inspect_meta_dir(&pool.meta_dir).ok()?;
@@ -3497,16 +3980,26 @@ fn pool_detail_for_state(state: &AppState, pool_id: &str) -> Result<Value> {
     if let Some(mode) = raid_mode {
         detail["raid_mode"] = json!(mode);
     }
-    if let Some(engine) = engine {
-        let faulted = engine.is_faulted();
+    if let Some((engine, labels)) = active {
         detail["reserve_percent"] = json!(engine.manifest().reserve_percent);
-        detail["faulted"] = json!(faulted);
         detail["masking"] = json!(engine.manifest().payload_mask_key.is_some());
-        if !faulted {
+        let mut fallback = None;
+        if !engine.is_faulted() {
             match engine.volume_space() {
                 Ok(space) => detail["space"] = json!(SpaceSnapshot::from(space)),
-                Err(error) => detail["error"] = json!(error.to_string()),
+                Err(error) => fallback = Some(error.to_string()),
             }
+        }
+        let faulted = engine.is_faulted();
+        detail["faulted"] = json!(faulted);
+        if faulted {
+            detail["error"] = json!(pool_fault_message(
+                engine.last_fault(),
+                fallback.unwrap_or_else(generic_pool_fault),
+                &labels,
+            ));
+        } else if let Some(error) = fallback {
+            detail["error"] = json!(enrich_pool_error(error, &labels));
         }
     } else if !draining && !mounting {
         let db = pool.meta_dir.join("meta.db");
@@ -3553,7 +4046,8 @@ fn pool_detail_for_state(state: &AppState, pool_id: &str) -> Result<Value> {
                     && !state.mounts.lock_recover().contains_key(pool_id)
                     && !state.mounting.lock_recover().contains(pool_id)
                 {
-                    detail["error"] = json!(error);
+                    let labels = pool_member_labels(&pool, &state.config(), &[], &[]);
+                    detail["error"] = json!(enrich_pool_error(error, &labels));
                 }
             }
         }
@@ -3603,6 +4097,7 @@ pub async fn add_pool_member(app: AppHandle, req: AddMember) -> Result<Value> {
             let fingerprint = prepare_format(&app, &job, &v, &cfg.backup_root, &req.member)?;
             let target = reviewed_volume(&v, fingerprint, &paths);
             let m = NewMember {
+                member_id: None,
                 volume: v,
                 folder,
                 label: "WUPMEMBER".into(),
@@ -4003,7 +4498,7 @@ pub async fn verify_pool(
                 true,
             );
             job.check()?;
-            let engine = open(&pool)?;
+            let engine = open(&pool, &state.config())?;
             let result = run_pool_verification_with_job(
                 &engine,
                 repair.unwrap_or(false),
@@ -4337,6 +4832,46 @@ mod tests {
         AppState::new(config, temp.join("gui-config.json"))
     }
 
+    #[test]
+    fn pool_errors_identify_the_member_from_live_or_saved_volume_details() {
+        let pool = auto_mount_pool("archive", false);
+        let mut config = GuiConfig::default();
+        let record = config.record("member-guid", None, "Saved USB label");
+        record.last_pool_id = Some(pool.pool_id.clone());
+        record.last_member_id = Some(7);
+        record.managed_mount_path = Some(PathBuf::from("managed-member"));
+        let unrelated = config.record("other-guid", None, "Unrelated USB");
+        unrelated.last_pool_id = Some("different-pool".into());
+        unrelated.last_member_id = Some(0);
+        let volume = serde_json::from_value(json!({
+            "volume_guid": "MEMBER-GUID", "disk_number": 4,
+            "mount_folders": [], "access_paths": [], "label": "Live USB label",
+            "filesystem": "exFAT", "drive_type": "Removable", "bus_type": "Usb",
+            "product_name": "USB product", "total_bytes": 100, "free_bytes": 90,
+            "has_media": true, "is_system_protected": false
+        })).unwrap();
+        let member_labels = pool_member_labels(&pool, &config, &[volume], &[]);
+        let detail = pool_fault_message(
+            Some(PoolFaultInfo { member_id: Some(7), reason: "member I/O timed out".into() }),
+            String::new(),
+            &member_labels,
+        );
+        for expected in [" 8 (", "USB product", "Live USB label", " 4", "managed-member", "member I/O timed out"] {
+            assert!(detail.contains(expected), "{detail}");
+        }
+        assert!(!detail.contains("Saved USB label"));
+
+        let saved_labels = pool_member_labels(&pool, &config, &[], &[]);
+        let detail = enrich_pool_error(
+            "member 7 disconnected: disk worker shutdown timed out".into(),
+            &saved_labels,
+        );
+        assert!(detail.contains("Saved USB label") && detail.contains("disk worker shutdown timed out"));
+        assert!(!saved_labels.contains_key(&0));
+        let missing = enrich_pool_error("missing member IDs [7], unknown member IDs []".into(), &saved_labels);
+        assert!(missing.contains("Saved USB label"));
+    }
+
     fn init_test_raid5_pool(temp: &Path) -> PoolManifest {
         let roots = (0..2)
             .map(|index| temp.join(format!("raid5-member-{index}/.usbpool")))
@@ -4450,6 +4985,8 @@ mod tests {
             drive_type: DriveKind::Removable,
             bus_type: BusKind::Usb,
             usb_hub_id: None,
+            usb_hub_name: None,
+            usb_hub_is_external: false,
             usb_speed: Default::default(),
             usb_speed_warning: None,
             product_name: String::new(),
@@ -4632,7 +5169,8 @@ mod tests {
         assert_eq!(reloaded.pools[0].cache_mb, 0);
         assert!(!reloaded.pools[0].auto_tier_enabled);
 
-        let engine = open_with_roots(&reloaded.pools[0], &roots).unwrap();
+        let engine =
+            open_with_roots(&reloaded.pools[0], &roots, &reloaded).unwrap();
         let stats = engine.stats();
         assert_eq!(stats.ram_cache_cap_bytes, 256 * MIB);
         assert_eq!(stats.stage_cache_cap_bytes, 0);
@@ -4826,11 +5364,13 @@ mod tests {
     fn failed_or_panicking_mount_closes_metadata_and_allows_reopen() {
         let temp = tempfile::tempdir().unwrap();
         let (pool, roots) = temp_pool(temp.path());
-        let mount_failure = start_mount(pool.clone(), &roots, |_, opts| {
-            assert!(pool.meta_dir.join("meta.db-wal").exists());
-            assert!(!opts.network_mode);
-            Err("injected mount error".into())
-        });
+        let config = GuiConfig::default();
+        let mount_failure =
+            start_mount_timed(pool.clone(), &roots, &config, |_, opts| {
+                assert!(pool.meta_dir.join("meta.db-wal").exists());
+                assert!(!opts.network_mode);
+                Err("injected mount error".into())
+            });
         assert_eq!(mount_failure.err().unwrap(), "injected mount error");
         assert_metadata_closed(&pool);
 
@@ -4838,15 +5378,16 @@ mod tests {
             mount_mode: MountMode::Network,
             ..pool.clone()
         };
-        let mount_panic = start_mount(network_pool, &roots, |_, opts| {
-            assert!(pool.meta_dir.join("meta.db-wal").exists());
-            assert!(opts.network_mode);
-            panic!("injected mount panic");
-        });
+        let mount_panic =
+            start_mount_timed(network_pool, &roots, &config, |_, opts| {
+                assert!(pool.meta_dir.join("meta.db-wal").exists());
+                assert!(opts.network_mode);
+                panic!("injected mount panic");
+            });
         assert!(mount_panic.err().unwrap().contains("injected mount panic"));
         assert_metadata_closed(&pool);
 
-        open_with_roots(&pool, &roots)
+        open_with_roots(&pool, &roots, &config)
             .unwrap()
             .shutdown_with_mode(false)
             .unwrap();
@@ -5145,6 +5686,7 @@ mod tests {
         }))
         .unwrap();
         let member = NewMember {
+            member_id: Some(0),
             volume,
             folder: "member".into(),
             label: "WUP1".into(),
@@ -5259,6 +5801,115 @@ mod tests {
     }
 
     #[test]
+    fn allocate_member_folder_falls_back_when_preferred_folder_is_occupied() {
+        const OTHER: &str = r"\\?\Volume{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}\";
+        const TARGET: &str = r"\\?\Volume{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}\";
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = GuiConfig::default();
+        let volume = VolumeInfo {
+            volume_guid: TARGET.into(),
+            disk_number: Some(2),
+            partition_number: Some(1),
+            disk_partition_count: 1,
+            disk_total_bytes: 1024,
+            can_merge_disk_format: false,
+            merge_block_reason: None,
+            drive_letter: None,
+            mount_folders: Vec::new(),
+            access_paths: Vec::new(),
+            label: "USB".into(),
+            filesystem: "exFAT".into(),
+            drive_type: volumes::DriveKind::Removable,
+            bus_type: volumes::BusKind::Usb,
+            usb_hub_id: None,
+            usb_hub_name: None,
+            usb_hub_is_external: false,
+            usb_speed: Default::default(),
+            usb_speed_warning: None,
+            product_name: String::new(),
+            total_bytes: 1024,
+            free_bytes: 1024,
+            has_media: true,
+            is_system_protected: false,
+            protection_reason: None,
+            disk_only: false,
+            disk_path: None,
+            pool_membership: None,
+        };
+        let occupied = temp.path().join("USBPOOL_m2");
+        let mut reserved = BTreeSet::new();
+
+        let allocated = allocate_member_folder_with(
+            &cfg,
+            temp.path(),
+            "USBPOOL_m2",
+            &volume,
+            &mut reserved,
+            |folder| {
+                (managed_mount_path_key(folder) == managed_mount_path_key(&occupied))
+                    .then(|| OTHER.to_owned())
+            },
+            |_| Ok(true),
+        )
+        .unwrap();
+
+        assert_ne!(allocated, occupied);
+        let name = allocated.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("USBPOOL_m2_"), "unexpected name: {name}");
+        assert!(reserved.contains(&managed_mount_path_key(&allocated)));
+    }
+
+    #[test]
+    fn allocate_member_folder_propagates_volume_lookup_errors() {
+        const OTHER: &str = r"\\?\Volume{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}\";
+        const TARGET: &str = r"\\?\Volume{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}\";
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = GuiConfig::default();
+        let volume = VolumeInfo {
+            volume_guid: TARGET.into(),
+            disk_number: Some(2),
+            partition_number: Some(1),
+            disk_partition_count: 1,
+            disk_total_bytes: 1024,
+            can_merge_disk_format: false,
+            merge_block_reason: None,
+            drive_letter: None,
+            mount_folders: Vec::new(),
+            access_paths: Vec::new(),
+            label: "USB".into(),
+            filesystem: "exFAT".into(),
+            drive_type: volumes::DriveKind::Removable,
+            bus_type: volumes::BusKind::Usb,
+            usb_hub_id: None,
+            usb_hub_name: None,
+            usb_hub_is_external: false,
+            usb_speed: Default::default(),
+            usb_speed_warning: None,
+            product_name: String::new(),
+            total_bytes: 1024,
+            free_bytes: 1024,
+            has_media: true,
+            is_system_protected: false,
+            protection_reason: None,
+            disk_only: false,
+            disk_path: None,
+            pool_membership: None,
+        };
+        let mut reserved = BTreeSet::new();
+        let error = allocate_member_folder_with(
+            &cfg,
+            temp.path(),
+            "USBPOOL_m2",
+            &volume,
+            &mut reserved,
+            |_| Some(OTHER.to_owned()),
+            |_| Err("volume enumeration failed".into()),
+        )
+        .unwrap_err();
+        assert_eq!(error, "volume enumeration failed");
+    }
+
+    #[test]
     fn folder_mount_availability_propagates_volume_lookup_errors() {
         // User-requested failure contract: if Windows cannot establish whether another GUID is
         // still present, the GUI must stop rather than make the stale-mount availability guess.
@@ -5311,10 +5962,14 @@ mod tests {
     }
 
     #[test]
-    fn pool_members_cannot_select_two_volumes_from_the_same_physical_disk() {
-        // A pool needs distinct physical members; a duplicate disk must be rejected before creation.
-        assert!(ensure_distinct_member_disks([Some(3), Some(8), None]).is_ok());
-        assert!(ensure_distinct_member_disks([Some(3), None, Some(3)]).is_err());
+    fn raid0_allows_members_on_the_same_disk() {
+        assert!(validate_member_disks(RaidMode::Raid0, [Some(3), Some(3)]).is_ok());
+    }
+
+    #[test]
+    fn raid5_rejects_members_on_the_same_disk() {
+        assert!(validate_member_disks(RaidMode::Raid5, [Some(3), Some(8), None]).is_ok());
+        assert!(validate_member_disks(RaidMode::Raid5, [Some(3), None, Some(3)]).is_err());
     }
 
     fn make_local_metadata(temp: &Path, meta_dir: &Path, name: &str, members: usize) -> PoolManifest {

@@ -54,7 +54,7 @@ let refreshTimer: number | undefined;
 const storageActions = new Set([
   'mount', 'unmount', 'unmount-all', 'scan', 'folder', 'restore', 'format', 'merge-disk', 'add', 'add-to-pool',
   'remove', 'reset-assignment', 'rebalance', 'verify', 'rebuild-metadata', 'unregister', 'apply-protection',
-  'register-protection',
+  'register-protection', 'toggle-hub-power',
 ]);
 let storageActionInFlight = false;
 let savingSettings = false;
@@ -90,7 +90,10 @@ function refreshExpiry(): void {
     }
   }
   render(false, !expired);
-  if (expired) stage.closest('.frame')?.scrollTo(0, 0);
+  if (expired) {
+    stage.scrollTo(0, 0);
+    stage.closest('.frame')?.scrollTo(0, 0);
+  }
 }
 
 function disableControls(container: HTMLElement): void {
@@ -219,7 +222,8 @@ function render(focusHeading = false, preserveDraft = true): void {
   const current = document.activeElement;
   const focus = !focusHeading && current instanceof HTMLElement && stage.contains(current)
     ? { id: current.id, name: current.getAttribute('name'), value: current instanceof HTMLInputElement ? current.value : null,
-      type: current.getAttribute('type'), action: current.dataset.action, key: current.dataset.key } : null;
+      type: current.getAttribute('type'), action: current.dataset.action, key: current.dataset.key,
+      guid: current.dataset.guid } : null;
   if (view === 'dashboard') {
     const data = dashboard();
     stage.innerHTML = !configReady ? `<p role="status">${t('풀 상태를 확인 중이에요…', 'Checking pool status…')}</p>`
@@ -229,7 +233,8 @@ function render(focusHeading = false, preserveDraft = true): void {
     const creation = draftForm('builderForm');
     if (creation) updateBuilder(creation, volumes);
   } else if (view === 'volumes') {
-    stage.innerHTML = volumesView(volumes, showEmpty, !desktop, config.pools, snapshot);
+    stage.innerHTML = volumesView(volumes, showEmpty, !desktop, config.pools, snapshot,
+      config.hub_external_power ?? {}, config.volume_hub_overrides ?? {});
   } else {
     const old = draftForm('settingsForm');
     const values = preserveDraft && settingsDirty && old ? new FormData(old) : null;
@@ -262,7 +267,7 @@ function render(focusHeading = false, preserveDraft = true): void {
       (focus.id && item.id === focus.id) ||
       (focus.name && item.getAttribute('name') === focus.name &&
         (!matchValue || focus.value === (item as HTMLInputElement).value)) ||
-      (focus.action && item.dataset.action === focus.action && item.dataset.key === focus.key) ||
+      (focus.action && item.dataset.action === focus.action && item.dataset.key === focus.key && item.dataset.guid === focus.guid) ||
       (current?.tagName === 'SUMMARY' && item.tagName === 'SUMMARY'));
     next?.focus({ preventScroll: true });
   }
@@ -297,6 +302,8 @@ function renderDiagnostics(): void {
 async function refreshDetails(): Promise<void> {
   if (!desktop) return;
   const seq = ++detailRequest;
+  const previousHubPower = config.hub_external_power;
+  const previousHubOverrides = config.volume_hub_overrides;
   const next = await call<Config>('get_config');
   const results = await Promise.all(next.pools.map(async p => {
     try {
@@ -306,7 +313,12 @@ async function refreshDetails(): Promise<void> {
     }
   }));
   if (seq !== detailRequest) return;
-  config = next;
+  config = {
+    ...next,
+    hub_external_power: previousHubPower === config.hub_external_power ? next.hub_external_power : config.hub_external_power,
+    volume_hub_overrides: previousHubOverrides === config.volume_hub_overrides
+      ? next.volume_hub_overrides : config.volume_hub_overrides,
+  };
   configReady = true;
   setLocale(next.language, systemLanguage);
   applyTheme();
@@ -456,6 +468,20 @@ async function action(name: string, key: string): Promise<void> {
       await refreshProtection();
       break;
     case 'toggle-empty': showEmpty = !showEmpty; await refreshVolumes(); break;
+    case 'toggle-hub-power': {
+      const current = Boolean(config.hub_external_power?.[key]);
+      const next = !current;
+      if (desktop) {
+        config = await call<Config>('set_hub_external_power', { hubId: key, powered: next });
+        toast(next
+          ? t('허브 별도 전원 공급을 켰어요. 이 허브의 동시 쓰기 제한을 해제했어요.', 'External hub power enabled. Concurrent write limit removed for this hub.')
+          : t('허브 별도 전원 공급을 껐어요. 이 허브의 동시 쓰기를 최대 2개로 제한해요.', 'External hub power disabled. Concurrent writes on this hub are limited to 2.'), 'emerald');
+      } else {
+        config.hub_external_power = { ...config.hub_external_power, [key]: next };
+      }
+      render();
+      break;
+    }
     case 'refresh-volumes': await refreshVolumes(); break;
     case 'refresh-protection': await refreshProtection(); break;
     case 'mount':
@@ -685,6 +711,35 @@ window.addEventListener('resize', () => {
 });
 
 element('diagnosticsClose').addEventListener('click', () => diagnosticsDialog.close());
+
+async function setVolumeHub(control: HTMLSelectElement): Promise<void> {
+  if (storageActionInFlight) {
+    control.value = control.querySelector<HTMLOptionElement>('option[selected]')?.value ?? '';
+    toast(t('진행 중인 저장소 작업이 끝난 뒤 다시 시도해 주세요.', 'Wait for the active storage operation to finish.'), 'amber');
+    return;
+  }
+  const volumeGuids: string[] = JSON.parse(control.dataset.guids!);
+  const hubId = control.value || null;
+  storageActionInFlight = true;
+  try {
+    if (desktop) {
+      const next = await call<Config>('set_volume_hub_overrides', { volumeGuids, hubId });
+      config.volume_hub_overrides = next.volume_hub_overrides;
+    } else {
+      const overrides = { ...config.volume_hub_overrides };
+      for (const guid of volumeGuids) {
+        const key = guid.trim().toLowerCase();
+        if (hubId) overrides[key] = hubId;
+        else delete overrides[key];
+      }
+      config.volume_hub_overrides = overrides;
+    }
+  } finally {
+    storageActionInFlight = false;
+    render();
+  }
+}
+
 document.addEventListener('change', event => {
   const control = event.target;
   if ((control instanceof HTMLInputElement || control instanceof HTMLSelectElement) && control.form?.id === 'builderForm') {
@@ -692,6 +747,10 @@ document.addEventListener('change', event => {
     element('builderError').textContent = '';
   }
   if (!(control instanceof HTMLSelectElement)) return;
+  if (control.dataset.action === 'set-volume-hub') {
+    void setVolumeHub(control).catch(error => report(error));
+    return;
+  }
   const theme = control.id === 'theme' || control.id === 'settingsTheme';
   if (theme || control.id === 'language' || control.id === 'settingsLanguage') {
     const next = theme ? { ...config, theme: control.value as Theme } : { ...config, language: control.value as Language };
@@ -802,8 +861,19 @@ async function connect(): Promise<void> {
     }),
     on('pool://changed', queueRefresh),
     on('usb://devices-changed', queueRefresh),
-    on<string>('pool://fault', id => report(t(`${config.pools.find(p => p.pool_id === id)?.name ?? id} · USB 연결 또는 I/O 오류`,
-      `${config.pools.find(p => p.pool_id === id)?.name ?? id} · USB connection or I/O error`))),
+    on<string | { pool_id: string; message: string }>('pool://fault', payload => {
+      if (typeof payload === 'string') {
+        const name = config.pools.find(p => p.pool_id === payload)?.name ?? payload;
+        report(t(`${name} · USB 연결 또는 I/O 오류`, `${name} · USB connection or I/O error`));
+        return;
+      }
+      const detail = details.get(payload.pool_id);
+      if (detail?.status === 'mounted') {
+        details.set(payload.pool_id, { ...detail, error: payload.message });
+      }
+      report(payload.message);
+      if (view === 'dashboard' && !creatingPool) render();
+    }),
     on<string>('app://error', report),
     on<UpdateProgressEvent>('app://update-progress', showUpdateProgress),
     on('app://close-requested', closeChoice),

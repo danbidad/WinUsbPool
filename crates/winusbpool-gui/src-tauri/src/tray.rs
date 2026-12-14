@@ -254,6 +254,12 @@ fn clear_exiting_if_mounts_remain(exiting: &AtomicBool, mounts_remain: bool) {
     }
 }
 
+fn quit_after_unmount(exiting: &AtomicBool, mounts_remain: bool, errors: &[String]) -> bool {
+    let blocked = mounts_remain || !errors.is_empty();
+    clear_exiting_if_mounts_remain(exiting, blocked);
+    !blocked
+}
+
 pub fn request_exit(app: &AppHandle) {
     let state = app.state::<AppState>();
     if state.exiting.swap(true, Ordering::AcqRel) {
@@ -267,22 +273,19 @@ pub fn request_exit(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let (errors, mounts_remain) = {
+        let (errors, can_quit) = {
             let _guard = state.operation.lock_recover();
             let errors = commands::unmount_all_locked(&state, |id| {
                 commands::unmount_locked(&app, &state, id, true)
             });
             let mounts_remain = !state.mounts.lock_recover().is_empty();
-            clear_exiting_if_mounts_remain(&state.exiting, mounts_remain);
-            (errors, mounts_remain)
+            let can_quit = quit_after_unmount(&state.exiting, mounts_remain, &errors);
+            (errors, can_quit)
         };
-        if mounts_remain {
+        if !can_quit {
             show_window(&app);
             notify_error(&app, errors.join(" / "));
             return;
-        }
-        for error in errors {
-            log(&app, Level::Error, error);
         }
         let watcher = state.watcher.lock_recover().take();
         drop(watcher);
@@ -340,7 +343,7 @@ pub fn finish_fast_shutdown(app: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::{clear_exiting_if_mounts_remain, tray_menu_entries, TrayMenuEntry};
+    use super::{quit_after_unmount, tray_menu_entries, TrayMenuEntry};
     use crate::config::{default_cache_mb, default_ram_cache_mb, MountMode, RegisteredPool};
     use std::{
         collections::BTreeSet,
@@ -352,15 +355,24 @@ mod tests {
     #[test]
     fn quit_remains_requested_after_all_mounts_are_detached() {
         let exiting = AtomicBool::new(true);
-        clear_exiting_if_mounts_remain(&exiting, false);
+        assert!(quit_after_unmount(&exiting, false, &[]));
         assert!(exiting.load(Ordering::Acquire));
     }
 
     #[test]
     fn quit_is_cleared_if_a_mount_remains() {
         let exiting = AtomicBool::new(true);
-        clear_exiting_if_mounts_remain(&exiting, true);
+        assert!(!quit_after_unmount(&exiting, true, &[]));
         assert!(!exiting.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn quit_can_be_retried_after_a_failed_unmount_detaches_the_last_mount() {
+        let exiting = AtomicBool::new(true);
+        assert!(!quit_after_unmount(&exiting, false, &["USB shutdown timed out".into()]));
+        assert!(!exiting.load(Ordering::Acquire));
+        exiting.store(true, Ordering::Release);
+        assert!(quit_after_unmount(&exiting, false, &[]));
     }
 
     fn pool(id: &str, name: &str, point: &str) -> RegisteredPool {

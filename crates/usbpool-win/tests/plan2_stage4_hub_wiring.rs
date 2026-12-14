@@ -33,6 +33,8 @@ fn volume(guid: &str, access: &Path, hub: Option<&str>) -> VolumeInfo {
         drive_type: DriveKind::Fixed,
         bus_type: BusKind::Usb,
         usb_hub_id: hub.map(str::to_owned),
+        usb_hub_name: None,
+        usb_hub_is_external: hub.is_some_and(|hub| !hub.is_empty()),
         usb_speed: UsbLinkSpeed::SuperSpeed,
         usb_speed_warning: None,
         product_name: String::new(),
