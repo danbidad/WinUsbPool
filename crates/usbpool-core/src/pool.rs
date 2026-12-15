@@ -1939,7 +1939,8 @@ impl LegacyPoolEngine {
             costs: PoolCostStats::default(),
             metadata_costs: meta.cost_stats(),
             batch_file_deletes: !rescue && mode == CacheMode::WriteBack
-                && std::env::var_os("WINUSBPOOL_DELETE_BATCH").is_some_and(|value| value == "1"),
+                && (opts.batch_file_deletes
+                    || std::env::var_os("WINUSBPOOL_DELETE_BATCH").is_some_and(|value| value == "1")),
             delete_batch_changed: Condvar::new(),
             state: Mutex::new(State {
                 checkpoint_at: Instant::now(),
@@ -7483,17 +7484,22 @@ impl Shared {
             let deferred = state.meta_mut().flush_deferred();
             self.commit_result(&mut state, deferred)?;
         }
-        for _ in 0..count {
-            let write_gen = self.allocate_recovery_generation(&mut state)?;
-            let (id, op) = state.directory_recovery_pending.front().unwrap();
-            let frames = RecoveryRecord { file_id: *id, write_gen, op: op.clone() }
-                .encode_frames(self.payload_mask)?;
+        // Preserve ordering and acknowledge only after all replicas have synced.
+        // Bound memory and the amount of work under a single member I/O timeout.
+        for start in (0..count).step_by(64) {
+            let len = (count - start).min(64);
+            let first = state.meta_mut().with_full_sync(|meta| meta.allocate_write_gens(len))?;
+            let mut frames = Vec::with_capacity(len);
+            for (write_gen, (id, op)) in (first..).zip(state.directory_recovery_pending.iter().take(len)) {
+                frames.extend(RecoveryRecord { file_id: *id, write_gen, op: op.clone() }
+                    .encode_frames(self.payload_mask)?);
+            }
             drop(state);
             let result = self.append_recovery_copies(self.recovery_targets(), frames)
                 .into_iter().try_for_each(|(_, result)| result);
             state = self.state.lock().unwrap();
             self.commit_result(&mut state, result)?;
-            state.directory_recovery_pending.pop_front();
+            state.directory_recovery_pending.drain(..len);
         }
         Ok(state)
     }
@@ -8295,7 +8301,7 @@ impl Shared {
         for &id in &ready_ids {
             self.clear_shard_append_offsets(id);
         }
-        let deleted = ready_ids.iter().try_for_each(|&id| self.backend.delete_shards(id));
+        let deleted = self.backend.delete_shard_batch(&ready_ids);
         let mut state = self.state.lock().unwrap();
         state.invalidate_physical_stats();
         deleted?;

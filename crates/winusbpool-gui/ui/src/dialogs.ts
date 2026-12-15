@@ -18,6 +18,7 @@ let submitConfirmation: SubmitHandler;
 let busy = false;
 let updateInstalling = false;
 let updateRequest = 0;
+let formattingPool = false;
 type JobStep = { key: string; label: string };
 let activeJob: {
   id: string; target?: string; current?: () => boolean; steps?: JobStep[]; stepIndex: number;
@@ -794,6 +795,12 @@ export function poolSettingsDialog(pool: RegisteredPool, letters: string[], prev
       ${mountModeField(pool.mount_mode ?? 'disk')}
       ${field(t('압축', 'Compression'), select('compression', ['zstd', 'lz4', 'none'].map(codec => choice(codec, codec, pool.compression)).join('')))}
       ${field(t('쓰기 캐시 모드', 'Write cache mode'), select('cache_mode', ['write-back', 'write-through'].map(mode => choice(mode, mode, pool.cache_mode)).join('')))}
+      <div id="batchFileDeletesControl"${pool.cache_mode === 'write-back' ? '' : ' hidden'}>
+        ${toggle(t('빠른 일괄 삭제 (v4)', 'Fast batch deletes (v4)'), 'batch_file_deletes', pool.batch_file_deletes ?? false)}
+        <p id="batchFileDeletesWarning" class="notice warning" role="status"${pool.batch_file_deletes ? '' : ' hidden'}>${t(
+          '삭제 기록은 먼저 로컬 DB에 저장됩니다. USB에 복제되기 전에 로컬 DB까지 손실되면 삭제한 파일이 다시 복구될 수 있습니다.',
+          'Deletion records are saved to the local database first. If the local database is also lost before the records are copied to USB, deleted files may reappear.')}</p>
+      </div>
       ${field(t('USB 속도 제한 (%)', 'USB speed limit (%)'),
         textInput('usb_speed_limit_percent', String(pool.usb_speed_limit_percent ?? 100), 'type="number" required min="1" max="100" step="1"'))}
       ${cacheSizeFields(pool.ram_cache_mb, pool.cache_mb)}
@@ -809,11 +816,12 @@ export function poolSettingsDialog(pool: RegisteredPool, letters: string[], prev
     const autoMount = values.has('auto_mount');
     const compression = str(values, 'compression');
     const cacheMode = str(values, 'cache_mode');
+    const batchFileDeletes = cacheMode === 'write-back' && values.has('batch_file_deletes');
     const usbSpeedLimitPercent = Number(values.get('usb_speed_limit_percent'));
     const driveLetter = str(values, 'letter').toUpperCase() || undefined;
     const mountMode = selectedMountMode(values);
     await call<boolean>('update_pool_cache', {
-      poolId: pool.pool_id, ramCacheMb, cacheMb, autoTierEnabled, autoMount, compression, cacheMode,
+      poolId: pool.pool_id, ramCacheMb, cacheMb, autoTierEnabled, autoMount, compression, cacheMode, batchFileDeletes,
       usbSpeedLimitPercent, driveLetter, mountMode,
     });
     if (dialogKind !== 'updates') dialog.close();
@@ -825,6 +833,63 @@ export function poolSettingsDialog(pool: RegisteredPool, letters: string[], prev
     syncCacheTiering(form);
     diskCache.addEventListener('input', () => syncCacheTiering(form));
   }
+  const batchDeletes = form.querySelector<HTMLInputElement>('input[name="batch_file_deletes"]')!;
+  const batchDeleteMode = form.elements.namedItem('cache_mode') as HTMLSelectElement;
+  const batchDeleteControl = element('batchFileDeletesControl');
+  const batchDeleteWarning = element('batchFileDeletesWarning');
+  const syncBatchDeletes = () => {
+    const enabled = batchDeleteMode.value === 'write-back';
+    batchDeleteControl.hidden = !enabled;
+    batchDeleteWarning.hidden = !enabled || !batchDeletes.checked;
+  };
+  batchDeleteMode.addEventListener('change', syncBatchDeletes);
+  batchDeletes.addEventListener('change', syncBatchDeletes);
+  syncBatchDeletes();
+}
+
+export function formatPoolDialog(pool: RegisteredPool, refresh: () => Promise<void>): void {
+  if (formattingPool) return;
+  const title = t('풀 포맷', 'Format pool');
+  const warning = t(
+    `“${pool.name}” 풀의 파일과 폴더 전체를 삭제합니다. 풀 설정과 USB에 있는 다른 파일은 유지됩니다. 이 작업은 되돌릴 수 없습니다.`,
+    `All files and folders in the “${pool.name}” pool will be deleted. Pool settings and other files on the USB drives will remain. This cannot be undone.`);
+  showConfirm(title, `<p><strong>${html(pool.name)}</strong></p>
+    <p class="notice danger-banner" role="alert">${html(warning)}</p>
+    <p class="notice warning" role="status">${t(
+      '포맷은 논리 삭제 방식으로 처리합니다. 작업이 중단되면 일부 파일과 폴더만 삭제될 수 있습니다. 실험용 v5 풀에서는 삭제한 공간이 반환되지 않습니다.',
+      'Formatting uses logical deletion. If the operation is interrupted, some files and folders may remain undeleted. For experimental v5 pools, deleted space is not reclaimed.')}</p>
+    ${field(t('계속하려면 풀 이름을 정확히 입력하세요.', 'Type the exact pool name to continue.'),
+      '<input class="input" name="confirmation" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" required>')}`,
+    submitButton(title, true), async values => {
+      const confirmation = String(values.get('confirmation') ?? '');
+      if (confirmation !== pool.name) {
+        throw new Error(t(`풀 이름이 일치하지 않습니다. “${pool.name}”을(를) 그대로 입력해 주세요.`,
+          `The pool name does not match. Type “${pool.name}” exactly.`));
+      }
+      if (formattingPool) return;
+      formattingPool = true;
+      const confirmBody = element('confirmBody');
+      const submitControl = confirmForm.querySelector<HTMLButtonElement>('button[type="submit"]');
+      const progress = document.createElement('p');
+      progress.className = 'muted small';
+      progress.setAttribute('role', 'status');
+      progress.textContent = t('풀을 포맷하고 있어요. 작업이 끝날 때까지 기다려 주세요.',
+        'Formatting the pool. Please wait until it finishes.');
+      confirmBody.append(progress);
+      if (submitControl) submitControl.disabled = true;
+      try {
+        await call<void>('format_pool', { poolId: pool.pool_id, confirmation });
+        confirmDialog.close();
+        toast(t('풀을 포맷했어요.', 'Pool formatted.'), 'emerald');
+      } catch (error) {
+        progress.remove();
+        if (confirmDialog.open && submitControl) submitControl.disabled = false;
+        throw error;
+      } finally {
+        formattingPool = false;
+        await refresh();
+      }
+    });
 }
 
 export function unregisterDialog(pool: PoolDetail, refresh: () => Promise<void>): void {

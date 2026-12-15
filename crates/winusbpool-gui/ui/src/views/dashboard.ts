@@ -261,6 +261,7 @@ export function renderDashboard(data: Dashboard, verification?: string): string 
               ${poolMenuItem(t('무결성 검사', 'Verify integrity'), 'verify', selected, !canMaintain)}
               ${poolMenuItem(t('리밸런스', 'Rebalance'), 'rebalance', selected, !canMaintain)}
               <hr class="pool-menu-sep" role="separator">
+              ${poolMenuItem(t('풀 포맷', 'Format pool'), 'format-pool', selected, !canMaintain, true)}
               ${poolMenuItem(t('등록 해제', 'Unregister'), 'unregister', selected, preview || draining || detail?.status !== 'offline', true)}
             </div>
           </div>

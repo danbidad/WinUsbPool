@@ -317,6 +317,7 @@ struct IoFlightRecorder {
 const TRACE_OPS: &[&str] = &[
     "compact",
     "delete",
+    "delete_batch",
     "flush",
     "flush_all",
     "other",
@@ -1083,6 +1084,7 @@ enum Command {
     Write(u64, Vec<DiskWriteOp>, Arc<Vec<u8>>, bool),
     Truncate(u64, u64),
     Delete(u64),
+    DeleteBatch(Arc<[u64]>),
     Flush(u64),
     FlushAll,
     PrepareCompact(u64, Vec<CompactRange>, Arc<AtomicBool>),
@@ -1138,6 +1140,10 @@ impl Command {
                 event.file_id = Some(*id);
                 event.offset = Some(*size);
                 "truncate"
+            }
+            Self::DeleteBatch(_) => {
+                event.sync = true;
+                "delete_batch"
             }
             Self::Delete(id) | Self::Flush(id) | Self::PackDelete(id) => {
                 event.file_id = Some(*id);
@@ -1267,6 +1273,7 @@ impl Command {
                 | Self::ParityUseCompact
                 | Self::UsePendingCompaction(..)
                 | Self::Delete(..)
+                | Self::DeleteBatch(..)
                 | Self::PackDelete(..)
                 | Self::ParityDelete
         )
@@ -1987,6 +1994,19 @@ impl FsDiskBackend {
             ops.into_iter()
                 .map(move |(id, ops)| (idx, Command::Write(id, ops, Arc::clone(data), flush)))
         }))
+    }
+
+    pub(crate) fn delete_shard_batch(&self, ids: &[u64]) -> Result<()> {
+        // Limit each worker turn to keep reads responsive and bound I/O timeouts.
+        for chunk in ids.chunks(16) {
+            if let [id] = chunk {
+                self.delete_shards(*id)?;
+            } else {
+                let batch: Arc<[u64]> = Arc::from(chunk);
+                self.all(|_| Command::DeleteBatch(Arc::clone(&batch)))?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn delete_shard(&self, id: u64, disk: usize) -> Result<()> {
@@ -2790,17 +2810,16 @@ impl Worker {
                 }
             }
             Command::Delete(id) => {
-                let id = *id;
-                self.files.pop(&id);
                 self.check_data_root()?;
-                let path = path_in_data(&self.data_root, id);
-                if path.try_exists()? {
-                    remove_if_present(&path)?;
-                    sync_parent(&path)?;
-                } else if retrying && path.parent().unwrap().try_exists()? {
-                    sync_parent(&path)?;
+                self.delete_local_shard(*id, retrying)?;
+            }
+            Command::DeleteBatch(ids) => {
+                self.check_data_root()?;
+                for &id in ids.iter() {
+                    self.delete_local_shard(id, retrying)?;
                 }
-                self.dirty.remove(&id);
+                // A detached volume can otherwise look like a batch of missing files.
+                self.check_data_root()?;
             }
             Command::Flush(id) => {
                 self.check_data_root()?;
@@ -2815,6 +2834,19 @@ impl Worker {
             }
         }
         Ok(Vec::new())
+    }
+
+    fn delete_local_shard(&mut self, id: u64, retrying: bool) -> io::Result<()> {
+        self.files.pop(&id);
+        let path = path_in_data(&self.data_root, id);
+        if path.try_exists()? {
+            remove_if_present(&path)?;
+            sync_parent(&path)?;
+        } else if retrying && path.parent().unwrap().try_exists()? {
+            sync_parent(&path)?;
+        }
+        self.dirty.remove(&id);
+        Ok(())
     }
 
     fn check_data_root(&self) -> io::Result<()> {
@@ -3929,6 +3961,7 @@ mod tests {
             Command::ParityUseCompact,
             Command::UsePendingCompaction(1, 1),
             Command::Delete(1),
+            Command::DeleteBatch(Arc::from([1, 2])),
             Command::PackDelete(1),
             Command::ParityDelete,
         ] {

@@ -69,6 +69,13 @@ impl View {
         self.children.get(&(parent, name_key(name))).copied()
     }
 
+    pub fn has_children(&self, id: u64) -> bool {
+        self.children
+            .range((id, String::new())..)
+            .next()
+            .is_some_and(|((parent, _), _)| *parent == id)
+    }
+
     pub fn lookup(&self, path: &str) -> Result<u64> {
         let mut id = 1;
         for part in path_parts(path)? {
@@ -119,6 +126,30 @@ impl View {
         };
         let mut next = self.clone();
         let incoming = self.incoming();
+        // Removing leaves cannot introduce a cycle or a duplicate name. Keep
+        // the existing tree index and release only the deleted files' groups.
+        if operations.iter().all(|op| matches!(op, Operation::Delete(_))) {
+            for op in operations {
+                let Operation::Delete(id) = op else { unreachable!() };
+                if *id == 1 || Some(*id) == incoming {
+                    return Err(invalid("cannot delete a reserved directory"));
+                }
+                let node = next.nodes.remove(id).ok_or_else(|| invalid("DELETE of unknown node"))?;
+                next.children.remove(&(node.parent_id, name_key(&node.name)));
+                if let Some(ranges) = next.maps.remove(id) {
+                    for group in ranges.values().filter_map(|mapping| mapping.group) {
+                        next.groups.remove(&group);
+                        next.group_file_sizes.remove(&group);
+                    }
+                }
+            }
+            // Validate after the whole commit so parent/child order is immaterial.
+            if operations.iter().any(|op| matches!(op, Operation::Delete(id) if next.has_children(*id))) {
+                return Err(invalid("missing parent after DELETE"));
+            }
+            next.shard_ends.retain(|(file, _), _| next.nodes.contains_key(file));
+            return Ok(next);
+        }
         let mut nodes = BTreeSet::new();
         let mut deletes = BTreeSet::new();
         for op in operations {

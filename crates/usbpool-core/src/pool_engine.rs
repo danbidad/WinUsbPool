@@ -50,6 +50,59 @@ impl PoolEngine {
         LegacyPoolEngine::init(roots, opts)
     }
 
+    /// Logical format under exclusive member locks. Keep the pool identity,
+    /// geometry and registration. An interruption can leave a partial deletion.
+    pub fn format_contents(
+        roots: &[PathBuf],
+        expected_id: &str,
+        mut options: PoolOpenOptions,
+    ) -> Result<()> {
+        options.batch_file_deletes = true;
+        options.auto_tier_enabled_override = Some(false);
+        let engine = Self::open_with_options(roots, options)?;
+        let result = (|| {
+            if engine.manifest().pool_id != expected_id || engine.is_degraded() || engine.is_read_only() {
+                return Err(PoolError::MemberMismatch("format requires the complete selected pool".into()));
+            }
+            match &engine.0 {
+                Backend::V5 { pool, .. } => pool.clear_offline()?,
+                Backend::V4(pool) => {
+                    // Visit children before parents without recursion or touching host paths.
+                    let mut stack = vec![(String::new(), false)];
+                    while let Some((path, visited)) = stack.pop() {
+                        if visited {
+                            pool.delete_path(&path)?;
+                            continue;
+                        }
+                        let entries = pool.list_dir(&path)?;
+                        let prefix = if path.is_empty() {
+                            String::new()
+                        } else {
+                            let prefix = format!("{path}/");
+                            stack.push((path, true));
+                            prefix
+                        };
+                        for entry in entries {
+                            let child = format!("{prefix}{}", entry.name);
+                            if entry.kind == NodeKind::Directory {
+                                stack.push((child, false));
+                            } else {
+                                pool.delete_path(&child)?;
+                            }
+                        }
+                    }
+                }
+            }
+            engine.flush_all()?;
+            if !engine.list_dir("")?.is_empty() {
+                return Err(PoolError::NotEmpty);
+            }
+            Ok(())
+        })();
+        let shutdown = engine.shutdown();
+        result.and(shutdown)
+    }
+
     pub fn inspect_member_devices(roots: &[PathBuf]) -> DeviceFaultDomainReport {
         LegacyPoolEngine::inspect_member_devices(roots)
     }

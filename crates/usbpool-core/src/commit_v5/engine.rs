@@ -911,6 +911,35 @@ impl V5Pool {
         check_delete(&view, id)
     }
 
+    pub(crate) fn clear_offline(&self) -> Result<()> {
+        let mut state = self.lock();
+        state.require_writer()?;
+        self.drain_locked(&mut state, None)?;
+        let view = self.snapshot();
+        let mut children = std::collections::BTreeMap::<u64, Vec<u64>>::new();
+        for (&id, node) in view.nodes.range(2..) {
+            if !view.hidden(id) {
+                state.guard_node(&view, id)?;
+                children.entry(node.parent_id).or_default().push(id);
+            }
+        }
+        let mut order = vec![1];
+        let mut i = 0;
+        while i < order.len() {
+            if let Some(ids) = children.remove(&order[i]) {
+                order.extend(ids);
+            }
+            i += 1;
+        }
+        drop(view);
+        order[1..].reverse();
+        for ids in order[1..].chunks(1024) {
+            let ops = ids.iter().copied().map(Operation::Delete).collect();
+            self.commit(&mut state, ids[0], ops, Stripes::new(), &[])?;
+        }
+        Ok(())
+    }
+
     pub fn delete_path(&self, path: &str) -> Result<()> {
         let mut state = self.lock();
         let view = self.snapshot();
@@ -1409,7 +1438,7 @@ pub(super) fn target(view: &View, path: &str) -> Result<(u64, String)> {
 }
 
 fn check_delete(view: &View, id: u64) -> Result<()> {
-    if view.nodes.range(2..).any(|(_, node)| node.parent_id == id) {
+    if view.has_children(id) {
         return Err(PoolError::NotEmpty);
     }
     Ok(())

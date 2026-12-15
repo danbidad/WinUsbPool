@@ -1,7 +1,7 @@
 import './styles.css';
 import { call, desktop, on, windowAction } from './api';
 import { badge, element, errorText, html, poolStatus, protectionIssues, size, toast } from './components';
-import { activityMarkup, builder, chooseTargetPoolDialog, chooseVolume, closeChoice, confirm, formatDialog, info, maintenanceDialog, mergeDiskDialog,
+import { activityMarkup, builder, chooseTargetPoolDialog, chooseVolume, closeChoice, confirm, formatDialog, formatPoolDialog, info, maintenanceDialog, mergeDiskDialog,
   poolSettingsDialog, rebuildMetadataDialog, removeDialog, reviewPool, scanDialog, showJob, showUpdateProgress, switchDialog, unregisterDialog,
   updateBuilder, updateDialogInfo, updatesDialog } from './dialogs';
 import { languageOptions, setLocale, t, themeOptions } from './i18n';
@@ -53,7 +53,7 @@ const pathChecks = new Map<string, number>();
 let refreshTimer: number | undefined;
 const storageActions = new Set([
   'mount', 'unmount', 'unmount-all', 'scan', 'folder', 'restore', 'format', 'merge-disk', 'add', 'add-to-pool',
-  'remove', 'reset-assignment', 'rebalance', 'verify', 'rebuild-metadata', 'unregister', 'apply-protection',
+  'remove', 'reset-assignment', 'rebalance', 'verify', 'rebuild-metadata', 'format-pool', 'unregister', 'apply-protection',
   'register-protection', 'toggle-hub-power',
 ]);
 let storageActionInFlight = false;
@@ -599,6 +599,12 @@ async function action(name: string, key: string): Promise<void> {
     case 'rebuild-metadata':
       if (pool?.metadata_missing) rebuildMetadataDialog(pool, refresh);
       break;
+    case 'format-pool': {
+      const target = config.pools.find(p => p.pool_id === (key || selected));
+      if (!desktop || !target || drains.has(target.pool_id) || poolStatus(snapshot(target.pool_id)) !== 'offline') break;
+      formatPoolDialog(target, refresh);
+      break;
+    }
     case 'unregister':
       if (pool) unregisterDialog(pool, refresh);
       break;

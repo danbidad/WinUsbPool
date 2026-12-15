@@ -55,6 +55,8 @@ pub struct RegisteredPool {
     #[serde(default = "default_usb_speed_limit_percent")]
     pub usb_speed_limit_percent: u8,
     pub auto_tier_enabled: bool,
+    #[serde(default)]
+    pub batch_file_deletes: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -225,6 +227,7 @@ mod tests {
             compression: CompressionCodec::Zstd,
             usb_speed_limit_percent: 24,
             auto_tier_enabled: true,
+            batch_file_deletes: false,
         });
         let volume = config.record("volume-guid", Some('R'), "Archive");
         volume.managed_mount_path = Some(root.join(format!("{label}-managed-mount")));

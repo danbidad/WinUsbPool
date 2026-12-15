@@ -280,6 +280,8 @@ pub struct PoolOpenOptions {
     pub auto_tier_enabled_override: Option<bool>,
     /// Use measured write throughput for placement. Defaults to false.
     pub throughput_placement: Option<bool>,
+    /// Acknowledge v4 WriteBack deletions after local commit, before USB replication.
+    pub batch_file_deletes: bool,
     #[doc(hidden)]
     pub member_io_timeout_override: Option<Duration>,
 }

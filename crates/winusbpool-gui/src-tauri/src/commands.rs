@@ -2017,6 +2017,7 @@ fn registration(
         compression: m.compression,
         usb_speed_limit_percent: m.usb_speed_limit_percent,
         auto_tier_enabled: m.auto_tier.enabled && cache_mb > 0,
+        batch_file_deletes: false,
     }
 }
 
@@ -2103,6 +2104,32 @@ fn offline(state: &AppState, id: &str) -> Result<RegisteredPool> {
         .into_owned());
     }
     state.pool(id)
+}
+
+#[tauri::command]
+pub async fn format_pool(app: AppHandle, pool_id: String, confirmation: String) -> Result<()> {
+    require_unexpired()?;
+    background("format_pool", move || {
+        let state = app.state::<AppState>();
+        let _guard = state.begin_operation()?;
+        let pool = offline(&state, &pool_id)?;
+        if confirmation.trim().is_empty() || confirmation != pool.name {
+            return Err(t("풀 이름이 일치하지 않습니다.", "Pool name does not match.").into_owned());
+        }
+        let members = roots(&pool)?;
+        let result = fallible(PoolEngine::format_contents(
+            &members,
+            &pool_id,
+            PoolOpenOptions {
+                meta_dir_override: Some(pool.meta_dir),
+                cache_mode_override: Some(pool.cache_mode),
+                ..PoolOpenOptions::default()
+            },
+        ));
+        changed(&app);
+        result
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2879,6 +2906,7 @@ fn save_pool_cache(
     cache_mode: Option<CacheMode>,
     usb_speed_limit_percent: Option<u8>,
     drive_letter: Option<char>,
+    batch_file_deletes: Option<bool>,
     mount_mode: Option<MountMode>,
 ) -> Result<()> {
     pool_cache_bytes(ram_cache_mb, cache_mb)?;
@@ -2908,6 +2936,9 @@ fn save_pool_cache(
         let pool = &mut config.pools[index];
         pool.ram_cache_mb = ram_cache_mb;
         pool.cache_mb = cache_mb;
+        if let Some(enabled) = batch_file_deletes {
+            pool.batch_file_deletes = enabled;
+        }
         pool.auto_tier_enabled = auto_tier_enabled && cache_mb > 0;
         pool.auto_mount = auto_mount.unwrap_or(pool.auto_mount);
         pool.mount_mode = mount_mode.unwrap_or(pool.mount_mode);
@@ -2932,6 +2963,7 @@ pub async fn update_pool_cache(
     cache_mode: Option<CacheMode>,
     usb_speed_limit_percent: Option<u8>,
     drive_letter: Option<char>,
+    batch_file_deletes: Option<bool>,
     mount_mode: Option<MountMode>,
 ) -> Result<bool> {
     require_unexpired()?;
@@ -2949,6 +2981,7 @@ pub async fn update_pool_cache(
             cache_mode,
             usb_speed_limit_percent,
             drive_letter,
+            batch_file_deletes,
             mount_mode,
         )?;
         let mounted = state.mounts.lock_recover().contains_key(&pool_id);
@@ -3361,6 +3394,7 @@ fn open_with_roots_timed(
             meta_dir_override: Some(p.meta_dir.clone()),
             compression_override: Some(p.compression),
             cache_mode_override: Some(p.cache_mode),
+            batch_file_deletes: p.batch_file_deletes,
             ram_cache_bytes_override: (p.ram_cache_mb > 0)
                 .then(|| cache_mb_to_bytes(p.ram_cache_mb))
                 .transpose()?,
@@ -4856,6 +4890,7 @@ mod tests {
             compression: CompressionCodec::Zstd,
             usb_speed_limit_percent: crate::config::default_usb_speed_limit_percent(),
             auto_tier_enabled: false,
+            batch_file_deletes: false,
             ram_cache_mb: crate::config::default_ram_cache_mb(),
             cache_mb: crate::config::default_cache_mb(),
         }
@@ -5191,7 +5226,7 @@ mod tests {
         let state = auto_mount_state(temp.path(), vec![pool]);
 
         save_pool_cache(
-            &state, &pool_id, 256, 0, true, None, None, None, None, None, None,
+            &state, &pool_id, 256, 0, true, None, None, None, None, None, None, None,
         )
         .unwrap();
 
@@ -5223,7 +5258,7 @@ mod tests {
 
         for (requested, expected) in [(Some(true), true), (None, true), (Some(false), false)] {
             save_pool_cache(
-                &state, "media", 256, 512, true, requested, None, None, None, None, None,
+                &state, "media", 256, 512, true, requested, None, None, None, None, None, None,
             )
             .unwrap();
             assert_eq!(state.pool("media").unwrap().auto_mount, expected);
@@ -5248,12 +5283,12 @@ mod tests {
             Some(CompressionCodec::Lz4),
             Some(CacheMode::WriteThrough),
             Some(64),
-            None,
+            None, None,
             Some(MountMode::Network),
         )
         .unwrap();
         save_pool_cache(
-            &state, "media", 256, 512, true, None, None, None, None, None, None,
+            &state, "media", 256, 512, true, None, None, None, None, None, None, None,
         )
         .unwrap();
 
@@ -5285,7 +5320,7 @@ mod tests {
                 Some(CompressionCodec::Lz4),
                 Some(CacheMode::WriteThrough),
                 Some(invalid),
-                None,
+                None, None,
                 None,
             )
             .unwrap_err();
@@ -5313,7 +5348,7 @@ mod tests {
         let expected = format!("{letter}:");
         save_pool_cache(
             &state, "media", 256, 512, true, None, None, None, None,
-            Some(letter.to_ascii_lowercase()), None,
+            Some(letter.to_ascii_lowercase()), None, None,
         )
         .unwrap();
 
@@ -5334,7 +5369,7 @@ mod tests {
             let before = state.pool("media").unwrap();
             let error = save_pool_cache(
                 &state, "media", 256, 512, true, None, Some(CompressionCodec::Lz4), None, None,
-                Some(letter), None,
+                Some(letter), None, None,
             )
             .unwrap_err();
             assert!(matches!(error.as_str(),
@@ -5351,7 +5386,7 @@ mod tests {
         let state = auto_mount_state(temp.path(), vec![auto_mount_pool("media", false)]);
         state.draining.lock_recover().insert("media".into());
         let error = save_pool_cache(
-            &state, "media", 256, 512, true, None, None, None, None, Some('M'), None,
+            &state, "media", 256, 512, true, None, None, None, None, Some('M'), None, None,
         )
         .unwrap_err();
         assert!(matches!(error.as_str(),
@@ -5359,7 +5394,7 @@ mod tests {
                 | "Safely unmount the pool before changing its drive letter."));
         assert_eq!(state.pool("media").unwrap().mount_point, "Z:");
         save_pool_cache(
-            &state, "media", 256, 512, true, None, None, None, None, Some('z'), None,
+            &state, "media", 256, 512, true, None, None, None, None, Some('z'), None, None,
         )
         .unwrap();
     }
@@ -5693,7 +5728,7 @@ mod tests {
         let _guard = state.begin_operation().unwrap();
         mount_locked(&state, &pool.pool_id, &roots).unwrap();
         let error = save_pool_cache(
-            &state, &pool.pool_id, 256, 512, true, None, None, None, None, Some('M'), None,
+            &state, &pool.pool_id, 256, 512, true, None, None, None, None, Some('M'), None, None,
         )
         .unwrap_err();
         assert!(matches!(error.as_str(),

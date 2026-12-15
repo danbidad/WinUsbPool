@@ -700,6 +700,7 @@ mod tests {
             compression: usbpool_core::CompressionCodec::Zstd,
             usb_speed_limit_percent: crate::config::default_usb_speed_limit_percent(),
             auto_tier_enabled: false,
+            batch_file_deletes: false,
         };
         let mut config = GuiConfig::default();
         config.pools.push(pool.clone());

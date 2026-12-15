@@ -183,6 +183,7 @@ fn main() -> std::process::ExitCode {
             commands::delete_unregistered_pool_storage,
             commands::register_scanned_pool,
             commands::unregister_pool,
+            commands::format_pool,
             commands::create_pool_wizard,
             commands::mount_pool,
             commands::unmount_pool,

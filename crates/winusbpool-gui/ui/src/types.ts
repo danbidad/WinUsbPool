@@ -21,6 +21,7 @@ export type RegisteredPool = {
   auto_mount: boolean;
   raid_mode?: RaidMode | null;
   cache_mode: 'write-back' | 'write-through';
+  batch_file_deletes?: boolean;
   ram_cache_mb: number;
   cache_mb: number;
   compression: 'none' | 'lz4' | 'zstd';
