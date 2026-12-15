@@ -417,6 +417,7 @@ struct Shared {
     recovery_log_lock: Mutex<()>,
     delete_backup_lock: Mutex<()>,
     batch_file_deletes: bool,
+    group_delete_sync: bool,
     delete_batch_changed: Condvar,
     state: Mutex<State>,
     costs: PoolCostStats,
@@ -1938,6 +1939,7 @@ impl LegacyPoolEngine {
             delete_backup_lock: Mutex::new(()),
             costs: PoolCostStats::default(),
             metadata_costs: meta.cost_stats(),
+            group_delete_sync: opts.group_delete_sync,
             batch_file_deletes: !rescue && mode == CacheMode::WriteBack
                 && (opts.batch_file_deletes
                     || std::env::var_os("WINUSBPOOL_DELETE_BATCH").is_some_and(|value| value == "1")),

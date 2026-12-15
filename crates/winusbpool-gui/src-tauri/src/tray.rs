@@ -391,6 +391,7 @@ mod tests {
             usb_speed_limit_percent: crate::config::default_usb_speed_limit_percent(),
             auto_tier_enabled: false,
             batch_file_deletes: false,
+            group_delete_sync: false,
         }
     }
 

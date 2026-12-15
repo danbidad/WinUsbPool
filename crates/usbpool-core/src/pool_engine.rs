@@ -57,7 +57,10 @@ impl PoolEngine {
         expected_id: &str,
         mut options: PoolOpenOptions,
     ) -> Result<()> {
+        // No per-file acknowledgement escapes an offline format. The caller
+        // sees success only after flush_all and shutdown have both completed.
         options.batch_file_deletes = true;
+        options.group_delete_sync = true;
         options.auto_tier_enabled_override = Some(false);
         let engine = Self::open_with_options(roots, options)?;
         let result = (|| {

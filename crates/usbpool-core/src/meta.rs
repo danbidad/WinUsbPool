@@ -1782,17 +1782,16 @@ impl MetaStore {
         targets: (u32, Option<u32>),
         mask: Option<PayloadMask>,
         append_to_batch: bool,
+        group_sync: bool,
     ) -> Result<(FileEntry, bool, Vec<Vec<u8>>)> {
         debug_assert_eq!(entry.kind, NodeKind::File);
         let id = entry.id;
-        self.with_full_sync(|meta| {
+        let delete = |meta: &mut Self| {
             meta.delete_entry_and(entry, |tx| {
                 if append_to_batch {
-                    let previous = tx.query_row(
+                    let previous = tx.prepare_cached(
                         "SELECT target, second_target FROM pending_delete_log ORDER BY write_gen LIMIT 1",
-                        [],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    ).optional()?;
+                    )?.query_row([], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
                     if previous.is_some_and(|previous| previous != targets) {
                         return Err(PoolError::InvalidPoolState("inconsistent deletion targets".into()));
                     }
@@ -1820,7 +1819,14 @@ impl MetaStore {
                 }
                 Ok(frames)
             })
-        })
+        };
+        // NORMAL still commits a complete SQLite transaction per call, so a
+        // process exit can replay it. A power loss may roll back unsynced WAL.
+        if append_to_batch && group_sync {
+            delete(self)
+        } else {
+            self.with_full_sync(delete)
+        }
     }
 
     pub(crate) fn has_pending_delete_log(conn: &Connection) -> Result<bool> {
@@ -3290,10 +3296,9 @@ impl MetaStore {
         // the dependent mutation in the same transaction.
         apply_deferred_ops(&tx, &self.deferred_ops)?;
         let value = action(&tx)?;
-        tx.execute(
+        tx.prepare_cached(
             "UPDATE meta_state SET next_file_id = ?1, generation = ?2 WHERE id = 1",
-            params![next, generation],
-        )?;
+        )?.execute(params![next, generation])?;
         tx.commit()?;
         let elapsed = started.elapsed();
         self.cost_stats.commit.record(elapsed);
@@ -3738,12 +3743,11 @@ fn remove(
     changes.pack |= packed;
     let needs_cleanup = !packed || has_extents;
     if needs_cleanup {
-        tx.execute(
+        tx.prepare_cached(
             "INSERT OR REPLACE INTO pending_cleanup SELECT id, NULL FROM nodes WHERE id = ?1 AND kind = 0",
-            [id],
-        )?;
+        )?.execute([id])?;
     }
-    tx.execute("DELETE FROM nodes WHERE id = ?1", [id])?;
+    tx.prepare_cached("DELETE FROM nodes WHERE id = ?1")?.execute([id])?;
     Ok(needs_cleanup)
 }
 

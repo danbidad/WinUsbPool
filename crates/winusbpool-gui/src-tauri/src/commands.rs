@@ -2018,6 +2018,7 @@ fn registration(
         usb_speed_limit_percent: m.usb_speed_limit_percent,
         auto_tier_enabled: m.auto_tier.enabled && cache_mb > 0,
         batch_file_deletes: false,
+        group_delete_sync: false,
     }
 }
 
@@ -2906,7 +2907,7 @@ fn save_pool_cache(
     cache_mode: Option<CacheMode>,
     usb_speed_limit_percent: Option<u8>,
     drive_letter: Option<char>,
-    batch_file_deletes: Option<bool>,
+    delete_options: Option<(bool, bool)>,
     mount_mode: Option<MountMode>,
 ) -> Result<()> {
     pool_cache_bytes(ram_cache_mb, cache_mb)?;
@@ -2936,8 +2937,9 @@ fn save_pool_cache(
         let pool = &mut config.pools[index];
         pool.ram_cache_mb = ram_cache_mb;
         pool.cache_mb = cache_mb;
-        if let Some(enabled) = batch_file_deletes {
-            pool.batch_file_deletes = enabled;
+        if let Some((batch, group_sync)) = delete_options {
+            pool.batch_file_deletes = batch;
+            pool.group_delete_sync = batch && group_sync;
         }
         pool.auto_tier_enabled = auto_tier_enabled && cache_mb > 0;
         pool.auto_mount = auto_mount.unwrap_or(pool.auto_mount);
@@ -2964,6 +2966,7 @@ pub async fn update_pool_cache(
     usb_speed_limit_percent: Option<u8>,
     drive_letter: Option<char>,
     batch_file_deletes: Option<bool>,
+    group_delete_sync: Option<bool>,
     mount_mode: Option<MountMode>,
 ) -> Result<bool> {
     require_unexpired()?;
@@ -2981,7 +2984,7 @@ pub async fn update_pool_cache(
             cache_mode,
             usb_speed_limit_percent,
             drive_letter,
-            batch_file_deletes,
+            batch_file_deletes.map(|batch| (batch, group_delete_sync.unwrap_or(false))),
             mount_mode,
         )?;
         let mounted = state.mounts.lock_recover().contains_key(&pool_id);
@@ -3395,6 +3398,7 @@ fn open_with_roots_timed(
             compression_override: Some(p.compression),
             cache_mode_override: Some(p.cache_mode),
             batch_file_deletes: p.batch_file_deletes,
+            group_delete_sync: p.group_delete_sync,
             ram_cache_bytes_override: (p.ram_cache_mb > 0)
                 .then(|| cache_mb_to_bytes(p.ram_cache_mb))
                 .transpose()?,
@@ -4891,6 +4895,7 @@ mod tests {
             usb_speed_limit_percent: crate::config::default_usb_speed_limit_percent(),
             auto_tier_enabled: false,
             batch_file_deletes: false,
+            group_delete_sync: false,
             ram_cache_mb: crate::config::default_ram_cache_mb(),
             cache_mb: crate::config::default_cache_mb(),
         }
@@ -5298,6 +5303,23 @@ mod tests {
         assert_eq!(pool.cache_mode, CacheMode::WriteThrough);
         assert_eq!(pool.usb_speed_limit_percent, 64);
         assert_eq!(pool.mount_mode, MountMode::Network);
+    }
+
+    #[test]
+    fn saving_delete_options_persists_group_sync_only_with_batch_deletes() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = auto_mount_state(temp.path(), vec![auto_mount_pool("media", false)]);
+        let config_path = temp.path().join("gui-config.json");
+        for batch in [true, false] {
+            save_pool_cache(
+                &state, "media", 256, 512, true, None, None, None, None, None,
+                Some((batch, true)), None,
+            )
+            .unwrap();
+            let saved = GuiConfig::load(&config_path).unwrap();
+            assert_eq!(saved.pools[0].batch_file_deletes, batch);
+            assert_eq!(saved.pools[0].group_delete_sync, batch);
+        }
     }
 
     #[test]

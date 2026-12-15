@@ -61,7 +61,7 @@ impl Shared {
         })?;
         let prior = std::mem::take(&mut state.directory_recovery_pending);
         let deleted = state.meta_mut().delete_file_with_log(
-            entry, &prior, targets, self.payload_mask, self.batch_file_deletes,
+            entry, &prior, targets, self.payload_mask, self.batch_file_deletes, self.group_delete_sync,
         );
         let (entry, needs_cleanup, frames) = match deleted {
             Ok(deleted) => deleted,
@@ -159,6 +159,12 @@ impl Shared {
             return Ok(state);
         };
         let expected = batch.targets;
+        if self.group_delete_sync {
+            // Seal the local WAL before the first USB write. Until both logs
+            // are acknowledged, publication_pending also blocks physical GC.
+            let synced = state.meta_mut().flush_wal();
+            self.commit_result(&mut state, synced)?;
+        }
         let pending = state.meta().pending_delete_log().and_then(|pending| {
             pending.filter(|pending| pending.targets == expected).ok_or_else(|| {
                 PoolError::InvalidPoolState("missing or inconsistent pending deletion log".into())
@@ -190,7 +196,7 @@ impl Shared {
             self.changed.notify_all();
             return Err(error);
         }
-        // The FULL transaction already persisted the tombstones and cleanup
+        // The FULL sync already persisted the tombstones and cleanup
         // intents. Losing this acknowledgement only causes idempotent replay.
         let cleared = state.meta().clear_pending_delete_log();
         self.commit_result(&mut state, cleared)?;
@@ -280,6 +286,10 @@ pub(super) fn replay_pending_delete_log(
         let index = delete_replay_member_index(members, id)?;
         Ok((disk, members[index].1.clone(), locks[index].try_clone()?))
     }).collect::<Result<Vec<_>>>()?;
+    // A crashed process may have left NORMAL commits in the OS page cache.
+    // Re-establish the same local-before-USB ordering even if reopened with
+    // different runtime options.
+    meta.flush_wal()?;
     let frames = Arc::new(frames);
     let started = Instant::now();
     let mut replies = Vec::new();

@@ -57,6 +57,8 @@ pub struct RegisteredPool {
     pub auto_tier_enabled: bool,
     #[serde(default)]
     pub batch_file_deletes: bool,
+    #[serde(default)]
+    pub group_delete_sync: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -228,6 +230,7 @@ mod tests {
             usb_speed_limit_percent: 24,
             auto_tier_enabled: true,
             batch_file_deletes: false,
+            group_delete_sync: false,
         });
         let volume = config.record("volume-guid", Some('R'), "Archive");
         volume.managed_mount_path = Some(root.join(format!("{label}-managed-mount")));

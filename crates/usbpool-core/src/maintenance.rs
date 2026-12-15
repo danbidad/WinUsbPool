@@ -2336,7 +2336,7 @@ mod tests {
             let mask = offline.manifest.payload_mask_key.as_deref()
                 .map(PayloadMask::from_hex).transpose().unwrap();
             let (_, cleanup, frames) = offline.meta.delete_file_with_log(
-                entry, &Default::default(), (0, Some(1)), mask, false,
+                entry, &Default::default(), (0, Some(1)), mask, false, false,
             ).unwrap();
             assert!(cleanup);
             if failed == 1 {
@@ -2429,7 +2429,7 @@ mod tests {
         let victim = pool.meta.create("victim", crate::NodeKind::File, 0).unwrap();
         // An unavailable publication target other than the selected failed ID.
         pool.meta.delete_file_with_log(
-            victim, &Default::default(), (0, Some(99)), None, false,
+            victim, &Default::default(), (0, Some(99)), None, false, false,
         ).unwrap();
         drop(pool);
 

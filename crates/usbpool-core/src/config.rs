@@ -282,6 +282,9 @@ pub struct PoolOpenOptions {
     pub throughput_placement: Option<bool>,
     /// Acknowledge v4 WriteBack deletions after local commit, before USB replication.
     pub batch_file_deletes: bool,
+    /// For batched v4 WriteBack deletes only. Commit each intent to the WAL,
+    /// but wait for stable local storage once per batch, before USB publication.
+    pub group_delete_sync: bool,
     #[doc(hidden)]
     pub member_io_timeout_override: Option<Duration>,
 }

@@ -1,3 +1,5 @@
+//! Set WINUSBPOOL_DELETE_BATCH=1 and WINUSBPOOL_PERF_GROUP_DELETE_SYNC=1 to group WAL syncs.
+//! WINUSBPOOL_PERF_DELETE_4K=1 uses 4 KiB files instead of empty files in the delete pass.
 //! Run against a fresh local metadata directory and fresh member directories.
 //! Use the same size, file count, and WINUSBPOOL_DESTAGE_BATCH_MIB for comparisons.
 //! The write wall time includes deterministic payload generation; write_calls_us does not.
@@ -122,13 +124,14 @@ fn run() -> Result<String> {
         &roots,
         PoolOpenOptions {
             destage_grace_ms: Some(grace_secs * 1000),
+            group_delete_sync: env::var("WINUSBPOOL_PERF_GROUP_DELETE_SYNC").as_deref() == Ok("1"),
             ..Default::default()
         },
     )?;
     let measured = (|| {
         bench_stream(&pool, &read_payload, size_bytes, bg, &mut summary)?;
         if count != 0 {
-            bench_empty_files(&pool, count, &mut summary)?;
+            bench_delete_files(&pool, count, &mut summary)?;
         }
         Ok(())
     })();
@@ -478,16 +481,25 @@ fn p95_us(mut samples: Vec<Duration>) -> Option<u128> {
     Some(samples.select_nth_unstable(rank).1.as_micros())
 }
 
-fn bench_empty_files(pool: &PoolEngine, count: usize, summary: &mut String) -> Result<()> {
+fn bench_delete_files(pool: &PoolEngine, count: usize, summary: &mut String) -> Result<()> {
     let mut deletes = Vec::new();
     deletes.try_reserve_exact(count)?;
+    let write_payload = env::var("WINUSBPOOL_PERF_DELETE_4K").as_deref() == Ok("1");
     let start = Instant::now();
     for index in 0..count {
-        pool.create_file(&empty_name(index), 0)?;
+        let entry = pool.create_file(&empty_name(index), 0)?;
+        if write_payload && pool.write_at(entry.id, 0, &[0x5a; 4096])? != 4096 {
+            return Err("short write while preparing deletion benchmark".into());
+        }
     }
     let create = start.elapsed();
     pool.flush_all()?;
+    if write_payload {
+        pool.drain_cache()?;
+    }
+    write!(summary, " delete_file_bytes={}", if write_payload { 4096 } else { 0 })?;
     let create_with_flush = start.elapsed();
+    let before = pool.stats().costs;
 
     let start = Instant::now();
     for index in 0..count {
@@ -499,7 +511,16 @@ fn bench_empty_files(pool: &PoolEngine, count: usize, summary: &mut String) -> R
     let delete = start.elapsed();
     pool.flush_all()?;
     let delete_with_flush = start.elapsed();
-    let delete_p95 = p95_us(deletes).ok_or("no empty-file deletion sampled")?;
+    let after = pool.stats().costs;
+    write!(
+        summary,
+        " delete_meta_commits={} delete_meta_us={} delete_log_wait_us={} delete_lock_wait_us={}",
+        after.metadata.commit.count - before.metadata.commit.count,
+        after.metadata.commit.total_us - before.metadata.commit.total_us,
+        after.recovery_replication_wait_us - before.recovery_replication_wait_us,
+        after.state_lock.total_us - before.state_lock.total_us,
+    )?;
+    let delete_p95 = p95_us(deletes).ok_or("no file deletion sampled")?;
     write!(
         summary,
         " create_us={} create_with_flush_us={} create_files_s={:.2} create_with_flush_files_s={:.2} delete_us={} delete_with_flush_us={} delete_files_s={:.2} delete_with_flush_files_s={:.2} delete_p95_us={delete_p95}",

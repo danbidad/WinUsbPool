@@ -797,6 +797,12 @@ export function poolSettingsDialog(pool: RegisteredPool, letters: string[], prev
       ${field(t('쓰기 캐시 모드', 'Write cache mode'), select('cache_mode', ['write-back', 'write-through'].map(mode => choice(mode, mode, pool.cache_mode)).join('')))}
       <div id="batchFileDeletesControl"${pool.cache_mode === 'write-back' ? '' : ' hidden'}>
         ${toggle(t('빠른 일괄 삭제 (v4)', 'Fast batch deletes (v4)'), 'batch_file_deletes', pool.batch_file_deletes ?? false)}
+        <div id="groupDeleteSyncControl" hidden>
+          ${toggle(t('로컬 동기화도 묶기 (가장 빠름)', 'Group local syncs (fastest)'), 'group_delete_sync', pool.group_delete_sync ?? false)}
+          <p class="notice warning">${t(
+            '여러 파일의 삭제 기록을 한 번에 디스크에 저장합니다. 저장 전에 전원이 끊기면 최근 삭제한 파일이 다시 나타날 수 있습니다.',
+            'Sync several deletions to disk at once. A power loss before the sync can undo recent deletions.')}</p>
+        </div>
         <p id="batchFileDeletesWarning" class="notice warning" role="status"${pool.batch_file_deletes ? '' : ' hidden'}>${t(
           '삭제 기록은 먼저 로컬 DB에 저장됩니다. USB에 복제되기 전에 로컬 DB까지 손실되면 삭제한 파일이 다시 복구될 수 있습니다.',
           'Deletion records are saved to the local database first. If the local database is also lost before the records are copied to USB, deleted files may reappear.')}</p>
@@ -817,11 +823,12 @@ export function poolSettingsDialog(pool: RegisteredPool, letters: string[], prev
     const compression = str(values, 'compression');
     const cacheMode = str(values, 'cache_mode');
     const batchFileDeletes = cacheMode === 'write-back' && values.has('batch_file_deletes');
+    const groupDeleteSync = batchFileDeletes && values.has('group_delete_sync');
     const usbSpeedLimitPercent = Number(values.get('usb_speed_limit_percent'));
     const driveLetter = str(values, 'letter').toUpperCase() || undefined;
     const mountMode = selectedMountMode(values);
     await call<boolean>('update_pool_cache', {
-      poolId: pool.pool_id, ramCacheMb, cacheMb, autoTierEnabled, autoMount, compression, cacheMode, batchFileDeletes,
+      poolId: pool.pool_id, ramCacheMb, cacheMb, autoTierEnabled, autoMount, compression, cacheMode, batchFileDeletes, groupDeleteSync,
       usbSpeedLimitPercent, driveLetter, mountMode,
     });
     if (dialogKind !== 'updates') dialog.close();
@@ -841,6 +848,7 @@ export function poolSettingsDialog(pool: RegisteredPool, letters: string[], prev
     const enabled = batchDeleteMode.value === 'write-back';
     batchDeleteControl.hidden = !enabled;
     batchDeleteWarning.hidden = !enabled || !batchDeletes.checked;
+    element('groupDeleteSyncControl').hidden = batchDeleteWarning.hidden;
   };
   batchDeleteMode.addEventListener('change', syncBatchDeletes);
   batchDeletes.addEventListener('change', syncBatchDeletes);

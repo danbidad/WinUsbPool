@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use usbpool_core::io::shard_path;
@@ -471,16 +471,98 @@ fn reused_path_recovers_from_either_delete_replica() {
 }
 
 #[test]
+fn grouped_delete_sync_failure_blocks_replication_and_cleanup() {
+    let fixture = Fixture::new();
+    let id = fixture.seed();
+    let pool = PoolEngine::open_with_options(
+        &fixture.roots,
+        PoolOpenOptions {
+            batch_file_deletes: true,
+            group_delete_sync: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let interval = Duration::from_secs(3600);
+    pool.set_metadata_backup_intervals(interval, interval);
+    let db = fixture.db();
+    let generation: u64 = db
+        .query_row("SELECT generation FROM meta_state WHERE id = 1", [], |row| row.get(0))
+        .unwrap();
+    let shards = fixture.shards(id);
+    let logs = [fixture.log_bytes(0), fixture.log_bytes(1)];
+    // Allow the delete transaction, then fail the WAL barrier before it commits.
+    db.execute_batch(&format!(
+        "CREATE TRIGGER reject_delete_sync BEFORE UPDATE OF generation ON meta_state
+         WHEN OLD.generation > {generation}
+         BEGIN SELECT RAISE(ABORT, 'test rejects delete sync'); END;"
+    ))
+    .unwrap();
+
+    pool.delete_path(NAME).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pool.is_faulted() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(pool.is_faulted(), "delete worker must report the sync failure");
+    assert!(pool.shutdown().is_err());
+    drop(pool);
+    let pending = delete_state(&fixture, id);
+    assert!(!pending.live && pending.cleanup);
+    assert_eq!(pending.pending.len(), 1);
+    assert_eq!(fixture.shards(id), shards);
+    assert_eq!([fixture.log_bytes(0), fixture.log_bytes(1)], logs);
+
+    assert!(PoolEngine::open(&fixture.roots).is_err());
+    assert_eq!([fixture.log_bytes(0), fixture.log_bytes(1)], logs);
+    db.execute_batch("DROP TRIGGER reject_delete_sync").unwrap();
+    drop(db);
+
+    let reopened = fixture.open();
+    assert!(matches!(reopened.stat_path(NAME), Err(PoolError::NotFound)));
+    reopened.shutdown().unwrap();
+    assert!(fixture.shards(id).is_empty());
+    for member in [0, 1] {
+        assert_eq!(
+            tombstones(&fixture.log_bytes(member), id),
+            [&pending.pending[0].frame[..]]
+        );
+    }
+}
+
+#[test]
 fn interrupted_pack_delete_preserves_backing_until_replay_completes() {
-    const TEST: &str = "interrupted_pack_delete_preserves_backing_until_replay_completes";
+    interrupted_pack_delete(
+        "interrupted_pack_delete_preserves_backing_until_replay_completes",
+        false,
+    );
+}
+
+#[test]
+fn interrupted_grouped_delete_replays_after_reopening_with_default_options() {
+    interrupted_pack_delete(
+        "interrupted_grouped_delete_replays_after_reopening_with_default_options",
+        true,
+    );
+}
+
+fn interrupted_pack_delete(test: &str, group_delete_sync: bool) {
     const CRASH_ROOT: &str = "WINUSBPOOL_DELETE_BATCH_CONTRACT_CRASH_ROOT";
     const EXIT_AFTER_COMMIT: i32 = 37;
 
-    in_delete_mode(TEST, true, || {
+    in_delete_mode(test, !group_delete_sync, || {
         if let Some(root) = std::env::var_os(CRASH_ROOT) {
             let root = PathBuf::from(root);
             let members: [PathBuf; 3] = std::array::from_fn(|id| root.join(format!("member{id}")));
-            let pool = PoolEngine::open(&members).unwrap();
+            let pool = PoolEngine::open_with_options(
+                &members,
+                PoolOpenOptions {
+                    batch_file_deletes: true,
+                    group_delete_sync,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
             for member in &members[..2] {
                 block_log(&member.join("data/file_meta.log"));
             }
@@ -509,7 +591,7 @@ fn interrupted_pack_delete_preserves_backing_until_replay_completes() {
         let before = delete_state(&fixture, id);
 
         let child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
+            .args(["--exact", test, "--nocapture"])
             .env(CRASH_ROOT, fixture.temp.path())
             .output()
             .unwrap();
