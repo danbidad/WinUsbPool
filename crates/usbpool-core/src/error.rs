@@ -38,6 +38,28 @@ pub enum PoolError {
     InvalidPath,
     #[error("unsupported RAID mode: {0:?}")]
     UnsupportedRaidMode(RaidMode),
+    #[error("unsupported format: {0}")]
+    UnsupportedFormat(String),
+    #[error("operation is unavailable for format v5: {0}")]
+    UnsupportedV5Operation(&'static str),
+    #[error("format v5 completion log is invalid: {0}")]
+    InvalidCommit(String),
+    #[error("format v5 completion logs fork at sequence {0}")]
+    ForkDetected(u64),
+    #[error("local format v5 state is stale or forked")]
+    StaleOrForked,
+    #[error("format v5 batch is too large")]
+    BatchTooLarge,
+    #[error("format v5 batch did not commit: {0}")]
+    NotCommitted(#[source] Box<PoolError>),
+    #[error("USB completion outcome is unknown for transaction {tx_id}: {source}")]
+    OutcomeUnknown {
+        tx_id: uuid::Uuid,
+        #[source]
+        source: Box<PoolError>,
+    },
+    #[error("entry is busy")]
+    Busy,
     #[error("pool faulted: {0}")]
     PoolFaulted(String),
 }

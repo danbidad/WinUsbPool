@@ -109,6 +109,7 @@ pub fn backup_meta_online_to_members(
     member_roots: &[(u32, PathBuf)],
     mask: Option<&PayloadMask>,
 ) -> Result<Option<u64>> {
+    crate::commit_v5::reject_legacy_backup(meta_dir, member_roots)?;
     if member_roots.is_empty() {
         return Ok(None);
     }
@@ -124,6 +125,7 @@ pub fn backup_meta_to_members(
     _generation: u64,
     mask: Option<&PayloadMask>,
 ) -> Result<bool> {
+    crate::commit_v5::reject_legacy_backup(meta_dir, member_roots)?;
     let report = backup_meta_report(conn, meta_dir, member_roots, mask)?;
     Ok(!report.written_members.is_empty())
 }

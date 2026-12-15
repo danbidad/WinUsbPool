@@ -112,6 +112,9 @@ pub(crate) fn run(
     drain_hot_on_unmount: bool,
     require_usb_backup: bool,
 ) -> Result<()> {
+    if require_usb_backup && PoolEngine::member_format(disks)? == usbpool_core::PoolFormat::V5 {
+        return Err(usbpool_core::PoolError::UnsupportedV5Operation("USB metadata backup").into());
+    }
     let (events, wait) = mpsc::channel();
     let stop = events.clone();
     ctrlc::set_handler(move || {

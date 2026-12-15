@@ -1,6 +1,7 @@
 //! RAID 0 and RAID 5 storage engine for pools of member directories.
 
 pub mod compress;
+pub mod commit_v5;
 pub mod config;
 pub mod crypto;
 pub mod device_id;
@@ -26,7 +27,7 @@ mod tail;
 pub use compress::StoredCodec;
 pub use config::{
     AutoTierConfig, CacheMode, CompressionCodec, MemberRecord, MemberState, PoolInitOptions,
-    PoolManifest, PoolOpenOptions, RaidMode, DEFAULT_COMPRESSION_LEVEL, DEFAULT_DESTAGE_GRACE_MS,
+    PoolFormat, PoolManifest, PoolOpenOptions, RaidMode, DEFAULT_COMPRESSION_LEVEL, DEFAULT_DESTAGE_GRACE_MS,
     DEFAULT_DESTAGE_GRACE_SECS, DEFAULT_MAX_CACHE_BYTES, DEFAULT_MEMBER_IO_TIMEOUT_MS, DEFAULT_MEMBER_PROBE_TIMEOUT_MS, DEFAULT_RAM_CACHE_BYTES,
     DEFAULT_RESERVE_PERCENT, DEFAULT_USB_SPEED_LIMIT_PERCENT,
     MAX_PACK_REPLICATION, MIN_PACK_REPLICATION,

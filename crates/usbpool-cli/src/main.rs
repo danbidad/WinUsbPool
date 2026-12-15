@@ -10,13 +10,14 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use usbpool_core::{
     resolve_pool_members, scan_pools, AutoTierConfig, CacheMode, CompressionCodec,
     FileRecoveryStatus, LostRangeKind, MemberState, MemberTarget, PoolEngine, PoolInitOptions,
-    PoolManifest, PoolOpenOptions, PoolStatsSnapshot, RaidMode, RebuildReport, ScrubMode,
+    PoolFormat, PoolManifest, PoolOpenOptions, PoolStatsSnapshot, RaidMode, RebuildReport, ScrubMode,
     ScrubOptions, TransferProgress,
     DEFAULT_COMPRESSION_LEVEL, DEFAULT_DESTAGE_GRACE_SECS, DEFAULT_RAM_CACHE_BYTES,
     DEFAULT_RESERVE_PERCENT, DEFAULT_USB_SPEED_LIMIT_PERCENT,
 };
 
 mod bench;
+mod format_v5;
 #[cfg(windows)]
 mod daemon;
 #[cfg(windows)]
@@ -37,6 +38,9 @@ struct Cli {
 enum Command {
     /// Initialize a pool in the member directories.
     Init {
+        /// Pool format version. Version 5 is experimental and requires RAID5.
+        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(4..=5))]
+        format_version: u32,
         #[arg(long, required = true, value_delimiter = ',', value_name = "PATH")]
         disks: Vec<PathBuf>,
         #[arg(long, default_value = "usbpool")]
@@ -89,7 +93,29 @@ enum Command {
         #[arg(long)]
         allow_shared_device_for_test: bool,
     },
-    /// Rebuild lost metadata from member backups and recovery frames.
+    /// Copy a stable source into a v5 pool, verify it from USB and publish its name.
+    ImportVerified {
+        #[command(flatten)]
+        pool: MaintenancePool,
+        #[arg(long, value_name = "FILE")]
+        source: PathBuf,
+        #[arg(long, value_name = "POOL_PATH")]
+        target: String,
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Copy an offline v4 pool into a separate, empty v5 pool and verify it from USB.
+    MigrateV4 {
+        #[arg(long, required = true, value_delimiter = ',', value_name = "PATH")]
+        source_disks: Vec<PathBuf>,
+        #[arg(long, value_name = "DIR")]
+        source_meta: Option<PathBuf>,
+        #[arg(long, required = true, value_delimiter = ',', value_name = "PATH")]
+        target_disks: Vec<PathBuf>,
+        #[arg(long, value_name = "DIR")]
+        target_meta: Option<PathBuf>,
+    },
+    /// Rebuild lost metadata from the member directories.
     Rebuild {
         #[arg(long, required = true, value_delimiter = ',', value_name = "PATH")]
         disks: Vec<PathBuf>,
@@ -115,7 +141,7 @@ enum Command {
         #[arg(long, value_name = "DIR")]
         meta: Option<PathBuf>,
     },
-    /// Discover v4 pools on Windows volumes and in additional directories.
+    /// Discover pools on Windows volumes and in additional directories.
     Scan {
         #[arg(long, value_delimiter = ',', value_name = "PATH")]
         extra_dirs: Vec<PathBuf>,
@@ -427,6 +453,7 @@ fn print_rebuild_report(report: &RebuildReport) {
     if report.dry_run {
         println!("Dry run: true (no files modified)");
     }
+    if let Some(v5) = &report.v5 { format_v5::print_report(v5); }
     println!("Estimated meta bytes: {}", report.estimated_meta_bytes);
     if report.estimated_parity_bytes > 0 {
         println!("Estimated parity bytes: {}", report.estimated_parity_bytes);
@@ -498,6 +525,7 @@ fn print_rebuild_report(report: &RebuildReport) {
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Init {
+            format_version,
             disks,
             name,
             meta,
@@ -540,6 +568,7 @@ fn run(cli: Cli) -> Result<()> {
             let manifest = PoolEngine::init(
                 &disks,
                 PoolInitOptions {
+                    format: PoolFormat::try_from(format_version)?,
                     pool_name: name,
                     stripe_size: kib(stripe_kb)?,
                     raid_mode: mode.into(),
@@ -567,6 +596,13 @@ fn run(cli: Cli) -> Result<()> {
             println!("Members: {}", disks.len());
             println!("Meta dir: {}", manifest.meta_dir.display());
             print_device_topology(&PoolEngine::inspect_member_devices(&disks));
+        }
+        Command::ImportVerified { pool, source, target, replace } => {
+            let members = pool.member_paths()?;
+            format_v5::import_verified(&members, &pool.meta, &source, &target, replace)?;
+        }
+        Command::MigrateV4 { source_disks, source_meta, target_disks, target_meta } => {
+            format_v5::migrate(&source_disks, source_meta, &target_disks, target_meta)?;
         }
         Command::Rebuild {
             disks,
@@ -779,12 +815,18 @@ fn run(cli: Cli) -> Result<()> {
                 ctrlc::set_handler(move || cancel.store(true, std::sync::atomic::Ordering::Release))?;
             }
             let members = pool.member_paths()?;
+            let v5 = PoolEngine::member_format(&members)? == PoolFormat::V5;
+            if v5 && (!verify_only || incremental || resume || include_local_cache) {
+                return Err(usbpool_core::PoolError::UnsupportedV5Operation(
+                    "repair, incremental scrub, or local cache scrub",
+                ).into());
+            }
             let engine = PoolEngine::open_with_options(
                 &members,
                 PoolOpenOptions {
                     meta_dir_override: Some(pool.meta),
                     ..PoolOpenOptions::default()
-                },
+                }.with_read_only(v5),
             )?;
             #[cfg(windows)]
             engine.set_member_hub_groups(usbpool_win::volumes::member_hub_groups_for_members(
@@ -804,6 +846,7 @@ fn run(cli: Cli) -> Result<()> {
             );
             let shutdown = engine.shutdown_with_mode(false);
             let report = report?;
+            if let Some(v5) = &report.v5 { format_v5::print_report(v5); }
             println!("Scrub mode: {:?}", report.mode);
             if report.promoted_to_full {
                 println!("Promoted to full: true");
@@ -847,6 +890,7 @@ fn run(cli: Cli) -> Result<()> {
                 || report.stripes_corrupt > report.stripes_repaired
                 || report.parity_corrupt > report.parity_repaired
                 || report.packs_corrupt > report.packs_repaired
+                || report.v5.as_ref().is_some_and(|v5| v5.status != usbpool_core::commit_v5::RecoveryStatus::Complete)
             {
                 return Err("scrub found unrecovered corruption or errors".into());
             }
@@ -1006,10 +1050,11 @@ fn member_paths(
 fn scan(extra_dirs: &[PathBuf]) -> Result<()> {
     let pools = scan_pools(extra_dirs)?;
     if pools.is_empty() {
-        println!("No usbpool v4 pools found.");
+        println!("No usbpool pools found.");
     }
     for pool in pools {
         println!("Pool ID: {}", pool.pool_id);
+        println!("Format version: {}", pool.format_version);
         println!("Name: {}", pool.pool_name);
         println!("Meta dir: {}", pool.meta_dir.display());
         for member in pool.found_members {
@@ -1066,6 +1111,7 @@ fn print_device_topology(report: &usbpool_core::DeviceFaultDomainReport) {
 
 fn print_manifest(manifest: &PoolManifest) {
     println!("Pool ID: {}", manifest.pool_id);
+    println!("Format version: {}", manifest.format_version);
     println!("Name: {}", manifest.pool_name);
     println!("Stripe size: {} KiB", manifest.stripe_size / 1024);
     println!(

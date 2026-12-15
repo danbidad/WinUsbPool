@@ -275,16 +275,23 @@ impl FileSystemContext for UsbPoolFs {
         access: FILE_ACCESS_RIGHTS,
         info: &mut OpenFileInfo,
     ) -> Result<FileContext> {
-        let entry = self.pool.stat_path(&path(file_name)?).map_err(pool_error)?;
-        match entry.kind {
+        let entry = self.pool.stat_path_opened(&path(file_name)?).map_err(pool_error)?;
+        let tracked = entry.kind == NodeKind::File
+            && self.pool.manifest().format_version == usbpool_core::config::FORMAT_VERSION_V5;
+        let id = entry.id;
+        let result = match entry.kind {
             NodeKind::Directory if create_options & FILE_NON_DIRECTORY_FILE != 0 => {
                 Err(FspError::NTSTATUS(STATUS_FILE_IS_A_DIRECTORY))
             }
             NodeKind::File if create_options & FILE_DIRECTORY_FILE != 0 => {
                 Err(FspError::NTSTATUS(STATUS_NOT_A_DIRECTORY))
             }
-            _ => self.opened(entry, info, false, access),
+            _ => self.opened(entry, info, tracked, access),
+        };
+        if tracked && result.is_err() {
+            self.pool.note_file_closed(id);
         }
+        result
     }
 
     fn create(

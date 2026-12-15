@@ -40,6 +40,8 @@ impl Default for ScrubOptions {
 
 #[derive(Debug, Default, Clone, Eq, PartialEq, serde::Serialize)]
 pub struct ScrubReport {
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub v5: Option<crate::commit_v5::VerificationReport>,
     pub stripes_checked: u64,
     pub stripes_corrupt: u64,
     pub stripes_repaired: u64,
@@ -68,7 +70,7 @@ pub struct ScrubReport {
     pub new_errors: u64,
 }
 
-impl PoolEngine {
+impl LegacyPoolEngine {
     /// Verify the on-member data and repair single-copy damage when redundancy permits.
     pub fn scrub(&self) -> Result<ScrubReport> {
         self.scrub_with_repair(true)
@@ -1969,6 +1971,7 @@ impl Shared {
 
 #[cfg(test)]
 mod tests {
+    use super::LegacyPoolEngine as PoolEngine;
     use super::*;
     use std::io::{Read, Seek, SeekFrom, Write};
 
@@ -2396,7 +2399,7 @@ mod tests {
 
         let mut roots = vec![dir.path().join("member-0")];
         let new_member = dir.path().join("member-1");
-        PoolEngine::add_member(&dir.path().join("ssd"), &roots, &new_member, false).unwrap();
+        crate::PoolEngine::add_member(&dir.path().join("ssd"), &roots, &new_member, false).unwrap();
         roots.push(new_member);
         let pool = PoolEngine::open(&roots).unwrap();
         let report = pool

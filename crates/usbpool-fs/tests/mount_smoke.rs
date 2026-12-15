@@ -4,18 +4,24 @@ use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use usbpool_core::io::shard_path;
 use usbpool_core::mask::DOMAIN_TAIL;
-use usbpool_core::{MemberTarget, PayloadMask, PoolEngine, PoolInitOptions, PoolOpenOptions};
+use usbpool_core::{
+    CacheMode, MemberTarget, PayloadMask, PoolEngine, PoolFormat, PoolInitOptions, PoolOpenOptions,
+    RaidMode,
+};
 use usbpool_fs::{MountOptions, MountedPool};
 use windows_sys::Win32::Foundation::ERROR_WRITE_PROTECT;
 use windows_sys::Win32::Storage::FileSystem::{GetLogicalDrives, FILE_FLAG_NO_BUFFERING};
 
+static MOUNT_TEST: Mutex<()> = Mutex::new(());
+
 #[test]
 fn mount_and_remount_a_real_drive() {
+    let _mount_slot = MOUNT_TEST.lock().unwrap_or_else(|error| error.into_inner());
     let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
     fs::create_dir_all(&target).unwrap();
     let scratch = tempfile::tempdir_in(target).unwrap();
@@ -208,6 +214,58 @@ fn mount_and_remount_a_real_drive() {
     assert!(pool.stat_path("/Fast.bin").is_err());
     assert_eq!(fs::read(meta.join("meta.db")).unwrap(), original_db);
     scratch.close().unwrap();
+}
+
+#[test]
+fn format_v5_mount_publishes_normal_writes_and_recovers_from_usb_only() {
+    let _mount_slot = MOUNT_TEST.lock().unwrap_or_else(|error| error.into_inner());
+    let scratch = tempfile::tempdir().unwrap();
+    let members: Vec<_> = (0..3).map(|id| scratch.path().join(format!("member-{id}"))).collect();
+    PoolEngine::init(&members, PoolInitOptions {
+        format: PoolFormat::V5,
+        raid_mode: RaidMode::Raid5,
+        cache_mode: CacheMode::WriteBack,
+        stripe_size: 4096,
+        destage_grace_secs: 3600,
+        reserve_percent: 0,
+        meta_dir: Some(scratch.path().join("local")),
+        allow_shared_device_for_test: true,
+        ..PoolInitOptions::default()
+    }).unwrap();
+    let letter = (b'H'..=b'Z').rev()
+        .find(|&letter| logical_drives() & drive_bit(letter) == 0)
+        .expect("no free drive letter from H: through Z:");
+    let drive = format!("{}:", char::from(letter));
+    let root = PathBuf::from(format!("{drive}\\"));
+    let (mounted, pool) = mount(&members, &drive);
+    fs::create_dir(root.join("dir")).unwrap();
+    let first = root.join("dir/source.bin");
+    let target = root.join("dir/published.bin");
+    let data: Vec<_> = (0..8303).map(|index| (index % 253) as u8).collect();
+    let mut file = File::create(&first).unwrap();
+    file.write_all(&data).unwrap();
+    file.sync_all().unwrap();
+    let id = pool.stat_path("dir/source.bin").unwrap().id;
+    assert!(pool.stats().pending_dirty_stripes > 0);
+    pool.sync_usb(id).unwrap();
+    drop(file);
+    fs::write(&target, b"old target").unwrap();
+    fs::rename(&first, &target).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), data);
+    let deleted = root.join("dir/deleted.bin");
+    fs::write(&deleted, b"discarded").unwrap();
+    fs::remove_file(&deleted).unwrap();
+    assert!(!deleted.exists());
+    mounted.unmount().unwrap();
+    drop(pool);
+    let restored = PoolEngine::open_with_options(&members[1..], PoolOpenOptions {
+        meta_dir_override: Some(scratch.path().join("usb-only")),
+        ..PoolOpenOptions::default()
+    }.with_read_only(true)).unwrap();
+    assert_eq!(restored.list_dir("dir").unwrap().len(), 1);
+    let mut read = vec![0; data.len()];
+    assert_eq!(restored.read_at(id, 0, &mut read).unwrap(), data.len());
+    assert_eq!(read, data);
 }
 
 fn verify_storage(members: &[PathBuf], drive: &str, root: &Path, letter: u8) {

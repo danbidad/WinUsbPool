@@ -1858,6 +1858,7 @@ pub async fn scan_pools(app: AppHandle) -> Result<Vec<Value>> {
 
 struct ScanCandidate {
     pool_id: String,
+    format_version: Option<u32>,
     name: String,
     meta_dir: PathBuf,
     found_count: usize,
@@ -1870,6 +1871,7 @@ fn scan_pool_storage(config: &GuiConfig, scanned: Vec<ScannedPool>) -> Result<Ve
         .into_iter()
         .map(|p| ScanCandidate {
             pool_id: p.pool_id,
+            format_version: Some(p.format_version),
             name: p.pool_name,
             meta_dir: p.meta_dir,
             found_count: p.found_members.len(),
@@ -1920,6 +1922,7 @@ fn scan_pool_storage(config: &GuiConfig, scanned: Vec<ScannedPool>) -> Result<Ve
         }
         candidates.push(ScanCandidate {
             pool_id,
+            format_version: None,
             name,
             meta_dir,
             found_count: 0,
@@ -1952,7 +1955,7 @@ fn scan_pool_storage(config: &GuiConfig, scanned: Vec<ScannedPool>) -> Result<Ve
             (
                 (rank, p.name.to_lowercase(), p.meta_dir.clone()),
                 json!({
-                    "pool_id": p.pool_id, "name": p.name, "meta_dir": p.meta_dir,
+                    "pool_id": p.pool_id, "name": p.name, "meta_dir": p.meta_dir, "format_version": p.format_version,
                     "found_count": p.found_count, "expected_count": p.expected_count,
                     "missing_ids": p.missing_ids, "metadata_available": metadata_available,
                     "meta_dir_exists": meta_dir_exists, "storage_bytes": storage_bytes,
@@ -3327,6 +3330,7 @@ fn apply_hub_topology_to_engine(
     engine.set_hub_write_limits(member_hubs, hub_limits);
 }
 
+#[cfg(test)]
 fn open(p: &RegisteredPool, config: &GuiConfig) -> Result<PoolEngine> {
     open_with_roots(p, &roots(p)?, config)
 }
@@ -3350,6 +3354,7 @@ fn open_with_roots_timed(
     let usb3_member_roots = volumes::usb3_member_roots_with_volumes(member_roots, inventory);
     let usb3_ms = usb3_started.elapsed().as_millis();
     let open_started = Instant::now();
+    let v5 = fallible(PoolEngine::member_format(member_roots))? == usbpool_core::PoolFormat::V5;
     let engine = fallible(PoolEngine::open_with_options(
         member_roots,
         PoolOpenOptions {
@@ -3360,7 +3365,7 @@ fn open_with_roots_timed(
                 .then(|| cache_mb_to_bytes(p.ram_cache_mb))
                 .transpose()?,
             max_cache_bytes_override: Some(cache_mb_to_bytes(p.cache_mb)?),
-            auto_tier_enabled_override: Some(p.auto_tier_enabled && p.cache_mb > 0),
+            auto_tier_enabled_override: Some(!v5 && p.auto_tier_enabled && p.cache_mb > 0),
             usb_speed_limit_percent_override: Some(p.usb_speed_limit_percent),
             destage_limit_mbps_override: Some(0),
             usb3_member_roots,
@@ -3807,12 +3812,27 @@ fn drain_mount(app: &AppHandle, state: &AppState, id: &str, fast: bool) -> Resul
     let interactive = job.is_some();
     let saving_locally = t("로컬에 비상 저장 중", "Saving locally for recovery");
     let draining_to_usb = t("캐시에서 USB로 쓰는 중", "Writing cached data to USB");
+    let close_engine = |drain| {
+        let report = engine.shutdown_with_options(usbpool_core::ShutdownOptions {
+            drain,
+            require_usb_backup: false,
+        })?;
+        if let Some(pending) = report.v5_pending_stripes.filter(|&n| n > 0) {
+            let message = if is_ko() {
+                format!("v5 조각 {pending}개가 로컬 저장소에 남아 있어요.")
+            } else {
+                format!("{pending} v5 stripes remain in local WriteBack storage.")
+            };
+            log(app, Level::Info, &message);
+        }
+        Ok(())
+    };
     let result = thread::scope(|scope| {
         let worker = scope.spawn(|| {
             if interactive {
                 engine.drain_cache()
             } else {
-                engine.shutdown_with_mode(!effective_fast)
+                close_engine(!effective_fast)
             }
         });
         while !worker.is_finished() {
@@ -3827,7 +3847,7 @@ fn drain_mount(app: &AppHandle, state: &AppState, id: &str, fast: bool) -> Resul
                     false,
                 );
                 // Fast shutdown wakes drain_cache before acquiring the mutation lock.
-                let close = fallible(engine.shutdown_with_mode(false));
+                let close = fallible(close_engine(false));
                 let drained = worker.join().map_err(|_| {
                     t("드레인 작업이 중단됐어요.", "Drain interrupted.").into_owned()
                 })?;
@@ -3861,7 +3881,7 @@ fn drain_mount(app: &AppHandle, state: &AppState, id: &str, fast: bool) -> Resul
                 &t("마무리 중", "Finishing up"),
                 false,
             );
-            let close = fallible(engine.shutdown_with_mode(drained.is_ok()));
+            let close = fallible(close_engine(drained.is_ok()));
             drained.and(close)
         } else {
             drained
@@ -4423,6 +4443,9 @@ fn run_pool_verification_with_job(
     let packs_unrepaired = scrub.packs_corrupt - scrub.packs_repaired;
     let unrepaired_errors = (scrub.errors.len() as u64)
         .max(stripes_unrepaired + parity_unrepaired + packs_unrepaired)
+        .max(scrub.v5.as_ref().map_or(0, |v5| u64::from(
+            v5.status != usbpool_core::commit_v5::RecoveryStatus::Complete,
+        )))
         + u64::from(!read_ok);
     if unrepaired_errors > 0 {
         let (stripes, parity, packs) = (
@@ -4498,10 +4521,22 @@ pub async fn verify_pool(
                 true,
             );
             job.check()?;
-            let engine = open(&pool, &state.config())?;
+            let member_roots = roots(&pool)?;
+            let repair = repair.unwrap_or(false);
+            let v5 = fallible(PoolEngine::member_format(&member_roots))? == usbpool_core::PoolFormat::V5;
+            let engine = if v5 {
+                if repair {
+                    return Err(usbpool_core::PoolError::UnsupportedV5Operation("scrub repair").to_string());
+                }
+                fallible(PoolEngine::open_with_options(&member_roots, PoolOpenOptions {
+                    meta_dir_override: Some(pool.meta_dir.clone()), ..Default::default()
+                }.with_read_only(true)))?
+            } else {
+                open_with_roots(&pool, &member_roots, &state.config())?
+            };
             let result = run_pool_verification_with_job(
                 &engine,
-                repair.unwrap_or(false),
+                repair,
                 |phase, bytes, cancellable| job.progress(&app, phase, bytes, 0, cancellable),
                 || job.check(),
             );
@@ -6002,6 +6037,7 @@ mod tests {
         found_member: bool,
     ) -> ScannedPool {
         ScannedPool {
+            format_version: usbpool_core::config::FORMAT_VERSION,
             pool_id: pool_id.into(),
             pool_name: name.into(),
             meta_dir,

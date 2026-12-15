@@ -43,7 +43,7 @@ use crate::stats::{
 };
 use crate::tail::{self, TailCache};
 use crate::{
-    AutoTierConfig, CacheMode, CompressionCodec, DeviceFaultDomainReport, MemberDeviceIdentity,
+    AutoTierConfig, CacheMode, CompressionCodec, DeviceFaultDomainReport, MemberDeviceIdentity, PoolFormat,
     MemberRecord, MemberState, PoolError, PoolInitOptions, PoolManifest, PoolOpenOptions, RaidMode,
     Result,
 };
@@ -186,6 +186,7 @@ impl SpaceReservationLedger {
 #[derive(Debug)]
 pub struct SpaceReservationGuard {
     pool: Weak<Shared>,
+    v5: Option<Weak<Mutex<SpaceReservationLedger>>>,
     id: u64,
     file_id: Option<u64>,
     logical_bytes: u64,
@@ -214,6 +215,9 @@ impl SpaceReservationGuard {
 
 impl Drop for SpaceReservationGuard {
     fn drop(&mut self) {
+        if let Some(ledger) = self.v5.as_ref().and_then(Weak::upgrade) {
+            ledger.lock().unwrap().entries.remove(&self.id);
+        }
         if let Some(pool) = self.pool.upgrade() {
             let mut ledger = pool.space_reservations.lock().unwrap();
             ledger.expire();
@@ -262,6 +266,7 @@ impl Default for ShutdownOptions {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ShutdownReport {
+    pub v5_pending_stripes: Option<u64>,
     pub local_synced: bool,
     pub backup_generation: Option<u64>,
     pub snapshot_replicas: usize,
@@ -272,6 +277,9 @@ pub struct ShutdownReport {
 
 impl ShutdownReport {
     pub fn backup_warning(&self) -> Option<String> {
+        if let Some(pending) = self.v5_pending_stripes {
+            return (pending != 0).then(|| format!("{pending} v5 stripes remain in local WriteBack storage"));
+        }
         if self.portable_ready && self.member_errors.is_empty() {
             return None;
         }
@@ -294,6 +302,7 @@ impl ShutdownReport {
         let mut member_errors = snapshot.member_errors.clone();
         member_errors.extend(delta.member_errors);
         Self {
+            v5_pending_stripes: None,
             local_synced: false,
             backup_generation: snapshot.latest_verified_generation.max(delta.generation),
             snapshot_replicas: snapshot.latest_verified_replicas,
@@ -337,12 +346,16 @@ impl From<PoolOpenOptions> for PoolOpenAccess {
 
 /// An open pool. Share one engine between callers. Call [Self::shutdown]
 /// to drain explicitly and observe any final errors.
-pub struct PoolEngine {
+pub(crate) struct LegacyPoolEngine {
     manifest: PoolManifest,
     members: Vec<MemberRoot>,
     shared: Arc<Shared>,
     lifecycle: Mutex<Lifecycle>,
 }
+
+#[path = "pool_engine.rs"]
+mod engine;
+pub use engine::PoolEngine;
 
 struct Lifecycle {
     worker: Option<JoinHandle<()>>,
@@ -1360,13 +1373,20 @@ struct WriteBuffer {
     data: Vec<u8>,
 }
 
-impl PoolEngine {
+impl LegacyPoolEngine {
     /// Inspect the backing devices in input order for independent protection.
     pub fn inspect_member_devices(roots: &[PathBuf]) -> DeviceFaultDomainReport {
         pool_device_report(roots, &BTreeMap::new(), RaidMode::Raid0, 1)
     }
 
     pub fn init(member_roots: &[PathBuf], mut opts: PoolInitOptions) -> Result<PoolManifest> {
+        if opts.format == PoolFormat::V5 {
+            crate::config::validate_v5_geometry(member_roots.len(), opts.stripe_size, opts.raid_mode)?;
+            if opts.force {
+                return Err(PoolError::UnsupportedV5Operation("force-initialize v5 over an existing pool"));
+            }
+            opts.auto_tier.enabled = false;
+        }
         let requested_replication = opts.pack_replication;
         if !(MIN_PACK_REPLICATION..=MAX_PACK_REPLICATION).contains(&requested_replication) {
             return Err(PoolError::InvalidConfig(format!(
@@ -1454,8 +1474,8 @@ impl PoolEngine {
                 "member or metadata path changed during initialization".into(),
             ));
         }
-        let manifest = PoolManifest {
-            format_version: FORMAT_VERSION,
+        let mut manifest = PoolManifest {
+            format_version: opts.format as u32,
             pool_id,
             pool_name: opts.pool_name,
             member_id: 0,
@@ -1476,6 +1496,9 @@ impl PoolEngine {
             destage_cooldown_ms: opts.destage_cooldown_ms,
             auto_tier: opts.auto_tier,
             payload_mask_key: opts.payload_mask.then(|| PayloadMask::random().to_hex()),
+            commit_schema: None,
+            member_ids: None,
+            genesis_sha256: None,
         };
         for (idx, root) in roots.iter().enumerate() {
             prepare_root(root, opts.force).map_err(|err| member_io_with_context(idx, err))?;
@@ -1493,6 +1516,10 @@ impl PoolEngine {
         }
 
         protect_directory(&manifest.meta_dir);
+        if opts.format == PoolFormat::V5 {
+            crate::commit_v5::initialize(&mut manifest, &roots)?;
+            return Ok(manifest);
+        }
         let mut initialized = false;
         let mut written = 0;
         let result = (|| {
@@ -2761,6 +2788,7 @@ impl PoolEngine {
             ledger.entries.insert(id, entry);
             Ok(SpaceReservationGuard {
                 pool: Arc::downgrade(&self.shared),
+                v5: None,
                 id,
                 file_id,
                 logical_bytes,
@@ -3343,7 +3371,7 @@ impl PoolEngine {
     }
 }
 
-impl Drop for PoolEngine {
+impl Drop for LegacyPoolEngine {
     fn drop(&mut self) {
         let _ = self.shutdown();
     }
@@ -3515,11 +3543,8 @@ pub(crate) fn read_manifest(reader: impl std::io::Read) -> Result<PoolManifest> 
         .get("format_version")
         .and_then(serde_json::Value::as_u64)
         .ok_or_else(|| PoolError::InvalidConfig("manifest has no valid format version".into()))?;
-    if version != u64::from(FORMAT_VERSION) {
-        return Err(PoolError::InvalidConfig(format!(
-            "unsupported pool format version {version}, expected {FORMAT_VERSION}"
-        )));
-    }
+    PoolFormat::try_from(u32::try_from(version)
+        .map_err(|_| PoolError::UnsupportedFormat(format!("pool version {version}")))?)?;
     Ok(serde_json::from_value(json)?)
 }
 
@@ -3527,7 +3552,7 @@ pub(crate) fn hold_manifest(path: &Path) -> std::io::Result<fs::File> {
     hold_manifest_with_access(path, false)
 }
 
-fn hold_manifest_with_access(path: &Path, read_only: bool) -> std::io::Result<fs::File> {
+pub(crate) fn hold_manifest_with_access(path: &Path, read_only: bool) -> std::io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.read(true).write(!read_only);
     #[cfg(windows)]
@@ -3704,6 +3729,9 @@ fn lock_pool_with_access(
         return Err(PoolError::InvalidPoolState("pool has no members".into()));
     }
     let manifest = manifests[0].0.clone();
+    if manifest.format_version != FORMAT_VERSION {
+        return Err(PoolError::UnsupportedV5Operation("legacy pool open or maintenance"));
+    }
     let meta_dir = resolve_meta_dir(override_dir.unwrap_or(&manifest.meta_dir), &roots)?;
     let mut locks = Vec::with_capacity(roots.len());
     for (expected, root) in &manifests {
@@ -3911,15 +3939,28 @@ pub(crate) fn preflight_init(root: &Path, force: bool) -> Result<()> {
 }
 
 fn preflight_init_owner(root: &Path, force: bool) -> Result<Option<String>> {
+    match fs::symlink_metadata(root.join(crate::commit_v5::LOG_NAME)) {
+        Ok(_) => return Err(PoolError::AlreadyExists),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(error) => return Err(error.into()),
+    }
     let manifest = root.join(MANIFEST_NAME);
     let prior_pool = match fs::symlink_metadata(&manifest) {
         Ok(info) => {
             if !info.is_file() {
                 return Err(invalid_init_manifest(&manifest, "expected a regular file"));
             }
+            let observed = read_manifest(fs::File::open(&manifest)?)
+                .map_err(|err| invalid_init_manifest(&manifest, err))?;
+            if observed.format_version != FORMAT_VERSION {
+                return Err(PoolError::UnsupportedV5Operation("overwrite a v5 member"));
+            }
             let lock = hold_manifest(&manifest)?;
             let config =
                 read_manifest(&lock).map_err(|err| invalid_init_manifest(&manifest, err))?;
+            if config.format_version != FORMAT_VERSION {
+                return Err(PoolError::UnsupportedV5Operation("overwrite a v5 member"));
+            }
             if !force {
                 return Err(PoolError::AlreadyExists);
             }
@@ -4000,8 +4041,11 @@ pub(crate) fn prepare_root(root: &Path, force: bool) -> std::io::Result<()> {
             )));
         }
         let lock = hold_manifest(&manifest)?;
-        read_manifest(&lock)
+        let config = read_manifest(&lock)
             .map_err(|err| std::io::Error::other(invalid_init_manifest(&manifest, err)))?;
+        if config.format_version != FORMAT_VERSION {
+            return Err(std::io::Error::other(PoolError::UnsupportedV5Operation("overwrite a v5 member")));
+        }
         for name in [MANIFEST_TEMP]
             .into_iter()
             .chain(META_ARTIFACTS.iter().copied())
@@ -10113,6 +10157,7 @@ fn recover_backing(
 
 #[cfg(test)]
 mod tests {
+    use super::LegacyPoolEngine as PoolEngine;
     use super::*;
 
     const SIZE: usize = 4096;

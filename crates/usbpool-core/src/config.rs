@@ -8,6 +8,30 @@ use uuid::Uuid;
 use crate::{MemberDeviceIdentity, PayloadMask, PoolError, Result};
 
 pub const FORMAT_VERSION: u32 = 4;
+pub const FORMAT_VERSION_V5: u32 = 5;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u32)]
+pub enum PoolFormat {
+    #[default]
+    V4 = FORMAT_VERSION,
+    V5 = FORMAT_VERSION_V5,
+}
+
+impl TryFrom<u32> for PoolFormat {
+    type Error = PoolError;
+
+    fn try_from(value: u32) -> Result<Self> {
+        match value {
+            FORMAT_VERSION => Ok(Self::V4),
+            FORMAT_VERSION_V5 => Ok(Self::V5),
+            0..FORMAT_VERSION => Err(PoolError::InvalidConfig(format!(
+                "unsupported pool format version {value}, expected {FORMAT_VERSION}"
+            ))),
+            _ => Err(PoolError::UnsupportedFormat(format!("pool version {value}"))),
+        }
+    }
+}
 pub const APP_DATA_DIR: &str = "winusbpool";
 pub const DEFAULT_STRIPE_SIZE: usize = 262_144;
 pub const DEFAULT_RAM_CACHE_BYTES: u64 = 512 * 1024 * 1024;
@@ -166,10 +190,17 @@ pub struct PoolManifest {
     pub pack_replication: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload_mask_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_schema: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_ids: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genesis_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct PoolInitOptions {
+    pub format: PoolFormat,
     pub pool_name: String,
     pub stripe_size: usize,
     pub raid_mode: RaidMode,
@@ -202,6 +233,7 @@ fn default_pack_replication() -> u8 {
 impl Default for PoolInitOptions {
     fn default() -> Self {
         Self {
+            format: PoolFormat::V4,
             pool_name: "usbpool".into(),
             stripe_size: DEFAULT_STRIPE_SIZE,
             raid_mode: RaidMode::Raid0,
@@ -332,12 +364,7 @@ pub(crate) fn validate_manifest_set(manifests: &[PoolManifest], partial: bool) -
     let first = manifests
         .first()
         .ok_or_else(|| PoolError::InvalidConfig("no members".into()))?;
-    if first.format_version != FORMAT_VERSION {
-        return Err(PoolError::InvalidConfig(format!(
-            "unsupported pool format version {}, expected {FORMAT_VERSION}",
-            first.format_version
-        )));
-    }
+    let format = PoolFormat::try_from(first.format_version)?;
     if Uuid::parse_str(&first.pool_id)
         .ok()
         .and_then(|id| id.get_version())
@@ -345,7 +372,28 @@ pub(crate) fn validate_manifest_set(manifests: &[PoolManifest], partial: bool) -
     {
         return Err(PoolError::InvalidConfig("pool ID is not a UUID v4".into()));
     }
-    let count = if partial && first.raid_mode == RaidMode::Raid5 {
+    let count = if format == PoolFormat::V5 {
+        let ids = first.member_ids.as_ref().ok_or_else(|| {
+            PoolError::InvalidConfig("missing v5 member IDs".into())
+        })?;
+        validate_v5_geometry(ids.len(), first.stripe_size, first.raid_mode)?;
+        if first.commit_schema != Some(1) {
+            return Err(PoolError::UnsupportedFormat("v5 commit schema".into()));
+        }
+        if !ids.iter().copied().eq(0..ids.len() as u32)
+            || first.genesis_sha256.as_deref().is_none_or(|hash| {
+                hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            || first.created_at_unix_ms.checked_mul(1_000_000).is_none()
+        {
+            return Err(PoolError::InvalidConfig("invalid v5 manifest identity".into()));
+        }
+        let minimum = if partial { 1 } else { ids.len() };
+        if !(minimum..=ids.len()).contains(&manifests.len()) {
+            return Err(PoolError::MemberMismatch("unexpected number of v5 members".into()));
+        }
+        ids.len()
+    } else if partial && first.raid_mode == RaidMode::Raid5 {
         manifests.len().max(2)
     } else {
         manifests.len()
@@ -369,11 +417,8 @@ pub(crate) fn validate_manifest_set(manifests: &[PoolManifest], partial: bool) -
     }
     let mut seen = std::collections::BTreeSet::new();
     for member in manifests {
-        if member.format_version != FORMAT_VERSION {
-            return Err(PoolError::InvalidConfig(format!(
-                "unsupported pool format version {}, expected {FORMAT_VERSION}",
-                member.format_version
-            )));
+        if PoolFormat::try_from(member.format_version)? != format {
+            return Err(PoolError::MemberMismatch("mixed pool format versions".into()));
         }
         validate_v3(
             member.compression,
@@ -401,6 +446,11 @@ pub(crate) fn validate_manifest_set(manifests: &[PoolManifest], partial: bool) -
             || member.auto_tier != first.auto_tier
             || member.pack_replication != first.pack_replication
             || member.payload_mask_key != first.payload_mask_key
+            || (format == PoolFormat::V5
+                && (member.commit_schema != first.commit_schema
+                    || member.member_ids != first.member_ids
+                    || member.genesis_sha256 != first.genesis_sha256
+                    || member.member_id as usize >= count))
         {
             return Err(PoolError::MemberMismatch(
                 "inconsistent member manifests".into(),
@@ -411,4 +461,11 @@ pub(crate) fn validate_manifest_set(manifests: &[PoolManifest], partial: bool) -
         }
     }
     Ok(())
+}
+
+pub(crate) fn validate_v5_geometry(disks: usize, stripe_size: usize, mode: RaidMode) -> Result<()> {
+    if mode != RaidMode::Raid5 || !(2..=256).contains(&disks) || stripe_size > 16 * 1024 * 1024 {
+        return Err(PoolError::InvalidConfig("invalid v5 RAID5 geometry".into()));
+    }
+    validate_geometry(disks, stripe_size, mode)
 }

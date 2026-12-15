@@ -842,3 +842,4 @@ fn hung_metadata_backup_identifies_the_member() {
     drop(release);
     backup.join().unwrap();
 }
+use super::LegacyPoolEngine as PoolEngine;

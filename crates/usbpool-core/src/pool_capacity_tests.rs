@@ -287,3 +287,4 @@ fn s06_pending_parity_reads_switch_to_installed_live_parity() {
     assert_eq!(backend.read_parity(0, 0, pending.len()).unwrap(), pending);
     backend.shutdown().unwrap();
 }
+use super::LegacyPoolEngine as PoolEngine;

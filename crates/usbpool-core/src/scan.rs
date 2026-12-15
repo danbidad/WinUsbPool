@@ -21,6 +21,7 @@ pub struct ScannedMember {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScannedPool {
+    pub format_version: u32,
     pub pool_id: String,
     pub pool_name: String,
     pub meta_dir: PathBuf,
@@ -137,6 +138,8 @@ fn scan_candidates_with_diagnostics(
 
 struct DiscoveredPool {
     pool: ScannedPool,
+    manifest: crate::PoolManifest,
+    incompatible: bool,
     source: ScanCandidateSource,
     member_roots: BTreeMap<u32, PathBuf>,
 }
@@ -228,17 +231,34 @@ impl PoolScan {
             .entry(manifest.pool_id.clone())
             .or_insert_with(|| DiscoveredPool {
                 pool: ScannedPool {
+                    format_version: manifest.format_version,
                     pool_id: manifest.pool_id.clone(),
-                    pool_name: manifest.pool_name,
-                    meta_dir: manifest.meta_dir,
+                    pool_name: manifest.pool_name.clone(),
+                    meta_dir: manifest.meta_dir.clone(),
                     found_members: Vec::new(),
                     expected_member_ids: None,
                     missing_member_ids: Vec::new(),
                     removing_member_ids: Vec::new(),
                 },
+                manifest: manifest.clone(),
+                incompatible: false,
                 source,
                 member_roots: BTreeMap::new(),
             });
+        if manifest.format_version != discovered.manifest.format_version
+            || (manifest.format_version == crate::config::FORMAT_VERSION_V5 && {
+                let mut expected = discovered.manifest.clone();
+                expected.member_id = manifest.member_id;
+                manifest != expected
+            })
+        {
+            discovered.incompatible = true;
+            self.diagnostics.push(member_failure(
+                ScanFailureStage::ManifestValidate,
+                ScanFailureKind::InvalidManifest,
+                "inconsistent pool manifests".into(),
+            ));
+        }
         if let Some(first_root) = discovered.member_roots.get(&manifest.member_id) {
             self.diagnostics.push(member_failure(
                 ScanFailureStage::DuplicateMemberId,
@@ -264,13 +284,22 @@ impl PoolScan {
     fn finish(mut self) -> ScanPoolsReport {
         let mut pools = Vec::with_capacity(self.pools.len());
         for discovered in self.pools.into_values() {
+            if discovered.incompatible { continue; }
             let DiscoveredPool {
                 mut pool,
+                manifest,
                 source,
                 member_roots,
+                ..
             } = discovered;
             pool.found_members
                 .sort_by(|a, b| (a.member_id, &a.root).cmp(&(b.member_id, &b.root)));
+            if let Some(ids) = manifest.member_ids.filter(|_| manifest.format_version == crate::config::FORMAT_VERSION_V5) {
+                pool.missing_member_ids = ids.iter().copied().filter(|id| !member_roots.contains_key(id)).collect();
+                pool.expected_member_ids = Some(ids);
+                pools.push(pool);
+                continue;
+            }
             match MetaStore::inspect_members(&pool.meta_dir) {
                 Ok((id, members)) if id == pool.pool_id => {
                     pool.expected_member_ids = Some(members.iter().map(|m| m.member_id).collect());
@@ -321,10 +350,8 @@ fn manifest_failure(error: &PoolError) -> (ScanFailureStage, ScanFailureKind) {
         PoolError::Io(_) => (ManifestOpen, IoError),
         PoolError::Json(error) if error.is_io() => (ManifestOpen, IoError),
         PoolError::Json(_) => (ManifestParse, CorruptJson),
-        // The shared reader and validator currently use InvalidConfig for version mismatches.
-        PoolError::InvalidConfig(detail)
-            if detail.starts_with("unsupported pool format version ") =>
-        {
+        PoolError::UnsupportedFormat(_) => (ManifestValidate, UnsupportedVersion),
+        PoolError::InvalidConfig(detail) if detail.starts_with("unsupported pool format version ") => {
             (ManifestValidate, UnsupportedVersion)
         }
         _ => (ManifestValidate, InvalidManifest),
@@ -338,6 +365,35 @@ pub fn resolve_pool_members(
 ) -> Result<Vec<PathBuf>> {
     if !explicit_disks.is_empty() {
         return Ok(explicit_disks.to_vec());
+    }
+    if !meta_dir.join(crate::meta::DB_NAME).try_exists()? || crate::commit_v5::has_local_index(meta_dir)? {
+        if meta_dir.join(crate::meta::DB_NAME).try_exists()? {
+            return Err(PoolError::StaleOrForked);
+        }
+        let id = crate::commit_v5::local_pool_id(meta_dir)?;
+        let expected_path = crate::pool::prospective_canonical_path(&crate::pool::absolute_directory_path(meta_dir)?)?;
+        if let Some(pool) = scan_pools(extra_scan_dirs)?.into_iter().find(|pool| {
+            pool.format_version == crate::config::FORMAT_VERSION_V5 && id.as_ref().map_or_else(
+                || crate::pool::prospective_canonical_path(&pool.meta_dir).is_ok_and(|path| path == expected_path),
+                |id| *id == pool.pool_id,
+            )
+        }) {
+            if pool.missing_member_ids.len() > 1 {
+                return Err(PoolError::MemberMismatch(format!("missing member IDs {:?}", pool.missing_member_ids)));
+            }
+            let mut seen = BTreeSet::new();
+            let mut roots = Vec::new();
+            for member in pool.found_members {
+                if !seen.insert(member.member_id) {
+                    return Err(PoolError::MemberMismatch(format!("multiple roots for member ID {}", member.member_id)));
+                }
+                roots.push(member.root);
+            }
+            return Ok(roots);
+        }
+        if id.is_some() {
+            return Err(PoolError::MemberMismatch("no members found for the v5 index".into()));
+        }
     }
     let (id, members) = MetaStore::inspect_members(meta_dir)?;
     let expected: BTreeSet<_> = members.iter().map(|m| m.member_id).collect();

@@ -6,6 +6,14 @@ pub const DOMAIN_STAGE: u32 = 3;
 pub const DOMAIN_PACK: u32 = 4;
 pub const DOMAIN_META_BACKUP: u32 = 5;
 pub const DOMAIN_RECOVERY_LOG: u32 = 7;
+pub const DOMAIN_COMMIT_V5: u32 = 8;
+
+impl PayloadMask {
+    pub(crate) fn key_hash(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(self.key).into()
+    }
+}
 
 /// Reversible on-disk payload masking with a key stored in the pool manifest.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -12,7 +12,7 @@ const WRITE_THROUGH_PACK_GRACE_NS: i64 = 2_000_000_000;
 const MAX_PACK_ENTRIES: usize = 100 * 1024;
 pub(super) const PACK_CANDIDATE_PAGE_SIZE: usize = 128;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PackProtectionStatus {
     pub configured_replication: u8,
     pub supported_max_replication: u8,

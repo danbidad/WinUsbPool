@@ -82,6 +82,8 @@ pub struct FileRecoveryReport {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
 pub struct RebuildReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub v5: Option<crate::commit_v5::VerificationReport>,
     pub dry_run: bool,
     pub estimated_meta_bytes: u64,
     pub estimated_parity_bytes: u64,
@@ -182,6 +184,9 @@ fn rebuild_with_io_stats(
     io_stats: &mut RebuildIoStats,
 ) -> Result<RebuildReport> {
     let (members, roots) = load_rebuild_members(roots)?;
+    if members[0].0.format_version == crate::config::FORMAT_VERSION_V5 {
+        return crate::commit_v5::rebuild(&roots, meta_dir, options.dry_run);
+    }
     let mut locks = Vec::with_capacity(members.len());
     for (manifest, root) in &members {
         let lock = hold_manifest(&root.join(MANIFEST_NAME))?;
@@ -1048,6 +1053,9 @@ fn replace_artifacts(
 
 /// Restore a preserved metadata file set with the pool offline.
 pub fn restore_preserved_meta_backup(preserved_dir: &Path, meta_dir: &Path) -> Result<()> {
+    if crate::commit_v5::has_local_index(meta_dir)? {
+        return Err(PoolError::UnsupportedV5Operation("restore legacy metadata backup"));
+    }
     let preserved_dir = fs::canonicalize(preserved_dir)?;
     let meta_dir = fs::canonicalize(meta_dir)?;
     let manifest_path = preserved_dir.join(PRESERVATION_MANIFEST);

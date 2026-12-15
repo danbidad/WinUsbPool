@@ -958,6 +958,9 @@ pub(crate) fn run_degraded(
     require_usb_backup: bool,
 ) -> Result<()> {
     let disks = degraded_members(open_options.meta_dir_override.as_deref(), disks)?;
+    if require_usb_backup && PoolEngine::member_format(&disks)? == usbpool_core::PoolFormat::V5 {
+        return Err(usbpool_core::PoolError::UnsupportedV5Operation("USB metadata backup").into());
+    }
     if open_options.meta_dir_override.is_none() {
         // Read a surviving manifest to supply the metadata override even if the disk
         // disappears between discovery and opening the pool.

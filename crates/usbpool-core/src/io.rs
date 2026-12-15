@@ -153,7 +153,7 @@ pub struct InFlightIoSnapshot {
     pub throttle_ms: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IoFlightSnapshot {
     pub captured_unix_ms: u64,
     pub fault_reason: Option<String>,
