@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
 use usbpool_core::{
-    AutoTierConfig, CacheMode, CompressionCodec, MemberTarget, NodeKind, PoolEngine,
+    AutoTierConfig, CacheMode, CompressionCodec, NodeKind, PoolEngine,
     PoolFaultInfo, PoolInitOptions, PoolManifest, PoolOpenOptions, RaidMode, ScannedPool,
     TransferProgress,
 };
@@ -48,6 +48,7 @@ use uuid::Uuid;
 use usbpool_win::backup::{inspect_quick_reviewed_disk_volume, inspect_reviewed_disk_volume};
 
 use crate::{
+    benchmark::{self, BenchmarkError, VolumeBenchmarkProgress, VolumeBenchmarkResult},
     clock::{format_ymd, local_datetime},
     config::{default_ram_cache_mb, GuiConfig, MountMode, RegisteredPool, MIB},
     diagnostics, fallible,
@@ -507,6 +508,114 @@ pub async fn list_volumes(include_empty_readers: bool) -> Result<Vec<VolumeInfo>
     .await
 }
 
+#[tauri::command]
+pub async fn benchmark_volumes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    volume_guids: Vec<String>,
+) -> Result<Vec<VolumeBenchmarkResult>> {
+    let run = state.begin_benchmark()?;
+    background("benchmark_volumes", move || {
+        let state = app.state::<AppState>();
+        // The existing storage lock also makes orderly app shutdown wait for scratch cleanup.
+        let _operation = state.begin_operation_named(t("USB 벤치마크", "USB benchmark"))?;
+        let cancelled = || run.is_cancelled() || state.exiting.load(Ordering::Acquire);
+        let mut seen = BTreeSet::new();
+        let requests: Vec<_> = volume_guids
+            .into_iter()
+            .filter(|guid| seen.insert(guid.to_ascii_lowercase()))
+            .collect();
+        let total = requests.len();
+        let run_id = Uuid::new_v4().to_string();
+        let mut results = Vec::new();
+        if total == 0 {
+            return Ok(results);
+        }
+        let inventory = if cancelled() {
+            Vec::new()
+        } else {
+            fallible(volumes::list_volumes(true))?
+        };
+        let active_volumes = if cancelled() {
+            BTreeSet::new()
+        } else {
+            state.mounted_benchmark_volumes()
+        };
+        for (position, guid) in requests.into_iter().enumerate() {
+            let volume = inventory
+                .iter()
+                .find(|volume| volume.volume_guid.eq_ignore_ascii_case(&guid));
+            let mut event = VolumeBenchmarkProgress {
+                run_id: run_id.clone(),
+                volume_guid: volume.map_or(guid, |volume| volume.volume_guid.clone()),
+                label: volume.map_or_else(String::new, |volume| volume.label.clone()),
+                index: position + 1,
+                total,
+                stage: String::new(),
+                result: None,
+                error: None,
+            };
+            let measured = benchmark::check_cancelled(&cancelled).and_then(|()| {
+                let volume = volume
+                    .filter(|volume| usb(volume) && volume.has_media)
+                    .ok_or_else(|| {
+                        BenchmarkError::Failed(
+                            t("연결된 USB 볼륨을 찾을 수 없어요.", "No connected USB volume was found.")
+                                .into_owned(),
+                        )
+                    })?;
+                volume
+                    .ensure_mutable()
+                    .map_err(|error| BenchmarkError::Failed(error.to_string()))?;
+                let active = active_volumes.contains(&volume.volume_guid.to_ascii_lowercase());
+                benchmark::run(volume, active, &cancelled, |stage| {
+                    stage.clone_into(&mut event.stage);
+                    let _ = app.emit("volume://benchmark-progress", &event);
+                })
+            });
+            match measured {
+                Ok(result) => {
+                    state
+                        .benchmark_results
+                        .lock_recover()
+                        .insert(result.volume_guid.clone(), result.clone());
+                    "done".clone_into(&mut event.stage);
+                    event.result = Some(result.clone());
+                    results.push(result);
+                }
+                Err(BenchmarkError::Failed(error)) => {
+                    "error".clone_into(&mut event.stage);
+                    event.error = Some(error);
+                }
+                Err(BenchmarkError::Cancelled) => {
+                    "cancelled".clone_into(&mut event.stage);
+                    let _ = app.emit("volume://benchmark-progress", &event);
+                    break;
+                }
+            }
+            let _ = app.emit("volume://benchmark-progress", &event);
+        }
+        Ok(results)
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn cancel_volume_benchmark(state: State<'_, AppState>) -> Result<()> {
+    state.cancel_benchmark();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_volume_benchmarks(state: State<'_, AppState>) -> Result<Vec<VolumeBenchmarkResult>> {
+    Ok(state
+        .benchmark_results
+        .lock_recover()
+        .values()
+        .cloned()
+        .collect())
+}
+
 fn volume(guid: &str) -> Result<VolumeInfo> {
     let v = fallible(volumes::resolve_volume(guid))?;
     if !v.volume_guid.eq_ignore_ascii_case(guid) || !v.has_media {
@@ -772,6 +881,9 @@ pub async fn cleanup_orphan_usbpool_dir(app: AppHandle, volume_guid: String) -> 
             }
             let root = Path::new(&v.volume_guid);
             let usbpool_path = normalized_storage_path(&root.join(".usbpool"));
+            if fallible(usbpool_path.join(usbpool_core::commit_v5::MAINTENANCE_MARKER).try_exists())? {
+                return Err(pending_maintenance_message());
+            }
             let app_paths: Vec<PathBuf> = storage_paths(&config)
                 .into_iter()
                 .map(|p| normalized_storage_path(&p))
@@ -1844,7 +1956,37 @@ async fn change_volume_data(
 }
 
 fn roots(p: &RegisteredPool) -> Result<Vec<PathBuf>> {
-    fallible(usbpool_core::resolve_pool_members(&p.meta_dir, &[], &[]))
+    if p.meta_dir.join("meta.db").is_file() && !p.meta_dir.join("commit-v5.db").exists() {
+        return Err(legacy_pool_message());
+    }
+    let roots = fallible(usbpool_core::resolve_pool_members(&p.meta_dir, &[], &[]))?;
+    require_v5_members(&roots)?;
+    Ok(roots)
+}
+
+fn legacy_pool_message() -> String {
+    t(
+        "이 앱에서는 v5 풀만 사용할 수 있어요. 기존 풀의 데이터를 사용하려면 별도의 v5 풀로 이관해 주세요.",
+        "This app uses v5 pools. Migrate the existing data to a separate v5 pool to use it here.",
+    ).into_owned()
+}
+
+fn require_v5_members(roots: &[PathBuf]) -> Result<()> {
+    require_v5_format(fallible(PoolEngine::member_format(roots))? as u32)
+}
+
+fn require_v5_format(version: u32) -> Result<()> {
+    if version != usbpool_core::config::FORMAT_VERSION_V5 {
+        return Err(legacy_pool_message());
+    }
+    Ok(())
+}
+
+fn pending_maintenance_message() -> String {
+    t(
+        "중단된 풀 유지보수를 먼저 재개해 주세요.",
+        "Resume the interrupted pool maintenance first.",
+    ).into_owned()
 }
 
 #[tauri::command]
@@ -2066,6 +2208,7 @@ pub async fn register_scanned_pool(
                 )
                 .into_owned());
             }
+            require_v5_format(manifest.format_version)?;
             ensure_new_registration(&config, &manifest.pool_id, Some(&manifest.meta_dir))?;
             let mount_point = drive_point(&config, drive_letter)?;
             let pool = registration(&manifest, mount_point, auto_mount, MountMode::Disk);
@@ -2180,7 +2323,7 @@ pub async fn rebuild_pool_metadata(
             {
                 return Err(safe_path_error());
             }
-            match fs::symlink_metadata(target.join("meta.db")) {
+            match fs::symlink_metadata(target.join("commit-v5.db")) {
                 Ok(_) => {
                     return Err(t(
                         "메타데이터 파일이 이미 있어요.",
@@ -2202,6 +2345,7 @@ pub async fn rebuild_pool_metadata(
                 .into_iter()
                 .map(|member| member.root)
                 .collect();
+            require_v5_members(&roots)?;
             let report = fallible(usbpool_core::rebuild_meta_from_members(&roots, &target, false))?;
             changed(&app);
             Ok(report)
@@ -2278,6 +2422,9 @@ fn unregister_offline_pool(
     delete_local_storage: Option<bool>,
 ) -> Result<LocalStorageOutcome> {
     let pool = offline(state, pool_id)?;
+    if fallible(pool.meta_dir.join(usbpool_core::commit_v5::MAINTENANCE_JOURNAL).try_exists())? {
+        return Err(pending_maintenance_message());
+    }
     let delete = delete_local_storage.unwrap_or(false);
     let storage = if delete {
         match fs::symlink_metadata(&pool.meta_dir) {
@@ -2487,6 +2634,9 @@ fn validate_deletable_meta_dir(
         return Err(unsafe_path());
     }
     let path = fallible(fs::canonicalize(&entry))?;
+    if fallible(path.join(usbpool_core::commit_v5::MAINTENANCE_JOURNAL).try_exists())? {
+        return Err(pending_maintenance_message());
+    }
     let root = normalized_storage_path(&cfg.pool_root);
     let parent = path.parent().ok_or_else(&unsafe_path)?;
     if contains_storage_path(&path, &root) {
@@ -2820,6 +2970,8 @@ fn execute_members(
 
 #[derive(Deserialize)]
 pub struct CreatePool {
+    #[serde(default)]
+    format_version: Option<u32>,
     job_id: String,
     members: Vec<MemberInput>,
     name: String,
@@ -2843,7 +2995,7 @@ pub struct CreatePool {
 }
 
 fn default_raid_mode() -> RaidMode {
-    RaidMode::Raid0
+    RaidMode::Raid5
 }
 
 fn validate_create_pool_request(
@@ -3044,10 +3196,39 @@ fn ensure_unassigned_members(selected: &[VolumeInfo]) -> Result<()> {
     Ok(())
 }
 
+fn creation_format(
+    version: Option<u32>,
+    raid: RaidMode,
+    members: usize,
+    _tier: bool,
+) -> Result<usbpool_core::PoolFormat> {
+    require_v5_format(version.unwrap_or(usbpool_core::config::FORMAT_VERSION_V5))?;
+    match raid {
+        RaidMode::Raid5 if !(2..=256).contains(&members) => {
+            return Err(t(
+                "v5 RAID 5에는 USB가 2~256대 필요해요.",
+                "v5 RAID 5 requires 2–256 USB volumes.",
+            )
+            .into_owned());
+        }
+        RaidMode::Raid0 if !(1..=256).contains(&members) => {
+            return Err(t(
+                "v5 RAID 0에는 USB가 1~256대 필요해요.",
+                "v5 RAID 0 requires 1–256 USB volumes.",
+            )
+            .into_owned());
+        }
+        _ => {}
+    }
+    Ok(usbpool_core::PoolFormat::V5)
+}
+
 #[tauri::command]
 pub async fn create_pool_wizard(app: AppHandle, req: CreatePool) -> Result<Value> {
     require_unexpired()?;
     validate_create_pool_request(req.members.len(), req.reserve_percent, req.raid_mode)?;
+    // Reject unsupported combinations before any backup, format or mount changes.
+    let format = creation_format(req.format_version, req.raid_mode, req.members.len(), req.auto_tier_enabled)?;
     validate_usb_speed_limit_percent(req.usb_speed_limit_percent)?;
     background_logged(
         app.clone(),
@@ -3063,6 +3244,17 @@ pub async fn create_pool_wizard(app: AppHandle, req: CreatePool) -> Result<Value
             let cfg = state.config();
             let name = new_pool_name(&cfg, &req.name)?;
             let (ram_cache_bytes, max_cache_bytes) = pool_cache_bytes(req.ram_cache_mb, req.cache_mb)?;
+            // Pool initialization needs two stripes per member in each enabled cache.
+            // Check before preparing or formatting any volume.
+            let minimum = 2 * req.members.len() as u64 * usbpool_core::config::DEFAULT_STRIPE_SIZE as u64;
+            if ram_cache_bytes < minimum || (max_cache_bytes != 0 && max_cache_bytes < minimum) {
+                let mib = minimum.div_ceil(1024 * 1024);
+                return Err(if is_ko() {
+                    format!("선택한 USB 수에 맞춰 RAM 캐시와 사용 중인 디스크 캐시를 각각 {mib} MiB 이상으로 설정해 주세요.")
+                } else {
+                    format!("Set RAM and each enabled disk cache to at least {mib} MiB for the selected volumes.")
+                });
+            }
             let job = state.job(req.job_id)?;
             let mount_point = drive_point(&cfg, req.drive_letter)?;
             let root = mount_root(&cfg.mount_root)?;
@@ -3130,6 +3322,7 @@ pub async fn create_pool_wizard(app: AppHandle, req: CreatePool) -> Result<Value
             let manifest = fallible(PoolEngine::init(
                 &roots,
                 PoolInitOptions {
+                    format,
                     pool_name: name.to_owned(),
                     meta_dir: Some(meta.join(Uuid::new_v4().to_string())),
                     raid_mode: req.raid_mode,
@@ -3289,14 +3482,14 @@ fn pool_member_labels(
 }
 
 fn error_member_ids(error: &str) -> BTreeSet<u32> {
-    let words = error.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'));
     let mut ids_found = BTreeSet::new();
-    let mut previous = "";
+    let words = error.split(|ch: char| !(ch.is_alphanumeric() || ch == '_'));
+    let mut previous_was_member = false;
     for word in words.filter(|word| !word.is_empty()) {
-        if previous == "member" {
+        if previous_was_member {
             ids_found.extend(word.parse::<u32>());
         }
-        previous = word;
+        previous_was_member = word.eq_ignore_ascii_case("member");
     }
     if let Some((_, rest)) = error.split_once("missing member IDs [") {
         if let Some((list, _)) = rest.split_once(']') {
@@ -3366,11 +3559,6 @@ fn apply_hub_topology_to_engine(
     engine.set_hub_write_limits(member_hubs, hub_limits);
 }
 
-#[cfg(test)]
-fn open(p: &RegisteredPool, config: &GuiConfig) -> Result<PoolEngine> {
-    open_with_roots(p, &roots(p)?, config)
-}
-
 fn open_with_roots(
     p: &RegisteredPool,
     member_roots: &[PathBuf],
@@ -3390,7 +3578,7 @@ fn open_with_roots_timed(
     let usb3_member_roots = volumes::usb3_member_roots_with_volumes(member_roots, inventory);
     let usb3_ms = usb3_started.elapsed().as_millis();
     let open_started = Instant::now();
-    let v5 = fallible(PoolEngine::member_format(member_roots))? == usbpool_core::PoolFormat::V5;
+    require_v5_members(member_roots)?;
     let engine = fallible(PoolEngine::open_with_options(
         member_roots,
         PoolOpenOptions {
@@ -3403,7 +3591,7 @@ fn open_with_roots_timed(
                 .then(|| cache_mb_to_bytes(p.ram_cache_mb))
                 .transpose()?,
             max_cache_bytes_override: Some(cache_mb_to_bytes(p.cache_mb)?),
-            auto_tier_enabled_override: Some(!v5 && p.auto_tier_enabled && p.cache_mb > 0),
+            auto_tier_enabled_override: Some(p.auto_tier_enabled),
             usb_speed_limit_percent_override: Some(p.usb_speed_limit_percent),
             destage_limit_mbps_override: Some(0),
             usb3_member_roots,
@@ -3462,6 +3650,7 @@ fn start_mount_timed(
             }
         })?;
         labels = Arc::new(pool_member_labels(&pool, config, &inventory, &engine.member_roots_with_ids()));
+        engine.set_io_flight_member_labels((*labels).clone());
         let engine = Arc::new(engine);
         pending_engine = Some(Arc::clone(&engine));
         let previous = engine.stats();
@@ -4039,6 +4228,8 @@ fn pool_detail_for_state(state: &AppState, pool_id: &str) -> Result<Value> {
         detail["raid_mode"] = json!(mode);
     }
     if let Some((engine, labels)) = active {
+        detail["format_version"] = json!(engine.manifest().format_version);
+        detail["member_ids"] = json!(engine.manifest().member_ids);
         detail["reserve_percent"] = json!(engine.manifest().reserve_percent);
         detail["masking"] = json!(engine.manifest().payload_mask_key.is_some());
         let mut fallback = None;
@@ -4060,7 +4251,21 @@ fn pool_detail_for_state(state: &AppState, pool_id: &str) -> Result<Value> {
             detail["error"] = json!(enrich_pool_error(error, &labels));
         }
     } else if !draining && !mounting {
-        let db = pool.meta_dir.join("meta.db");
+        if pool.meta_dir.join(usbpool_core::commit_v5::MAINTENANCE_JOURNAL).is_file() {
+            detail["format_version"] = json!(5);
+            detail["maintenance_pending"] = json!(true);
+            return Ok(detail);
+        }
+        let v5_index = pool.meta_dir.join("commit-v5.db");
+        let db = if v5_index.is_file() {
+            detail["format_version"] = json!(5);
+            v5_index
+        } else if pool.meta_dir.join("meta.db").is_file() {
+            detail["format_version"] = json!(4);
+            return Ok(detail);
+        } else {
+            v5_index
+        };
         let metadata_missing = matches!(
             fs::symlink_metadata(&db),
             Err(ref error) if error.kind() == io::ErrorKind::NotFound
@@ -4084,6 +4289,8 @@ fn pool_detail_for_state(state: &AppState, pool_id: &str) -> Result<Value> {
             .and_then(|r| fallible(PoolEngine::inspect_with_meta(&r, Some(&pool.meta_dir))));
         match inspection {
             Ok(info) => {
+                detail["format_version"] = json!(info.manifest.format_version);
+                detail["member_ids"] = json!(info.manifest.member_ids);
                 detail["raid_mode"] = json!(info.manifest.raid_mode);
                 detail["reserve_percent"] = json!(info.manifest.reserve_percent);
                 detail["masking"] = json!(info.manifest.payload_mask_key.is_some());
@@ -4115,6 +4322,8 @@ fn pool_detail_for_state(state: &AppState, pool_id: &str) -> Result<Value> {
 
 #[derive(Deserialize)]
 pub struct AddMember {
+    #[serde(default)]
+    replace_id: Option<u32>,
     job_id: String,
     pool_id: String,
     member: MemberInput,
@@ -4127,9 +4336,9 @@ pub async fn add_pool_member(app: AppHandle, req: AddMember) -> Result<Value> {
         app.clone(),
         "add_pool_member",
         [
-            t("멤버 추가를 시작했어요.", "Adding pool member."),
-            t("멤버를 추가했어요.", "Pool member added."),
-            t("멤버 추가 실패", "Unable to add pool member"),
+            t("멤버 구성 변경을 시작했어요.", "Updating pool members."),
+            t("멤버 구성을 변경했어요.", "Pool members updated."),
+            t("멤버 구성 변경 실패", "Unable to update pool members"),
         ],
         move || {
             let state = app.state::<AppState>();
@@ -4137,10 +4346,26 @@ pub async fn add_pool_member(app: AppHandle, req: AddMember) -> Result<Value> {
             let _guard = state.begin_operation()?;
             let pool = offline(&state, &req.pool_id)?;
             let roots = roots(&pool)?;
-            fallible(PoolEngine::inspect_with_meta(&roots, Some(&pool.meta_dir)))?;
+            let info = fallible(PoolEngine::inspect_with_meta(&roots, Some(&pool.meta_dir)))?;
+            if info.manifest.pool_id != pool.pool_id {
+                return Err(t("대상 풀 또는 저장 형식이 바뀌었습니다.", "The selected pool or format changed.").into_owned());
+            }
             let cfg = state.config();
             let root = mount_root(&cfg.mount_root)?;
             let v = volume(&req.member.volume_guid)?;
+            ensure_unassigned_members(std::slice::from_ref(&v))?;
+            // Check capacity and physical device identity before formatting.
+            let candidate = PathBuf::from(&v.volume_guid).join(".usbpool");
+            let report = match req.replace_id {
+                Some(id) => fallible(PoolEngine::preflight_replace_member(
+                    &pool.meta_dir, &roots, usbpool_core::MemberTarget::Id(id), &candidate,
+                ))?,
+                None => fallible(PoolEngine::preflight_v5_add(&pool.meta_dir, &roots, &candidate))?,
+            };
+            if !report.movable {
+                return Err(report.reasons.join(" / "));
+            }
+            job.check()?;
             let paths = storage_paths(&cfg);
             fallible(volumes::ensure_storage_paths_outside(
                 std::slice::from_ref(&v),
@@ -4168,13 +4393,28 @@ pub async fn add_pool_member(app: AppHandle, req: AddMember) -> Result<Value> {
                 std::slice::from_ref(&m),
                 vec![root, dos_path(&pool.meta_dir)],
             )?;
-            let id = fallible(PoolEngine::add_member(
-                &pool.meta_dir,
-                &roots,
-                &m.folder.join(".usbpool"),
-                false,
-            ))?;
+            let new_root = m.folder.join(".usbpool");
+            let progress = |p| transfer(&app, &job, &t("새 멤버 구성으로 다시 쓰는 중", "Rewriting the pool for the new members"), p);
+            let id = if let Some(id) = req.replace_id {
+                fallible(PoolEngine::replace_member_cancellable(
+                    &pool.meta_dir, &roots, usbpool_core::MemberTarget::Id(id),
+                    &new_root, false, &job.cancel, progress,
+                ))?;
+                id
+            } else {
+                fallible(PoolEngine::add_v5_member_cancellable(
+                    &pool.meta_dir, &roots, &new_root, false, &job.cancel, progress,
+                ))?
+            };
             state.update_config(|cfg| {
+                if req.replace_id.is_some() {
+                    for prior in cfg.volume_registry.values_mut() {
+                        if prior.last_pool_id.as_ref() == Some(&req.pool_id) && prior.last_member_id == Some(id) {
+                            prior.last_pool_id = None;
+                            prior.last_member_id = None;
+                        }
+                    }
+                }
                 let r = cfg.record(&m.volume.volume_guid, m.volume.drive_letter, &m.label);
                 r.last_pool_id = Some(req.pool_id);
                 r.last_member_id = Some(id);
@@ -4195,8 +4435,8 @@ pub struct RemoveMember {
     expected_volume_guid: Option<String>,
 }
 
-fn transfer(app: &AppHandle, job: &Job<'_>, phase: &str, p: TransferProgress) {
-    job.progress(app, phase, p.moved_bytes, p.total_bytes, true);
+fn transfer(app: &AppHandle, job: &Job<'_>, phase: &str, progress: TransferProgress) {
+    job.progress(app, phase, progress.moved_bytes, progress.total_bytes, true);
 }
 
 #[tauri::command]
@@ -4216,6 +4456,7 @@ pub async fn remove_pool_member(app: AppHandle, req: RemoveMember) -> Result<Val
             let _guard = state.begin_operation()?;
             let pool = offline(&state, &req.pool_id)?;
             let roots = roots(&pool)?;
+            require_v5_members(&roots)?;
             let info = fallible(PoolEngine::inspect_with_meta(&roots, Some(&pool.meta_dir)))?;
             let m = info
                 .members
@@ -4235,22 +4476,25 @@ pub async fn remove_pool_member(app: AppHandle, req: RemoveMember) -> Result<Val
                 .ok()
                 .or_else(|| volumes::mount_point_volume_guid(&dos_path(path)).ok());
             if let Some(expected) = &req.expected_volume_guid {
-                if !guid.as_ref().is_some_and(|guid| guid.eq_ignore_ascii_case(expected)) {
+                if !guid
+                    .as_ref()
+                    .is_some_and(|guid| guid.eq_ignore_ascii_case(expected))
+                {
                     return Err(volume_assignment_changed());
                 }
                 fallible(volume(expected)?.ensure_mutable())?;
             }
             if req.restore_letter && guid.is_none() {
                 let message = t(
-                "이 멤버의 Windows 볼륨을 확인할 수 없어요. 문자 복원을 끄고 다시 실행해 주세요.",
-                "Windows volume unknown. Turn off letter restoration and try again.",
-            );
+                    "이 멤버의 Windows 볼륨을 확인할 수 없어요. 문자 복원을 끄고 다시 실행해 주세요.",
+                    "Windows volume unknown. Turn off letter restoration and try again.",
+                );
                 return Err(message.into_owned());
             }
             let report = fallible(usbpool_core::remove_member_cancellable(
                 &pool.meta_dir,
                 &roots,
-                MemberTarget::Id(req.member_id),
+                usbpool_core::MemberTarget::Id(req.member_id),
                 &job.cancel,
                 |p| {
                     transfer(
@@ -4261,6 +4505,18 @@ pub async fn remove_pool_member(app: AppHandle, req: RemoveMember) -> Result<Val
                     )
                 },
             ))?;
+            // v5 re-indexes surviving members above req.member_id down by 1.
+            let _ = state.update_config(|cfg| {
+                for rec in cfg.volume_registry.values_mut() {
+                    if rec.last_pool_id.as_deref() == Some(req.pool_id.as_str()) {
+                        if let Some(id) = rec.last_member_id {
+                            if id > req.member_id {
+                                rec.last_member_id = Some(id - 1);
+                            }
+                        }
+                    }
+                }
+            });
             let finish = || -> Result<Option<char>> {
                 let Some(guid) = guid else {
                     return Ok(None);
@@ -4354,6 +4610,79 @@ pub async fn rebalance_pool(app: AppHandle, pool_id: String, job_id: String) -> 
         },
     )
     .await
+}
+
+#[tauri::command]
+pub async fn v5_maintenance_participants(app: AppHandle, pool_id: String) -> Result<Vec<PathBuf>> {
+    background("v5_maintenance_participants", move || {
+        let pool = offline(&app.state::<AppState>(), &pool_id)?;
+        fallible(PoolEngine::v5_maintenance_participants(&pool.meta_dir, &pool_id))
+    }).await
+}
+
+#[tauri::command]
+pub async fn resume_pool_maintenance(app: AppHandle, pool_id: String, roots: Vec<PathBuf>) -> Result<()> {
+    require_unexpired()?;
+    background_logged(
+        app.clone(),
+        "resume_pool_maintenance",
+        [
+            t("유지보수를 재개했어요.", "Resuming maintenance."),
+            t("유지보수를 완료했어요.", "Maintenance completed."),
+            t("유지보수 재개 실패", "Unable to resume maintenance"),
+        ],
+        move || {
+            let state = app.state::<AppState>();
+            let _guard = state.begin_operation()?;
+            let pool = offline(&state, &pool_id)?;
+            let current = fallible(PoolEngine::v5_maintenance_participants(&pool.meta_dir, &pool_id))?;
+            if roots != current {
+                return Err(t("유지보수 대상이 변경됐어요. 목록을 다시 확인해 주세요.",
+                    "The maintenance participants changed. Review the list again.").into_owned());
+            }
+            fallible(PoolEngine::resume_v5_maintenance(&pool.meta_dir, &roots))?;
+            changed(&app);
+            Ok(())
+        },
+    ).await
+}
+
+#[tauri::command]
+pub async fn import_verified_file(
+    app: AppHandle,
+    pool_id: String,
+    job_id: String,
+    source: PathBuf,
+    target: String,
+    replace: bool,
+) -> Result<Value> {
+    require_unexpired()?;
+    background_logged(
+        app.clone(),
+        "import_verified_file",
+        [
+            t("검증 가져오기를 시작했어요.", "Verified import started."),
+            t("검증 가져오기를 완료했어요.", "Verified import completed."),
+            t("검증 가져오기 실패", "Verified import failed"),
+        ],
+        move || {
+            let state = app.state::<AppState>();
+            let _guard = state.begin_operation()?;
+            let job = state.job(job_id)?;
+            let pool = offline(&state, &pool_id)?;
+            let engine = open_with_roots(&pool, &roots(&pool)?, &state.config())?;
+            let result = fallible(engine.import_verified_file(&source, &target, replace, |done, total| {
+                job.progress(&app, &t("파일 가져오기 및 검증", "Importing and verifying file"), done, total, done < total);
+                if job.cancel.load(Ordering::Acquire) {
+                    return Err(usbpool_core::PoolError::Cancelled);
+                }
+                Ok(())
+            }));
+            let close = fallible(engine.shutdown());
+            changed(&app);
+            result.and_then(|(entry, _)| close.map(|()| json!({ "bytes": entry.size })))
+        },
+    ).await
 }
 
 #[derive(Debug, Serialize)]
@@ -4561,11 +4890,7 @@ pub async fn verify_pool(
             job.check()?;
             let member_roots = roots(&pool)?;
             let repair = repair.unwrap_or(false);
-            let v5 = fallible(PoolEngine::member_format(&member_roots))? == usbpool_core::PoolFormat::V5;
-            let engine = if v5 {
-                if repair {
-                    return Err(usbpool_core::PoolError::UnsupportedV5Operation("scrub repair").to_string());
-                }
+            let engine = if !repair {
                 fallible(PoolEngine::open_with_options(&member_roots, PoolOpenOptions {
                     meta_dir_override: Some(pool.meta_dir.clone()), ..Default::default()
                 }.with_read_only(true)))?
@@ -4724,19 +5049,49 @@ mod tests {
     }
 
     #[test]
-    fn create_pool_raid_mode_defaults_to_raid0_and_deserializes_explicit_raid5() {
-        // The GUI must keep old clients compatible by defaulting an omitted RAID choice to RAID 0.
-        let defaulted = serde_json::from_value::<CreatePool>(create_pool_request_json()).unwrap();
-        assert_eq!(defaulted.raid_mode, RaidMode::Raid0);
+    fn gui_creation_defaults_to_raid5_v5_and_rejects_v4() {
+        let request = serde_json::from_value::<CreatePool>(create_pool_request_json()).unwrap();
+        assert_eq!(request.raid_mode, RaidMode::Raid5);
+        assert_eq!(request.format_version, None);
+        assert_eq!(
+            creation_format(request.format_version, request.raid_mode, 2, false).unwrap(),
+            usbpool_core::PoolFormat::V5
+        );
+        assert!(creation_format(Some(4), RaidMode::Raid5, 2, false).is_err());
+    }
 
-        // The wizard's explicit RAID 5 selection must survive the IPC JSON boundary unchanged.
-        let mut request = create_pool_request_json();
-        request
-            .as_object_mut()
-            .unwrap()
-            .insert("raid_mode".into(), json!("raid5"));
-        let explicit = serde_json::from_value::<CreatePool>(request).unwrap();
-        assert_eq!(explicit.raid_mode, RaidMode::Raid5);
+    #[test]
+    fn creation_format_allows_v5_for_supported_raid0_raid5_and_tiering() {
+        for members in [2, 256] {
+            for tier in [false, true] {
+                assert_eq!(
+                    creation_format(Some(5), RaidMode::Raid5, members, tier).unwrap(),
+                    usbpool_core::PoolFormat::V5
+                );
+            }
+        }
+        for members in [1, 2, 256] {
+            for tier in [false, true] {
+                assert_eq!(
+                    creation_format(Some(5), RaidMode::Raid0, members, tier).unwrap(),
+                    usbpool_core::PoolFormat::V5
+                );
+            }
+        }
+
+        for members in [0, 1, 257] {
+            assert!(creation_format(Some(5), RaidMode::Raid5, members, false).is_err());
+        }
+        for members in [0, 257] {
+            assert!(creation_format(Some(5), RaidMode::Raid0, members, false).is_err());
+        }
+    }
+
+    #[test]
+    fn creation_format_rejects_unknown_versions() {
+        for version in [3, 6] {
+            assert!(creation_format(Some(version), RaidMode::Raid5, 2, false).is_err());
+        }
     }
 
     #[test]
@@ -4905,6 +5260,30 @@ mod tests {
         let mut config = GuiConfig::default();
         config.pools = pools;
         AppState::new(config, temp.join("gui-config.json"))
+    }
+
+    #[test]
+    fn v5_fault_messages_include_usb_labels_and_reasons() {
+        let members = BTreeMap::from([(3, "WUP4".into()), (7, "WUP8".into())]);
+        let reason = "USB completion outcome is unknown: v5 log sync failed";
+        assert_eq!(
+            pool_fault_message(
+                Some(PoolFaultInfo { member_id: Some(7), reason: reason.into() }),
+                String::new(),
+                &members,
+            ),
+            format!("WUP8 · {reason}")
+        );
+        let reason = "v5 data and parity: timed out (member 3, (member 7), member 3: data)";
+        assert_eq!(error_member_ids(reason), BTreeSet::from([3, 7]));
+        assert_eq!(
+            pool_fault_message(
+                Some(PoolFaultInfo { member_id: None, reason: reason.into() }),
+                String::new(),
+                &members,
+            ),
+            format!("WUP4, WUP8 · {reason}")
+        );
     }
 
     #[test]
@@ -5185,6 +5564,7 @@ mod tests {
         let manifest = init_test_raid5_pool(temp.path());
         let mut pool = auto_mount_pool(&manifest.pool_id, false);
         pool.meta_dir = manifest.meta_dir;
+        assert_eq!(roots(&pool).unwrap_err(), legacy_pool_message());
         let state = auto_mount_state(temp.path(), vec![pool]);
         let _operation = state.begin_operation().unwrap();
 
@@ -5193,6 +5573,7 @@ mod tests {
         assert_eq!(detail["status"], "offline");
         assert!(detail["space"].is_null());
         assert_eq!(detail["raid_mode"], "raid5");
+        assert_eq!(detail["format_version"], 4);
     }
 
     #[test]
@@ -5429,6 +5810,9 @@ mod tests {
             &roots,
             PoolInitOptions {
                 pool_name: "Mount test".into(),
+                format: usbpool_core::PoolFormat::V5,
+                raid_mode: RaidMode::Raid5,
+                allow_shared_device_for_test: true,
                 meta_dir: Some(temp.join("meta")),
                 cache_mode: CacheMode::WriteBack,
                 compression: CompressionCodec::Zstd,
@@ -5448,8 +5832,8 @@ mod tests {
     }
 
     fn assert_metadata_closed(pool: &RegisteredPool) {
-        assert!(!pool.meta_dir.join("meta.db-wal").exists());
-        assert!(!pool.meta_dir.join("meta.db-shm").exists());
+        assert!(!pool.meta_dir.join("commit-v5.db-wal").exists());
+        assert!(!pool.meta_dir.join("commit-v5.db-shm").exists());
     }
 
     #[test]
@@ -5459,12 +5843,13 @@ mod tests {
         let config = GuiConfig::default();
         let mount_failure =
             start_mount_timed(pool.clone(), &roots, &config, |_, opts| {
-                assert!(pool.meta_dir.join("meta.db-wal").exists());
+                assert!(open_with_roots(&pool, &roots, &config).is_err());
                 assert!(!opts.network_mode);
                 Err("injected mount error".into())
             });
         assert_eq!(mount_failure.err().unwrap(), "injected mount error");
         assert_metadata_closed(&pool);
+        open_with_roots(&pool, &roots, &config).unwrap().shutdown().unwrap();
 
         let network_pool = RegisteredPool {
             mount_mode: MountMode::Network,
@@ -5472,7 +5857,7 @@ mod tests {
         };
         let mount_panic =
             start_mount_timed(network_pool, &roots, &config, |_, opts| {
-                assert!(pool.meta_dir.join("meta.db-wal").exists());
+                assert!(open_with_roots(&pool, &roots, &config).is_err());
                 assert!(opts.network_mode);
                 panic!("injected mount panic");
             });

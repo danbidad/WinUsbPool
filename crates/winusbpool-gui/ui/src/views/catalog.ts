@@ -1,6 +1,156 @@
 import { badge, button, empty, header, html, poolStatus, size } from '../components';
 import { t } from '../i18n';
-import type { PoolSnapshot, RegisteredPool, Volume } from '../types';
+import type { BenchmarkStage, PoolSnapshot, RegisteredPool, Volume, VolumeBenchmarkResult, VolumeBenchmarkRun } from '../types';
+
+export function benchmarkable(volume: Volume): boolean {
+  return volume.has_media && !volume.disk_only && !volume.is_system_protected && Boolean(volume.volume_guid.trim());
+}
+
+function benchmarkNumber(value: number): string {
+  return value.toLocaleString(t('ko-KR', 'en-US'), { maximumFractionDigits: 2 });
+}
+
+function benchmarkName(result: VolumeBenchmarkResult): string {
+  return result.label || result.product_name || result.volume_guid;
+}
+
+function benchmarkGrade(result: VolumeBenchmarkResult): string {
+  const grades = {
+    excellent: [t('최적', 'Excellent'), 'emerald'],
+    good: [t('양호', 'Good'), ''],
+    caution: [t('주의', 'Caution'), 'amber'],
+    poor: [t('부적합', 'Poor'), 'coral'],
+  };
+  const [label, tone] = grades[result.grade];
+  return badge(`${label} ${benchmarkNumber(result.score)}`, tone);
+}
+
+function benchmarkStage(stage: BenchmarkStage): string {
+  switch (stage) {
+    case 'prep': return t('테스트 준비 중…', 'Preparing test…');
+    case 'seq_write': return t('순차 쓰기 측정 중…', 'Measuring sequential writes…');
+    case 'stripe_sync': return t('스트라이프 sync 측정 중…', 'Measuring stripe sync…');
+    case 'seq_read': return t('순차 읽기 측정 중…', 'Measuring sequential reads…');
+    case 'rand_read': return t('랜덤 읽기 측정 중…', 'Measuring random reads…');
+    case 'done': return t('측정 완료', 'Measurement complete');
+    case 'error': return t('측정 실패', 'Measurement failed');
+    case 'cancelled': return t('측정 중지', 'Measurement stopped');
+  }
+}
+
+function benchmarkRow(v: Volume, result?: VolumeBenchmarkResult, run?: VolumeBenchmarkRun): string {
+  const progress = run?.progress;
+  const active = progress && progress.volume_guid.trim().toLowerCase() === v.volume_guid.trim().toLowerCase();
+  const controls = benchmarkable(v)
+    ? button(active ? benchmarkStage(progress.stage) : t('벤치마크', 'Benchmark'),
+      'benchmark-volume', v.volume_guid, active ? 'mini benchmark-current' : 'mini', Boolean(run))
+    : '';
+  if (!result && !controls) return '';
+  const number = benchmarkNumber;
+  return `<div class="benchmark-row">${controls}
+    ${result ? `<div class="benchmark-row-result">
+      ${benchmarkGrade(result)}
+      <div class="benchmark-row-metrics small muted">
+        <span>${t('쓰기', 'Write')} ${number(result.seq_write_mbps)} MB/s</span>
+        <span>${t('읽기', 'Read')} ${number(result.seq_read_mbps)} MB/s</span>
+        <span class="${result.sync_max_ms >= 1000 ? 'benchmark-latency-warning' : ''}">
+          sync ${number(result.sync_avg_ms)} ms (${t('최대', 'max')} ${number(result.sync_max_ms)} ms)</span>
+        <span>${t('준비', 'Prep')} ${number(result.prep_ms)} ms</span>
+      </div>
+    </div>` : ''}
+  </div>`;
+}
+
+function benchmarkProgress(run: VolumeBenchmarkRun, position: number, total: number): string {
+  const event = run.progress;
+  const stepsPerVolume = 5;
+  const completedSteps = { prep: 0, seq_write: 1, stripe_sync: 2, seq_read: 3, rand_read: 4,
+    done: stepsPerVolume, error: stepsPerVolume, cancelled: 0 };
+  const value = event && event.stage !== 'cancelled'
+    ? ` value="${Math.max(0, position - 1) * stepsPerVolume + completedSteps[event.stage]}"`
+    : '';
+  const stage = run.stopping && event?.stage !== 'cancelled'
+    ? t('중지 요청 중…', 'Stopping…')
+    : event ? benchmarkStage(event.stage) : t('벤치마크 시작 중…', 'Starting benchmark…');
+  return `<div class="notice benchmark-progress">
+    <div id="benchmarkProgressText" class="benchmark-progress-text">
+      ${event?.label ? `<strong>${html(event.label)}</strong>` : ''}
+      ${position ? `<span class="mono">(${position}/${total})</span>` : ''}
+      <span>${html(stage)}</span>
+    </div>
+    <progress aria-labelledby="benchmarkProgressText" max="${total * stepsPerVolume}"${value}></progress>
+  </div>`;
+}
+
+function benchmarkBottleneck(results: VolumeBenchmarkResult[]): string {
+  if (results.length < 2) return '';
+  const lowest = results[results.length - 1];
+  const slowest = results.reduce((worst, result) => result.sync_max_ms > worst.sync_max_ms ? result : worst, lowest);
+  const sync = benchmarkNumber(slowest.sync_max_ms);
+  const slowestName = benchmarkName(slowest);
+  const lowestName = benchmarkName(lowest);
+  const score = benchmarkNumber(lowest.score);
+  const caption = t('RAID 5 쓰기 병목', 'RAID 5 write bottleneck');
+  const diagnosis = t(
+    `이 장치들을 RAID 5로 묶으면 ${slowestName}의 sync 지연(최대 ${sync} ms) 때문에 전체 쓰기가 느려질 수 있어요. 최저 적합성 점수는 ${lowestName}(${score}점)입니다.`,
+    `In a RAID 5 pool, ${slowestName} can slow writes across the pool during sync (up to ${sync} ms). Lowest suitability score: ${lowestName} (${score}).`,
+  );
+  return `<div class="notice warning benchmark-bottleneck"><strong>${html(caption)}</strong>
+    <p>${html(diagnosis)}</p></div>`;
+}
+
+function benchmarkComparison(results: ReadonlyMap<string, VolumeBenchmarkResult>, volumes: Volume[]): string {
+  if (!results.size) return '';
+  const sorted = [...results.values()].sort((a, b) => b.score - a.score || benchmarkName(a).localeCompare(benchmarkName(b)));
+  const connected = new Set(volumes.filter(v => v.has_media).map(v => v.volume_guid.trim().toLowerCase()));
+  const labels = [t('장치', 'Device'), t('적합성', 'Suitability'), t('준비', 'Prep'), t('순차 쓰기', 'Seq. write'),
+    t('순차 읽기', 'Seq. read'), t('sync 평균', 'Avg. sync'), t('sync p95 / 최대', 'Sync p95 / max'),
+    t('랜덤 읽기', 'Random read'), t('진단', 'Diagnosis')];
+  const units = ['', '', 'ms', 'MB/s', 'MB/s', 'ms', 'ms', 'MB/s · ms', ''];
+  const rows = sorted.map(result => {
+    const disconnected = !connected.has(result.volume_guid.trim().toLowerCase());
+    const name = benchmarkName(result);
+    const deviceInfo = [
+      result.product_name !== name ? result.product_name : '',
+      result.disk_number === null ? '' : t(`디스크 ${result.disk_number}`, `Disk ${result.disk_number}`),
+      result.usb_speed,
+    ].filter(Boolean).join(' · ');
+    const warnings = t('ko', 'en') === 'ko' ? result.warnings_ko : result.warnings_en;
+    const number = benchmarkNumber;
+    return `<tr>
+      <th scope="row"><strong>${html(name)}</strong>
+        ${deviceInfo ? `<div class="small muted">${html(deviceInfo)}</div>` : ''}
+        ${disconnected ? `<div class="small muted">${t('연결 끊김', 'Disconnected')}</div>` : ''}
+      </th>
+      <td>${benchmarkGrade(result)}</td>
+      <td class="benchmark-value">${number(result.prep_ms)}</td>
+      <td class="benchmark-value">${number(result.seq_write_mbps)}</td>
+      <td class="benchmark-value">${number(result.seq_read_mbps)}</td>
+      <td class="benchmark-value">${number(result.sync_avg_ms)}</td>
+      <td class="benchmark-value${result.sync_max_ms >= 1000 ? ' benchmark-latency-warning' : ''}">
+        ${number(result.sync_p95_ms)} / ${number(result.sync_max_ms)}</td>
+      <td class="benchmark-value">${number(result.rand_read_mbps)}
+        <div class="small muted">${number(result.rand_read_avg_ms)} ms ${t('평균', 'avg.')}</div></td>
+      <td class="benchmark-diagnosis">
+        ${html(t(result.summary_ko, result.summary_en))}
+        ${result.active_pool_warning ? `<div>${badge(t('측정 당시 풀 사용 중', 'Pool active during test'), 'amber')}</div>` : ''}
+        ${warnings.length ? `<ul>${warnings.map(message => `<li>${html(message)}</li>`).join('')}</ul>` : ''}
+      </td>
+    </tr>`;
+  }).join('');
+
+  return `<section class="panel benchmark-comparison" aria-labelledby="benchmarkComparisonTitle">
+    <header class="panel-head"><h2 id="benchmarkComparisonTitle">${t('USB 벤치마크 비교', 'USB benchmark comparison')}</h2></header>
+    ${benchmarkBottleneck(sorted)}
+    <div class="table-wrap benchmark-table-wrap" id="benchmarkComparisonTable" tabindex="0" role="region"
+      aria-labelledby="benchmarkComparisonTitle">
+      <table class="benchmark-table"><thead><tr>
+        ${labels.map((label, i) => `<th scope="col"${i === 1 ? ' aria-sort="descending"' : ''}>${html(label)}
+          ${units[i] ? `<span class="benchmark-unit">${units[i]}</span>` : ''}</th>`).join('')}
+      </tr></thead><tbody>${rows}</tbody></table>
+    </div>
+  </section>`;
+}
 
 export function formattable(volume: Volume): boolean {
   return volume.has_media && !volume.is_system_protected && !volume.pool_membership && !volume.disk_only
@@ -122,7 +272,7 @@ function diskGroupHeaderRow(group: Extract<VolumeGroup, { kind: 'disk' }>, previ
 
 function volumeRow(v: Volume, partitionCount: number, preview: boolean, pools: RegisteredPool[],
   snapshot: (poolId: string) => PoolSnapshot, hasOfflinePool: boolean, columns: string[],
-  inHub: boolean, hubSelect: string, groupPos?: { isLast: boolean }): string {
+  inHub: boolean, hubSelect: string, benchmark: string, groupPos?: { isLast: boolean }): string {
   const grouped = groupPos !== undefined;
   const blockReason = v.merge_block_reason === assignedDiskFormatReason ? null : v.merge_block_reason;
   const editable = formattable(v);
@@ -158,7 +308,7 @@ function volumeRow(v: Volume, partitionCount: number, preview: boolean, pools: R
   const rowClass = grouped ? `volume-row is-grouped${groupPos.isLast ? ' is-group-end' : ''}` : 'volume-row';
   return `<tr class="${rowClass}${inHub ? ' in-hub' : ''}" role="row">
     <td role="cell"><strong>${html(volumeName(v))}</strong>${!grouped ? `<div class="small muted">${html(v.product_name)}</div>` : ''}
-      ${diskInfo ? `<div class="small muted">${html(diskInfo)}</div>` : ''}${hubSelect}</td>
+      ${diskInfo ? `<div class="small muted">${html(diskInfo)}</div>` : ''}${hubSelect}${benchmark}</td>
     <td role="cell" data-label="${columns[1]}"><div class="path">${volumePaths(v).map(path => `<div>${html(path)}</div>`).join('') || '—'}</div>
       ${switchable ? button(v.drive_letter ? t('폴더 마운트', 'Mount in folder') : t('문자 복원', 'Restore letter'),
         v.drive_letter ? 'folder' : 'restore', v.volume_guid, 'mini', preview || ownerLocked, ownerHint) : ''}</td>
@@ -237,7 +387,8 @@ function volumeHubSelect(deviceName: string, deviceKey: string, guids: string[],
 
 export function volumesView(volumes: Volume[], showEmpty: boolean, preview: boolean, pools: RegisteredPool[],
   snapshot: (poolId: string) => PoolSnapshot, hubExternalPower: Record<string, boolean>,
-  volumeHubOverrides: Record<string, string>): string {
+  volumeHubOverrides: Record<string, string>, benchmarks: ReadonlyMap<string, VolumeBenchmarkResult> = new Map(),
+  run?: VolumeBenchmarkRun): string {
   const hasOfflinePool = pools.some(p => poolStatus(snapshot(p.pool_id)) === 'offline');
   const connected = volumes.filter(v => v.has_media).length;
   const columns = [t('장치', 'Device'), t('액세스 경로', 'Access paths'), t('파일시스템', 'File system'),
@@ -279,7 +430,7 @@ export function volumesView(volumes: Volume[], showEmpty: boolean, preview: bool
   const renderGroups = (groups: HubVolumeGroup[], inHub: boolean): string => groups.map(({ group, selectedHub, targetGuids }) => {
     const row = (v: Volume, hubSelect: string, groupPos?: { isLast: boolean }): string =>
       volumeRow(v, group.partitionCount, preview, pools, snapshot, hasOfflinePool, columns, inHub,
-        hubSelect, groupPos);
+        hubSelect, benchmarkRow(v, benchmarks.get(v.volume_guid.trim().toLowerCase()), run), groupPos);
     if (group.kind === 'single') {
       const { volume } = group;
       const hubSelect = volumeHubSelect(volumeName(volume), volume.volume_guid,
@@ -304,8 +455,17 @@ export function volumesView(volumes: Volume[], showEmpty: boolean, preview: bool
   const directRows = directGroups.length && (detectedHubs.length || hasDisconnectedHub)
     ? renderSection(directTitle, directGroups, undefined, hasDisconnectedHub)
     : renderGroups(directGroups, false);
+  const total = run?.progress?.total || run?.volumeGuids.length || 0;
+  const position = run?.progress
+    ? run.volumeGuids.findIndex(guid => guid.trim().toLowerCase() === run.progress?.volume_guid.trim().toLowerCase()) + 1
+    : 0;
+  const benchmarkAction = run
+    ? button(t(`벤치마크 중지 (${position}/${total})`, `Stop benchmark (${position}/${total})`),
+      'benchmark-all', '', 'danger', run.stopping)
+    : button(t('전체 벤치마크', 'Benchmark all'), 'benchmark-all', '', 'primary', !volumes.some(benchmarkable));
   return header(t('USB 볼륨', 'USB volumes'), t('연결된 볼륨의 용량, 액세스 경로 및 풀 소속을 확인하세요.', 'Check capacity, access paths, and pool membership.'),
-    button(t('새로고침', 'Refresh'), 'refresh-volumes', '', '', preview)) +
+    button(t('새로고침', 'Refresh'), 'refresh-volumes', '', '', preview) + benchmarkAction) +
+    (run ? benchmarkProgress(run, position, total) : '') +
     `<section class="panel"><header class="panel-head">
       <h2>${t(`연결된 USB ${connected}대`, `${connected} connected USB devices`)}</h2>
       ${button(showEmpty ? t('빈 카드리더기 숨기기', 'Hide empty readers') : t('빈 카드리더기 표시', 'Show empty readers'), 'toggle-empty', '', 'mini')}
@@ -313,5 +473,5 @@ export function volumesView(volumes: Volume[], showEmpty: boolean, preview: bool
     ${volumes.length ? `<div class="table-wrap"><table class="volume-table" role="table"><thead role="rowgroup"><tr role="row">${columns.map(c => `<th scope="col" role="columnheader">${c}</th>`).join('')}</tr></thead>
       <tbody role="rowgroup">${hubRows}${directRows}</tbody></table></div>`
       : `<div class="panel-body">${empty(t('표시할 USB 볼륨이 없어요.', 'No USB volumes to display.'))}</div>`}
-    </section>`;
+    </section>` + benchmarkComparison(benchmarks, volumes);
 }

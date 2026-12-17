@@ -50,6 +50,17 @@ pub struct PoolFaultInfo {
 impl PoolFaultInfo {
     pub(crate) fn from_error(error: &PoolError) -> Self {
         let (member_id, reason) = match error {
+            PoolError::NotCommitted(source) => return Self::from_error(source),
+            PoolError::OutcomeUnknown { tx_id, source } => {
+                let fault = Self::from_error(source);
+                (
+                    fault.member_id,
+                    format!(
+                        "USB completion outcome is unknown for transaction {tx_id}: {}",
+                        fault.reason
+                    ),
+                )
+            }
             PoolError::MemberDisconnected { member_index, source } => {
                 (Some(*member_index as u32), source.to_string())
             }
@@ -109,7 +120,7 @@ pub struct IoTraceEvent {
 }
 
 impl IoTraceEvent {
-    fn new(member_id: usize, hub_id: Option<u32>) -> Self {
+    pub(crate) fn new(member_id: usize, hub_id: Option<u32>) -> Self {
         Self {
             seq: 0,
             unix_ms: 0,
@@ -159,6 +170,7 @@ pub struct IoFlightSnapshot {
     pub fault_reason: Option<String>,
     pub in_flight: Vec<InFlightIoSnapshot>,
     pub events: Vec<IoTraceEvent>,
+    pub member_labels: BTreeMap<u32, String>,
 }
 
 #[derive(Default)]
@@ -185,6 +197,12 @@ impl IoFlightSnapshot {
             self.fault_reason,
             self.events.len()
         );
+        if !self.member_labels.is_empty() {
+            output.push_str("\n[MEMBER LABELS]\n");
+            for (id, label) in &self.member_labels {
+                let _ = writeln!(output, "member={id} label={label:?}");
+            }
+        }
         output.push_str("\n[IN-FLIGHT AT FAULT]\n");
         for io in &self.in_flight {
             let _ = writeln!(output,
@@ -216,7 +234,10 @@ impl IoFlightSnapshot {
                         | "pack_write"
                         | "parity_append"
                         | "parity_append_batch"
-                        | "parity_compact" => {
+                        | "parity_compact"
+                        | "v5_data"
+                        | "v5_log"
+                        | "v5_parity" => {
                             summary.write_bytes += event.bytes as u128;
                         }
                         "compact" => {
@@ -307,7 +328,7 @@ impl InFlightIo {
     }
 }
 
-struct IoFlightRecorder {
+pub(crate) struct IoFlightRecorder {
     capacity: usize,
     state: Mutex<IoFlightState>,
 }
@@ -333,6 +354,12 @@ const TRACE_OPS: &[&str] = &[
     "parity_read",
     "read",
     "truncate",
+    "v5_data",
+    "v5_log",
+    "v5_member_check",
+    "v5_parity",
+    "v5_read",
+    "v5_reclaim",
     "write",
 ];
 
@@ -421,6 +448,7 @@ struct IoFlightState {
     events: VecDeque<StoredIoTraceEvent>,
     in_flight: BTreeMap<usize, InFlightIo>,
     frozen: Option<IoFaultCapture>,
+    member_labels: BTreeMap<u32, String>,
 }
 
 struct IoFaultCapture {
@@ -445,11 +473,12 @@ impl IoFlightRecorder {
                 events: VecDeque::with_capacity(capacity),
                 in_flight: BTreeMap::new(),
                 frozen: None,
+                member_labels: BTreeMap::new(),
             }),
         }
     }
 
-    fn record(&self, event: IoTraceEvent) {
+    pub(crate) fn record(&self, event: IoTraceEvent) {
         let mut state = self.state.lock().unwrap();
         self.record_locked(&mut state, event, Instant::now(), unix_ms());
     }
@@ -546,7 +575,41 @@ impl IoFlightRecorder {
         }
     }
 
-    fn snapshot(&self) -> IoFlightSnapshot {
+    pub(crate) fn capture_fault(&self, reason: &str) {
+        self.freeze_on_fault(reason, None);
+    }
+
+    pub(crate) fn capture_wait_failure(&self, reason: &str, phase: IoTracePhase) {
+        let mut state = self.state.lock().unwrap();
+        if state.frozen.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let utc = unix_ms();
+        let capture = IoFaultCapture {
+            captured_unix_ms: utc,
+            fault_reason: reason.to_owned(),
+            in_flight: state.in_flight.values().map(|io| io.snapshot(now)).collect(),
+        };
+        let events: Vec<_> = state.in_flight.values().map(|io| {
+            let mut event = io.event.clone();
+            event.phase = phase;
+            event.io_ms = milliseconds(now.saturating_duration_since(io.started_at));
+            event.detail = Some(reason.to_owned());
+            event
+        }).collect();
+        for event in events {
+            self.record_locked(&mut state, event, now, utc);
+        }
+        state.frozen = Some(capture);
+        state.in_flight.clear();
+    }
+
+    pub(crate) fn set_member_labels(&self, labels: BTreeMap<u32, String>) {
+        self.state.lock().unwrap().member_labels = labels;
+    }
+
+    pub(crate) fn snapshot(&self) -> IoFlightSnapshot {
         let state = self.state.lock().unwrap();
         let (captured_unix_ms, fault_reason, in_flight) = if let Some(frozen) = &state.frozen {
             (
@@ -564,6 +627,7 @@ impl IoFlightRecorder {
             fault_reason,
             in_flight,
             events: state.events.iter().map(StoredIoTraceEvent::snapshot).collect(),
+            member_labels: state.member_labels.clone(),
         }
     }
 }

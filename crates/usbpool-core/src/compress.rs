@@ -5,7 +5,7 @@ use crate::{PoolError, Result};
 
 pub(crate) const INITIAL_REPROBE_INTERVAL: u32 = 4;
 pub(crate) const MAX_REPROBE_INTERVAL: u32 = 64;
-const CONSECUTIVE_FAILURE_LIMIT: u8 = 4;
+pub(crate) const CONSECUTIVE_FAILURE_LIMIT: u8 = 4;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct CompressAdaptiveState {
@@ -109,6 +109,16 @@ pub(crate) fn compressed_extension(name: &str) -> bool {
     })
 }
 
+pub(crate) fn v5_compressed_extension(name: &str) -> bool {
+    compressed_extension(name)
+        || extension(name).is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "casc" | "pak" | "bnk" | "bik" | "bk2" | "upk" | "uasset"
+            )
+        })
+}
+
 pub(crate) fn encode<'a>(
     data: &'a [u8],
     codec: CompressionCodec,
@@ -120,8 +130,20 @@ pub(crate) fn encode<'a>(
         // This stripe never attempted compression, so keep the current streak.
         return Ok((StoredCodec::Zero, Cow::Borrowed(&[])));
     }
+    encode_nonzero(data, codec, level, skip, failures)
+}
+
+pub(crate) fn encode_nonzero<'a>(
+    data: &'a [u8],
+    codec: CompressionCodec,
+    level: i32,
+    skip: bool,
+    failures: &mut u8,
+) -> Result<(StoredCodec, Cow<'a, [u8]>)> {
     let (codec, compressed) = match codec {
-        _ if skip || *failures >= 4 => return Ok((StoredCodec::Raw, Cow::Borrowed(data))),
+        _ if skip || *failures >= CONSECUTIVE_FAILURE_LIMIT => {
+            return Ok((StoredCodec::Raw, Cow::Borrowed(data)))
+        }
         CompressionCodec::None => return Ok((StoredCodec::Raw, Cow::Borrowed(data))),
         CompressionCodec::Lz4 => (StoredCodec::Lz4, lz4_flex::block::compress(data)),
         CompressionCodec::Zstd => (StoredCodec::Zstd, zstd::bulk::compress(data, level)?),

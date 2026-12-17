@@ -7,6 +7,7 @@ use std::sync::{
     Arc,
 };
 
+use crate::commit_v5::maintenance::{self as v5, Change};
 use crate::error::member_io;
 use crate::io::{rename_durable, shard_path, DiskBackend, FsDiskBackend};
 use crate::layout::{DiskReadOp, DiskWriteOp};
@@ -143,6 +144,9 @@ impl PoolEngine {
         meta_dir: &Path,
         member_roots: &[PathBuf],
     ) -> Result<MaintenancePreflightReport> {
+        if Self::member_format(member_roots)? == crate::PoolFormat::V5 {
+            return v5::preflight(meta_dir, member_roots, Change::Compact);
+        }
         let pool = lock_pool(member_roots, Some(meta_dir))?;
         let volume = maintenance_space(&pool, &pool.members)?;
         let mut report = MaintenancePreflightReport {
@@ -179,6 +183,9 @@ impl PoolEngine {
         member_roots: &[PathBuf],
         target: MemberTarget,
     ) -> Result<MaintenancePreflightReport> {
+        if Self::member_format(member_roots)? == crate::PoolFormat::V5 {
+            return v5::preflight(meta_dir, member_roots, Change::Remove(target));
+        }
         let pool = lock_pool(member_roots, Some(meta_dir))?;
         let (id, _) = evacuation_target(&pool, &target)?;
         let remaining = evacuation_members(&pool, id);
@@ -193,6 +200,9 @@ impl PoolEngine {
         target: MemberTarget,
         new_disk: &Path,
     ) -> Result<MaintenancePreflightReport> {
+        if Self::member_format(member_roots)? == crate::PoolFormat::V5 {
+            return v5::preflight(meta_dir, member_roots, Change::Replace(target, new_disk));
+        }
         let (pool, disk, _lock) = lock_replacement(meta_dir, member_roots, new_disk)?;
         let (id, _) = evacuation_target(&pool, &target)?;
         let (remaining, preferred, _) = replacement_members(&pool, id, &disk)?;
@@ -254,6 +264,11 @@ impl PoolEngine {
         on_progress: impl FnMut(TransferProgress),
     ) -> Result<TransferReport> {
         check_cancel(cancel)?;
+        if Self::member_format(existing_roots)? == crate::PoolFormat::V5 {
+            if force { return Err(PoolError::UnsupportedV5Operation("overwrite replacement volume")); }
+            return v5::rewrite(meta_dir, existing_roots, Change::Replace(target, new_disk),
+                allow_shared_device_for_test, cancel, on_progress);
+        }
         let (mut pool, disk, _lock) = lock_replacement(meta_dir, existing_roots, new_disk)?;
         if let Some((id, root)) = pool
             .meta
@@ -329,6 +344,11 @@ impl PoolEngine {
         force: bool,
         allow_shared_device_for_test: bool,
     ) -> Result<u32> {
+        if Self::member_format(existing_roots)? == crate::PoolFormat::V5 {
+            if force { return Err(PoolError::UnsupportedV5Operation("overwrite new volume")); }
+            return Self::add_v5_member_cancellable(meta_dir, existing_roots, new_disk,
+                allow_shared_device_for_test, &AtomicBool::new(false), |_| {});
+        }
         let mut pool = lock_pool(existing_roots, Some(meta_dir))?;
         // Inspect the nearest existing ancestor before creating the candidate directory.
         let absolute = std::path::absolute(new_disk)?;
@@ -438,6 +458,21 @@ impl PoolEngine {
         target: MemberTarget,
         on_progress: impl FnMut(TransferProgress),
     ) -> Result<RemoveSummary> {
+        if Self::member_format(member_roots)? == crate::PoolFormat::V5 {
+            let report = v5::rewrite(
+                meta_dir,
+                member_roots,
+                Change::Remove(target),
+                false,
+                &AtomicBool::new(false),
+                on_progress,
+            )?;
+            return Ok(RemoveSummary {
+                removed_member_id: report.removed_member_id.unwrap_or(0),
+                moved_stripes: report.moved_stripes,
+                moved_bytes: report.moved_bytes,
+            });
+        }
         Self::remove_with_space(
             meta_dir,
             member_roots,
@@ -459,6 +494,16 @@ impl PoolEngine {
     where
         F: FnMut(TransferProgress),
     {
+        if Self::member_format(member_roots)? == crate::PoolFormat::V5 {
+            return v5::rewrite(
+                meta_dir,
+                member_roots,
+                Change::Remove(target),
+                false,
+                cancel,
+                on_progress,
+            );
+        }
         let summary =
             Self::remove_with_space(meta_dir, member_roots, target, cancel, on_progress, space)?;
         Ok(TransferReport {
@@ -665,6 +710,14 @@ impl PoolEngine {
         on_progress: impl FnMut(TransferProgress),
     ) -> Result<RebalanceSummary> {
         check_cancel(cancel)?;
+        if Self::member_format(member_roots)? == crate::PoolFormat::V5 {
+            let report = v5::rewrite(meta_dir, member_roots, Change::Compact, false, cancel, on_progress)?;
+            return Ok(RebalanceSummary {
+                moved_stripes: report.moved_stripes,
+                moved_bytes: report.moved_bytes,
+                compacted_shards: report.compacted_shards,
+            });
+        }
         let mut pool = lock_pool(member_roots, Some(meta_dir))?;
         check_cancel(cancel)?;
         let backend = maintenance_backend(&mut pool)?;

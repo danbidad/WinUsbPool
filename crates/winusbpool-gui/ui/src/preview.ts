@@ -1,5 +1,6 @@
 import { normalizeProtectionKey } from './components';
-import type { Config, Member, PoolDetail, Protection, Telemetry, Volume } from './types';
+import type { BenchmarkStage, Config, Member, PoolDetail, Protection, Telemetry, Volume,
+  VolumeBenchmarkProgress, VolumeBenchmarkResult } from './types';
 
 const GB = 1e9;
 const MB = 1e6;
@@ -178,3 +179,60 @@ export const previewVolumes: Volume[] = [
     has_media: false, is_system_protected: false, protection_reason: null, pool_membership: null,
   },
 ];
+
+function previewBenchmarkResult(volume: Volume): VolumeBenchmarkResult {
+  const slow = volume.volume_guid === 'preview-free-F';
+  const active = volume.pool_membership !== null;
+  return {
+    volume_guid: volume.volume_guid,
+    label: volume.label,
+    product_name: volume.product_name,
+    disk_number: volume.disk_number,
+    usb_speed: 'USB 3.0',
+    tested_at_unix_ms: Date.now(),
+    prep_ms: slow ? 8.6 : 3.2,
+    seq_write_mbps: slow ? 12.1 : 42.4,
+    seq_read_mbps: slow ? 56.8 : 112,
+    sync_avg_ms: slow ? 530.5 : 24,
+    sync_p95_ms: slow ? 1670 : 37,
+    sync_max_ms: slow ? 9287 : 68,
+    rand_read_avg_ms: slow ? 1.9 : 0.6,
+    rand_read_mbps: slow ? 2.1 : 6.8,
+    score: slow ? 28 : 92,
+    grade: slow ? 'poor' : 'excellent',
+    summary_ko: slow ? '동기화가 길어져 풀 쓰기가 순간적으로 멈출 수 있어요.' : '순차 쓰기와 동기화가 안정적이에요.',
+    summary_en: slow ? 'Long sync times may stall pool writes.' : 'Consistent sequential writes and sync times.',
+    warnings_ko: slow ? ['동기화 지연이 1초를 초과했어요.'] : [],
+    warnings_en: slow ? ['Sync latency exceeded one second.'] : [],
+    active_pool_warning: active,
+  };
+}
+
+export const previewBenchmarks = previewVolumes.filter(volume => volume.drive_letter === 'E' || volume.drive_letter === 'F')
+  .map(previewBenchmarkResult);
+
+export async function runPreviewBenchmark(targets: Volume[], signal: AbortSignal,
+  onProgress: (progress: VolumeBenchmarkProgress) => void): Promise<VolumeBenchmarkResult[]> {
+  const stages: BenchmarkStage[] = ['prep', 'seq_write', 'stripe_sync', 'seq_read', 'rand_read'];
+  const results: VolumeBenchmarkResult[] = [];
+  const runId = crypto.randomUUID();
+  for (const [index, volume] of targets.entries()) {
+    const update = (stage: BenchmarkStage, result: VolumeBenchmarkResult | null = null) => onProgress({
+      run_id: runId, volume_guid: volume.volume_guid, label: volume.label,
+      index: index + 1, total: targets.length, stage, result, error: null,
+    });
+    for (const stage of stages) {
+      if (signal.aborted) break;
+      update(stage);
+      await new Promise<void>(resolve => window.setTimeout(resolve, 240));
+    }
+    if (signal.aborted) {
+      update('cancelled');
+      break;
+    }
+    const result = previewBenchmarkResult(volume);
+    results.push(result);
+    update('done', result);
+  }
+  return results;
+}

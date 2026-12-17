@@ -5,6 +5,40 @@ use usbpool_core::commit_v5::{RecoveryStatus, VerificationState};
 use usbpool_core::{rebuild_meta_from_members, CacheMode, CompressionCodec, PoolEngine, PoolError};
 
 #[test]
+fn v5_counts_client_io_separately_from_usb_publication() {
+    for cache in [CacheMode::WriteThrough, CacheMode::WriteBack] {
+        let fixture = Fixture::new(3, cache, CompressionCodec::None, false);
+        let pool = fixture.open();
+        let id = pool.create_file("telemetry", 0).unwrap().id;
+        let usb_bytes = |stats: &usbpool_core::PoolStatsSnapshot| {
+            stats.disks.iter().map(|disk| disk.bytes_written).sum::<u64>()
+        };
+        let before = pool.stats();
+
+        let data = bytes(17, S);
+        assert_eq!(pool.write_at(id, 0, &data).unwrap(), S);
+        let (written, _) = pool.write_at_info(id, S as u64 - 2, b"four", false, true).unwrap();
+        assert_eq!(written, 2);
+        let mut tail = [0; 4];
+        assert_eq!(pool.read_at(id, S as u64 - 2, &mut tail).unwrap(), 2);
+        assert_eq!(pool.read_at(id, S as u64, &mut tail).unwrap(), 0);
+        assert!(pool.read_at(u64::MAX, 0, &mut tail).is_err());
+        let after_client = pool.stats();
+        assert_eq!(after_client.client_bytes_written, (S + 2) as u64);
+        assert_eq!(after_client.client_bytes_read, 2);
+        if cache == CacheMode::WriteBack {
+            assert_eq!(usb_bytes(&after_client), usb_bytes(&before));
+        }
+
+        pool.sync_usb(id).unwrap();
+        let published = pool.stats();
+        assert!(usb_bytes(&published) > usb_bytes(&before));
+        assert_eq!(published.client_bytes_written, after_client.client_bytes_written);
+        assert_eq!(published.client_bytes_read, after_client.client_bytes_read);
+    }
+}
+
+#[test]
 fn sparse_truncate_rename_replace_and_usb_rebuild() {
     for cache in [CacheMode::WriteThrough, CacheMode::WriteBack] {
         let fixture = Fixture::new(3, cache, CompressionCodec::Lz4, true);
@@ -53,6 +87,8 @@ fn sparse_truncate_rename_replace_and_usb_rebuild() {
         pool.delete_path("moved/data").unwrap();
         assert!(pool.create_file("moved/data", 0).unwrap().id > recycled.id);
         read(&pool, file.id, &expected);
+        // Drain WriteBack buffered metadata/data before comparing pre-shutdown USB report with post-shutdown rebuild.
+        pool.drain_all().unwrap();
         let prior = pool.v5_report(true).unwrap();
         assert_eq!(prior.status, RecoveryStatus::Complete);
         pool.shutdown().unwrap();
@@ -87,6 +123,8 @@ fn writeback_local_visibility_survives_fast_shutdown_and_usb_sync_advances() {
     let fixture = Fixture::new(3, CacheMode::WriteBack, CompressionCodec::Zstd, true);
     let pool = fixture.open();
     let id = pool.create_file("local.bin", 0).unwrap().id;
+    // Flush the created empty file metadata so `committed` reflects the published file baseline.
+    pool.flush_all().unwrap();
     let committed = pool.v5_report(false).unwrap().head_seq;
     let pattern = vec![0xbb; S + 7];
     pool.write_at(id, (S * 3) as u64, &pattern).unwrap();

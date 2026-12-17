@@ -38,8 +38,8 @@ struct Cli {
 enum Command {
     /// Initialize a pool in the member directories.
     Init {
-        /// Pool format version. Version 5 is experimental and requires RAID5.
-        #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u32).range(4..=5))]
+        /// Pool format version. Specify 4 only for legacy workflows.
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(4..=5))]
         format_version: u32,
         #[arg(long, required = true, value_delimiter = ',', value_name = "PATH")]
         disks: Vec<PathBuf>,
@@ -49,8 +49,8 @@ enum Command {
         meta: Option<PathBuf>,
         #[arg(long, default_value_t = 256)]
         stripe_kb: usize,
-        #[arg(long, value_enum, default_value = "raid0")]
-        mode: Mode,
+        #[arg(long, value_enum)]
+        mode: Option<Mode>,
         #[arg(long, value_enum, default_value = "write-back")]
         cache_mode: CacheModeArg,
         /// RAM L1 cache capacity in MiB.
@@ -157,6 +157,24 @@ enum Command {
         /// Allow a protected pool on shared or unidentified devices in tests.
         #[arg(long)]
         allow_shared_device_for_test: bool,
+    },
+    /// Rebuild an offline member on a fresh disk, retaining its v5 member ID.
+    ReplaceMember {
+        #[command(flatten)]
+        pool: MaintenancePool,
+        #[arg(long)]
+        member_id: u32,
+        #[arg(long, value_name = "PATH")]
+        new_disk: PathBuf,
+        #[arg(long)]
+        allow_shared_device_for_test: bool,
+    },
+    /// Complete an interrupted v5 switch, specifying all participating directories.
+    ResumeV5 {
+        #[arg(long)]
+        meta: PathBuf,
+        #[arg(long, value_delimiter = ',', required = true)]
+        disks: Vec<PathBuf>,
     },
     /// Evacuate and remove a member while the pool is offline.
     RemoveMember {
@@ -549,6 +567,11 @@ fn run(cli: Cli) -> Result<()> {
             force,
             allow_shared_device_for_test,
         } => {
+            let format = PoolFormat::try_from(format_version)?;
+            let mode = mode.unwrap_or(match format {
+                PoolFormat::V4 => Mode::Raid0,
+                PoolFormat::V5 => Mode::Raid5,
+            });
             let max_cache_bytes = mib_allow_zero(cache_mb)?;
             let mut auto_tier = AutoTierConfig {
                 enabled: !no_auto_tier && max_cache_bytes != 0,
@@ -568,7 +591,7 @@ fn run(cli: Cli) -> Result<()> {
             let manifest = PoolEngine::init(
                 &disks,
                 PoolInitOptions {
-                    format: PoolFormat::try_from(format_version)?,
+                    format,
                     pool_name: name,
                     stripe_size: kib(stripe_kb)?,
                     raid_mode: mode.into(),
@@ -710,6 +733,19 @@ fn run(cli: Cli) -> Result<()> {
             existing.push(new_disk);
             print_device_topology(&PoolEngine::inspect_member_devices(&existing));
         }
+        Command::ReplaceMember { pool, member_id, new_disk, allow_shared_device_for_test } => {
+            let roots = pool.member_paths()?;
+            let report = PoolEngine::replace_member_with_options(
+                &pool.meta, &roots, usbpool_core::MemberTarget::Id(member_id), &new_disk,
+                false, allow_shared_device_for_test, &std::sync::atomic::AtomicBool::new(false),
+                |progress| print_transfer("Replacing member", progress),
+            )?;
+            println!("Replaced member {member_id}, moved {} stripes", report.moved_stripes);
+        }
+        Command::ResumeV5 { meta, disks } => {
+            PoolEngine::resume_v5_maintenance(&meta, &disks)?;
+            println!("Completed v5 maintenance");
+        }
         Command::RemoveMember {
             pool,
             remove,
@@ -816,9 +852,9 @@ fn run(cli: Cli) -> Result<()> {
             }
             let members = pool.member_paths()?;
             let v5 = PoolEngine::member_format(&members)? == PoolFormat::V5;
-            if v5 && (!verify_only || incremental || resume || include_local_cache) {
+            if v5 && (incremental || resume || include_local_cache) {
                 return Err(usbpool_core::PoolError::UnsupportedV5Operation(
-                    "repair, incremental scrub, or local cache scrub",
+                    "incremental scrub or local cache scrub",
                 ).into());
             }
             let engine = PoolEngine::open_with_options(
@@ -826,7 +862,7 @@ fn run(cli: Cli) -> Result<()> {
                 PoolOpenOptions {
                     meta_dir_override: Some(pool.meta),
                     ..PoolOpenOptions::default()
-                }.with_read_only(v5),
+                }.with_read_only(v5 && verify_only),
             )?;
             #[cfg(windows)]
             engine.set_member_hub_groups(usbpool_win::volumes::member_hub_groups_for_members(

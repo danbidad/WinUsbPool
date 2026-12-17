@@ -1,5 +1,8 @@
 use super::*;
-use crate::commit_v5::{ImportHandle, V5Pool, VerificationReport};
+use crate::commit_v5::placement::{
+    stripe_budget, v5_min_data_width, MemberSpace as V5MemberSpace, GROUP_LOG_BYTES, STRIPE_LOG_BYTES,
+};
+use crate::commit_v5::{log_members, ImportHandle, V5Pool, VerificationReport};
 
 /// An open pool. Call [Self::shutdown] to drain writes and observe the result.
 pub struct PoolEngine(Backend);
@@ -9,6 +12,8 @@ enum Backend {
     V5 {
         pool: Arc<V5Pool>,
         reservations: Arc<Mutex<SpaceReservationLedger>>,
+        space_cache: Mutex<Option<(Instant, VolumeSpace)>>,
+        volume_domains: BTreeMap<u32, u32>,
     },
 }
 
@@ -155,8 +160,8 @@ impl PoolEngine {
             physical_usb_bytes: stats.physical_usb_bytes,
             zero_stripes_skipped: 0,
             incompressible_files_skipped: 0,
-            hot_files_count: 0,
-            hot_tier_bytes: 0,
+            hot_files_count: stats.hot_files_count,
+            hot_tier_bytes: stats.hot_tier_bytes,
             reserved_usb_bytes: volume.reserved_total_bytes,
         })
     }
@@ -192,13 +197,29 @@ impl PoolEngine {
     }
 
     fn open_v5(roots: &[PathBuf], access: PoolOpenAccess) -> Result<Self> {
+        let pool = V5Pool::open(roots, access.options, access.read_only)?;
+        let members = member_roots(&pool);
+        let topology = topology_for_members(&members, &BTreeMap::new(), pool.manifest());
+        let mut seen = BTreeMap::new();
+        let volume_domains = members
+            .iter()
+            .zip(topology.members)
+            .map(|(&(id, _, _), member)| {
+                let domain = member.identity.volume_id.map_or(id, |volume| {
+                    *seen.entry(volume).or_insert(id)
+                });
+                (id, domain)
+            })
+            .collect();
         Ok(Self(Backend::V5 {
-            pool: V5Pool::open(roots, access.options, access.read_only)?,
+            pool,
             reservations: Arc::new(Mutex::new(SpaceReservationLedger::default())),
+            space_cache: Mutex::new(None),
+            volume_domains,
         }))
     }
 
-    fn v5(&self) -> Result<&V5Pool> {
+    pub(crate) fn v5(&self) -> Result<&V5Pool> {
         match &self.0 {
             Backend::V5 { pool, .. } => Ok(pool),
             Backend::V4(_) => Err(PoolError::UnsupportedFormat(
@@ -255,7 +276,7 @@ impl PoolEngine {
     pub fn list_dir_shared_by_id(&self, id: u64) -> Result<Arc<[FileEntry]>> {
         match &self.0 {
             Backend::V4(pool) => pool.list_dir_shared_by_id(id),
-            Backend::V5 { pool, .. } => pool.list_dir_by_id(id).map(Arc::from),
+            Backend::V5 { pool, .. } => pool.list_dir_shared_by_id(id),
         }
     }
 
@@ -306,6 +327,11 @@ impl PoolEngine {
         }
     }
 
+    /// Whether new file handles can use the v5 WriteBack flush path.
+    pub fn is_writeback_cached(&self) -> bool {
+        matches!(&self.0, Backend::V5 { pool, .. } if pool.is_writeback_cached())
+    }
+
     pub fn flush_all(&self) -> Result<()> {
         match &self.0 {
             Backend::V4(pool) => pool.flush_all(),
@@ -341,19 +367,59 @@ impl PoolEngine {
     pub fn volume_space_snapshot(&self, refresh: Duration) -> Result<VolumeSpace> {
         match &self.0 {
             Backend::V4(pool) => pool.volume_space_snapshot(refresh),
-            Backend::V5 { pool, reservations } => {
-                let members = member_roots(pool);
-                let identities = topology_for_members(&members, &BTreeMap::new(), pool.manifest());
-                let mut space = space_with_identities(
-                    &members,
-                    pool.manifest().reserve_percent,
-                    RaidMode::Raid5,
-                    pool.manifest().stripe_size as u64,
-                    identities
-                        .members
-                        .into_iter()
-                        .map(|member| member.identity.volume_id),
-                )?;
+            Backend::V5 {
+                pool,
+                reservations,
+                space_cache,
+                volume_domains,
+            } => {
+                let mut space = if !refresh.is_zero() {
+                    pool.usable_member_space_cached().ok().map(|cached| {
+                        let roots = pool.member_roots();
+                        let members = cached
+                            .into_iter()
+                            .map(|(member_id, space)| MemberSpace {
+                                member_id,
+                                state: MemberState::Active,
+                                root: roots.get(&member_id).cloned().unwrap_or_default(),
+                                total_bytes: space.total_bytes,
+                                free_bytes: space.os_free_bytes,
+                                reserved_bytes: space.reserve_bytes,
+                                usable_total_bytes: space
+                                    .total_bytes
+                                    .saturating_sub(space.reserve_bytes),
+                                usable_free_bytes: space.usable_free_bytes(),
+                            })
+                            .collect();
+                        volume_from_domains(
+                            members,
+                            pool.manifest().raid_mode,
+                            pool.manifest().stripe_size as u64,
+                            volume_domains,
+                        )
+                    })
+                } else {
+                    None
+                };
+                if space.is_none() {
+                    let members = member_roots(pool);
+                    let identities =
+                        topology_for_members(&members, &BTreeMap::new(), pool.manifest());
+                    let fresh = space_with_identities(
+                        &members,
+                        pool.manifest().reserve_percent,
+                        pool.manifest().raid_mode,
+                        pool.manifest().stripe_size as u64,
+                        identities
+                            .members
+                            .into_iter()
+                            .map(|member| member.identity.volume_id),
+                    )?;
+                    *space_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((Instant::now(), fresh.clone()));
+                    space = Some(fresh);
+                }
+                let mut space = space.unwrap();
                 let mut ledger = reservations.lock().unwrap();
                 ledger.expire();
                 let reserved = sum_space_bytes(&ledger.held_bytes(None, None));
@@ -380,31 +446,59 @@ impl PoolEngine {
         match &self.0 {
             Backend::V4(pool) => pool.estimate_required_physical_bytes(file, hint, additional),
             Backend::V5 { pool, .. } => {
-                validate_size(additional)?;
-                let size = file
-                    .map(|id| pool.stat_id(id))
-                    .transpose()?
-                    .map_or(0, |node| node.size);
-                let stripe = pool.manifest().stripe_size as u64;
-                let count = append_stripe_count(size, additional, stripe);
-                let width = pool
-                    .manifest()
-                    .member_ids
-                    .as_ref()
-                    .expect("v5 manifest")
-                    .len() as u64
-                    - 1;
-                count
-                    .checked_mul(stripe + STRIPE_HEADER_LEN as u64 + 2 * 96)
-                    .and_then(|data| {
-                        count
-                            .div_ceil(width)
-                            .checked_mul(stripe + parity::HEADER_LEN as u64 + 1024)
-                            .and_then(|parity| data.checked_add(parity))
-                    })
-                    .ok_or_else(size_error)
+                let members = pool.usable_member_space()?;
+                Ok(Self::estimate_v5(pool, file, additional, &members)?.0)
             }
         }
+    }
+
+    // The second value is the budget for each fixed log replica. Use the
+    // one-stripe GROUP cost so a batch can narrow as members fill up.
+    fn estimate_v5(
+        pool: &V5Pool,
+        file: Option<u64>,
+        additional: u64,
+        members: &BTreeMap<u32, V5MemberSpace>,
+    ) -> Result<(u64, u64)> {
+        validate_size(additional)?;
+        let size = file
+            .map(|id| pool.stat_id(id))
+            .transpose()?
+            .map_or(0, |node| node.size);
+        let manifest = pool.manifest();
+        let stripe = manifest.stripe_size as u64;
+        let stripes = append_stripe_count(size, additional, stripe);
+        let member_count = manifest.member_ids.as_ref().expect("v5 manifest").len();
+        let logs = log_members(member_count);
+        if stripes == 0 {
+            return Ok((0, 0));
+        }
+
+        // Covers commit framing and the updated file node for each planned
+        // stripe, even if the input is split across separate writes.
+        let log = stripes
+            .checked_mul(1024 + GROUP_LOG_BYTES + STRIPE_LOG_BYTES)
+            .ok_or_else(size_error)?;
+        let data = stripes
+            .checked_mul(stripe + STRIPE_HEADER_LEN as u64)
+            .ok_or_else(size_error)?;
+        let parity = if manifest.raid_mode == RaidMode::Raid5 {
+            let minimum = stripe_budget(stripe, manifest.raid_mode);
+            let eligible = members.iter()
+                .filter(|(id, space)| space.data_free_bytes(logs.contains(id), 0) >= minimum)
+                .count();
+            let width = v5_min_data_width(member_count).min(eligible.saturating_sub(1).max(1));
+            stripes.div_ceil(width as u64)
+                .checked_mul(stripe + parity::HEADER_LEN as u64)
+                .ok_or_else(size_error)?
+        } else {
+            0
+        };
+        let physical = data
+            .checked_add(parity)
+            .and_then(|bytes| bytes.checked_add(log.checked_mul(logs.len() as u64)?))
+            .ok_or_else(size_error)?;
+        Ok((physical, log))
     }
 
     pub fn try_reserve_space(
@@ -462,7 +556,13 @@ impl PoolEngine {
         ttl: Duration,
         prior: Option<u64>,
     ) -> Result<SpaceReservationGuard> {
-        let Backend::V5 { pool, reservations } = &self.0 else {
+        let Backend::V5 {
+            pool,
+            reservations,
+            volume_domains,
+            ..
+        } = &self.0
+        else {
             unreachable!()
         };
         if pool.is_read_only() {
@@ -470,15 +570,35 @@ impl PoolEngine {
                 "reserve space on a read-only pool",
             ));
         }
-        let physical_bytes = self.estimate_required_physical_bytes(file, None, additional)?;
-        let available = self.volume_space()?.physical_usable_free_bytes;
-        let mut ledger = reservations.lock().unwrap();
-        ledger.expire();
-        if physical_bytes
-            > available.saturating_sub(sum_space_bytes(&ledger.held_bytes(prior, None)))
-        {
-            return Err(write_space_error(additional));
+        let members = pool.usable_member_space_cached()?;
+        let mut distinct_free = BTreeMap::new();
+        for (&id, space) in &members {
+            let free = space.usable_free_bytes();
+            let sample = distinct_free.entry(volume_domains[&id]).or_insert(free);
+            *sample = (*sample).min(free);
         }
+        let volume_free = distinct_free.into_values().fold(0u64, u64::saturating_add);
+        let evaluate = |members: &BTreeMap<u32, V5MemberSpace>, volume_free| {
+            let mut ledger = reservations.lock().unwrap();
+            ledger.expire();
+            let held = ledger.held_bytes(prior, None);
+            let budget = Self::check_v5_reservation(pool, file, additional, members, volume_free, &held)?;
+            Ok::<_, PoolError>((ledger, budget))
+        };
+        let (mut ledger, (physical_bytes, log_bytes)) = match evaluate(&members, volume_free) {
+            Err(PoolError::OutOfSpace(_)) => {
+                // Reclamation can make the cached sample too pessimistic. Do
+                // the live I/O before retaking the ledger and rechecking holds.
+                let members = pool.usable_member_space()?;
+                let volume = self.volume_space_snapshot(Duration::ZERO)?;
+                evaluate(&members, volume.physical_usable_free_bytes)?
+            }
+            result => result?,
+        };
+        let logs = log_members(pool.manifest().member_ids.as_ref().expect("v5 manifest").len());
+        let mut member_bytes: BTreeMap<_, _> = logs.iter().map(|&id| (id, log_bytes)).collect();
+        // Data and parity are planned later. Only the replica shares are tied to member IDs.
+        member_bytes.insert(u32::MAX, physical_bytes - log_bytes * logs.len() as u64);
         let expires_at = Instant::now()
             .checked_add(ttl)
             .ok_or_else(|| PoolError::InvalidConfig("space reservation TTL is too large".into()))?;
@@ -490,7 +610,7 @@ impl PoolEngine {
                 file_id: file,
                 logical_bytes: additional,
                 expires_at,
-                member_bytes: BTreeMap::from([(0, physical_bytes)]),
+                member_bytes,
             },
         );
         if let Some(id) = prior {
@@ -504,6 +624,51 @@ impl PoolEngine {
             logical_bytes: additional,
             physical_bytes,
         })
+    }
+
+    fn check_v5_reservation(
+        pool: &V5Pool,
+        file: Option<u64>,
+        additional: u64,
+        members: &BTreeMap<u32, V5MemberSpace>,
+        volume_free: u64,
+        held: &BTreeMap<u32, u64>,
+    ) -> Result<(u64, u64)> {
+        let (physical_bytes, log_bytes) = Self::estimate_v5(pool, file, additional, members)?;
+        let manifest = pool.manifest();
+        let logs = log_members(manifest.member_ids.as_ref().expect("v5 manifest").len());
+        let mut sum_free = 0u64;
+        let mut max_free = 0;
+        let mut eligible = 0;
+        let minimum = stripe_budget(manifest.stripe_size as u64, manifest.raid_mode);
+        for (&id, member) in members {
+            let free = member.usable_free_bytes();
+            sum_free = sum_free.saturating_add(free);
+            max_free = max_free.max(free);
+            let is_log = logs.contains(&id);
+            let replica_bytes = log_bytes.saturating_add(held.get(&id).copied().unwrap_or(0));
+            if member.data_free_bytes(is_log, replica_bytes) >= minimum {
+                eligible += 1;
+            }
+        }
+        let raid5 = manifest.raid_mode == RaidMode::Raid5;
+        if raid5 {
+            sum_free = sum_free.min(sum_free.saturating_sub(max_free).saturating_mul(2));
+        }
+        sum_free = sum_free.min(volume_free);
+        if physical_bytes != 0
+            && ((raid5 && eligible < 2)
+                || physical_bytes > sum_free.saturating_sub(sum_space_bytes(held))
+                || logs.iter().any(|id| {
+                    members.get(id).is_none_or(|member| {
+                        log_bytes > member.usable_free_bytes()
+                            .saturating_sub(held.get(id).copied().unwrap_or(0))
+                    })
+                }))
+        {
+            return Err(write_space_error(additional));
+        }
+        Ok((physical_bytes, log_bytes))
     }
 
     pub fn reserved_space_bytes(&self) -> u64 {
@@ -583,14 +748,21 @@ impl PoolEngine {
     pub fn io_flight_snapshot(&self) -> IoFlightSnapshot {
         match &self.0 {
             Backend::V4(pool) => pool.io_flight_snapshot(),
-            Backend::V5 { .. } => IoFlightSnapshot::default(),
+            Backend::V5 { pool, .. } => pool.io_flight_snapshot(),
+        }
+    }
+
+    /// Attach display names to member IDs in v5 diagnostic logs.
+    pub fn set_io_flight_member_labels(&self, labels: BTreeMap<u32, String>) {
+        if let Backend::V5 { pool, .. } = &self.0 {
+            pool.set_io_flight_member_labels(labels);
         }
     }
 
     pub fn last_fault(&self) -> Option<PoolFaultInfo> {
         match &self.0 {
             Backend::V4(pool) => pool.last_fault(),
-            Backend::V5 { .. } => None,
+            Backend::V5 { pool, .. } => pool.last_fault(),
         }
     }
 
@@ -602,8 +774,9 @@ impl PoolEngine {
     }
 
     pub fn set_member_hub_groups(&self, groups: BTreeMap<u32, u32>) {
-        if let Backend::V4(pool) = &self.0 {
-            pool.set_member_hub_groups(groups);
+        match &self.0 {
+            Backend::V4(pool) => pool.set_member_hub_groups(groups),
+            Backend::V5 { pool, .. } => pool.set_member_hub_groups(groups),
         }
     }
 
@@ -668,13 +841,12 @@ impl PoolEngine {
         match &self.0 {
             Backend::V4(pool) => pool.scrub_cancellable(options, cancel),
             Backend::V5 { pool, .. } => {
-                if options.repair
-                    || options.resume
+                if options.resume
                     || options.include_local_cache
                     || options.mode != ScrubMode::Full
                 {
                     return Err(PoolError::UnsupportedV5Operation(
-                        "repair, incremental scrub, or local cache scrub",
+                        "incremental scrub or local cache scrub",
                     ));
                 }
                 if cancel.load(Ordering::Relaxed) {
@@ -682,6 +854,9 @@ impl PoolEngine {
                         cancelled: true,
                         ..Default::default()
                     });
+                }
+                if options.repair {
+                    return pool.repair_groups(cancel);
                 }
                 let report = pool.report(true)?;
                 let mut errors: Vec<_> = report

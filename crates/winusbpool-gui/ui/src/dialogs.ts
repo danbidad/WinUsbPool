@@ -159,6 +159,14 @@ export function info(title: string, body: string): void {
   }
 }
 
+const legacyPoolMessage = () => `<p>${t(
+    '이 앱에서는 v5 풀만 사용할 수 있어요. 기존 데이터를 사용하려면 별도의 v5 풀로 이관해 주세요.',
+    'This app uses v5 pools. Migrate the existing data to a separate v5 pool to use it here.')}</p>`;
+
+export function legacyPoolDialog(): void {
+  info(t('기존 풀 사용 불가', 'Legacy pool unavailable'), legacyPoolMessage());
+}
+
 type UpdateDialogInfo = { currentVersion: string; validUntil: string; expired: boolean };
 
 export function updateDialogInfo({ currentVersion, validUntil, expired }: UpdateDialogInfo): boolean {
@@ -542,10 +550,11 @@ function exfatFields(defaultLabel: string): string {
 }
 
 export async function formatDialog(v: Volume, cfg: Config, pools: RegisteredPool[], selected: string | undefined,
-  refresh: () => Promise<void>): Promise<void> {
+  refresh: () => Promise<void>, detail?: PoolDetail | null): Promise<void> {
   const adding = selected !== undefined;
+  if (adding && detail?.format_version === 4) return legacyPoolDialog();
   const canClear = !adding && isExfat(v);
-  const title = adding ? t('풀에 멤버 추가', 'Add pool member') : canClear ? t('데이터 지우기', 'Clear data') : t('exFAT 포맷', 'Format as exFAT');
+  const title = adding ? t('멤버 추가·교체', 'Add or replace member') : canClear ? t('데이터 지우기', 'Clear data') : t('exFAT 포맷', 'Format as exFAT');
   const volumeInfo = `${targetDescription(v)}<div class="small muted">${usedCapacity(Math.max(0, v.total_bytes - v.free_bytes))}</div>`;
   show(t(`${title} (1/2 · 데이터 확인)`, `${title} (1/2 · Check data)`),
     `<div class="notice">${volumeInfo}${inspectionSummary()}</div>
@@ -566,19 +575,26 @@ export async function formatDialog(v: Volume, cfg: Config, pools: RegisteredPool
         <details class="advanced"><summary>${t('고급 옵션', 'Advanced options')}</summary>
           ${toggle(t('exFAT으로 재포맷', 'Reformat as exFAT'), 'reformat', false)}
           <fieldset id="reformatFields" disabled>${formatFields}</fieldset></details>` : formatFields}
+      ${adding ? field(t('멤버 구성 변경', 'Member operation'), select('replace_id',
+        choice('add', t('새 멤버로 추가', 'Add a new member'), 'add') +
+        (detail?.member_ids ?? []).map(id => choice(String(id),
+          t(`멤버 ID ${id} 교체`, `Replace member ID ${id}`), 'add')).join(''))) +
+        `<p class="notice warning">${t('모든 파일을 새 구성으로 다시 쓰므로 임시 여유 공간이 필요합니다. 교체한 기존 USB의 데이터는 남아 있습니다. 분리했던 기존 USB는 다시 연결하지 마세요.',
+          'All files are rewritten and need temporary free space. The old device retains its data. Keep a disconnected former member offline.')}</p>` : ''}
       ${adding ? `<p>${t('선택한 USB를 exFAT으로 포맷합니다.', 'The selected USB will be formatted as exFAT.')}</p>${backupPlan(report)}` : ''}
       ${report.has_user_data ? backupControl(cfg, values.has('backup')) : ''}
       <label class="choice"><input required type="checkbox" name="confirm">
         ${t('위 USB에서 기존 데이터가 삭제되는 것을 확인했어요.', 'I confirm that existing data on the USB volume shown above will be deleted.')}</label>`,
       submitButton(canClear ? t('데이터 지우기', 'Clear data') : adding ?
-        t('포맷 후 멤버 추가', 'Format and add member') : t('exFAT 포맷', 'Format as exFAT'), true), async final => {
+        t('포맷 후 구성 변경', 'Format and update members') : t('exFAT 포맷', 'Format as exFAT'), true), async final => {
         const member = memberInput(v, report, report.has_user_data && final.has('backup'));
         const clear = canClear && !final.has('reformat');
         showOperationProgress(title);
         await runJob<Mutation | null>(adding ? 'add_pool_member' : clear ? 'clear_exfat_data' : 'format_volume_with_backup',
-          job_id => adding ? { req: { job_id, member, pool_id: str(final, 'pool') } } : clear ? { jobId: job_id, req: member } :
+          job_id => adding ? { req: { job_id, member, pool_id: str(final, 'pool'),
+            replace_id: final.has('replace_id') && str(final, 'replace_id') !== 'add' ? Number(str(final, 'replace_id')) : null } } : clear ? { jobId: job_id, req: member } :
             { req: { job_id, ...member, label: str(final, 'label'), cluster_bytes: Number(str(final, 'cluster')) } },
-          result => toast(result?.warning ?? (adding ? t('멤버를 추가했어요.', 'Member added.') :
+          result => toast(result?.warning ?? (adding ? t('멤버 구성을 변경했어요.', 'Pool members updated.') :
             clear ? t('데이터를 지웠어요.', 'Data cleared.') : t('exFAT 포맷을 완료했어요.', 'exFAT format completed.')),
           result?.warning ? 'amber' : 'emerald'), refresh, adding ? {} : { steps: [
             { key: 'inspect_volumes', label: t('기존 데이터 검사', 'Check existing data') },
@@ -796,7 +812,7 @@ export function poolSettingsDialog(pool: RegisteredPool, letters: string[], prev
       ${field(t('압축', 'Compression'), select('compression', ['zstd', 'lz4', 'none'].map(codec => choice(codec, codec, pool.compression)).join('')))}
       ${field(t('쓰기 캐시 모드', 'Write cache mode'), select('cache_mode', ['write-back', 'write-through'].map(mode => choice(mode, mode, pool.cache_mode)).join('')))}
       <div id="batchFileDeletesControl"${pool.cache_mode === 'write-back' ? '' : ' hidden'}>
-        ${toggle(t('빠른 일괄 삭제 (v4)', 'Fast batch deletes (v4)'), 'batch_file_deletes', pool.batch_file_deletes ?? false)}
+        ${toggle(t('빠른 일괄 삭제', 'Fast batch deletes'), 'batch_file_deletes', pool.batch_file_deletes ?? false)}
         <div id="groupDeleteSyncControl" hidden>
           ${toggle(t('로컬 동기화도 묶기 (가장 빠름)', 'Group local syncs (fastest)'), 'group_delete_sync', pool.group_delete_sync ?? false)}
           <p class="notice warning">${t(
@@ -835,11 +851,8 @@ export function poolSettingsDialog(pool: RegisteredPool, letters: string[], prev
     await refresh();
     toast(t('풀 설정을 저장했어요.', 'Pool settings saved.'), 'emerald');
   });
-  const diskCache = form.elements.namedItem('cache_mb');
-  if (diskCache instanceof HTMLInputElement) {
-    syncCacheTiering(form);
-    diskCache.addEventListener('input', () => syncCacheTiering(form));
-  }
+  (form.elements.namedItem('cache_mb') as HTMLInputElement | null)?.addEventListener('input', () => syncCacheTiering(form));
+  syncCacheTiering(form);
   const batchDeletes = form.querySelector<HTMLInputElement>('input[name="batch_file_deletes"]')!;
   const batchDeleteMode = form.elements.namedItem('cache_mode') as HTMLSelectElement;
   const batchDeleteControl = element('batchFileDeletesControl');
@@ -864,8 +877,8 @@ export function formatPoolDialog(pool: RegisteredPool, refresh: () => Promise<vo
   showConfirm(title, `<p><strong>${html(pool.name)}</strong></p>
     <p class="notice danger-banner" role="alert">${html(warning)}</p>
     <p class="notice warning" role="status">${t(
-      '포맷은 논리 삭제 방식으로 처리합니다. 작업이 중단되면 일부 파일과 폴더만 삭제될 수 있습니다. 실험용 v5 풀에서는 삭제한 공간이 반환되지 않습니다.',
-      'Formatting uses logical deletion. If the operation is interrupted, some files and folders may remain undeleted. For experimental v5 pools, deleted space is not reclaimed.')}</p>
+      '작업이 중단되면 일부 파일과 폴더만 삭제될 수 있습니다. v5는 삭제한 파일 데이터와 사용하지 않는 패리티 끝부분을 회수하며 완료 기록은 유지합니다.',
+      'An interruption may leave some files and folders undeleted. v5 reclaims deleted file data and unused parity tails while keeping the commit logs.')}</p>
     ${field(t('계속하려면 풀 이름을 정확히 입력하세요.', 'Type the exact pool name to continue.'),
       '<input class="input" name="confirmation" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" required>')}`,
     submitButton(title, true), async values => {
@@ -979,6 +992,10 @@ export async function scanDialog(refresh: () => Promise<void>, onRegistered?: (p
     ${toggle(t('Windows 시작 시 자동 마운트', 'Auto-mount at Windows startup'), 'auto', false)}</div>` : ''}` :
     empty(t('발견된 풀이 없어요.', 'No existing pools found.')),
     letters.length ? submitButton(t('선택한 풀 등록', 'Register selected pool')) : '', async values => {
+      if (found.some(p => p.pool_id === str(values, 'pool') && p.format_version === 4)) {
+        show(t('기존 풀 사용 불가', 'Legacy pool unavailable'), legacyPoolMessage(), '', undefined, 'info');
+        return;
+      }
       const p = await call<RegisteredPool>('register_scanned_pool', {
         poolId: str(values, 'pool'), driveLetter: str(values, 'letter'), autoMount: values.has('auto'),
       });
@@ -1009,10 +1026,9 @@ export async function scanDialog(refresh: () => Promise<void>, onRegistered?: (p
 export function rebuildMetadataDialog(pool: PoolDetail, refresh: () => Promise<void>): void {
   const title = t('메타데이터 재구성', 'Rebuild metadata');
   show(title, `<p><strong>${html(pool.pool.name)}</strong></p>
-    <p>${t('연결된 USB의 백업과 데이터로 로컬 메타데이터를 재구성합니다. 시작하기 전에 풀의 USB를 모두 연결하세요.',
-      'Rebuild local metadata from the backups and data on connected USB devices. Connect all pool members before starting.')}</p>
-    <p>${t('RAID5 풀에서 재생성 가능한 패리티는 USB에 기록할 수 있어요.',
-      'For RAID5 pools, regenerated parity may be written to the USB devices.')}</p>`,
+    <p>${t('연결된 USB의 완료 기록과 데이터로 로컬 메타데이터를 재구성합니다. 시작하기 전에 풀의 USB를 모두 연결하세요.',
+      'Rebuild local metadata from the commit logs and data on connected USB devices. Connect all pool members before starting.')}</p>
+`,
     submitButton(title), async () => {
       const progress = element('dialogProgress');
       progress.textContent = t('메타데이터를 재구성하고 있어요…', 'Rebuilding metadata…');
@@ -1047,11 +1063,44 @@ export function rebuildMetadataDialog(pool: PoolDetail, refresh: () => Promise<v
     });
 }
 
+export async function resumeMaintenanceDialog(pool: PoolDetail, refresh: () => Promise<void>): Promise<void> {
+  const poolId = pool.pool.pool_id;
+  const roots = await call<string[]>('v5_maintenance_participants', { poolId });
+  const title = t('유지보수 재개', 'Resume maintenance');
+  show(title, `<p>${t('아래 멤버를 원래 경로에 모두 연결한 뒤 중단된 작업을 재개하세요.',
+    'Reconnect all listed members at their original paths, then resume the interrupted operation.')}</p>
+    <ul>${roots.map(root => `<li class="mono path">${html(root)}</li>`).join('')}</ul>`,
+    submitButton(title), async () => {
+      await call('resume_pool_maintenance', { poolId, roots });
+      dialog.close();
+      await refresh();
+      toast(t('유지보수를 완료했어요.', 'Maintenance completed.'), 'emerald');
+    });
+}
+
+export function verifiedImportDialog(pool: PoolDetail, refresh: () => Promise<void>): void {
+  const title = t('검증 가져오기', 'Verified import');
+  show(title, `<p>${t('USB에 기록한 파일을 다시 읽어 원본과 일치하는지 확인한 뒤 풀에 표시해요.',
+    'The file appears in the pool after its USB copy has been read back and checked against the source.')}</p>
+    ${field(t('원본 파일의 전체 경로', 'Full source file path'), textInput('source', '', 'required'))}
+    ${field(t('풀 안의 대상 경로', 'Destination path in the pool'), textInput('target', '', 'required'))}
+    ${toggle(t('같은 이름의 파일 교체', 'Replace an existing file'), 'replace', false)}`,
+    submitButton(title), async values => runJob<{ bytes: number }>('import_verified_file', jobId => ({
+      poolId: pool.pool.pool_id, jobId, source: str(values, 'source'), target: str(values, 'target'),
+      replace: values.has('replace'),
+    }), result => {
+      toast(t(`가져오기 완료 · ${size(result.bytes)}`, `Import complete · ${size(result.bytes)}`), 'emerald');
+    }, refresh));
+}
+
 export function removeDialog(pool: PoolDetail, memberId: number, refresh: () => Promise<void>,
   expectedVolumeGuid?: string): void {
   const title = pool.space?.members.find(m => m.member_id === memberId)?.state === 'removing'
     ? t('멤버 대피 계속', 'Resume member evacuation') : t('멤버 제거 및 대피', 'Remove and evacuate member');
-  show(title, `<p>${html(pool.pool.name)} · ${t('멤버', 'Member')} ${memberId}</p>
+  show(title, `<p><strong>${html(pool.pool.name)}</strong> · ${t('멤버', 'Member')} ${memberId}</p>
+    <p class="notice warning">${t(
+      '남은 멤버로 모든 데이터를 다시 기록하므로 남은 USB에 충분한 여유 공간이 필요합니다. 제거된 USB의 기존 데이터는 보관되며 풀 멤버십만 해제됩니다.',
+      'All live data is rewritten onto the remaining members, so enough free space is required. Existing data on the removed USB stays as a backup while its pool membership is released.')}</p>
     ${toggle(t('완료 후 드라이브 문자 복원', 'Restore drive letter afterward'), 'restore', true)}`, submitButton(title, true),
     async values => runJob<Mutation>('remove_pool_member', job_id => ({ req: {
       job_id, pool_id: pool.pool.pool_id, member_id: memberId, restore_letter: values.has('restore'),
@@ -1059,7 +1108,7 @@ export function removeDialog(pool: PoolDetail, memberId: number, refresh: () => 
     } }), result => {
       const restored = result.letter ? ` · ${result.letter}:` : '';
       const moved = size(result.moved_bytes);
-      toast(result.warning ?? t(`대피 완료 · ${moved}${restored}`, `Evacuation completed · ${moved}${restored}`),
+      toast(result.warning ?? t(`멤버 제거 완료 · ${moved}${restored}`, `Member removed · ${moved}${restored}`),
         result.warning ? 'amber' : 'emerald');
     }, refresh));
 }
@@ -1067,12 +1116,13 @@ export function removeDialog(pool: PoolDetail, memberId: number, refresh: () => 
 export function maintenanceDialog(pool: PoolDetail, verify: boolean, refresh: () => Promise<void>, verified: (message: string) => void): void {
   const title = verify ? t('풀 무결성 검사', 'Verify pool integrity') : t('풀 리밸런스', 'Rebalance pool');
   const repairToggle = verify ? toggle(
-    t('복구 가능한 손상 자동 수리 (RAID5 및 복제 팩)', 'Automatically repair recoverable damage (RAID5 and replicated packs)'),
+    t('복구 가능한 손상 자동 수리', 'Automatically repair recoverable damage'),
     'repair', false) : '';
   show(title, `<p><strong>${html(pool.pool.name)}</strong> · ${verify ?
-    t('파일을 읽을 수 있는지 확인하고 프레임·패리티·팩 체크섬을 검사합니다.',
-      'Checks file readability and verifies frame, parity, and pack checksums.') :
-    t('여유 용량을 기준으로 데이터를 재배치합니다.', 'Redistributes data based on available space.')}</p>${repairToggle}`,
+    t('파일을 읽을 수 있는지 확인하고 프레임·패리티 체크섬을 검사합니다.',
+      'Checks file readability and verifies frame and parity checksums.') :
+    t('사용 중인 데이터와 패리티를 새로 작성하고 삭제·덮어쓰기로 생긴 빈 공간을 회수합니다. 새 사본을 위한 임시 공간이 필요합니다.',
+      'Rewrites live data and parity to reclaim space from deletions and overwrites. Temporary space for a new copy is required.')}</p>${repairToggle}`,
     submitButton(t('시작', 'Start')), async values => {
       if (verify) {
         await runJob<{
@@ -1105,15 +1155,14 @@ export function maintenanceDialog(pool: PoolDetail, verify: boolean, refresh: ()
 }
 
 const unusedDraft = new FormData();
-
-const selectedRaidMode = (values: FormData): RaidMode => str(values, 'raid_mode') === 'raid5' ? 'raid5' : 'raid0';
+const selectedRaidMode = (values: FormData): RaidMode => str(values, 'raid_mode') === 'raid0' ? 'raid0' : 'raid5';
 
 export function builder(cfg: Config, volumes: Volume[], letters: string[], preview: boolean, draft = unusedDraft): string {
   const candidates = volumes.filter(formattable);
   const initial = draft === unusedDraft;
   const checked = (key: string, fallback: boolean) => initial ? fallback : draft.has(key);
   const selected = draft.getAll('member');
-  const raidMode = selectedRaidMode(draft);
+  const raidMode: RaidMode = initial ? 'raid5' : selectedRaidMode(draft);
   const previousLetter = str(draft, 'letter');
   const letter = letters.includes(previousLetter) ? previousLetter : letters[0] ?? '';
   const picker = candidates.length ? `<div class="choices">${candidates.map(v =>
@@ -1139,14 +1188,14 @@ export function builder(cfg: Config, volumes: Volume[], letters: string[], previ
         <legend>${t('RAID 모드', 'RAID mode')}</legend>
         <div class="choices">
           <label class="choice">
-            <input type="radio" name="raid_mode" value="raid0" ${raidMode === 'raid0' ? 'checked' : ''}>
-            <span><strong>RAID 0</strong> · ${t('스트라이핑 · 최대 용량', 'Striping · Max capacity')}
-              <small class="muted">${t('USB 1대 이상 · 멤버 손실 시 데이터 복구 불가', '1+ USBs · No redundancy if a member fails')}</small></span>
+            <input type="radio" name="raid_mode" value="raid5" ${raidMode === 'raid5' ? 'checked' : ''}>
+            <span><strong>RAID 5 · v5</strong> · ${t('패리티 보호 · 단일 장애 복구', 'Parity · Single-drive fault tolerance')}
+              <small class="muted">${t('USB 2대 이상(권장 3대+) · 멤버 1대 손상 시 복구 가능', '2+ USBs (3+ recommended) · Recovers from 1 failed member')}</small></span>
           </label>
           <label class="choice">
-            <input type="radio" name="raid_mode" value="raid5" ${raidMode === 'raid5' ? 'checked' : ''}>
-            <span><strong>RAID 5</strong> · ${t('패리티 보호 · 단일 장애 복구', 'Parity · Single-drive fault tolerance')}
-              <small class="muted">${t('USB 2대 이상(권장 3대+) · 멤버 1대 손상 시 복구 가능', '2+ USBs (3+ recommended) · Recovers from 1 failed member')}</small></span>
+            <input type="radio" name="raid_mode" value="raid0" ${raidMode === 'raid0' ? 'checked' : ''}>
+            <span><strong>RAID 0 · v5</strong> · ${t('스트라이핑 · 최대 용량·속도', 'Striping · Max capacity & speed')}
+              <small class="muted">${t('USB 1대 이상 · 패리티 없음 (멤버 손실 시 복구 불가)', '1+ USBs · No parity (no redundancy if a member fails)')}</small></span>
           </label>
         </div>
       </fieldset>
@@ -1167,7 +1216,7 @@ export function builder(cfg: Config, volumes: Volume[], letters: string[], previ
             textInput('limit', str(draft, 'limit') || '100', 'type="number" required min="1" max="100" step="1"'))}
           ${cacheSizeFields(initial ? 512 : str(draft, 'ram_cache_mb'), initial ? 4096 : str(draft, 'cache_mb'))}
         </div>
-        ${toggle(t('Hot/Cold 자동 티어링', 'Automatic hot/cold tiering'), 'tier', checked('tier', true))}
+        ${toggle(t('Hot/Cold 자동 티어링', 'Automatic hot/cold tiering'), 'tier', checked('tier', false))}
         ${toggle(t('Windows 시작 시 자동 마운트', 'Auto-mount at Windows startup'), 'auto', checked('auto', false))}
         <p class="small muted">${t('USB 속도 제한 100%는 무제한, 로컬 디스크 캐시 한도 0 MiB는 RAM 전용입니다.', 'A 100% USB speed limit means unlimited; a 0 MiB disk cache limit means RAM-only.')}</p>
       </details>
@@ -1182,11 +1231,14 @@ function chosenVolumes(values: FormData, volumes: Volume[]): Volume[] {
   return volumes.filter(v => values.getAll('member').includes(v.volume_guid) && formattable(v));
 }
 
-function capacity(values: FormData, chosen: Volume[], raidMode: RaidMode): { logicalTotal: number | null; physicalTotal: number } {
+function capacity(values: FormData, chosen: Volume[]): { logicalTotal: number | null; physicalTotal: number; raidMode: RaidMode } {
+  const raidMode = selectedRaidMode(values);
   const usableFraction = Math.max(0, 1 - Number(str(values, 'reserve')) / 100);
   const physicalTotal = chosen.reduce((sum, v) => sum + v.total_bytes, 0) * usableFraction;
-  if (raidMode === 'raid0') return { logicalTotal: physicalTotal, physicalTotal };
-  if (chosen.length < 2) return { logicalTotal: null, physicalTotal };
+  if (raidMode === 'raid0') {
+    return { logicalTotal: chosen.length >= 1 ? physicalTotal : null, physicalTotal, raidMode };
+  }
+  if (chosen.length < 2) return { logicalTotal: null, physicalTotal, raidMode };
 
   let remaining = chosen.map(v => v.total_bytes * usableFraction).sort((a, b) => b - a);
   let logicalTotal = 0;
@@ -1195,18 +1247,20 @@ function capacity(values: FormData, chosen: Volume[], raidMode: RaidMode): { log
     logicalTotal += smallest * (remaining.length - 1);
     remaining = remaining.map(bytes => bytes - smallest).filter(bytes => bytes > 0);
   }
-  return { logicalTotal, physicalTotal };
+  return { logicalTotal, physicalTotal, raidMode };
 }
 
 export function updateBuilder(form: HTMLFormElement, volumes: Volume[]): void {
   syncCacheTiering(form);
   const values = new FormData(form);
-  const raidMode = selectedRaidMode(values);
-  const { logicalTotal, physicalTotal } = capacity(values, chosenVolumes(values, volumes), raidMode);
+  const { logicalTotal, physicalTotal, raidMode } = capacity(values, chosenVolumes(values, volumes));
   element('builderCapacity').textContent = size(logicalTotal);
   const hint = element('builderCapacityHint');
-  hint.textContent = '';
-  if (raidMode === 'raid5') {
+  if (raidMode === 'raid0') {
+    hint.textContent = logicalTotal === null
+      ? t('RAID 0은 USB를 1대 이상 선택해야 해요.', 'RAID 0 requires at least 1 USB volume.')
+      : t(`패리티 없음 · 전체 물리 용량 사용 (${size(physicalTotal)})`, `No parity overhead · Full physical capacity (${size(physicalTotal)})`);
+  } else {
     hint.textContent = logicalTotal === null
       ? t('RAID 5는 서로 다른 디스크의 USB를 2대 이상 선택해야 해요.', 'RAID 5 requires at least 2 USBs on different disks.')
       : t(`패리티 보호 적용 · 물리 가용 ${size(physicalTotal)}`, `After parity overhead · ${size(physicalTotal)} physical`);
@@ -1217,12 +1271,16 @@ export function reviewPool(values: FormData, cfg: Config, volumes: Volume[], ref
   created: (pool: RegisteredPool) => void): void {
   const chosen = chosenVolumes(values, volumes);
   const raidMode = selectedRaidMode(values);
-  if (raidMode === 'raid5' && chosen.length < 2) {
-    throw new Error(t('RAID 5 풀은 물리 디스크가 서로 다른 USB를 2대 이상 선택해야 만들 수 있어요.',
-      'Select at least 2 USB volumes on different disks for RAID 5.'));
-  }
-  if (!chosen.length) throw new Error(t('USB를 한 대 이상 선택해 주세요.', 'Select at least one USB volume.'));
-  if (raidMode === 'raid5') {
+  if (raidMode === 'raid0') {
+    if (chosen.length < 1) {
+      throw new Error(t('RAID 0 풀은 USB를 1대 이상 선택해야 만들 수 있어요.',
+        'Select at least 1 USB volume for RAID 0.'));
+    }
+  } else {
+    if (chosen.length < 2) {
+      throw new Error(t('RAID 5 풀은 물리 디스크가 서로 다른 USB를 2대 이상 선택해야 만들 수 있어요.',
+        'Select at least 2 USB volumes on different disks for RAID 5.'));
+    }
     const disks = new Set<number>();
     for (const { disk_number } of chosen) {
       if (disk_number == null) continue;
@@ -1241,9 +1299,9 @@ export function reviewPool(values: FormData, cfg: Config, volumes: Volume[], ref
   if (cfg.pools.some(p => p.name.toLowerCase() === name.toLowerCase())) {
     throw new Error(t('이미 등록된 풀 이름이에요. 다른 이름을 입력해 주세요.', 'This pool name is already registered. Enter a different name.'));
   }
+  const { logicalTotal } = capacity(values, chosen);
   const raidLabel = raidMode === 'raid5' ? 'RAID 5' : 'RAID 0';
-  const { logicalTotal } = capacity(values, chosen, raidMode);
-  show(t('생성 내용 확인', 'Review pool setup'), `<p><strong>${html(name)} (${html(drive_letter)}:)</strong> · ${raidLabel} · ${size(logicalTotal)}</p>
+  show(t('생성 내용 확인', 'Review pool setup'), `<p><strong>${html(name)} (${html(drive_letter)}:)</strong> · ${raidLabel} · v5 · ${size(logicalTotal)}</p>
     ${mountModeField(selectedMountMode(values))}
     <p class="small muted">${networkModeNote()}</p>
     ${inspectionSummary()}
@@ -1255,7 +1313,7 @@ export function reviewPool(values: FormData, cfg: Config, volumes: Volume[], ref
       if (!reports) return;
       await runJob<Mutation>('create_pool_wizard', job_id => ({ req: {
         job_id, name, drive_letter, compression: str(values, 'compression'), cache_mode: str(values, 'cache'),
-        raid_mode: raidMode,
+        raid_mode: raidMode, format_version: 5,
         mount_mode: selectedMountMode(final),
         reserve_percent: Number(str(values, 'reserve')), usb_speed_limit_percent: Number(str(values, 'limit')),
         ram_cache_mb, cache_mb, auto_tier_enabled: cache_mb > 0 && values.has('tier'),

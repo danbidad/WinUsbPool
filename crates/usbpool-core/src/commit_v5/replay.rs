@@ -6,17 +6,37 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::codec::{self, Body, Group, Hash, Operation, Record, HEADER_LEN};
+use super::codec::{self, BlockRecord, Body, Group, Hash, Operation, Record, HEADER_LEN};
 use super::{hex, invalid, LOG_NAME};
 use crate::meta::{name_key, path_parts, FileEntry, FileTier, NodeKind};
-use crate::{PayloadMask, PoolError, PoolManifest, Result, StoredCodec};
+use crate::{PayloadMask, PoolError, PoolManifest, RaidMode, Result, StoredCodec};
 
 pub(super) const INCOMING: &str = ".wup5-incoming";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Mapping {
     pub end: u64,
-    pub group: Option<u64>,
+    pub block_id: u64,
+    pub offset_in_block: u32,
+}
+
+pub(super) type PackKey = (u16, u64);
+
+fn group_packs(group: &Group) -> impl Iterator<Item = PackKey> + '_ {
+    let parity = (group.parity_member != codec::NO_PARITY_MEMBER)
+        .then(|| (group.parity_member as u16, group.parity_pack_id()));
+    group.blocks.iter().map(|block| (block.member_id, block.pack_id)).chain(parity)
+}
+
+#[derive(Default)]
+pub(super) struct RetiredBackings {
+    pub packs: BTreeSet<PackKey>,
+}
+
+impl RetiredBackings {
+    pub fn is_empty(&self) -> bool {
+        self.packs.is_empty()
+    }
 }
 
 #[derive(Clone, Default)]
@@ -25,12 +45,32 @@ pub(super) struct View {
     children: BTreeMap<(u64, String), u64>,
     pub maps: BTreeMap<u64, BTreeMap<u64, Mapping>>,
     pub groups: BTreeMap<u64, Group>,
-    pub group_file_sizes: BTreeMap<u64, u64>,
+    pub block_slots: BTreeMap<u64, (u64, usize)>,
+    pub block_live_bytes: BTreeMap<u64, u32>,
+    pack_refs: BTreeMap<PackKey, u64>,
+    pub max_block: u64,
     pub max_node: u64,
+    pub map_revisions: BTreeMap<u64, u64>,
+    revision: u64,
     pub max_group: u64,
     pub max_generation: u64,
-    shard_ends: BTreeMap<(u64, u16), u64>,
-    parity_ends: BTreeMap<u32, u64>,
+}
+
+pub(super) struct CommitPlan {
+    pub deletes: BTreeSet<u64>,
+    pub updated_nodes: BTreeMap<u64, FileEntry>,
+    pub removed_child_keys: Vec<(u64, String)>,
+    pub added_child_keys: Vec<((u64, String), u64)>,
+    pub new_maps: BTreeMap<u64, BTreeMap<u64, Mapping>>,
+    pub added_groups: Vec<Group>,
+    pub removed_groups: Vec<u64>,
+    pub retired_packs: BTreeSet<PackKey>,
+    live_updates: BTreeMap<u64, u32>,
+    pack_ref_updates: BTreeMap<PackKey, u64>,
+    max_node: u64,
+    max_group: u64,
+    max_block: u64,
+    max_generation: u64,
 }
 
 impl View {
@@ -69,11 +109,22 @@ impl View {
         self.children.get(&(parent, name_key(name))).copied()
     }
 
+    pub fn child_by_key(&self, parent: u64, key: &str) -> Option<u64> {
+        self.children.get(&(parent, key.to_owned())).copied()
+    }
+
     pub fn has_children(&self, id: u64) -> bool {
         self.children
             .range((id, String::new())..)
             .next()
             .is_some_and(|((parent, _), _)| *parent == id)
+    }
+
+    pub fn children_of(&self, parent: u64) -> impl Iterator<Item = (&str, u64)> {
+        self.children
+            .range((parent, String::new())..)
+            .take_while(move |((p, _), _)| *p == parent)
+            .map(|((_, key), &id)| (key.as_str(), id))
     }
 
     pub fn lookup(&self, path: &str) -> Result<u64> {
@@ -111,59 +162,50 @@ impl View {
         })
     }
 
-    pub fn mapping(&self, file: u64, idx: u64) -> Option<Mapping> {
-        self.maps
-            .get(&file)?
-            .range(..=idx)
-            .next_back()
-            .map(|(_, &mapping)| mapping)
-            .filter(|mapping| idx < mapping.end)
+    pub fn extents_in(
+        &self, file: u64, start: u64, end: u64,
+    ) -> impl Iterator<Item = (u64, Mapping)> + '_ {
+        self.maps.get(&file).into_iter().flat_map(move |ranges| {
+            let first = ranges.range(..start).next_back()
+                .filter(|(_, m)| m.end > start).map_or(start, |(&offset, _)| offset);
+            ranges.range(first..end).filter(|(_, mapping)| mapping.block_id != 0)
+                .map(|(&offset, &mapping)| (offset, mapping))
+        })
     }
 
-    pub fn apply(&self, record: &Record, stripe: u64, members: usize) -> Result<Self> {
+    pub fn block(&self, id: u64) -> Option<(&Group, &BlockRecord)> {
+        let &(group, slot) = self.block_slots.get(&id)?;
+        let group = &self.groups[&group];
+        Some((group, &group.blocks[slot]))
+    }
+
+    pub fn knows_pack(&self, member: u16, id: u64) -> bool {
+        self.pack_refs.contains_key(&(member, id))
+    }
+    pub fn plan(
+        &self,
+        record: &Record,
+        stripe: u64,
+        members: usize,
+        raid_mode: RaidMode,
+    ) -> Result<CommitPlan> {
         let Body::Commit(operations) = &record.body else {
             return Err(invalid("unexpected GENESIS"));
         };
-        let mut next = self.clone();
         let incoming = self.incoming();
-        // Removing leaves cannot introduce a cycle or a duplicate name. Keep
-        // the existing tree index and release only the deleted files' groups.
-        if operations.iter().all(|op| matches!(op, Operation::Delete(_))) {
-            for op in operations {
-                let Operation::Delete(id) = op else { unreachable!() };
-                if *id == 1 || Some(*id) == incoming {
-                    return Err(invalid("cannot delete a reserved directory"));
-                }
-                let node = next.nodes.remove(id).ok_or_else(|| invalid("DELETE of unknown node"))?;
-                next.children.remove(&(node.parent_id, name_key(&node.name)));
-                if let Some(ranges) = next.maps.remove(id) {
-                    for group in ranges.values().filter_map(|mapping| mapping.group) {
-                        next.groups.remove(&group);
-                        next.group_file_sizes.remove(&group);
-                    }
-                }
-            }
-            // Validate after the whole commit so parent/child order is immaterial.
-            if operations.iter().any(|op| matches!(op, Operation::Delete(id) if next.has_children(*id))) {
-                return Err(invalid("missing parent after DELETE"));
-            }
-            next.shard_ends.retain(|(file, _), _| next.nodes.contains_key(file));
-            return Ok(next);
-        }
-        let mut nodes = BTreeSet::new();
         let mut deletes = BTreeSet::new();
+        let mut updated_nodes = BTreeMap::<u64, FileEntry>::new();
+        let mut max_node = self.max_node;
+
         for op in operations {
             match op {
                 Operation::Delete(id) => {
-                    if Some(*id) == incoming {
-                        return Err(invalid("incoming directory cannot be deleted"));
+                    if *id == 1 || Some(*id) == incoming {
+                        return Err(invalid("cannot delete a reserved directory"));
                     }
-                    next.nodes
-                        .remove(id)
-                        .ok_or_else(|| invalid("DELETE of unknown node"))?;
-                    deletes.insert(*id);
-                    next.maps.remove(id);
-                    next.shard_ends.retain(|(file, _), _| file != id);
+                    if !self.nodes.contains_key(id) || !deletes.insert(*id) {
+                        return Err(invalid("DELETE of unknown node"));
+                    }
                 }
                 Operation::Node(node) => {
                     if Some(node.id) == incoming {
@@ -171,6 +213,9 @@ impl View {
                     }
                     if deletes.contains(&node.id) {
                         return Err(invalid("NODE and DELETE share an ID"));
+                    }
+                    if updated_nodes.contains_key(&node.id) {
+                        return Err(invalid("duplicate NODE in COMMIT"));
                     }
                     if let Some(old) = self.nodes.get(&node.id) {
                         if old.kind != node.kind {
@@ -182,154 +227,98 @@ impl View {
                             ));
                         }
                     } else {
-                        if node.id <= next.max_node {
+                        if node.id <= max_node {
                             return Err(invalid("node ID reused or out of order"));
                         }
-                        next.max_node = node.id;
+                        max_node = node.id;
                     }
-                    next.nodes.insert(node.id, node.clone());
-                    nodes.insert(node.id);
+                    updated_nodes.insert(node.id, node.clone());
                 }
                 _ => {}
             }
         }
-        next.validate_tree()?;
-        let mut updates = BTreeMap::<u64, BTreeMap<u64, Mapping>>::new();
-        for op in operations {
-            match op {
-                Operation::Group(group) => {
-                    let limit = next.changed_file(group.file_id, &nodes, stripe)?;
-                    next.validate_group(group, stripe, members, limit)?;
-                    for entry in &group.stripes {
-                        add_mapping(
-                            updates.entry(group.file_id).or_default(),
-                            entry.stripe_idx,
-                            Mapping {
-                                end: codec::end(entry.stripe_idx, 1)?,
-                                group: Some(group.group_id),
-                            },
-                        )?;
-                    }
-                    let file_size = next.node(group.file_id)?.size;
-                    next.groups.insert(group.group_id, group.clone());
-                    next.group_file_sizes.insert(group.group_id, file_size);
-                }
-                Operation::Zero {
-                    file_id,
-                    first_stripe,
-                    count,
-                } => {
-                    let limit = next.changed_file(*file_id, &nodes, stripe)?;
-                    let end = codec::end(*first_stripe, *count)?;
-                    if end > limit {
-                        return Err(invalid("ZERO exceeds EOF"));
-                    }
-                    add_mapping(
-                        updates.entry(*file_id).or_default(),
-                        *first_stripe,
-                        Mapping { end, group: None },
-                    )?;
-                }
-                _ => {}
-            }
-        }
-        for id in nodes {
-            let node = next.node(id)?;
-            if node.kind == NodeKind::Directory {
-                continue;
-            }
-            let limit = node.size.div_ceil(stripe);
-            let prior_size = self.nodes.get(&id).map_or(0, |old| old.size);
-            if node.size < prior_size && node.size % stripe != 0 {
-                let last = limit - 1;
-                if self.mapping(id, last).is_some_and(|m| m.group.is_some())
-                    && !updates.get(&id).is_some_and(|ranges| {
-                        ranges
-                            .range(..=last)
-                            .next_back()
-                            .is_some_and(|(_, m)| m.end > last)
-                    })
-                {
-                    return Err(invalid("partial truncate must replace the final stripe"));
-                }
-            }
-            let ranges = next.maps.entry(id).or_default();
-            if let Some(changes) = updates.remove(&id) {
-                for (start, mapping) in changes {
-                    overlay(ranges, start, mapping);
-                }
-            }
-            drop(ranges.split_off(&limit));
-            if let Some(mut entry) = ranges.last_entry() {
-                let last = entry.get_mut();
-                last.end = last.end.min(limit);
-            }
-            let mut position = 0;
-            for (&start, range) in ranges.iter() {
-                if start != position {
-                    return Err(invalid("gap in logical stripe coverage"));
-                }
-                position = range.end;
-            }
-            if position != limit {
-                return Err(invalid("missing stripe coverage at EOF"));
-            }
-            if limit == 0 {
-                next.maps.remove(&id);
-            }
-        }
-        let live_groups: BTreeSet<_> = next
-            .maps
-            .values()
-            .flat_map(|m| m.values().filter_map(|m| m.group))
-            .collect();
-        next.groups.retain(|id, _| live_groups.contains(id));
-        next.group_file_sizes
-            .retain(|id, _| live_groups.contains(id));
-        Ok(next)
-    }
 
-    fn changed_file(&self, id: u64, nodes: &BTreeSet<u64>, stripe: u64) -> Result<u64> {
-        let node = self.node(id)?;
-        if !nodes.contains(&id) || node.kind != NodeKind::File {
-            return Err(invalid("mapping change requires a file NODE"));
-        }
-        Ok(node.size.div_ceil(stripe))
-    }
+        // Incremental tree validation: O(changed ops * depth) instead of O(total nodes).
+        let effective_node = |id: u64| -> Option<&FileEntry> {
+            if deletes.contains(&id) {
+                None
+            } else {
+                updated_nodes.get(&id).or_else(|| self.nodes.get(&id))
+            }
+        };
 
-    fn validate_tree(&mut self) -> Result<()> {
-        self.children.clear();
-        for (&id, node) in self.nodes.range(2..) {
-            if self.node(node.parent_id)?.kind != NodeKind::Directory
+        let mut removed_child_keys = Vec::new();
+        let mut removed_child_set = BTreeSet::new();
+        for &id in deletes.iter().chain(updated_nodes.keys()) {
+            if let Some(old) = self.nodes.get(&id) {
+                let key = (old.parent_id, name_key(&old.name));
+                removed_child_set.insert(key.clone());
+                removed_child_keys.push(key);
+            }
+        }
+
+        let mut added_child_map = BTreeMap::<(u64, String), u64>::new();
+        for (&id, node) in &updated_nodes {
+            let parent = effective_node(node.parent_id)
+                .ok_or_else(|| invalid("invalid directory or parent"))?;
+            if parent.kind != NodeKind::Directory
                 || (node.kind == NodeKind::Directory && node.size != 0)
             {
                 return Err(invalid("invalid directory or parent"));
             }
-            if self
-                .children
-                .insert((node.parent_id, name_key(&node.name)), id)
-                .is_some()
-            {
+            let key = (node.parent_id, name_key(&node.name));
+            if added_child_map.insert(key.clone(), id).is_some() {
+                return Err(invalid("duplicate sibling name"));
+            }
+            if !removed_child_set.contains(&key) && self.children.contains_key(&key) {
                 return Err(invalid("duplicate sibling name"));
             }
         }
-        let mut checked = BTreeSet::from([1]);
-        for &id in self.nodes.keys() {
-            let mut pending = BTreeSet::new();
-            let mut ancestor = id;
-            while !checked.contains(&ancestor) {
-                if !pending.insert(ancestor) {
-                    return Err(invalid("parent cycle"));
-                }
-                ancestor = self.node(ancestor)?.parent_id;
+
+        // Ensure no deleted directory retains any surviving child.
+        for &id in &deletes {
+            let has_surviving_old = self
+                .children
+                .range((id, String::new())..)
+                .take_while(|((p, _), _)| *p == id)
+                .any(|(key, _)| !removed_child_set.contains(key));
+            if has_surviving_old {
+                return Err(invalid("missing parent after DELETE"));
             }
-            checked.append(&mut pending);
         }
-        if let Some(id) = self.incoming() {
-            if self.node(id)?.kind != NodeKind::Directory {
+
+        // Ensure no parent cycle was introduced by updated/new nodes.
+        if !updated_nodes.is_empty() {
+            let mut checked = BTreeSet::from([1u64]);
+            for &id in updated_nodes.keys() {
+                let mut pending = BTreeSet::new();
+                let mut ancestor = id;
+                while !checked.contains(&ancestor) {
+                    if !pending.insert(ancestor) {
+                        return Err(invalid("parent cycle"));
+                    }
+                    ancestor = effective_node(ancestor)
+                        .ok_or_else(|| invalid("missing parent"))?
+                        .parent_id;
+                }
+                checked.append(&mut pending);
+            }
+        }
+
+        // Validate incoming directory invariants if present or newly created.
+        let incoming_key = (1u64, name_key(INCOMING));
+        let effective_incoming = added_child_map.get(&incoming_key).copied().or_else(|| {
+            (!removed_child_set.contains(&incoming_key))
+                .then(|| self.incoming())
+                .flatten()
+        });
+        if let Some(inc_id) = effective_incoming {
+            let inc_node =
+                effective_node(inc_id).ok_or_else(|| invalid("invalid incoming directory"))?;
+            if inc_node.kind != NodeKind::Directory {
                 return Err(invalid("invalid incoming directory"));
             }
-            for node in self.nodes.values().filter(|n| n.parent_id == id) {
+            for node in updated_nodes.values().filter(|n| n.parent_id == inc_id) {
                 let valid_name = node.name.len() == 32
                     && node
                         .name
@@ -344,108 +333,234 @@ impl View {
                 }
             }
         }
-        Ok(())
-    }
 
-    fn validate_group(
-        &mut self,
-        group: &Group,
-        stripe: u64,
-        members: usize,
-        limit: u64,
-    ) -> Result<()> {
-        if group.group_id <= self.max_group
-            || group.parity_member as usize >= members
-            || group.stripes.is_empty()
-            || group.stripes.len() >= members
-        {
-            return Err(invalid("invalid RAID5 group geometry or ID"));
+        let mut added_groups = Vec::new();
+        let mut new_blocks = BTreeMap::new();
+        let mut max_group = self.max_group;
+        let mut max_block = self.max_block;
+        let mut max_generation = self.max_generation;
+        for op in operations {
+            let Operation::Group(group) = op else { continue };
+            let is_raid0 = raid_mode == RaidMode::Raid0;
+            if group.group_id <= max_group || group.blocks.is_empty() {
+                return Err(invalid("invalid GROUP ID or empty GROUP"));
+            }
+            let mut members_used = BTreeSet::new();
+            if is_raid0 {
+                if group.parity_member != codec::NO_PARITY_MEMBER
+                    || group.parity_offset != 0
+                    || group.parity_codec != StoredCodec::Raw
+                    || group.parity_stored_len != 0
+                    || group.parity_frame_hash != [0; 32]
+                {
+                    return Err(invalid("invalid RAID0 GROUP parity"));
+                }
+            } else {
+                if group.parity_member as usize >= members
+                    || u64::from(group.parity_stored_len) > stripe
+                    || (group.parity_codec != StoredCodec::Raw && group.parity_stored_len == 0)
+                {
+                    return Err(invalid("invalid RAID5 GROUP parity"));
+                }
+                members_used.insert(group.parity_member);
+            }
+            let group_pack = group.blocks[0].pack_id;
+            for block in &group.blocks {
+                if block.block_id <= max_block
+                    || block.pack_id == 0
+                    || block.pack_id != group_pack
+                    || block.payload_offset < crate::shard_frame::STRIPE_HEADER_LEN as u64
+                    || usize::from(block.member_id) >= members
+                    || !members_used.insert(u32::from(block.member_id))
+                    || u64::from(block.valid_len) > stripe
+                    || block.stored_len > block.valid_len
+                    || (block.codec == StoredCodec::Raw && block.stored_len != block.valid_len)
+                {
+                    return Err(invalid("invalid GROUP block placement, ID, or length"));
+                }
+                max_block = block.block_id;
+                max_generation = max_generation.max(block.write_gen);
+                new_blocks.insert(block.block_id, (group.group_id, block.valid_len));
+            }
+            max_group = group.group_id;
+            added_groups.push(group.clone());
         }
-        let mut used = BTreeSet::from([group.parity_member]);
-        for entry in &group.stripes {
-            let len = u64::from(entry.stored_len);
-            let header = entry.payload_offset - crate::shard_frame::STRIPE_HEADER_LEN as u64;
-            let previous = self
-                .shard_ends
-                .entry((group.file_id, entry.member_id))
-                .or_default();
-            if usize::from(entry.member_id) >= members
-                || !used.insert(u32::from(entry.member_id))
-                || entry.stripe_idx >= limit
-                || header < *previous
-                || len > stripe
-                || (len == stripe) != (entry.codec == StoredCodec::Raw)
+
+        let mut new_maps = BTreeMap::new();
+        let mut replace_ends = BTreeMap::new();
+        for op in operations {
+            let Operation::SetExtents { file_id, range_start, range_end, extents } = op else {
+                continue;
+            };
+            let node = effective_node(*file_id).filter(|node| node.kind == NodeKind::File)
+                .ok_or_else(|| invalid("SET_EXTENTS requires a file"))?;
+            let prior_size = self.nodes.get(file_id).map_or(0, |old| old.size);
+            if *range_end > node.size.max(prior_size)
+                || replace_ends.insert(*file_id, *range_end).is_some_and(|end| end > *range_start)
             {
-                return Err(invalid("invalid GROUP stripe placement or length"));
+                return Err(invalid("overlapping SET_EXTENTS or range exceeds EOF"));
             }
-            *previous = codec::end(entry.payload_offset, len)?;
-            self.max_generation = self.max_generation.max(entry.write_gen);
+            let ranges = new_maps.entry(*file_id).or_insert_with(|| {
+                self.maps.get(file_id).cloned().unwrap_or_default()
+            });
+            clear_range(ranges, *range_start, *range_end);
+            for extent in extents {
+                let extent_end = codec::end(extent.file_offset, extent.len)?;
+                if extent_end > node.size {
+                    return Err(invalid("SET_EXTENTS exceeds file bounds"));
+                }
+                if extent.block_id != 0 {
+                    let valid_len = new_blocks.get(&extent.block_id).map(|&(_, len)| len)
+                        .or_else(|| self.block(extent.block_id).map(|(_, block)| block.valid_len))
+                        .ok_or_else(|| invalid("SET_EXTENTS references an unknown block"))?;
+                    if codec::end(u64::from(extent.offset_in_block), extent.len)? > u64::from(valid_len) {
+                        return Err(invalid("SET_EXTENTS exceeds block bounds"));
+                    }
+                }
+                ranges.insert(extent.file_offset, Mapping {
+                    end: extent_end,
+                    block_id: extent.block_id,
+                    offset_in_block: extent.offset_in_block,
+                });
+            }
         }
-        let previous = self.parity_ends.entry(group.parity_member).or_default();
-        if group.parity_offset < *previous {
-            return Err(invalid("overlapping parity frames"));
+        for (&file, node) in &updated_nodes {
+            if self.nodes.get(&file).is_some_and(|old| node.size < old.size)
+                && self.maps.contains_key(&file)
+            {
+                let ranges = new_maps.entry(file).or_insert_with(|| self.maps[&file].clone());
+                clear_range(ranges, node.size, codec::MAX_SQL);
+            }
         }
-        *previous = codec::end(
-            group.parity_offset,
-            stripe + crate::parity::HEADER_LEN as u64,
-        )?;
-        self.max_group = group.group_id;
-        Ok(())
+        for &file in &deletes {
+            if self.maps.contains_key(&file) {
+                new_maps.insert(file, BTreeMap::new());
+            }
+        }
+
+        let mut live_deltas = BTreeMap::<u64, i64>::new();
+        for (&file, ranges) in &new_maps {
+            for (&start, extent) in self.maps.get(&file).into_iter().flatten() {
+                if extent.block_id != 0 {
+                    *live_deltas.entry(extent.block_id).or_default() -= (extent.end - start) as i64;
+                }
+            }
+            for (&start, extent) in ranges {
+                if extent.block_id != 0 {
+                    *live_deltas.entry(extent.block_id).or_default() += (extent.end - start) as i64;
+                }
+            }
+        }
+        let mut live_updates = BTreeMap::new();
+        let mut candidates = BTreeSet::new();
+        for (block, delta) in live_deltas {
+            let prior = self.block_live_bytes.get(&block).copied().unwrap_or(0);
+            let next = i64::from(prior) + delta;
+            let (group, capacity) = new_blocks.get(&block).copied()
+                .or_else(|| self.block(block).map(|(g, b)| (g.group_id, b.valid_len)))
+                .ok_or_else(|| invalid("missing block for extent"))?;
+            if !(0..=i64::from(capacity)).contains(&next) {
+                return Err(invalid("invalid block live bytes"));
+            }
+            live_updates.insert(block, next as u32);
+            if next == 0 {
+                candidates.insert(group);
+            }
+        }
+        let is_dead = |group: &Group| group.blocks.iter().all(|block| {
+            live_updates.get(&block.block_id)
+                .or_else(|| self.block_live_bytes.get(&block.block_id))
+                .copied().unwrap_or(0) == 0
+        });
+        let dead = added_groups.iter().filter(|g| is_dead(g)).chain(
+            candidates.iter().filter_map(|id| self.groups.get(id)).filter(|g| is_dead(g)),
+        );
+        let mut pack_ref_updates = BTreeMap::new();
+        for pack in added_groups.iter().flat_map(group_packs) {
+            *pack_ref_updates.entry(pack)
+                .or_insert_with(|| self.pack_refs.get(&pack).copied().unwrap_or(0)) += 1;
+        }
+        let mut removed_groups = Vec::new();
+        for group in dead {
+            removed_groups.push(group.group_id);
+            for pack in group_packs(group) {
+                *pack_ref_updates.entry(pack).or_insert_with(|| self.pack_refs[&pack]) -= 1;
+            }
+        }
+        let retired_packs = pack_ref_updates.iter()
+            .filter_map(|(&pack, &refs)| (refs == 0).then_some(pack))
+            .collect();
+        Ok(CommitPlan {
+            deletes, updated_nodes, removed_child_keys,
+            added_child_keys: added_child_map.into_iter().collect(),
+            new_maps, added_groups, removed_groups, retired_packs, live_updates, pack_ref_updates,
+            max_node, max_group, max_block, max_generation,
+        })
+    }
+
+    pub fn apply_plan(&mut self, plan: CommitPlan) {
+        for key in plan.removed_child_keys {
+            self.children.remove(&key);
+        }
+        for id in plan.deletes {
+            self.nodes.remove(&id);
+        }
+        self.nodes.extend(plan.updated_nodes);
+        self.children.extend(plan.added_child_keys);
+        self.revision += 1;
+        for (id, map) in plan.new_maps {
+            if map.is_empty() {
+                self.maps.remove(&id);
+                self.map_revisions.remove(&id);
+            } else {
+                self.maps.insert(id, map);
+                self.map_revisions.insert(id, self.revision);
+            }
+        }
+        for group in plan.added_groups {
+            for (slot, block) in group.blocks.iter().enumerate() {
+                self.block_slots.insert(block.block_id, (group.group_id, slot));
+                self.block_live_bytes.insert(block.block_id, 0);
+            }
+            self.groups.insert(group.group_id, group);
+        }
+        self.block_live_bytes.extend(plan.live_updates);
+        for group in plan.removed_groups {
+            for block in self.groups.remove(&group).expect("planned retired group").blocks {
+                self.block_slots.remove(&block.block_id);
+                self.block_live_bytes.remove(&block.block_id);
+            }
+        }
+        for (pack, refs) in plan.pack_ref_updates {
+            if refs == 0 {
+                self.pack_refs.remove(&pack);
+            } else {
+                self.pack_refs.insert(pack, refs);
+            }
+        }
+        self.max_node = plan.max_node;
+        self.max_group = plan.max_group;
+        self.max_block = plan.max_block;
+        self.max_generation = plan.max_generation;
     }
 }
 
-fn add_mapping(ranges: &mut BTreeMap<u64, Mapping>, start: u64, mapping: Mapping) -> Result<()> {
-    if ranges
-        .range(..mapping.end)
-        .next_back()
-        .is_some_and(|(_, old)| old.end > start)
-    {
-        return Err(invalid("overlapping mappings in COMMIT"));
-    }
-    ranges.insert(start, mapping);
-    Ok(())
-}
-
-fn overlay(ranges: &mut BTreeMap<u64, Mapping>, start: u64, mapping: Mapping) {
-    if let Some((_, old)) = ranges.range_mut(..start).next_back() {
-        if old.end > start {
-            let remainder = *old;
-            old.end = start;
-            if remainder.end > mapping.end {
-                ranges.insert(mapping.end, remainder);
-            }
+fn clear_range(ranges: &mut BTreeMap<u64, Mapping>, start: u64, end: u64) {
+    let first = ranges.range(..start).next_back()
+        .filter(|(_, extent)| extent.end > start).map_or(start, |(&offset, _)| offset);
+    let covered: Vec<_> = ranges.range(first..end).map(|(&offset, &extent)| (offset, extent)).collect();
+    for (offset, extent) in covered {
+        ranges.remove(&offset);
+        if offset < start {
+            ranges.insert(offset, Mapping { end: start, ..extent });
         }
-    }
-    let covered: Vec<_> = ranges
-        .range(start..mapping.end)
-        .map(|(&start, &old)| (start, old))
-        .collect();
-    for (key, old) in covered {
-        ranges.remove(&key);
-        if old.end > mapping.end {
-            ranges.insert(mapping.end, old);
+        if extent.end > end {
+            ranges.insert(end, Mapping {
+                offset_in_block: if extent.block_id == 0 { 0 }
+                    else { extent.offset_in_block + (end - offset) as u32 },
+                ..extent
+            });
         }
-    }
-    if mapping.group.is_none() {
-        let right = ranges
-            .get(&mapping.end)
-            .copied()
-            .filter(|m| m.group.is_none());
-        let end = if let Some(right) = right {
-            ranges.remove(&mapping.end);
-            right.end
-        } else {
-            mapping.end
-        };
-        if let Some((_, left)) = ranges.range_mut(..start).next_back() {
-            if left.end == start && left.group.is_none() {
-                left.end = end;
-                return;
-            }
-        }
-        ranges.insert(start, Mapping { end, group: None });
-    } else {
-        ranges.insert(start, mapping);
     }
 }
 
@@ -481,6 +596,8 @@ impl Replica {
 }
 
 pub(super) struct Scan {
+    pub head_deletes: BTreeSet<u64>,
+    pub retired: RetiredBackings,
     pub replicas: [Replica; 2],
     pub selected: usize,
     pub view: View,
@@ -635,10 +752,21 @@ pub(super) fn scan_v5(
         .copied()
         .filter(|id| !roots.contains_key(id))
         .collect();
-    let mut replicas = [
-        scan_replica(roots.get(&0), manifest, pool, mask)?,
-        scan_replica(roots.get(&1), manifest, pool, mask)?,
-    ];
+    let mut replicas = if members.len() <= 1 {
+        let r0 = scan_replica(roots.get(&0), manifest, pool, mask)?;
+        let r1 = Replica {
+            path: r0.path.clone(),
+            status: r0.status.clone(),
+            records: r0.records.clone(),
+            len: r0.len,
+        };
+        [r0, r1]
+    } else {
+        [
+            scan_replica(roots.get(&0), manifest, pool, mask)?,
+            scan_replica(roots.get(&1), manifest, pool, mask)?,
+        ]
+    };
     let [a, b] = &replicas;
     for (left, right) in a.records.iter().zip(&b.records) {
         if left != right {
@@ -703,14 +831,34 @@ pub(super) fn scan_v5(
     if shorter.status == ReplicaStatus::Clean && shorter.end() < selected_end {
         shorter.status = ReplicaStatus::Prefix;
     }
+    let mut retired = RetiredBackings::default();
+    let mut head_deletes = BTreeSet::new();
     let mut view = View::root(manifest)?;
     let source = &replicas[selected];
     let mut file = File::open(&source.path)?;
     for &index in source.records.iter().skip(1) {
         let record = read_record(&mut file, index, mask)?;
-        view = view.apply(&record, manifest.stripe_size as u64, members.len())?;
+        let plan = view.plan(
+            &record,
+            manifest.stripe_size as u64,
+            members.len(),
+            manifest.raid_mode,
+        )?;
+        if let Body::Commit(ops) = &record.body {
+            if Some(&index) == source.records.last() {
+                head_deletes.extend(ops.iter().filter_map(|op| match op {
+                    Operation::Delete(id) => Some(*id),
+                    _ => None,
+                }));
+            }
+        }
+        retired.packs.extend(plan.retired_packs.iter().copied());
+        view.apply_plan(plan);
     }
+    retired.packs.retain(|&(member, pack)| !view.knows_pack(member, pack));
     Ok(Scan {
+        head_deletes,
+        retired,
         replicas,
         selected,
         view,

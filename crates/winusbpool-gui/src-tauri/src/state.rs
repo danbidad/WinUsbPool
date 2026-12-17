@@ -18,6 +18,7 @@ use usbpool_win::hotplug::{HotplugEvent, HotplugWatcher};
 
 use crate::{
     autoplay::{AutoPlayGuard, AutoPlaySuppressor},
+    benchmark::VolumeBenchmarkResult,
     commands,
     config::{GuiConfig, RegisteredPool},
     fallible,
@@ -57,6 +58,31 @@ pub struct ActiveMount {
     pub core_fault_dumped: bool,
 }
 
+pub fn request_io_flight_dump(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mounts: Vec<_> = state.mounts.lock_recover().iter()
+            .map(|(id, active)| (id.clone(), Arc::clone(&active.engine)))
+            .collect();
+        if mounts.is_empty() {
+            crate::diagnostics::log("io_flight_dump", format_args!("manual dump skipped: no mounted pools"));
+            log(&app, Level::Info, t("마운트된 풀이 없어 I/O 상세 로그를 덤프하지 않았어요.", "No mounted pools to dump I/O flight logs."));
+            return;
+        }
+        for (pool_id, engine) in mounts {
+            let name = state.pool(&pool_id).map_or_else(|_| pool_id.clone(), |p| p.name);
+            let snapshot = engine.io_flight_snapshot().format_text();
+            if let Some(path) = dump_io_flight_log(&app, &name, &snapshot) {
+                crate::diagnostics::log("io_flight_dump", format_args!("pool={pool_id} path={}", path.display()));
+                log(&app, Level::Info, format!("{name} · I/O 상세 로그 수동 저장: {}", path.display()));
+            } else {
+                crate::diagnostics::log("io_flight_dump", format_args!("pool={pool_id} failed to write io-flight log"));
+            }
+        }
+    });
+}
+
 pub struct AppState {
     config: Mutex<GuiConfig>,
     config_path: PathBuf,
@@ -71,6 +97,25 @@ pub struct AppState {
     pub autoplay: AutoPlaySuppressor,
     pub logs: Mutex<VecDeque<LogEntry>>,
     jobs: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
+    benchmark_run: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    pub(crate) benchmark_results: Mutex<BTreeMap<String, VolumeBenchmarkResult>>,
+}
+
+pub(crate) struct BenchmarkRun {
+    slot: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl BenchmarkRun {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for BenchmarkRun {
+    fn drop(&mut self) {
+        *self.slot.lock_recover() = None;
+    }
 }
 
 pub struct OperationGuard<'a> {
@@ -124,11 +169,48 @@ impl AppState {
             autoplay: AutoPlaySuppressor::new(),
             logs: Mutex::default(),
             jobs: Mutex::default(),
+            benchmark_run: Arc::default(),
+            benchmark_results: Mutex::default(),
         }
     }
 
     pub fn config(&self) -> GuiConfig {
         self.config.lock_recover().clone()
+    }
+
+    pub(crate) fn begin_benchmark(&self) -> Result<BenchmarkRun> {
+        let mut slot = self.benchmark_run.lock_recover();
+        self.ensure_not_exiting()?;
+        if slot.is_some() {
+            return Err(t("벤치마크가 이미 실행 중이에요.", "A benchmark is already running.")
+                .into_owned());
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        *slot = Some(Arc::clone(&cancel));
+        Ok(BenchmarkRun {
+            slot: Arc::clone(&self.benchmark_run),
+            cancel,
+        })
+    }
+
+    pub(crate) fn cancel_benchmark(&self) {
+        if let Some(cancel) = self.benchmark_run.lock_recover().as_ref() {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn mounted_benchmark_volumes(&self) -> BTreeSet<String> {
+        let roots: Vec<_> = self
+            .mounts
+            .lock_recover()
+            .values()
+            .flat_map(|mount| mount.engine.member_roots_with_ids())
+            .map(|(_, root)| root)
+            .collect();
+        roots
+            .into_iter()
+            .filter_map(|root| usbpool_core::device_id::probe_member_identity(&root).volume_id)
+            .collect()
     }
 
     pub fn update_config(&self, update: impl FnOnce(&mut GuiConfig)) -> Result<GuiConfig> {

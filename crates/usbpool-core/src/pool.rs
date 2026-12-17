@@ -1386,7 +1386,6 @@ impl LegacyPoolEngine {
             if opts.force {
                 return Err(PoolError::UnsupportedV5Operation("force-initialize v5 over an existing pool"));
             }
-            opts.auto_tier.enabled = false;
         }
         let requested_replication = opts.pack_replication;
         if !(MIN_PACK_REPLICATION..=MAX_PACK_REPLICATION).contains(&requested_replication) {

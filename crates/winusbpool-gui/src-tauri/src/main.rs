@@ -4,6 +4,7 @@
 #[path = "../build_date.rs"]
 mod build_date;
 mod autoplay;
+mod benchmark;
 mod clock;
 mod commands;
 mod config;
@@ -16,7 +17,7 @@ mod tray;
 mod updater;
 
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::PathBuf,
     sync::{atomic::Ordering, mpsc},
     thread,
@@ -31,6 +32,36 @@ use crate::{
 };
 
 type Result<T> = std::result::Result<T, String>;
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExternalAction {
+    DumpIoFlight,
+    SafeExit,
+}
+
+fn parse_external_action<S: AsRef<OsStr>>(args: &[S]) -> Option<ExternalAction> {
+    args.iter().find_map(|arg| match arg.as_ref().to_str() {
+        Some("--dump-io-flight" | "--dump-flight") => Some(ExternalAction::DumpIoFlight),
+        Some("--safe-exit" | "--graceful-exit") => Some(ExternalAction::SafeExit),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod external_action_tests {
+    use super::*;
+
+    #[test]
+    fn parses_external_actions() {
+        for flag in ["--dump-io-flight", "--dump-flight"] {
+            assert_eq!(parse_external_action(&["winusbpool.exe", flag]), Some(ExternalAction::DumpIoFlight));
+        }
+        for flag in ["--safe-exit", "--graceful-exit"] {
+            assert_eq!(parse_external_action(&[flag]), Some(ExternalAction::SafeExit));
+        }
+        assert_eq!(parse_external_action(&["winusbpool.exe", "--minimized", "other"]), None);
+    }
+}
 
 fn fallible<T>(result: std::result::Result<T, impl std::fmt::Display>) -> Result<T> {
     result.map_err(|error| error.to_string())
@@ -80,14 +111,26 @@ fn main() -> std::process::ExitCode {
 
     diagnostics::install_panic_hook();
     let minimized = args.iter().any(|arg| arg == "--minimized");
+    let external_action = parse_external_action(&args);
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            if !args.iter().any(|arg| arg == "--minimized") {
-                tray::show_window(app);
+            match parse_external_action(&args) {
+                Some(ExternalAction::DumpIoFlight) => state::request_io_flight_dump(app),
+                Some(ExternalAction::SafeExit) => {
+                    diagnostics::log("external_control", format_args!("safe-exit requested"));
+                    tray::request_exit(app);
+                }
+                None if !args.iter().any(|arg| arg == "--minimized") => tray::show_window(app),
+                None => {}
             }
         }))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
+            if let Some(action) = external_action {
+                diagnostics::log("external_control", format_args!("ignored {:?}: no running instance", action));
+                app.handle().exit(0);
+                return Ok(());
+            }
             let state = state::AppState::load().map_err(std::io::Error::other)?;
             set_language(resolved_language(&state.config().language));
             app.manage(state);
@@ -170,6 +213,9 @@ fn main() -> std::process::ExitCode {
             commands::get_available_drive_letters,
             commands::open_in_explorer,
             commands::list_volumes,
+            commands::benchmark_volumes,
+            commands::cancel_volume_benchmark,
+            commands::list_volume_benchmarks,
             commands::reset_volume_assignment,
             commands::inspect_volume_data,
             commands::cleanup_orphan_usbpool_dir,
@@ -193,6 +239,9 @@ fn main() -> std::process::ExitCode {
             commands::add_pool_member,
             commands::remove_pool_member,
             commands::rebalance_pool,
+            commands::v5_maintenance_participants,
+            commands::resume_pool_maintenance,
+            commands::import_verified_file,
             commands::verify_pool,
             commands::cancel_job,
             commands::inspect_protection,
@@ -207,9 +256,8 @@ fn main() -> std::process::ExitCode {
         Ok(app) => {
             app.run(|app, event| {
                 let exit_ready = || {
-                    app.state::<state::AppState>()
-                        .exit_ready
-                        .load(Ordering::Acquire)
+                    app.try_state::<state::AppState>()
+                        .map_or(true, |state| state.exit_ready.load(Ordering::Acquire))
                 };
                 match event {
                     RunEvent::ExitRequested { api, .. } if !exit_ready() => {

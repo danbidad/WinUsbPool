@@ -1,5 +1,4 @@
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -39,25 +38,9 @@ pub(crate) fn import_verified(
     target: &str,
     replace: bool,
 ) -> Result<()> {
-    let mut source = stable_source(source)?;
-    if !source.metadata()?.is_file() {
-        return Err(PoolError::IsADirectory.into());
+    if PoolEngine::member_format(disks)? != PoolFormat::V5 {
+        return Err(PoolError::UnsupportedFormat("verified import requires v5".into()).into());
     }
-    let mut hash = Sha256::new();
-    let mut length = 0u64;
-    let mut buf = vec![0; BUFFER];
-    loop {
-        let count = source.read(&mut buf)?;
-        if count == 0 {
-            break;
-        }
-        length = length
-            .checked_add(count as u64)
-            .ok_or_else(|| io::Error::other("source length overflow"))?;
-        hash.update(&buf[..count]);
-    }
-    let expected: [u8; 32] = hash.finalize().into();
-    source.seek(SeekFrom::Start(0))?;
     let pool = PoolEngine::open_with_options(
         disks,
         PoolOpenOptions {
@@ -65,60 +48,16 @@ pub(crate) fn import_verified(
             ..Default::default()
         },
     )?;
-    let handle = pool.begin_import(target, length, expected, replace)?;
-    let result = (|| -> Result<FileEntry> {
-        loop {
-            let count = source.read(&mut buf)?;
-            if count == 0 {
-                break;
-            }
-            pool.append_import(handle, &buf[..count])?;
-        }
-        Ok(pool.finish_import(handle)?)
-    })();
-    if let Err(error) = result {
-        if !matches!(
-            error.downcast_ref::<PoolError>(),
-            Some(PoolError::OutcomeUnknown { .. })
-        ) {
-            if let Err(cleanup) = pool.abort_import(handle) {
-                return Err(io::Error::other(format!("{error}; import cleanup: {cleanup}")).into());
-            }
-        }
-        return Err(error);
-    }
+    let (entry, expected) = pool.import_verified_file(source, target, replace, |_, _| Ok(()))?;
     let report = pool.v5_report(false)?;
     println!(
-        "Imported {length} bytes into {target} (SHA-256 {}, head {})",
+        "Imported {} bytes into {target} (SHA-256 {}, head {})",
+        entry.size,
         hex(expected),
         report.head_seq
     );
     pool.shutdown()?;
     Ok(())
-}
-
-#[cfg(windows)]
-fn stable_source(path: &Path) -> io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_SHARE_READ: u32 = 1;
-    OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .open(path)
-        .map_err(|err| {
-            io::Error::new(
-                err.kind(),
-                format!("cannot acquire source handle excluding writers and deletion: {err}"),
-            )
-        })
-}
-
-#[cfg(not(windows))]
-fn stable_source(_path: &Path) -> io::Result<File> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "this platform cannot exclude other writers to the source file",
-    ))
 }
 
 pub(crate) fn migrate(

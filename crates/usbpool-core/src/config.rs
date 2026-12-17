@@ -280,10 +280,11 @@ pub struct PoolOpenOptions {
     pub auto_tier_enabled_override: Option<bool>,
     /// Use measured write throughput for placement. Defaults to false.
     pub throughput_placement: Option<bool>,
-    /// Acknowledge v4 WriteBack deletions after local commit, before USB replication.
+    /// Acknowledge WriteBack deletions after local commit, before USB replication.
     pub batch_file_deletes: bool,
-    /// For batched v4 WriteBack deletes only. Commit each intent to the WAL,
-    /// but wait for stable local storage once per batch, before USB publication.
+    /// Group local WAL synchronization for v4 batched WriteBack deletes.
+    /// V5 WriteBack commits each intent immediately with WAL synchronous=NORMAL
+    /// and synchronizes at explicit flush, drain, shutdown, or pending publication.
     pub group_delete_sync: bool,
     #[doc(hidden)]
     pub member_io_timeout_override: Option<Duration>,
@@ -469,8 +470,12 @@ pub(crate) fn validate_manifest_set(manifests: &[PoolManifest], partial: bool) -
 }
 
 pub(crate) fn validate_v5_geometry(disks: usize, stripe_size: usize, mode: RaidMode) -> Result<()> {
-    if mode != RaidMode::Raid5 || !(2..=256).contains(&disks) || stripe_size > 16 * 1024 * 1024 {
-        return Err(PoolError::InvalidConfig("invalid v5 RAID5 geometry".into()));
+    let min_disks = match mode {
+        RaidMode::Raid5 => 2,
+        RaidMode::Raid0 => 1,
+    };
+    if !(min_disks..=256).contains(&disks) || stripe_size > 16 * 1024 * 1024 {
+        return Err(PoolError::InvalidConfig("invalid v5 geometry".into()));
     }
     validate_geometry(disks, stripe_size, mode)
 }

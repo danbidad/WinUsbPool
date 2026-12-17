@@ -114,15 +114,15 @@ fn unpublished_frames_and_torn_log_keep_a_then_one_missing_member_keeps_b() {
         let first = ops
             .iter()
             .find_map(|op| match op {
-                Operation::Group(group) => group.stripes.first(),
+                Operation::Group(group) => group.blocks.first(),
                 _ => None,
             })
             .unwrap();
         let member = first.member_id as usize;
         let new_frame = first.payload_offset as usize - 44;
-        let shard = usbpool_core::io::shard_path(&fixture.roots[member], id);
+        let shard = format_v5_support::pack_path(&fixture.roots[member], first.pack_id);
         let bytes = fs::read(shard).unwrap();
-        let destination = usbpool_core::io::shard_path(&a_roots[member], id);
+        let destination = format_v5_support::pack_path(&a_roots[member], first.pack_id);
         fs::create_dir_all(destination.parent().unwrap()).unwrap();
         assert_eq!(
             destination.metadata().map_or(0, |meta| meta.len()),
@@ -179,6 +179,11 @@ fn unpublished_frames_and_torn_log_keep_a_then_one_missing_member_keeps_b() {
         assert!(!repaired.is_read_only());
         assert_eq!(logs(&a_roots), a_logs);
         repaired.shutdown().unwrap();
+        // Writable recovery removes unlogged group packs. Restore the durable
+        // frames before publishing their completion on just one replica.
+        for (new, old) in fixture.roots.iter().zip(&a_roots) {
+            copy(&new.join("data"), &old.join("data"));
+        }
         append(&a_roots[0].join(LOG_NAME), record);
         verify(
             &a_roots,
@@ -253,8 +258,8 @@ fn preserves_old_xor_inputs_and_reports_latest_loss_without_fallback() {
     }
     let group = &groups[0];
     let shard1 =
-        usbpool_core::io::shard_path(&fixture.roots[group.stripes[1].member_id as usize], id);
-    set_byte(&shard1, group.stripes[1].payload_offset - 44);
+        format_v5_support::pack_path(&fixture.roots[group.blocks[1].member_id as usize], group.blocks[1].pack_id);
+    set_byte(&shard1, group.blocks[1].payload_offset - 44);
     assert_eq!(
         verify(
             &fixture.roots,
@@ -268,8 +273,8 @@ fn preserves_old_xor_inputs_and_reports_latest_loss_without_fallback() {
         1
     );
     let shard0 =
-        usbpool_core::io::shard_path(&fixture.roots[group.stripes[0].member_id as usize], id);
-    set_byte(&shard0, group.stripes[0].payload_offset - 44);
+        format_v5_support::pack_path(&fixture.roots[group.blocks[0].member_id as usize], group.blocks[0].pack_id);
+    set_byte(&shard0, group.blocks[0].payload_offset - 44);
     let report = usbpool_core::rebuild_meta_with_options(
         &fixture.roots,
         &fixture.temp.path().join("loss"),

@@ -47,10 +47,6 @@ fn discovery_and_all_legacy_mutating_paths_preserve_v5_bytes() {
         Err(PoolError::UnsupportedV5Operation(_))
     ));
     assert!(matches!(
-        pool.scrub_with_repair(true),
-        Err(PoolError::UnsupportedV5Operation(_))
-    ));
-    assert!(matches!(
         pool.shutdown_with_options(usbpool_core::ShutdownOptions {
             drain: true,
             require_usb_backup: true
@@ -69,12 +65,8 @@ fn discovery_and_all_legacy_mutating_paths_preserve_v5_bytes() {
             &fixture.meta,
             &fixture.roots,
             &fixture.temp.path().join("unused"),
-            false
+            true
         ),
-        Err(PoolError::UnsupportedV5Operation(_))
-    ));
-    assert!(matches!(
-        PoolEngine::rebalance(&fixture.meta, &fixture.roots, |_| {}),
         Err(PoolError::UnsupportedV5Operation(_))
     ));
     let found = scan_pools(&fixture.roots).unwrap();

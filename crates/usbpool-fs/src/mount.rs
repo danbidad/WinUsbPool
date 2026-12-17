@@ -4,7 +4,7 @@ use usbpool_core::{PoolEngine, ShutdownOptions, ShutdownReport};
 use winfsp::host::{DebugMode, FileSystemHost, FileSystemParams, VolumeParams};
 use winfsp::{FspError, Result};
 
-use crate::context::{UsbPoolFs, ALLOCATION_UNIT, SECTOR_SIZE};
+use crate::context::{FsTiming, UsbPoolFs, ALLOCATION_UNIT, SECTOR_SIZE};
 use crate::error::pool_error;
 use crate::time::to_filetime;
 
@@ -62,6 +62,7 @@ pub fn network_volume_prefix(volume_label: &str, pool_id: &str) -> String {
 pub struct MountedPool {
     host: Option<FileSystemHost<UsbPoolFs>>,
     pool: Arc<PoolEngine>,
+    timing: Option<Arc<FsTiming>>,
 }
 
 pub fn check_winfsp() -> Result<()> {
@@ -119,6 +120,7 @@ impl MountedPool {
             DebugMode::none()
         };
         let context = UsbPoolFs::new(Arc::clone(&pool), opts.volume_label)?;
+        let timing = context.timing.clone();
         let mut host: FileSystemHost<UsbPoolFs> = FileSystemHost::new_with_options(
             FileSystemParams::default_params_debug(volume, debug),
             context,
@@ -128,6 +130,7 @@ impl MountedPool {
         Ok(Self {
             host: Some(host),
             pool,
+            timing,
         })
     }
 
@@ -158,6 +161,9 @@ impl MountedPool {
             host.stop();
             host.unmount();
             drop(host);
+            if let Some(timing) = self.timing.take() {
+                timing.report();
+            }
             true
         } else {
             false

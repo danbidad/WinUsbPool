@@ -12,3 +12,4 @@ node_modules/
 /AGENTS.md
 /HANDOFF.md
 /MEMORY.md
+.memory/

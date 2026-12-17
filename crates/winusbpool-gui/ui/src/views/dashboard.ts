@@ -23,9 +23,10 @@ const autoMount = (pool: RegisteredPool) => pool.auto_mount
   ? `<span class="auto-pill">${t('자동 마운트', 'Auto-mount')}</span>` : '';
 
 function raidBadge(pool: RegisteredPool, detail: PoolSnapshot['detail']): string {
+  const version = detail?.format_version ? ' · v' + detail.format_version : '';
   switch (detail?.raid_mode ?? pool.raid_mode) {
-    case 'raid0': return badge('RAID 0');
-    case 'raid5': return badge('RAID 5');
+    case 'raid0': return badge('RAID 0' + version);
+    case 'raid5': return badge('RAID 5' + version);
     default: return badge(t('RAID 설정 정보 없음', 'RAID configuration unavailable'));
   }
 }
@@ -196,7 +197,7 @@ export function renderDashboard(data: Dashboard, verification?: string): string 
   const offline = status === 'offline';
   const canEditSettings = !preview && !draining && !mounting && (detail?.status === 'offline' || detail?.status === 'mounted');
   const canUnmount = !draining && !mounting && detail?.status === 'mounted';
-  const canMaintain = !preview && offline;
+  const canMaintain = !preview && offline && !detail?.maintenance_pending;
   const menuLabel = t('풀 작업 메뉴', 'Pool actions');
   const members = poolSpace(data)?.members ?? [];
   const detectedVolumes = !members.length
@@ -214,7 +215,7 @@ export function renderDashboard(data: Dashboard, verification?: string): string 
         <span class="mono small muted" data-member-capacity></span></div>
       ${missing ? badge(t('장치 누락', 'Missing device'), 'coral') : removing ? badge(t('대피 재개 가능', 'Evacuation can resume'), 'amber') :
         volume ? badge(t('연결됨', 'Connected'), 'emerald') : badge(t('연결 확인', 'Check connection'), 'amber')}
-      ${members.length > 1 ? button(removing ? t('대피 계속', 'Resume evacuation') : t('멤버 제거', 'Remove member'),
+      ${members.length > (detail?.raid_mode === 'raid5' ? 2 : 1) ? button(removing ? t('대피 계속', 'Resume evacuation') : t('멤버 제거', 'Remove member'),
         'remove', String(member.member_id), 'mini danger', !canMaintain) : ''}
     </div></li>`;
   }).join('');
@@ -223,11 +224,15 @@ export function renderDashboard(data: Dashboard, verification?: string): string 
     <div><strong>${html(volumeName(volume))}</strong>
       <span class="path muted">${html(volumePaths(volume).join(' · ') || volume.volume_guid)}</span></div>
     ${badge(t('연결됨', 'Connected'), 'emerald')}
+    ${button(t('멤버 제거', 'Remove member'), 'remove', String(volume.pool_membership?.member_id), 'mini danger',
+      preview || detail?.status !== 'offline')}
   </div></li>`).join('');
   const reason = preview ? t('장치 작업은 데스크톱 앱에서 실행하세요.', 'Run device operations in the desktop app.') :
     draining ? t('안전 언마운트가 진행 중입니다.', 'Safe unmount is in progress.') :
     mounting ? t('풀을 마운트하고 있어요.', 'Mounting pool.') :
     mounted ? t('멤버를 변경하거나 검사하려면 먼저 안전 언마운트하세요.', 'Safely unmount the pool before maintenance.') :
+    detail?.maintenance_pending ? t('멤버 구성을 적용하는 작업이 중단됐어요. 유지보수를 재개해 주세요.', 'The pool update was interrupted. Resume maintenance.') :
+    detail?.format_version === 4 ? t('이 풀을 사용하려면 데이터를 v5 풀로 이관해 주세요.', 'Migrate the data to a v5 pool to use it here.') :
     detail?.metadata_missing ? t('USB에 남은 데이터로 로컬 메타데이터를 재구성할 수 있어요.', 'You can rebuild local metadata from the data on the USB members.') :
     faulted ? t('멤버 연결과 풀 오류를 확인한 뒤 유지보수를 실행하세요.', 'Check the member connections and pool error before maintenance.') :
     status === 'checking' ? t('풀 상태를 확인하고 있어요.', 'Checking pool status.') : '';
@@ -249,20 +254,23 @@ export function renderDashboard(data: Dashboard, verification?: string): string 
         </div>
         <div class="actions pool-context-actions">
           ${button(canUnmount ? t('안전 언마운트', 'Safely unmount') : mounting ? t('마운트 중…', 'Mounting…') : t('마운트', 'Mount'),
-            canUnmount ? 'unmount' : 'mount', selected, canUnmount ? '' : 'primary', preview || mounting || (!canUnmount && (!offline || !!winfspError)))}
+            canUnmount ? 'unmount' : 'mount', selected, canUnmount ? '' : 'primary', preview || mounting || (!canUnmount && (!offline || !!winfspError || !!detail?.maintenance_pending)))}
           <div class="pool-menu-wrap">
             <button type="button" class="button pool-menu-trigger" data-action="toggle-pool-menu"
               aria-haspopup="menu" aria-expanded="false" aria-controls="poolActionMenu"
               aria-label="${menuLabel}" title="${menuLabel}">⋯</button>
             <div class="pool-menu" id="poolActionMenu" role="menu" aria-label="${menuLabel}" hidden>
               ${poolMenuItem(t('풀 설정', 'Pool settings'), 'pool-settings', selected, !canEditSettings)}
-              ${poolMenuItem(t('멤버 추가', 'Add member'), 'add-to-pool', selected, !canMaintain)}
+              ${poolMenuItem(t('멤버 추가·교체', 'Add or replace member'), 'add-to-pool', selected, !canMaintain)}
               ${poolMenuItem(t('작업 기록', 'Activity'), 'activity', '')}
               ${poolMenuItem(t('무결성 검사', 'Verify integrity'), 'verify', selected, !canMaintain)}
               ${poolMenuItem(t('리밸런스', 'Rebalance'), 'rebalance', selected, !canMaintain)}
+              ${poolMenuItem(t('검증 가져오기', 'Verified import'), 'verified-import', selected, !canMaintain)}
+              ${detail?.maintenance_pending ? poolMenuItem(t('유지보수 재개', 'Resume maintenance'), 'resume-maintenance', selected, preview) : ''}
               <hr class="pool-menu-sep" role="separator">
               ${poolMenuItem(t('풀 포맷', 'Format pool'), 'format-pool', selected, !canMaintain, true)}
-              ${poolMenuItem(t('등록 해제', 'Unregister'), 'unregister', selected, preview || draining || detail?.status !== 'offline', true)}
+              ${poolMenuItem(t('등록 해제', 'Unregister'), 'unregister', selected,
+                preview || draining || detail?.status !== 'offline' || !!detail?.maintenance_pending, true)}
             </div>
           </div>
         </div>
@@ -313,11 +321,12 @@ export function renderDashboard(data: Dashboard, verification?: string): string 
 function drawScope(scope: Element, history: Telemetry[]): void {
   const keys = ['read_mbps', 'write_mbps', 'destage_mbps'] as const;
   const palette = ['read', 'write', 'transfer'];
-  const peak = Math.max(20, ...history.flatMap(entry => keys.map(key => entry[key])));
-  const step = Math.ceil(peak / 40) * 10;
+  const peak = Math.max(0.04, ...history.flatMap(entry => keys.map(key => entry[key])));
+  const magnitude = 10 ** Math.floor(Math.log10(peak / 4));
+  const step = Math.ceil(peak / (4 * magnitude)) * magnitude;
   const top = 4 * step;
   const ticks = Array.from({ length: 5 }, (_, i) => top - i * step);
-  document.getElementById('chartY')!.innerHTML = ticks.map(value => `<span>${value}</span>`).join('');
+  document.getElementById('chartY')!.innerHTML = ticks.map(value => `<span>${Number(value.toPrecision(6))}</span>`).join('');
   const gridY = ticks.map((_, i) => `<path d="M0 ${i * 40}H600"/>`).join('');
   const gridX = Array.from({ length: 7 }, (_, i) => `<path d="M${i * 100} 0V160"/>`).join('');
   const traces = keys.map((key, lane) => {

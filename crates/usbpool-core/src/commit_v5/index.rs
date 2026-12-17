@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::path::Path;
 
@@ -5,7 +6,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use uuid::Uuid;
 
 use super::codec::{Body, Operation, Record};
-use super::replay::{read_record, Index, Scan, View};
+use super::replay::{read_record, CommitPlan, Index, Scan, View};
 use super::{invalid, LOG_NAME};
 use crate::io::{rename_durable, sync_parent};
 use crate::{PayloadMask, PoolError, PoolManifest, Result};
@@ -29,20 +30,26 @@ CREATE TABLE nodes (
   kind INTEGER NOT NULL, attributes INTEGER NOT NULL, created INTEGER NOT NULL,
   modified INTEGER NOT NULL, accessed INTEGER NOT NULL
 );
-CREATE TABLE stripe_map (
-  file_id INTEGER NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, group_id INTEGER,
-  PRIMARY KEY(file_id, start)
-);
 CREATE TABLE parity_groups (
-  id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL, member INTEGER NOT NULL, offset INTEGER NOT NULL,
-  frame_hash BLOB NOT NULL
+  id INTEGER PRIMARY KEY, member INTEGER NOT NULL, offset INTEGER NOT NULL,
+  codec INTEGER NOT NULL, stored_len INTEGER NOT NULL, frame_hash BLOB NOT NULL
 );
-CREATE TABLE parity_group_stripes (
+CREATE TABLE blocks (
+  block_id INTEGER PRIMARY KEY,
   group_id INTEGER NOT NULL REFERENCES parity_groups(id) ON DELETE CASCADE,
-  idx INTEGER NOT NULL, write_gen INTEGER NOT NULL, member INTEGER NOT NULL, codec INTEGER NOT NULL,
-  stored_len INTEGER NOT NULL, payload_offset INTEGER NOT NULL, frame_hash BLOB NOT NULL, plain_hash BLOB NOT NULL,
-  PRIMARY KEY(group_id, idx)
-);";
+  slot_idx INTEGER NOT NULL, write_gen INTEGER NOT NULL, member INTEGER NOT NULL,
+  pack_id INTEGER NOT NULL, codec INTEGER NOT NULL, valid_len INTEGER NOT NULL,
+  stored_len INTEGER NOT NULL, payload_offset INTEGER NOT NULL,
+  frame_hash BLOB NOT NULL, plain_hash BLOB NOT NULL,
+  UNIQUE(group_id, slot_idx)
+);
+CREATE TABLE file_extents (
+  file_id INTEGER NOT NULL, file_offset INTEGER NOT NULL, len INTEGER NOT NULL,
+  block_id INTEGER REFERENCES blocks(block_id), offset_in_block INTEGER NOT NULL,
+  PRIMARY KEY(file_id, file_offset)
+);
+CREATE INDEX idx_file_extents_block ON file_extents(block_id);
+PRAGMA user_version=2;";
 
 pub(super) fn lock(meta_dir: &Path) -> Result<File> {
     let path = meta_dir.join("commit-v5.lock");
@@ -61,14 +68,19 @@ pub(super) fn lock(meta_dir: &Path) -> Result<File> {
 
 pub(super) fn writable(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;",
+    )?;
     Ok(conn)
 }
 
+pub(super) fn checkpoint_truncate(conn: &Connection) {
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+}
+
 fn put_node(tx: &Transaction<'_>, node: &crate::FileEntry) -> Result<()> {
-    tx.execute(
-        "INSERT OR REPLACE INTO nodes VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-        params![
+    tx.prepare_cached("INSERT OR REPLACE INTO nodes VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)")?
+        .execute(params![
             node.id,
             node.parent_id,
             node.name,
@@ -78,8 +90,7 @@ fn put_node(tx: &Transaction<'_>, node: &crate::FileEntry) -> Result<()> {
             node.created_ns,
             node.modified_ns,
             node.accessed_ns
-        ],
-    )?;
+        ])?;
     Ok(())
 }
 
@@ -118,95 +129,146 @@ pub(super) fn initialize(
     Ok(())
 }
 
-pub(super) fn publish(
+pub(super) fn publish_plan(
     conn: &mut Connection,
     record: &Record,
     entry: Index,
     prior: &View,
-    next: &View,
+    plan: &CommitPlan,
+) -> Result<()> {
+    let tx = conn.transaction()?;
+    apply_plan_tx(&tx, record, entry, prior, plan)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn apply_plan_tx(
+    tx: &Transaction<'_>,
+    record: &Record,
+    entry: Index,
+    prior: &View,
+    plan: &CommitPlan,
 ) -> Result<()> {
     let Body::Commit(ops) = &record.body else {
         return Err(invalid("unexpected GENESIS"));
     };
-    let tx = conn.transaction()?;
-    let mut insert_mapping = tx.prepare("INSERT INTO stripe_map VALUES (?1,?2,?3,?4)")?;
+    let mut delete_node = tx.prepare_cached("DELETE FROM nodes WHERE id=?1")?;
+    let mut delete_file_extents = tx.prepare_cached("DELETE FROM file_extents WHERE file_id=?1")?;
+    let mut insert_group =
+        tx.prepare_cached("INSERT INTO parity_groups VALUES (?1,?2,?3,?4,?5,?6)")?;
+    let mut insert_block =
+        tx.prepare_cached("INSERT INTO blocks VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)")?;
+    let mut changed_ranges = BTreeMap::<u64, Vec<(u64, u64)>>::new();
     for op in ops {
         match op {
             Operation::Delete(id) => {
-                tx.execute("DELETE FROM nodes WHERE id=?1", [id])?;
-                tx.execute("DELETE FROM stripe_map WHERE file_id=?1", [id])?;
+                delete_file_extents.execute([id])?;
+                delete_node.execute([id])?;
             }
             Operation::Node(node) => {
-                let id = node.id;
-                let prior = prior.maps.get(&id);
-                let next = next.maps.get(&id);
-                put_node(&tx, node)?;
-                if prior != next {
-                    if let Some(prior) = prior {
-                        let mut delete = tx.prepare_cached(
-                            "DELETE FROM stripe_map WHERE file_id=?1 AND start=?2",
-                        )?;
-                        for (&start, old) in prior {
-                            if next.and_then(|map| map.get(&start)) != Some(old) {
-                                delete.execute(params![id, start])?;
-                            }
-                        }
-                    }
-                    if let Some(next) = next {
-                        for (&start, mapping) in next {
-                            if prior.and_then(|map| map.get(&start)) != Some(mapping) {
-                                insert_mapping.execute(params![
-                                    id,
-                                    start,
-                                    mapping.end,
-                                    mapping.group
-                                ])?;
-                            }
-                        }
-                    }
+                if prior
+                    .nodes
+                    .get(&node.id)
+                    .is_some_and(|old| node.size < old.size)
+                {
+                    changed_ranges
+                        .entry(node.id)
+                        .or_default()
+                        .push((node.size, super::codec::MAX_SQL));
                 }
+                put_node(tx, node)?;
             }
             Operation::Group(group) => {
-                tx.execute(
-                    "INSERT INTO parity_groups VALUES (?1,?2,?3,?4,?5)",
-                    params![
+                insert_group.execute(params![
+                    group.group_id,
+                    group.parity_member,
+                    group.parity_offset,
+                    group.parity_codec as u8,
+                    group.parity_stored_len,
+                    group.parity_frame_hash.as_slice()
+                ])?;
+                for (slot, block) in group.blocks.iter().enumerate() {
+                    insert_block.execute(params![
+                        block.block_id,
                         group.group_id,
-                        group.file_id,
-                        group.parity_member,
-                        group.parity_offset,
-                        group.parity_frame_hash.as_slice()
-                    ],
-                )?;
-                let mut stmt = tx.prepare_cached(
-                    "INSERT INTO parity_group_stripes VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                )?;
-                for entry in &group.stripes {
-                    stmt.execute(params![
-                        group.group_id,
-                        entry.stripe_idx,
-                        entry.write_gen,
-                        entry.member_id,
-                        entry.codec as u8,
-                        entry.stored_len,
-                        entry.payload_offset,
-                        entry.frame_hash.as_slice(),
-                        entry.plain_hash.as_slice(),
+                        slot,
+                        block.write_gen,
+                        block.member_id,
+                        block.pack_id,
+                        block.codec as u8,
+                        block.valid_len,
+                        block.stored_len,
+                        block.payload_offset,
+                        block.frame_hash.as_slice(),
+                        block.plain_hash.as_slice(),
                     ])?;
                 }
             }
-            Operation::Zero { .. } => {}
+            Operation::SetExtents {
+                file_id,
+                range_start,
+                range_end,
+                ..
+            } => {
+                changed_ranges
+                    .entry(*file_id)
+                    .or_default()
+                    .push((*range_start, *range_end));
+            }
         }
     }
-    for &id in prior
-        .groups
-        .keys()
-        .filter(|id| !next.groups.contains_key(id))
-    {
-        tx.execute("DELETE FROM parity_groups WHERE id=?1", [id])?;
+    let mut insert_mapping =
+        tx.prepare_cached("INSERT INTO file_extents VALUES (?1,?2,?3,?4,?5)")?;
+    let mut delete_mapping =
+        tx.prepare_cached("DELETE FROM file_extents WHERE file_id=?1 AND file_offset=?2")?;
+    for (file, mut ranges) in changed_ranges {
+        let old_map = prior.maps.get(&file);
+        let new_map = plan.new_maps.get(&file);
+        let mut offsets = BTreeSet::new();
+        // Coalesce overlaps so a truncation and a replacement never scan the same extents twice.
+        ranges.sort_unstable();
+        let mut ranges = ranges.into_iter().peekable();
+        while let Some((start, mut end)) = ranges.next() {
+            while ranges.peek().is_some_and(|&(next, _)| next <= end) {
+                end = end.max(ranges.next().unwrap().1);
+            }
+            for map in old_map.into_iter().chain(new_map) {
+                // A mapping can be split on either side of the modified range.
+                if let Some((&offset, _)) = map
+                    .range(..start)
+                    .next_back()
+                    .filter(|(_, m)| m.end > start)
+                {
+                    offsets.insert(offset);
+                }
+                offsets.extend(map.range(start..=end).map(|(&offset, _)| offset));
+            }
+        }
+        for start in offsets {
+            let old = old_map.and_then(|map| map.get(&start));
+            let new = new_map.and_then(|map| map.get(&start));
+            if old == new {
+                continue;
+            }
+            if old.is_some() {
+                delete_mapping.execute(params![file, start])?;
+            }
+            if let Some(extent) = new {
+                insert_mapping.execute(params![
+                    file,
+                    start,
+                    extent.end - start,
+                    (extent.block_id != 0).then_some(extent.block_id),
+                    extent.offset_in_block
+                ])?;
+            }
+        }
     }
-    drop(insert_mapping);
-    publish_head(&tx, record.header.pool_id, entry)?;
-    tx.commit()?;
+    let mut delete_group = tx.prepare_cached("DELETE FROM parity_groups WHERE id=?1")?;
+    for &id in &plan.removed_groups {
+        delete_group.execute([id])?;
+    }
+    publish_head(tx, record.header.pool_id, entry)?;
     Ok(())
 }
 
@@ -220,6 +282,9 @@ pub(super) fn validate_existing(path: &Path, pool: Uuid, chain: &[Index]) -> Res
         return Err(PoolError::StaleOrForked);
     }
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if conn.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? != 2 {
+        return Err(PoolError::UnsupportedFormat("v5 index schema (requires schema 2)".into()));
+    }
     let head = conn
         .query_row(
             "SELECT pool_id, seq, hash, log_end FROM v5_head WHERE singleton=1",
@@ -282,22 +347,43 @@ pub(super) fn replay_to_db(
             initialize(&mut conn, pool, scan.records()[0], &view)?;
         }
         let mut source = File::open(&scan.replicas[scan.selected].path)?;
-        for &entry in scan.records().iter().skip(1) {
-            let record = read_record(&mut source, entry, mask)?;
-            let next = view.apply(
-                &record,
-                manifest.stripe_size as u64,
-                manifest.member_ids.as_ref().unwrap().len(),
-            )?;
-            if prior.is_none_or(|seq| entry.seq > seq as u64) {
-                publish(&mut conn, &record, entry, &view, &next)?;
+        let member_count = manifest.member_ids.as_ref().unwrap().len();
+        let stripe_size = manifest.stripe_size as u64;
+        let raid_mode = manifest.raid_mode;
+        // Batch replay writes into one transaction per 512 records instead of
+        // per-record fsyncs.
+        let records = &scan.records()[1..];
+        for chunk in records.chunks(512) {
+            let needs_db = chunk
+                .iter()
+                .any(|entry| prior.is_none_or(|seq| entry.seq > seq as u64));
+            if needs_db {
+                let tx = conn.transaction()?;
+                for &entry in chunk {
+                    let record = read_record(&mut source, entry, mask)?;
+                    let plan = view.plan(&record, stripe_size, member_count, raid_mode)?;
+                    if prior.is_none_or(|seq| entry.seq > seq as u64) {
+                        apply_plan_tx(&tx, &record, entry, &view, &plan)?;
+                    }
+                    view.apply_plan(plan);
+                }
+                tx.commit()?;
+            } else {
+                for &entry in chunk {
+                    let record = read_record(&mut source, entry, mask)?;
+                    let plan = view.plan(&record, stripe_size, member_count, raid_mode)?;
+                    view.apply_plan(plan);
+                }
             }
-            view = next;
         }
         if prior.is_some() {
             return Ok(conn);
         }
+        checkpoint_truncate(&conn);
         drop(conn);
+        // Clean up WAL sidecar files if left next to temp before atomic rename.
+        let _ = fs::remove_file(format!("{}-wal", path.display()));
+        let _ = fs::remove_file(format!("{}-shm", path.display()));
         OpenOptions::new().write(true).open(path)?.sync_all()?;
         if target.try_exists()? {
             return Err(PoolError::StaleOrForked);

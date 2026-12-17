@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use usbpool_core::meta::MAX_NAME_UTF16_UNITS;
 use usbpool_core::{FileEntry, NodeKind, PoolEngine, PoolError, SpaceReservationGuard};
@@ -67,11 +67,102 @@ pub(crate) struct UsbPoolFs {
     label: String,
     security: SecurityDescriptor,
     dentries: Mutex<DentryCache>,
+    pub(crate) timing: Option<Arc<FsTiming>>,
+}
+
+const TIMED_CALLBACKS: [&str; 16] = [
+    "get_security_by_name",
+    "create",
+    "open",
+    "overwrite",
+    "write",
+    "flush_fast",
+    "flush_slow",
+    "flush_volume",
+    "flush_directory",
+    "set_file_size",
+    "set_basic_info",
+    "cleanup",
+    "close",
+    "rename",
+    "read_directory",
+    "get_file_info",
+];
+
+#[derive(Clone, Copy)]
+enum TimedCallback {
+    GetSecurityByName,
+    Create,
+    Open,
+    Overwrite,
+    Write,
+    FlushFast,
+    FlushSlow,
+    FlushVolume,
+    FlushDirectory,
+    SetFileSize,
+    SetBasicInfo,
+    Cleanup,
+    Close,
+    Rename,
+    ReadDirectory,
+    GetFileInfo,
+}
+
+#[derive(Default)]
+pub(crate) struct FsTiming {
+    samples: [Mutex<Vec<u64>>; TIMED_CALLBACKS.len()],
+}
+
+impl FsTiming {
+    pub(crate) fn report(&self) {
+        use std::io::Write;
+
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(stderr, "WinUsbPool callback timings");
+        let _ = writeln!(
+            stderr,
+            "{:<22} {:>10} {:>12} {:>12} {:>12} {:>12} {:>12}",
+            "callback", "count", "total_ms", "mean_us", "p50_us", "p99_us", "max_us",
+        );
+        for (name, samples) in TIMED_CALLBACKS.iter().zip(&self.samples) {
+            let mut samples = samples.lock().unwrap();
+            samples.sort_unstable();
+            let count = samples.len();
+            let total_ns: u128 = samples.iter().map(|&ns| u128::from(ns)).sum();
+            let percentile = |percent: usize| {
+                let rank = (count * percent).div_ceil(100);
+                samples.get(rank.saturating_sub(1)).copied().unwrap_or(0) as f64 / 1_000.0
+            };
+            let _ = writeln!(
+                stderr,
+                "{name:<22} {count:>10} {:>12.3} {:>12.3} {:>12.3} {:>12.3} {:>12.3}",
+                total_ns as f64 / 1_000_000.0,
+                total_ns as f64 / count.max(1) as f64 / 1_000.0,
+                percentile(50),
+                percentile(99),
+                percentile(100),
+            );
+        }
+    }
+}
+
+struct CallbackTimer<'a> {
+    samples: &'a Mutex<Vec<u64>>,
+    start: Instant,
+}
+
+impl Drop for CallbackTimer<'_> {
+    fn drop(&mut self) {
+        let elapsed_ns = self.start.elapsed().as_nanos() as u64;
+        self.samples.lock().unwrap().push(elapsed_ns);
+    }
 }
 
 pub(crate) struct FileContext {
     file_id: u64,
     is_dir: bool,
+    created_new: bool,
     access: FILE_ACCESS_RIGHTS,
     dirty_handle: AtomicBool,
     closed_noted: AtomicBool,
@@ -95,6 +186,17 @@ impl UsbPoolFs {
             pool,
             security: SecurityDescriptor::new()?,
             dentries: Mutex::new(DentryCache::default()),
+            timing: (std::env::var_os("WINUSBPOOL_TRACE_FS_TIMING").as_deref()
+                == Some(std::ffi::OsStr::new("1")))
+            .then(Arc::default),
+        })
+    }
+
+    #[inline]
+    fn time(&self, callback: TimedCallback) -> Option<CallbackTimer<'_>> {
+        self.timing.as_ref().map(|timing| CallbackTimer {
+            samples: &timing.samples[callback as usize],
+            start: Instant::now(),
         })
     }
 
@@ -103,6 +205,7 @@ impl UsbPoolFs {
         entry: FileEntry,
         info: &mut OpenFileInfo,
         dirty: bool,
+        created_new: bool,
         access: FILE_ACCESS_RIGHTS,
     ) -> Result<FileContext> {
         let name: Vec<_> = self.normalized_path(&entry)?.encode_utf16().collect();
@@ -115,6 +218,7 @@ impl UsbPoolFs {
         Ok(FileContext {
             file_id: entry.id,
             is_dir: entry.kind == NodeKind::Directory,
+            created_new,
             access,
             dirty_handle: AtomicBool::new(dirty),
             closed_noted: AtomicBool::new(false),
@@ -144,6 +248,13 @@ impl UsbPoolFs {
     fn invalidate_dentries(&self) {
         let mut cache = self.dentries.lock().unwrap();
         cache.entries.clear();
+        cache.epoch = cache.epoch.wrapping_add(1);
+    }
+
+    fn invalidate_directory_dentry(&self, id: u64) {
+        let mut cache = self.dentries.lock().unwrap();
+        cache.entries.remove(&id);
+        // Reject in-flight lookups that could reinsert this directory.
         cache.epoch = cache.epoch.wrapping_add(1);
     }
 
@@ -256,6 +367,7 @@ impl FileSystemContext for UsbPoolFs {
         descriptor: Option<&mut [c_void]>,
         _resolve_reparse_point: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> Result<FileSecurity> {
+        let _timer = self.time(TimedCallback::GetSecurityByName);
         let entry = self.pool.stat_path(&path(file_name)?).map_err(pool_error)?;
         Ok(FileSecurity {
             reparse: false,
@@ -275,6 +387,7 @@ impl FileSystemContext for UsbPoolFs {
         access: FILE_ACCESS_RIGHTS,
         info: &mut OpenFileInfo,
     ) -> Result<FileContext> {
+        let _timer = self.time(TimedCallback::Open);
         let entry = self.pool.stat_path_opened(&path(file_name)?).map_err(pool_error)?;
         let tracked = entry.kind == NodeKind::File
             && self.pool.manifest().format_version == usbpool_core::config::FORMAT_VERSION_V5;
@@ -286,7 +399,7 @@ impl FileSystemContext for UsbPoolFs {
             NodeKind::File if create_options & FILE_DIRECTORY_FILE != 0 => {
                 Err(FspError::NTSTATUS(STATUS_NOT_A_DIRECTORY))
             }
-            _ => self.opened(entry, info, tracked, access),
+            _ => self.opened(entry, info, tracked, false, access),
         };
         if tracked && result.is_err() {
             self.pool.note_file_closed(id);
@@ -306,6 +419,7 @@ impl FileSystemContext for UsbPoolFs {
         _extra_buffer_is_reparse_point: bool,
         info: &mut OpenFileInfo,
     ) -> Result<FileContext> {
+        let _timer = self.time(TimedCallback::Create);
         if extra_buffer.is_some_and(|bytes| !bytes.is_empty()) {
             return Err(FspError::NTSTATUS(STATUS_NOT_SUPPORTED));
         }
@@ -322,7 +436,7 @@ impl FileSystemContext for UsbPoolFs {
         }
         .map_err(pool_error)?;
         let id = entry.id;
-        let result = self.opened(entry, info, !is_dir, access);
+        let result = self.opened(entry, info, !is_dir, true, access);
         if result.is_err() && !is_dir {
             self.pool.note_file_closed(id);
         }
@@ -338,6 +452,7 @@ impl FileSystemContext for UsbPoolFs {
         extra_buffer: Option<&[u8]>,
         info: &mut FileInfo,
     ) -> Result<()> {
+        let _timer = self.time(TimedCallback::Overwrite);
         if extra_buffer.is_some_and(|bytes| !bytes.is_empty()) {
             return Err(FspError::NTSTATUS(STATUS_NOT_SUPPORTED));
         }
@@ -349,6 +464,7 @@ impl FileSystemContext for UsbPoolFs {
         ctx.reservation_gen.fetch_add(1, Ordering::AcqRel);
         reservation.take();
         self.mark_dirty(ctx);
+        drop(reservation);
         let mut updated = attributes | FILE_ATTRIBUTE_ARCHIVE;
         if !replace_attributes {
             updated |= entry.attributes;
@@ -370,13 +486,19 @@ impl FileSystemContext for UsbPoolFs {
     }
 
     fn cleanup(&self, ctx: &FileContext, file_name: Option<&U16CStr>, flags: u32) {
+        let _timer = self.time(TimedCallback::Cleanup);
         let result = if FspCleanupFlags::FspCleanupDelete.is_flagged(flags) {
             file_name.map(|name| {
                 let name = path(name)?;
-                // A core error may occur after the name is removed.
-                self.invalidate_dentries();
+                // Only directories can appear as ancestors in the cache.
+                if ctx.is_dir {
+                    self.invalidate_directory_dentry(ctx.file_id);
+                }
                 let result = self.pool.delete_path(&name);
-                self.invalidate_dentries();
+                // A core error may occur after the name is removed.
+                if ctx.is_dir {
+                    self.invalidate_directory_dentry(ctx.file_id);
+                }
                 result.map_err(pool_error)
             })
         } else {
@@ -397,6 +519,7 @@ impl FileSystemContext for UsbPoolFs {
     }
 
     fn close(&self, ctx: FileContext) {
+        let _timer = self.time(TimedCallback::Close);
         self.finish_handle(&ctx);
     }
 
@@ -420,6 +543,7 @@ impl FileSystemContext for UsbPoolFs {
         constrained_io: bool,
         info: &mut FileInfo,
     ) -> Result<u32> {
+        let _timer = self.time(TimedCallback::Write);
         let reservation_gen = ctx.reservation_gen.load(Ordering::Acquire);
         let (written, entry) = self
             .pool
@@ -448,10 +572,21 @@ impl FileSystemContext for UsbPoolFs {
     fn flush(&self, ctx: Option<&FileContext>, info: &mut FileInfo) -> Result<()> {
         match ctx {
             Some(ctx) => {
+                if ctx.is_dir {
+                    let _timer = self.time(TimedCallback::FlushDirectory);
+                    return self.get_file_info(ctx, info);
+                }
                 let reservation_gen = ctx.reservation_gen.load(Ordering::Acquire);
-                if !ctx.is_dir {
+                let slow = !ctx.created_new || !self.pool.is_writeback_cached();
+                let _timer = self.time(if slow {
+                    TimedCallback::FlushSlow
+                } else {
+                    TimedCallback::FlushFast
+                });
+                if slow {
                     self.pool.flush_file(ctx.file_id).map_err(pool_error)?;
                 }
+                // Flush returns only durability status. WinFsp needs live metadata here.
                 self.get_file_info(ctx, info)?;
                 let mut reservation = ctx.space_reservation.lock().unwrap();
                 if reservation
@@ -462,11 +597,15 @@ impl FileSystemContext for UsbPoolFs {
                 }
                 Ok(())
             }
-            None => self.pool.flush_all().map_err(pool_error),
+            None => {
+                let _timer = self.time(TimedCallback::FlushVolume);
+                self.pool.flush_all().map_err(pool_error)
+            }
         }
     }
 
     fn get_file_info(&self, ctx: &FileContext, info: &mut FileInfo) -> Result<()> {
+        let _timer = self.time(TimedCallback::GetFileInfo);
         *info = file_info(&self.pool.stat_id(ctx.file_id).map_err(pool_error)?);
         Ok(())
     }
@@ -481,6 +620,7 @@ impl FileSystemContext for UsbPoolFs {
         _change: u64,
         info: &mut FileInfo,
     ) -> Result<()> {
+        let _timer = self.time(TimedCallback::SetBasicInfo);
         let kind = if ctx.is_dir {
             NodeKind::Directory
         } else {
@@ -489,6 +629,7 @@ impl FileSystemContext for UsbPoolFs {
         let attrs = if matches!(attrs, 0 | u32::MAX) {
             None
         } else {
+            // Another handle may have changed the sparse bit through FSCTL_SET_SPARSE.
             let entry = self.pool.stat_id(ctx.file_id).map_err(pool_error)?;
             Some(attributes_for(
                 kind,
@@ -517,10 +658,12 @@ impl FileSystemContext for UsbPoolFs {
         set_allocation_size: bool,
         info: &mut FileInfo,
     ) -> Result<()> {
+        let _timer = self.time(TimedCallback::SetFileSize);
         if ctx.is_dir {
             return Err(FspError::NTSTATUS(STATUS_FILE_IS_A_DIRECTORY));
         }
         let mut reservation = ctx.space_reservation.lock().unwrap();
+        // The current EOF determines both the reservation delta and whether this is a no-op.
         let mut entry = self.pool.stat_id(ctx.file_id).map_err(pool_error)?;
         if set_allocation_size && new_size > entry.size {
             if new_size > i64::MAX as u64 {
@@ -549,6 +692,7 @@ impl FileSystemContext for UsbPoolFs {
             }
         }
         if !set_allocation_size && new_size == entry.size {
+            drop(reservation);
             *info = file_info(&entry);
             return Ok(());
         }
@@ -567,6 +711,7 @@ impl FileSystemContext for UsbPoolFs {
             ctx.reservation_gen.fetch_add(1, Ordering::AcqRel);
             reservation.take();
         }
+        drop(reservation);
         *info = file_info(&entry);
         Ok(())
     }
@@ -585,12 +730,17 @@ impl FileSystemContext for UsbPoolFs {
         new_name: &U16CStr,
         replace: bool,
     ) -> Result<()> {
+        let _timer = self.time(TimedCallback::Rename);
         let file_name = path(file_name)?;
         let new_name = path(new_name)?;
         // Moving or replacing a directory can change the paths of its descendants.
-        self.invalidate_dentries();
+        if ctx.is_dir {
+            self.invalidate_dentries();
+        }
         let result = self.pool.rename(&file_name, &new_name, replace);
-        self.invalidate_dentries();
+        if ctx.is_dir {
+            self.invalidate_dentries();
+        }
         result.map_err(pool_error)?;
         self.mark_dirty(ctx);
         Ok(())
@@ -603,6 +753,7 @@ impl FileSystemContext for UsbPoolFs {
         marker: DirMarker,
         buffer: &mut [u8],
     ) -> Result<u32> {
+        let _timer = self.time(TimedCallback::ReadDirectory);
         let effective_pattern = pattern
             .map(path)
             .transpose()?
@@ -612,10 +763,10 @@ impl FileSystemContext for UsbPoolFs {
         if marker.is_none() || !snap.populated || snap.pattern != effective_pattern {
             snap.populated = false;
             let pattern = effective_pattern.as_deref();
-            let dir = self.pool.stat_id(ctx.file_id).map_err(pool_error)?;
             let lock = ctx.dir_buffer.acquire(true, None)?;
             let add = |name: &str, entry: &FileEntry| write_directory_entry(&lock, name, entry);
             if let Some(exact) = pattern.filter(|p| !p.contains(['*', '?', '<', '>', '"'])) {
+                let dir = self.pool.stat_id(ctx.file_id).map_err(pool_error)?;
                 match exact {
                     "." if dir.id != dir.parent_id => add(".", &dir)?,
                     ".." if dir.id != dir.parent_id => {
@@ -650,17 +801,18 @@ impl FileSystemContext for UsbPoolFs {
                     .pool
                     .list_dir_shared_by_id(ctx.file_id)
                     .map_err(pool_error)?;
-                let parent = if dir.id != dir.parent_id && matches("..") {
-                    Some(self.pool.stat_id(dir.parent_id).map_err(pool_error)?)
-                } else {
-                    None
-                };
-                if dir.id != dir.parent_id {
-                    if matches(".") {
-                        add(".", &dir)?;
-                    }
-                    if let Some(parent) = parent {
-                        add("..", &parent)?;
+                let dot = matches(".");
+                let dot_dot = matches("..");
+                if dot || dot_dot {
+                    let dir = self.pool.stat_id(ctx.file_id).map_err(pool_error)?;
+                    if dir.id != dir.parent_id {
+                        if dot {
+                            add(".", &dir)?;
+                        }
+                        if dot_dot {
+                            let parent = self.pool.stat_id(dir.parent_id).map_err(pool_error)?;
+                            add("..", &parent)?;
+                        }
                     }
                 }
                 for entry in children.iter() {
@@ -895,6 +1047,7 @@ mod tests {
         FileContext {
             file_id,
             is_dir: false,
+            created_new: false,
             access: FILE_WRITE_DATA,
             dirty_handle: AtomicBool::new(false),
             closed_noted: AtomicBool::new(false),
@@ -903,6 +1056,63 @@ mod tests {
             reservation_gen: AtomicU64::new(0),
             space_reservation: Mutex::default(),
         }
+    }
+
+    #[test]
+    fn v5_writeback_flush_keeps_new_file_in_ram_until_reopened() {
+        use usbpool_core::{CacheMode, PoolFormat, RaidMode};
+
+        crate::check_winfsp().unwrap();
+        let temp = tempdir().unwrap();
+        let roots = [temp.path().join("member")];
+        PoolEngine::init(
+            &roots,
+            PoolInitOptions {
+                format: PoolFormat::V5,
+                raid_mode: RaidMode::Raid0,
+                cache_mode: CacheMode::WriteBack,
+                destage_grace_secs: 3600,
+                meta_dir: Some(temp.path().join("ssd")),
+                ..PoolInitOptions::default()
+            },
+        )
+        .unwrap();
+        let pool = Arc::new(PoolEngine::open(&roots).unwrap());
+        let fs = UsbPoolFs::new(Arc::clone(&pool), None).unwrap();
+        let path = winfsp::U16CString::from_str("\\new.bin").unwrap();
+        // A zero-sized normalized-name buffer is valid for these direct callbacks.
+        let mut open_info: OpenFileInfo = unsafe { std::mem::zeroed() };
+        let ctx = fs
+            .create(
+                &path,
+                0,
+                FILE_WRITE_DATA,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+                0,
+                None,
+                false,
+                &mut open_info,
+            )
+            .unwrap();
+        let mut info = FileInfo::default();
+        let data = b"new file still visible";
+        fs.write(&ctx, data, 0, false, false, &mut info).unwrap();
+        fs.flush(Some(&ctx), &mut info).unwrap();
+        assert_eq!(info.file_size, data.len() as u64);
+        assert_eq!(pool.stats().pending_stage_bytes, 0);
+        assert!(pool.stats().ram_dirty_bytes > 0);
+        let mut actual = vec![0; data.len()];
+        assert_eq!(pool.read_at(ctx.file_id, 0, &mut actual).unwrap(), data.len());
+        assert_eq!(actual, data);
+        fs.close(ctx);
+
+        let ctx = fs.open(&path, 0, FILE_WRITE_DATA, &mut open_info).unwrap();
+        fs.flush(Some(&ctx), &mut info).unwrap();
+        assert_eq!(pool.stats().ram_dirty_bytes, 0);
+        assert!(pool.stats().pending_stage_bytes >= data.len() as u64);
+        fs.close(ctx);
+        pool.shutdown_with_mode(false).unwrap();
     }
 
     mod read_directory_regression {
@@ -1584,6 +1794,7 @@ mod tests {
         let context = FileContext {
             file_id: entry.id,
             is_dir: false,
+            created_new: false,
             access: FILE_WRITE_DATA,
             dirty_handle: AtomicBool::new(false),
             closed_noted: AtomicBool::new(false),

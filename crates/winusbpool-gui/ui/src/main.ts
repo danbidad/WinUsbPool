@@ -2,15 +2,17 @@ import './styles.css';
 import { call, desktop, on, windowAction } from './api';
 import { badge, element, errorText, html, poolStatus, protectionIssues, size, toast } from './components';
 import { activityMarkup, builder, chooseTargetPoolDialog, chooseVolume, closeChoice, confirm, formatDialog, formatPoolDialog, info, maintenanceDialog, mergeDiskDialog,
-  poolSettingsDialog, rebuildMetadataDialog, removeDialog, reviewPool, scanDialog, showJob, showUpdateProgress, switchDialog, unregisterDialog,
+  legacyPoolDialog, poolSettingsDialog, rebuildMetadataDialog, removeDialog, resumeMaintenanceDialog, reviewPool, scanDialog, showJob, showUpdateProgress,
+  switchDialog, unregisterDialog, verifiedImportDialog,
   updateBuilder, updateDialogInfo, updatesDialog } from './dialogs';
 import { languageOptions, setLocale, t, themeOptions } from './i18n';
-import { previewConfig, previewDetails, previewHistory, previewProtection, previewVolumes } from './preview';
-import { volumeName, volumesView } from './views/catalog';
+import { previewBenchmarks, previewConfig, previewDetails, previewHistory, previewProtection, previewVolumes,
+  runPreviewBenchmark } from './preview';
+import { benchmarkable, volumeName, volumesView } from './views/catalog';
 import { renderCreatePoolDashboard, renderDashboard, renderProtectionBanner, updateDashboard, type Dashboard } from './views/dashboard';
 import { protectionView, settingsView } from './views/preferences';
 import type { Config, Drain, Job, Language, LogEntry, PoolDetail, PoolSnapshot, Protection, RegisteredPool, Settings, Telemetry, Theme,
-  UpdateProgressEvent, View, Volume } from './types';
+  UpdateProgressEvent, View, Volume, VolumeBenchmarkProgress, VolumeBenchmarkResult, VolumeBenchmarkRun } from './types';
 
 const previewParams = new URLSearchParams(location.search);
 const emptyPreview = !desktop && previewParams.has('empty');
@@ -27,6 +29,10 @@ const initial: Config = {
 };
 let config = desktop ? initial : { ...previewConfig, pools: emptyPreview ? [] : previewConfig.pools };
 let volumes: Volume[] = desktop ? [] : browserVolumes.filter(v => v.has_media);
+const benchmarkResults = new Map<string, VolumeBenchmarkResult>();
+let benchmarkRun: VolumeBenchmarkRun | undefined;
+let previewBenchmarkAbort: AbortController | undefined;
+if (!desktop) storeBenchmarks(previewBenchmarks);
 let letters = desktop ? [] : ['Z', 'Y', 'X', 'W'].filter(letter => !config.pools.some(p => p.mount_point === letter + ':'));
 let details = new Map<string, PoolDetail>();
 const telemetry = new Map<string, Telemetry>();
@@ -54,6 +60,7 @@ let refreshTimer: number | undefined;
 const storageActions = new Set([
   'mount', 'unmount', 'unmount-all', 'scan', 'folder', 'restore', 'format', 'merge-disk', 'add', 'add-to-pool',
   'remove', 'reset-assignment', 'rebalance', 'verify', 'rebuild-metadata', 'format-pool', 'unregister', 'apply-protection',
+  'resume-maintenance', 'verified-import',
   'register-protection', 'toggle-hub-power',
 ]);
 let storageActionInFlight = false;
@@ -233,8 +240,10 @@ function render(focusHeading = false, preserveDraft = true): void {
     const creation = draftForm('builderForm');
     if (creation) updateBuilder(creation, volumes);
   } else if (view === 'volumes') {
+    const comparisonScroll = stage.querySelector('.benchmark-table-wrap')?.scrollLeft ?? 0;
     stage.innerHTML = volumesView(volumes, showEmpty, !desktop, config.pools, snapshot,
-      config.hub_external_power ?? {}, config.volume_hub_overrides ?? {});
+      config.hub_external_power ?? {}, config.volume_hub_overrides ?? {}, benchmarkResults, benchmarkRun);
+    stage.querySelector('.benchmark-table-wrap')?.scrollTo(comparisonScroll, 0);
   } else {
     const old = draftForm('settingsForm');
     const values = preserveDraft && settingsDirty && old ? new FormData(old) : null;
@@ -263,7 +272,7 @@ function render(focusHeading = false, preserveDraft = true): void {
     stage.closest('.frame')?.scrollTo(0, 0);
   } else if (focus) {
     const matchValue = focus.type === 'checkbox' || focus.type === 'radio';
-    const next = [...stage.querySelectorAll<HTMLElement>('button, input, select, summary')].find(item =>
+    const next = [...stage.querySelectorAll<HTMLElement>('button, input, select, summary, [tabindex="0"]')].find(item =>
       (focus.id && item.id === focus.id) ||
       (focus.name && item.getAttribute('name') === focus.name &&
         (!matchValue || focus.value === (item as HTMLInputElement).value)) ||
@@ -352,6 +361,83 @@ async function refreshVolumes(): Promise<void> {
   letters = [...available].reverse();
   if (view !== 'settings') render();
   if (diagnosticsDialog.open) renderDiagnostics();
+  try {
+    const saved = await call<VolumeBenchmarkResult[]>('list_volume_benchmarks');
+    if (seq === volumeRequest && storeBenchmarks(saved) && view === 'volumes') render();
+  } catch (error) {
+    if (seq === volumeRequest) {
+      report(t(`벤치마크 결과를 불러오지 못했어요. ${errorText(error)}`, `Could not load benchmark results. ${errorText(error)}`));
+    }
+  }
+}
+
+function storeBenchmarks(results: VolumeBenchmarkResult[]): boolean {
+  let updated = false;
+  for (const result of results) {
+    const key = result.volume_guid.trim().toLowerCase();
+    const previous = benchmarkResults.get(key);
+    if (previous && previous.tested_at_unix_ms >= result.tested_at_unix_ms) continue;
+    benchmarkResults.set(key, result);
+    updated = true;
+  }
+  return updated;
+}
+
+function updateBenchmark(progress: VolumeBenchmarkProgress): void {
+  const run = benchmarkRun;
+  if (!run || (run.progress && run.progress.run_id !== progress.run_id)) return;
+  if (progress.result) storeBenchmarks([progress.result]);
+  run.progress = progress;
+  if (progress.stage === 'error' && progress.error) {
+    const label = progress.label || progress.volume_guid;
+    report(`${label} · ${progress.error}`);
+  }
+  if (view === 'volumes') {
+    render();
+    const status = document.getElementById('benchmarkProgressText');
+    if (status && progress.stage !== 'error') {
+      element('jobStatus').textContent = status.innerText.trim();
+    }
+  }
+}
+
+async function runBenchmark(key?: string): Promise<void> {
+  if (benchmarkRun) return;
+  const targets = volumes.filter(volume => benchmarkable(volume) && (key === undefined || volume.volume_guid === key));
+  if (!targets.length) return;
+  const volumeGuids = targets.map(volume => volume.volume_guid);
+  const run: VolumeBenchmarkRun = { volumeGuids, stopping: false };
+  benchmarkRun = run;
+  if (!desktop) previewBenchmarkAbort = new AbortController();
+  render();
+  try {
+    const results = previewBenchmarkAbort
+      ? await runPreviewBenchmark(targets, previewBenchmarkAbort.signal, updateBenchmark)
+      : await call<VolumeBenchmarkResult[]>('benchmark_volumes', { volumeGuids });
+    storeBenchmarks(results);
+  } finally {
+    if (run.progress?.stage === 'cancelled') {
+      toast(t('벤치마크를 중지했어요.', 'Benchmark stopped.'), 'amber');
+    }
+    benchmarkRun = undefined;
+    previewBenchmarkAbort = undefined;
+    if (view === 'volumes') render();
+  }
+}
+
+async function stopBenchmark(): Promise<void> {
+  const run = benchmarkRun;
+  if (!run || run.stopping) return;
+  run.stopping = true;
+  render();
+  try {
+    if (previewBenchmarkAbort) previewBenchmarkAbort.abort();
+    else await call<void>('cancel_volume_benchmark');
+  } catch (error) {
+    run.stopping = false;
+    if (benchmarkRun === run && view === 'volumes') render();
+    throw error;
+  }
 }
 
 function syncProtectionBanner(): void {
@@ -483,8 +569,11 @@ async function action(name: string, key: string): Promise<void> {
       break;
     }
     case 'refresh-volumes': await refreshVolumes(); break;
+    case 'benchmark-volume': await runBenchmark(key); break;
+    case 'benchmark-all': if (benchmarkRun) await stopBenchmark(); else await runBenchmark(); break;
     case 'refresh-protection': await refreshProtection(); break;
     case 'mount':
+      if (details.get(key)?.format_version === 4) return legacyPoolDialog();
       try {
         await call('mount_pool', { poolId: key });
         toast(t('풀을 마운트했어요.', 'Pool mounted.'), 'emerald');
@@ -513,6 +602,7 @@ async function action(name: string, key: string): Promise<void> {
       const target = config.pools.find(p => p.pool_id === (key || selected));
       const detail = target ? details.get(target.pool_id) : undefined;
       if (!target || drains.has(target.pool_id) || (detail?.status !== 'offline' && detail?.status !== 'mounted')) break;
+      if (detail.format_version === 4) return legacyPoolDialog();
       poolSettingsDialog(target, letters, !desktop, detail.status === 'mounted', refresh);
       break;
     }
@@ -539,10 +629,18 @@ async function action(name: string, key: string): Promise<void> {
       if (config.pools.some(p => p.pool_id === membership.pool_id)) {
         const owner = details.get(membership.pool_id);
         if (!drains.has(membership.pool_id) && owner?.status === 'offline') {
+          if (owner.format_version === 4) return legacyPoolDialog();
           const members = owner.space?.members;
-          if (members?.length === 1 && members[0].member_id === membership.member_id) {
-            info(title, `<p>${t('풀의 마지막 멤버예요. 대시보드에서 풀을 등록 해제한 뒤 다시 시도해 주세요.',
-              'This is the last pool member. Unregister the pool from the dashboard and try again.')}</p>`);
+          const minMembers = owner.raid_mode === 'raid5' ? 2 : 1;
+          if (members && members.length <= minMembers) {
+            info(title, `<p>${t(
+              minMembers === 2
+                ? 'RAID 5 풀의 최소 멤버 수(2대)예요. 멤버를 더 줄일 수 없어요.'
+                : '풀의 마지막 멤버예요. 대시보드에서 풀을 등록 해제한 뒤 다시 시도해 주세요.',
+              minMembers === 2
+                ? 'This RAID 5 pool is at its minimum member count (2). Remove no further members.'
+                : 'This is the last pool member. Unregister the pool from the dashboard and try again.',
+            )}</p>`);
           } else {
             removeDialog(owner, membership.member_id, refresh, volume.volume_guid);
           }
@@ -578,30 +676,41 @@ async function action(name: string, key: string): Promise<void> {
     case 'add':
       if (!config.pools.some(p => poolStatus(snapshot(p.pool_id)) === 'offline')) return;
       if (volume) chooseTargetPoolDialog(volume, config.pools, id => poolStatus(snapshot(id)), !desktop,
-        target => formatDialog(volume, config, [target], target.pool_id, refresh));
+        target => formatDialog(volume, config, [target], target.pool_id, refresh, snapshot(target.pool_id).detail));
       break;
     case 'add-to-pool': {
       const target = config.pools.find(p => p.pool_id === key);
       if (target && poolStatus(snapshot(key)) === 'offline') {
-        chooseVolume(volumes, v => formatDialog(v, config, [target], target.pool_id, refresh));
+        if (details.get(key)?.format_version === 4) return legacyPoolDialog();
+        chooseVolume(volumes, v => formatDialog(v, config, [target], target.pool_id, refresh, snapshot(target.pool_id).detail));
       }
       break;
     }
     case 'remove': {
       const target = details.get(selected);
+      if (target?.format_version === 4) return legacyPoolDialog();
       if (target) removeDialog(target, Number(key), refresh);
       break;
     }
     case 'rebalance':
     case 'verify':
+      if (pool?.format_version === 4) return legacyPoolDialog();
       if (pool) maintenanceDialog(pool, name === 'verify', refresh, message => verification.set(pool.pool.pool_id, message));
       break;
     case 'rebuild-metadata':
       if (pool?.metadata_missing) rebuildMetadataDialog(pool, refresh);
       break;
+    case 'resume-maintenance':
+      if (pool?.maintenance_pending) await resumeMaintenanceDialog(pool, refresh);
+      break;
+    case 'verified-import':
+      if (pool?.format_version === 4) return legacyPoolDialog();
+      if (pool) verifiedImportDialog(pool, refresh);
+      break;
     case 'format-pool': {
       const target = config.pools.find(p => p.pool_id === (key || selected));
       if (!desktop || !target || drains.has(target.pool_id) || poolStatus(snapshot(target.pool_id)) !== 'offline') break;
+      if (details.get(target.pool_id)?.format_version === 4) return legacyPoolDialog();
       formatPoolDialog(target, refresh);
       break;
     }
@@ -867,6 +976,7 @@ async function connect(): Promise<void> {
     }),
     on('pool://changed', queueRefresh),
     on('usb://devices-changed', queueRefresh),
+    on<VolumeBenchmarkProgress>('volume://benchmark-progress', updateBenchmark),
     on<string | { pool_id: string; message: string }>('pool://fault', payload => {
       if (typeof payload === 'string') {
         const name = config.pools.find(p => p.pool_id === payload)?.name ?? payload;

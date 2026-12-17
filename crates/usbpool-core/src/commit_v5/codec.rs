@@ -8,10 +8,12 @@ use crate::{PayloadMask, PoolError, RaidMode, Result, StoredCodec};
 
 pub type Hash = [u8; 32];
 pub const MAGIC: &[u8; 8] = b"WUP5DONE";
+pub const SCHEMA_VERSION: u16 = 2;
 pub const HEADER_LEN: usize = 96;
 pub const OVERHEAD: usize = HEADER_LEN + 32;
 pub const MAX_RECORD_LEN: usize = 8 * 1024 * 1024;
 pub const MAX_OPS: usize = 65_535;
+pub const NO_PARITY_MEMBER: u32 = u32::MAX;
 pub(super) const MAX_SQL: u64 = i64::MAX as u64;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -22,11 +24,13 @@ pub struct Genesis {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Stripe {
-    pub stripe_idx: u64,
+pub struct BlockRecord {
+    pub block_id: u64,
     pub write_gen: u64,
     pub member_id: u16,
+    pub pack_id: u64,
     pub codec: StoredCodec,
+    pub valid_len: u32,
     pub stored_len: u32,
     pub payload_offset: u64,
     pub frame_hash: Hash,
@@ -35,12 +39,28 @@ pub struct Stripe {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Group {
-    pub file_id: u64,
     pub group_id: u64,
     pub parity_member: u32,
     pub parity_offset: u64,
+    pub parity_codec: StoredCodec,
+    pub parity_stored_len: u32,
     pub parity_frame_hash: Hash,
-    pub stripes: Vec<Stripe>,
+    pub blocks: Vec<BlockRecord>,
+}
+
+impl Group {
+    pub(crate) fn parity_pack_id(&self) -> u64 {
+        self.blocks.first().map_or(self.group_id, |block| block.pack_id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Extent {
+    pub file_offset: u64,
+    pub len: u64,
+    /// Zero represents sparse bytes.
+    pub block_id: u64,
+    pub offset_in_block: u32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -48,10 +68,11 @@ pub enum Operation {
     Node(FileEntry),
     Delete(u64),
     Group(Group),
-    Zero {
+    SetExtents {
         file_id: u64,
-        first_stripe: u64,
-        count: u64,
+        range_start: u64,
+        range_end: u64,
+        extents: Vec<Extent>,
     },
 }
 
@@ -61,11 +82,11 @@ impl Operation {
             Self::Delete(id) => (0, *id, 0),
             Self::Node(node) => (1, node.id, 0),
             Self::Group(group) => (2, group.group_id, 0),
-            Self::Zero {
+            Self::SetExtents {
                 file_id,
-                first_stripe,
+                range_start,
                 ..
-            } => (3, *file_id, *first_stripe),
+            } => (3, *file_id, *range_start),
         }
     }
 }
@@ -93,6 +114,26 @@ pub struct Record {
     pub header: Header,
     pub hash: Hash,
     pub body: Body,
+}
+
+impl Record {
+    /// Creates a temporary record for view planning before the publication head is known.
+    pub(super) fn unpublished(ops: Vec<Operation>) -> Self {
+        Self {
+            header: Header {
+                pool_id: Uuid::nil(),
+                seq: 0,
+                tx_id: Uuid::nil(),
+                prev_hash: [0; 32],
+                total_len: 0,
+                op_count: ops.len(),
+                kind: 1,
+                flags: 0,
+            },
+            hash: [0; 32],
+            body: Body::Commit(ops),
+        }
+    }
 }
 
 pub fn digest(bytes: &[u8]) -> Hash {
@@ -173,8 +214,8 @@ pub fn decode_header(bytes: &[u8]) -> Result<Header> {
     if &r.array::<8>()? != MAGIC {
         return Err(invalid("incorrect magic"));
     }
-    if r.u16()? != 1 {
-        return Err(unsupported("schema"));
+    if r.u16()? != SCHEMA_VERSION {
+        return Err(unsupported("completion log schema (requires schema 2)"));
     }
     let kind = r.u8()?;
     let flags = r.u8()?;
@@ -196,7 +237,7 @@ pub fn decode_header(bytes: &[u8]) -> Result<Header> {
             && (seq != 0
                 || prev_hash != [0; 32]
                 || op_count != 0
-                || !(48..=1064).contains(&body_len)
+                || !(44..=1064).contains(&body_len)
                 || body_len % 4 != 0))
         || (kind == 1 && (!(1..=MAX_OPS).contains(&op_count) || op_count > body_len / 16))
     {
@@ -230,8 +271,10 @@ pub(super) fn check_prefix(
     if !matches(0, MAGIC) {
         return Err(invalid("invalid partial record magic"));
     }
-    if !matches(8, &[1, 0])
-        || bytes.get(10).is_some_and(|byte| *byte > 1)
+    if !matches(8, &SCHEMA_VERSION.to_le_bytes()) {
+        return Err(unsupported("completion log schema (requires schema 2)"));
+    }
+    if bytes.get(10).is_some_and(|byte| *byte > 1)
         || bytes.get(11).is_some_and(|byte| *byte > 1)
     {
         return Err(unsupported("partial record header"));
@@ -257,7 +300,7 @@ pub(super) fn check_prefix(
     };
     let total = number(12);
     let min_len = if kind == 0 {
-        OVERHEAD + 48
+        OVERHEAD + 44
     } else {
         OVERHEAD + 16
     };
@@ -302,7 +345,7 @@ pub fn decode(bytes: &[u8], mask: Option<PayloadMask>) -> Result<Record> {
         let mut r = Reader(stored_body);
         let stripe_size = r.u32()?;
         let count = r.u32()?;
-        crate::config::validate_v5_geometry(count as usize, stripe_size as usize, RaidMode::Raid5)?;
+        crate::config::validate_v5_geometry(count as usize, stripe_size as usize, RaidMode::Raid0)?;
         let member_ids = (0..count).map(|_| r.u32()).collect::<Result<Vec<_>>>()?;
         let key_hash = r.array()?;
         r.finish()?;
@@ -393,43 +436,55 @@ fn read_op(r: &mut Reader<'_>) -> Result<Operation> {
         }
         2 => Operation::Delete(sql(r.u64()?, 2)?),
         3 => {
-            let file_id = sql(r.u64()?, 2)?;
             let group_id = sql(r.u64()?, 1)?;
             let parity_member = r.u32()?;
             let count = r.u32()?;
             let parity_offset = sql(r.u64()?, 0)?;
+            let parity_stored_len = r.u32()?;
+            let parity_codec = read_codec(&mut r)?;
+            if r.array::<3>()? != [0; 3] {
+                return Err(invalid("parity reserved bytes"));
+            }
             let parity_frame_hash = r.array()?;
-            if !(1..=255).contains(&count) || r.0.len() != count as usize * 96 {
+            if !(1..=255).contains(&count) || r.0.len() != count as usize * 108 {
                 return Err(invalid("invalid GROUP count or length"));
             }
-            let stripes = (0..count)
-                .map(|_| read_stripe(&mut r))
+            let blocks = (0..count)
+                .map(|_| read_block(&mut r))
                 .collect::<Result<Vec<_>>>()?;
-            if !stripes
-                .windows(2)
-                .all(|s| s[0].stripe_idx < s[1].stripe_idx)
-            {
-                return Err(invalid("unsorted GROUP stripes"));
+            if !blocks.windows(2).all(|pair| pair[0].block_id < pair[1].block_id) {
+                return Err(invalid("unsorted GROUP blocks"));
             }
             Operation::Group(Group {
-                file_id,
-                group_id,
-                parity_member,
-                parity_offset,
-                parity_frame_hash,
-                stripes,
+                group_id, parity_member, parity_offset, parity_codec,
+                parity_stored_len, parity_frame_hash, blocks,
             })
         }
         4 => {
             let file_id = sql(r.u64()?, 2)?;
-            let first_stripe = sql(r.u64()?, 0)?;
-            let count = sql(r.u64()?, 1)?;
-            end(first_stripe, count)?;
-            Operation::Zero {
-                file_id,
-                first_stripe,
-                count,
+            let range_start = sql(r.u64()?, 0)?;
+            let range_end = sql(r.u64()?, 1)?;
+            let count = r.u32()? as usize;
+            if range_start >= range_end || r.0.len() / 28 != count || r.0.len() % 28 != 0 {
+                return Err(invalid("invalid SET_EXTENTS range or length"));
             }
+            let mut extents = Vec::with_capacity(count);
+            let mut prior_end = range_start;
+            for _ in 0..count {
+                let file_offset = sql(r.u64()?, 0)?;
+                let len = sql(r.u64()?, 1)?;
+                let block_id = sql(r.u64()?, 0)?;
+                let offset_in_block = r.u32()?;
+                let extent_end = end(file_offset, len)?;
+                if file_offset < prior_end || extent_end > range_end
+                    || (block_id == 0 && offset_in_block != 0)
+                {
+                    return Err(invalid("invalid SET_EXTENTS extent"));
+                }
+                extents.push(Extent { file_offset, len, block_id, offset_in_block });
+                prior_end = extent_end;
+            }
+            Operation::SetExtents { file_id, range_start, range_end, extents }
         }
         _ => return Err(unsupported("operation tag")),
     };
@@ -437,32 +492,33 @@ fn read_op(r: &mut Reader<'_>) -> Result<Operation> {
     Ok(op)
 }
 
-fn read_stripe(r: &mut Reader<'_>) -> Result<Stripe> {
-    let stripe_idx = sql(r.u64()?, 0)?;
+fn read_codec(r: &mut Reader<'_>) -> Result<StoredCodec> {
+    match r.u8()? {
+        0 => Ok(StoredCodec::Raw),
+        1 => Ok(StoredCodec::Lz4),
+        2 => Ok(StoredCodec::Zstd),
+        _ => Err(unsupported("block codec")),
+    }
+}
+
+fn read_block(r: &mut Reader<'_>) -> Result<BlockRecord> {
+    let block_id = sql(r.u64()?, 1)?;
     let write_gen = sql(r.u64()?, 1)?;
     let member_id = r.u16()?;
-    let codec = match r.u8()? {
-        0 => StoredCodec::Raw,
-        1 => StoredCodec::Lz4,
-        2 => StoredCodec::Zstd,
-        _ => return Err(unsupported("stripe codec")),
-    };
+    let codec = read_codec(r)?;
     if r.u8()? != 0 {
-        return Err(invalid("stripe reserved byte"));
+        return Err(invalid("block reserved byte"));
     }
+    let valid_len = r.u32()?;
     let stored_len = r.u32()?;
     let payload_offset = sql(r.u64()?, crate::shard_frame::STRIPE_HEADER_LEN as u64)?;
-    if stored_len == 0 {
-        return Err(invalid("empty stripe payload"));
+    let pack_id = sql(r.u64()?, 1)?;
+    if valid_len == 0 || stored_len == 0 {
+        return Err(invalid("empty block payload"));
     }
     end(payload_offset, u64::from(stored_len))?;
-    Ok(Stripe {
-        stripe_idx,
-        write_gen,
-        member_id,
-        codec,
-        stored_len,
-        payload_offset,
+    Ok(BlockRecord {
+        block_id, write_gen, member_id, codec, valid_len, stored_len, payload_offset, pack_id,
         frame_hash: r.array()?,
         plain_hash: r.array()?,
     })
@@ -475,7 +531,7 @@ pub fn encode_genesis(
     members: u32,
     mask: Option<PayloadMask>,
 ) -> Result<Vec<u8>> {
-    crate::config::validate_v5_geometry(members as usize, stripe_size as usize, RaidMode::Raid5)?;
+    crate::config::validate_v5_geometry(members as usize, stripe_size as usize, RaidMode::Raid0)?;
     let mut body = Vec::with_capacity(40 + members as usize * 4);
     body.extend(stripe_size.to_le_bytes());
     body.extend(members.to_le_bytes());
@@ -496,9 +552,14 @@ pub(super) fn commit_len(ops: &[Operation]) -> Result<usize> {
             Operation::Node(node) if node.name.len() <= u16::MAX as usize => 56 + node.name.len(),
             Operation::Node(_) => return Err(PoolError::InvalidPath),
             Operation::Delete(_) => 8,
-            Operation::Group(group) if group.stripes.len() <= 255 => 64 + 96 * group.stripes.len(),
+            Operation::Group(group) if (1..=255).contains(&group.blocks.len()) => {
+                64 + 108 * group.blocks.len()
+            }
             Operation::Group(_) => return Err(PoolError::BatchTooLarge),
-            Operation::Zero { .. } => 24,
+            Operation::SetExtents { extents, .. } if extents.len() <= MAX_RECORD_LEN / 28 => {
+                28 + 28 * extents.len()
+            }
+            Operation::SetExtents { .. } => return Err(PoolError::BatchTooLarge),
         };
         len += 8 + payload;
         if len > MAX_RECORD_LEN {
@@ -536,7 +597,7 @@ fn encode(
     let kind = u8::from(seq != 0);
     let mut bytes = Vec::with_capacity(OVERHEAD + body.len());
     bytes.extend(MAGIC);
-    bytes.extend(1u16.to_le_bytes());
+    bytes.extend(SCHEMA_VERSION.to_le_bytes());
     bytes.extend([kind, u8::from(kind == 1 && mask.is_some())]);
     bytes.extend(((OVERHEAD + body.len()) as u32).to_le_bytes());
     bytes.extend(pool.as_bytes());
@@ -550,6 +611,7 @@ fn encode(
     }
     bytes.extend(body);
     bytes.extend(digest(&bytes));
+    #[cfg(any(test, debug_assertions))]
     decode(&bytes, mask)?;
     Ok(bytes)
 }
@@ -559,7 +621,7 @@ fn write_op(out: &mut Vec<u8>, op: &Operation) {
         Operation::Node(_) => 1,
         Operation::Delete(_) => 2,
         Operation::Group(_) => 3,
-        Operation::Zero { .. } => 4,
+        Operation::SetExtents { .. } => 4,
     };
     out.extend([tag, 0, 0, 0]);
     let offset = out.len();
@@ -579,30 +641,36 @@ fn write_op(out: &mut Vec<u8>, op: &Operation) {
         }
         Operation::Delete(id) => out.extend(id.to_le_bytes()),
         Operation::Group(group) => {
-            out.extend(group.file_id.to_le_bytes());
             out.extend(group.group_id.to_le_bytes());
             out.extend(group.parity_member.to_le_bytes());
-            out.extend((group.stripes.len() as u32).to_le_bytes());
+            out.extend((group.blocks.len() as u32).to_le_bytes());
             out.extend(group.parity_offset.to_le_bytes());
+            out.extend(group.parity_stored_len.to_le_bytes());
+            out.extend([group.parity_codec as u8, 0, 0, 0]);
             out.extend(group.parity_frame_hash);
-            for s in &group.stripes {
-                out.extend(s.stripe_idx.to_le_bytes());
-                out.extend(s.write_gen.to_le_bytes());
-                out.extend(s.member_id.to_le_bytes());
-                out.extend([s.codec as u8, 0]);
-                out.extend(s.stored_len.to_le_bytes());
-                out.extend(s.payload_offset.to_le_bytes());
-                out.extend(s.frame_hash);
-                out.extend(s.plain_hash);
+            for block in &group.blocks {
+                out.extend(block.block_id.to_le_bytes());
+                out.extend(block.write_gen.to_le_bytes());
+                out.extend(block.member_id.to_le_bytes());
+                out.extend([block.codec as u8, 0]);
+                out.extend(block.valid_len.to_le_bytes());
+                out.extend(block.stored_len.to_le_bytes());
+                out.extend(block.payload_offset.to_le_bytes());
+                out.extend(block.pack_id.to_le_bytes());
+                out.extend(block.frame_hash);
+                out.extend(block.plain_hash);
             }
         }
-        Operation::Zero {
-            file_id,
-            first_stripe,
-            count,
-        } => {
-            for value in [file_id, first_stripe, count] {
+        Operation::SetExtents { file_id, range_start, range_end, extents } => {
+            for value in [file_id, range_start, range_end] {
                 out.extend(value.to_le_bytes());
+            }
+            out.extend((extents.len() as u32).to_le_bytes());
+            for extent in extents {
+                for value in [extent.file_offset, extent.len, extent.block_id] {
+                    out.extend(value.to_le_bytes());
+                }
+                out.extend(extent.offset_in_block.to_le_bytes());
             }
         }
     }
@@ -641,14 +709,17 @@ mod tests {
 
     fn group() -> Operation {
         Operation::Group(Group {
-            file_id: 3,
             group_id: 1,
             parity_member: 0,
             parity_offset: 0,
+            parity_codec: StoredCodec::Raw,
+            parity_stored_len: 4096,
             parity_frame_hash: [1; 32],
-            stripes: (0..2)
-                .map(|idx| Stripe {
-                    stripe_idx: idx,
+            blocks: (0..2)
+                .map(|idx| BlockRecord {
+                    block_id: idx + 1,
+                    pack_id: 1,
+                    valid_len: 4096,
                     write_gen: idx + 1,
                     member_id: idx as u16 + 1,
                     codec: StoredCodec::Raw,
@@ -664,12 +735,12 @@ mod tests {
     #[test]
     fn genesis_matches_independent_180_byte_vector() {
         let expected = concat!(
-            "57555035444f4e4501000000b400000000112233445546778899aabbccddeeff",
+            "57555035444f4e4502000000b400000000112233445546778899aabbccddeeff",
             "0000000000000000112233445566478899aabbccddeeff00",
             "0000000000000000000000000000000000000000000000000000000000000000",
             "00000000340000000010000003000000000000000100000002000000",
             "0000000000000000000000000000000000000000000000000000000000000000",
-            "c9334b3856419abdec4eb4e7d4143b426796c1f7ab2294e04d2923b0e79965cb",
+            "5cc5d6c2bc22736230ece1bfac5ec0efe4e65d143b10ea25af5c90b49dcc4bf4",
         );
         let expected: Vec<_> = expected
             .as_bytes()
@@ -702,13 +773,14 @@ mod tests {
             Operation::Delete(2),
             node(),
             group(),
-            Operation::Zero {
+            Operation::SetExtents {
                 file_id: 3,
-                first_stripe: 2,
-                count: 90_000_000_000,
+                range_start: 2,
+                range_end: 90_000_000_002,
+                extents: vec![Extent { file_offset: 2, len: 8, block_id: 1, offset_in_block: 0 }],
             },
         ];
-        for (op, len) in operations.iter().zip([144, 193, 392, 160]) {
+        for (op, len) in operations.iter().zip([144, 193, 416, 192]) {
             assert_eq!(commit_len(std::slice::from_ref(op)).unwrap(), len);
         }
         for mask in [
@@ -761,7 +833,7 @@ mod tests {
         let Operation::Group(mut invalid_offset) = group() else {
             unreachable!()
         };
-        invalid_offset.stripes[0].payload_offset = u64::MAX;
+        invalid_offset.blocks[0].payload_offset = u64::MAX;
         assert!(encode_commit(
             pool(),
             1,
@@ -780,9 +852,11 @@ mod tests {
         let Operation::Group(mut full) = group() else {
             unreachable!()
         };
-        full.stripes = (0..255)
-            .map(|idx| Stripe {
-                stripe_idx: idx,
+        full.blocks = (0..255)
+            .map(|idx| BlockRecord {
+                block_id: idx + 1,
+                pack_id: 1,
+                    valid_len: 4096,
                 write_gen: idx + 1,
                 member_id: idx as u16 + 1,
                 codec: StoredCodec::Raw,
@@ -792,7 +866,7 @@ mod tests {
                 plain_hash: [2; 32],
             })
             .collect();
-        let full_len = 72 + 96 * full.stripes.len();
+        let full_len = 72 + 108 * full.blocks.len();
         let mut remaining = MAX_RECORD_LEN - OVERHEAD;
         let mut ops = vec![node()];
         while remaining > full_len + 65 {
@@ -801,8 +875,8 @@ mod tests {
             remaining -= full_len;
         }
         full.group_id = ops.len() as u64;
-        full.stripes.truncate((remaining - 72 - 65) / 96);
-        remaining -= 72 + 96 * full.stripes.len();
+        full.blocks.truncate((remaining - 72 - 65) / 108);
+        remaining -= 72 + 108 * full.blocks.len();
         ops.push(Operation::Group(full));
         let Operation::Node(node) = &mut ops[0] else {
             unreachable!()

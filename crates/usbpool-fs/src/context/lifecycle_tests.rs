@@ -525,33 +525,46 @@ fn rename_invalidates_a_dentry_lookup_that_started_before_the_rename() {
 }
 
 #[test]
-fn delete_cleanup_invalidates_dentries_before_and_after_core_delete() {
-    // Delete cleanup brackets the core mutation with cache invalidations so partial deletion errors cannot leave stale normalized paths.
+fn delete_cleanup_keeps_cached_ancestors_and_evicts_only_the_deleted_directory() {
     let fixture = CacheFixture::new(0, 60_000);
-    let path = name("\\cleanup-delete.bin");
-    let ctx = create_file(&fixture.fs, "\\cleanup-delete.bin");
-    let file_id = fixture.fs.pool.stat_path("cleanup-delete.bin").unwrap().id;
-    assert_eq!(
-        fixture
-            .fs
-            .normalized_path(&fixture.fs.pool.stat_id(file_id).unwrap())
-            .unwrap(),
-        "\\cleanup-delete.bin"
-    );
+    let fs = &fixture.fs;
+    let parent = fs.pool.create_dir("parent", 0).unwrap();
+    let doomed = fs.pool.create_dir("parent/doomed", 0).unwrap();
+    let other = fs.pool.create_dir("other", 0).unwrap();
+    let other_child = fs.pool.create_file("other/child.bin", 0).unwrap();
+    fs.normalized_path(&other_child).unwrap();
+    let file = create_file(fs, "\\parent\\doomed\\child.bin");
+    let delete = winfsp::constants::FspCleanupFlags::FspCleanupDelete as u32;
     let epoch_before = fixture.fs.dentries.lock().unwrap().epoch;
 
-    fixture.fs.cleanup(
-        &ctx,
-        Some(&path),
-        winfsp::constants::FspCleanupFlags::FspCleanupDelete as u32,
-    );
+    fs.cleanup(&file, Some(&name("\\parent\\doomed\\child.bin")), delete);
+    assert!(fs.pool.stat_id(file.file_id).is_err());
+    fs.close(file);
+    {
+        let cache = fs.dentries.lock().unwrap();
+        assert_eq!(cache.epoch, epoch_before);
+        assert!(cache.entries.contains_key(&doomed.id));
+    }
 
-    let cache = fixture.fs.dentries.lock().unwrap();
-    assert_eq!(cache.epoch, epoch_before.wrapping_add(2));
-    assert!(cache.entries.is_empty());
-    drop(cache);
-    assert!(fixture.fs.pool.stat_id(file_id).is_err());
-    fixture.fs.close(ctx);
+    let path = name("\\parent\\doomed");
+    let directory = fs
+        .open(&path, 0, FILE_WRITE_DATA, &mut empty_open_info())
+        .unwrap();
+    fs.cleanup(&directory, Some(&path), delete);
+    fs.close(directory);
+    assert!(fs.pool.stat_id(doomed.id).is_err());
+    {
+        let cache = fs.dentries.lock().unwrap();
+        assert_eq!(cache.epoch, epoch_before.wrapping_add(2));
+        assert!(!cache.entries.contains_key(&doomed.id));
+        assert!(cache.entries.contains_key(&parent.id));
+        assert!(cache.entries.contains_key(&other.id));
+    }
+    assert_eq!(
+        fs.normalized_path_with(&other_child, |_| panic!("cached parent should survive deletion"))
+            .unwrap(),
+        "\\other\\child.bin"
+    );
     fixture.shutdown();
 }
 

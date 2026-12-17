@@ -4,9 +4,15 @@ pub mod codec;
 #[cfg(test)]
 mod crash_tests;
 mod engine;
+mod epoch;
+mod import_file;
 mod import;
 mod index;
+pub(crate) mod maintenance;
+mod member_io;
+pub(crate) mod placement;
 mod publication;
+mod reclaim;
 mod replay;
 mod stage;
 mod storage;
@@ -15,6 +21,8 @@ mod writer;
 pub(crate) use engine::initialize;
 pub use engine::V5Pool;
 pub use import::ImportHandle;
+pub use maintenance::{MAINTENANCE_JOURNAL, MAINTENANCE_MARKER};
+pub use member_io::MemberRateLimits;
 pub use publication::PublicationMetrics;
 pub use replay::ReplicaStatus;
 pub use storage::{RecoveryStatus, VerificationReport, VerificationState};
@@ -104,13 +112,9 @@ pub(crate) fn rebuild(
             .filter_map(|id| view.groups.get(id))
             .map(|group| {
                 group
-                    .stripes
+                    .blocks
                     .iter()
-                    .filter(|stripe| {
-                        view.mapping(group.file_id, stripe.stripe_idx)
-                            .and_then(|m| m.group)
-                            == Some(group.group_id)
-                    })
+                    .filter(|block| view.block_live_bytes[&block.block_id] != 0)
                     .count() as u64
             })
             .sum(),
@@ -152,6 +156,15 @@ pub(crate) fn rebuild(
 }
 
 pub const LOG_NAME: &str = "commit.v5";
+
+/// Completion log replica member IDs: `[0]` for single-member RAID 0 pools, `[0, 1]` otherwise.
+pub(crate) fn log_members(member_count: usize) -> &'static [u32] {
+    if member_count <= 1 {
+        &[0]
+    } else {
+        &[0, 1]
+    }
+}
 
 pub(crate) fn invalid(message: impl Into<String>) -> crate::PoolError {
     crate::PoolError::InvalidCommit(message.into())

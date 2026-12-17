@@ -56,8 +56,18 @@ fn mount_and_remount_a_real_drive() {
     let dst = root.join("Destination");
     fs::create_dir(&src).unwrap();
     fs::create_dir(&dst).unwrap();
-    fs::create_dir(src.join("empty")).unwrap();
-    fs::remove_dir(src.join("empty")).unwrap();
+    let recreated = src.join("Recreated");
+    fs::create_dir(&recreated).unwrap();
+    fs::write(recreated.join("before.txt"), b"before").unwrap();
+    assert_eq!(names(&recreated), ["before.txt"]);
+    fs::remove_file(recreated.join("before.txt")).unwrap();
+    fs::remove_dir(&recreated).unwrap();
+    let recreated = src.join("reCREATED");
+    fs::create_dir(&recreated).unwrap();
+    fs::write(recreated.join("after.txt"), b"after").unwrap();
+    assert_eq!(names(&recreated), ["after.txt"]);
+    fs::remove_file(recreated.join("after.txt")).unwrap();
+    fs::remove_dir(&recreated).unwrap();
 
     let small = b"usbpool smoke test";
     let mut small_file = File::create(src.join("Small.txt")).unwrap();
@@ -243,15 +253,35 @@ fn format_v5_mount_publishes_normal_writes_and_recovers_from_usb_only() {
     let target = root.join("dir/published.bin");
     let data: Vec<_> = (0..8303).map(|index| (index % 253) as u8).collect();
     let mut file = File::create(&first).unwrap();
+    let before_write = pool.stats();
     file.write_all(&data).unwrap();
     file.sync_all().unwrap();
     let id = pool.stat_path("dir/source.bin").unwrap().id;
     assert!(pool.stats().pending_dirty_stripes > 0);
     pool.sync_usb(id).unwrap();
+    let after_write = pool.stats();
+    assert!(after_write.client_bytes_written - before_write.client_bytes_written >= data.len() as u64);
+    assert!(
+        after_write.disks.iter().map(|disk| disk.bytes_written).sum::<u64>()
+            > before_write.disks.iter().map(|disk| disk.bytes_written).sum::<u64>()
+    );
     drop(file);
     fs::write(&target, b"old target").unwrap();
     fs::rename(&first, &target).unwrap();
     assert_eq!(fs::read(&target).unwrap(), data);
+    #[repr(align(4096))]
+    struct Aligned([u8; 8192]);
+    let mut buffer = Aligned([0; 8192]);
+    let before_read = pool.stats().client_bytes_read;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_NO_BUFFERING)
+        .open(&target)
+        .unwrap()
+        .read_exact(&mut buffer.0)
+        .unwrap();
+    assert_eq!(&buffer.0[..], &data[..buffer.0.len()]);
+    assert!(pool.stats().client_bytes_read - before_read >= buffer.0.len() as u64);
     let deleted = root.join("dir/deleted.bin");
     fs::write(&deleted, b"discarded").unwrap();
     fs::remove_file(&deleted).unwrap();

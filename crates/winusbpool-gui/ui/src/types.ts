@@ -70,6 +70,50 @@ export type Volume = {
   disk_path?: string | null;
   pool_membership: { pool_id: string; pool_name: string; member_id: number } | null;
 };
+export type BenchmarkGrade = 'excellent' | 'good' | 'caution' | 'poor';
+export type BenchmarkStage = 'prep' | 'seq_write' | 'stripe_sync' | 'seq_read' | 'rand_read' | 'done' | 'error' | 'cancelled';
+
+export type VolumeBenchmarkResult = {
+  volume_guid: string;
+  label: string;
+  product_name: string;
+  disk_number: number | null;
+  usb_speed: string;
+  tested_at_unix_ms: number;
+  prep_ms: number;
+  seq_write_mbps: number;
+  seq_read_mbps: number;
+  sync_avg_ms: number;
+  sync_p95_ms: number;
+  sync_max_ms: number;
+  rand_read_avg_ms: number;
+  rand_read_mbps: number;
+  score: number;
+  grade: BenchmarkGrade;
+  summary_ko: string;
+  summary_en: string;
+  warnings_ko: string[];
+  warnings_en: string[];
+  active_pool_warning: boolean;
+};
+
+export type VolumeBenchmarkProgress = {
+  run_id: string;
+  volume_guid: string;
+  label: string;
+  index: number;
+  total: number;
+  stage: BenchmarkStage;
+  result: VolumeBenchmarkResult | null;
+  error: string | null;
+};
+
+export type VolumeBenchmarkRun = {
+  volumeGuids: string[];
+  progress?: VolumeBenchmarkProgress;
+  stopping: boolean;
+};
+
 export type DataReport = {
   root: string;
   fingerprint: string;
@@ -120,6 +164,9 @@ export type Space = {
   members: Member[];
 };
 export type PoolDetail = {
+  maintenance_pending?: boolean;
+  format_version?: number;
+  member_ids?: number[] | null;
   pool: RegisteredPool;
   raid_mode?: RaidMode | null;
   status?: 'mounted' | 'mounting' | 'offline' | 'draining';
@@ -182,6 +229,7 @@ export type UpdateProgressEvent = {
   total_bytes: number | null;
 };
 export type Scan = {
+  format_version?: number | null;
   pool_id: string;
   name: string;
   meta_dir: string;

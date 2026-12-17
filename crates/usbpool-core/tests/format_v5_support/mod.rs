@@ -19,6 +19,10 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new(members: usize, cache: CacheMode, codec: CompressionCodec, mask: bool) -> Self {
+        Self::with_stripe(members, cache, codec, mask, S)
+    }
+
+    pub fn with_stripe(members: usize, cache: CacheMode, codec: CompressionCodec, mask: bool, stripe_size: usize) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let roots = (0..members)
             .map(|id| temp.path().join(format!("member-{id}")))
@@ -28,7 +32,7 @@ impl Fixture {
             &roots,
             PoolInitOptions {
                 format: PoolFormat::V5,
-                stripe_size: S,
+                stripe_size,
                 reserve_percent: 0,
                 raid_mode: RaidMode::Raid5,
                 cache_mode: cache,
@@ -119,4 +123,30 @@ pub fn logs(roots: &[PathBuf]) -> Vec<Vec<u8>> {
         .iter()
         .map(|root| fs::read(root.join(LOG_NAME)).unwrap())
         .collect()
+}
+
+pub fn pack_path(root: &Path, pack: u64) -> PathBuf {
+    root.join("data/packs").join(format!("v5-{pack:016x}.bin"))
+}
+
+pub fn pack_paths(root: &Path) -> Vec<PathBuf> {
+    fs::read_dir(root.join("data/packs")).into_iter().flatten()
+        .map(|entry| entry.unwrap().path()).collect()
+}
+
+pub fn file_packs(fixture: &Fixture, id: u64) -> Vec<PathBuf> {
+    let db = rusqlite::Connection::open(fixture.meta.join("commit-v5.db")).unwrap();
+    let mut query = db.prepare(
+        "WITH owned AS (
+             SELECT DISTINCT b.group_id FROM file_extents e JOIN blocks b USING (block_id)
+             WHERE e.file_id=?1
+         )
+         SELECT b.member, b.pack_id FROM blocks b JOIN owned USING (group_id)
+         UNION SELECT g.member, b.pack_id FROM parity_groups g
+         JOIN owned ON g.id=owned.group_id JOIN blocks b USING (group_id)
+         WHERE g.member < 256"
+    ).unwrap();
+    query.query_map([id], |row| {
+        Ok(pack_path(&fixture.roots[row.get::<_, usize>(0)?], row.get(1)?))
+    }).unwrap().map(Result::unwrap).collect()
 }

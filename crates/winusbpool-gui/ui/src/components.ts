@@ -137,8 +137,9 @@ export function cacheSizeFields(ram: string | number, disk: string | number, min
 }
 
 export function syncCacheTiering(form: HTMLFormElement): void {
-  const disk = form.elements.namedItem('cache_mb') as HTMLInputElement;
-  const tier = form.elements.namedItem('tier') as HTMLInputElement;
+  const disk = form.elements.namedItem('cache_mb') as HTMLInputElement | null;
+  const tier = form.elements.namedItem('tier') as HTMLInputElement | null;
+  if (!disk || !tier) return;
   tier.disabled = disk.valueAsNumber === 0;
   if (tier.disabled) tier.checked = false;
 }
