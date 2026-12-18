@@ -9,9 +9,12 @@ use usbpool_core::io::shard_path;
 use usbpool_core::{
     AutoTierConfig, CompressionCodec, PoolEngine, PoolInitOptions, PoolOpenOptions,
 };
-use windows_sys::Win32::Foundation::STATUS_DISK_FULL;
-use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_WRITE_DATA};
-use winfsp::filesystem::{DirMarker, FileInfo, FileSystemContext, OpenFileInfo};
+use windows_sys::Win32::Foundation::{STATUS_DISK_FULL, STATUS_OBJECT_NAME_NOT_FOUND};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_WRITE_DATA,
+};
+use windows_sys::Wdk::Storage::FileSystem::FILE_DIRECTORY_FILE;
+use winfsp::filesystem::{DirInfo, DirMarker, FileInfo, FileSystemContext, OpenFileInfo};
 use winfsp::{FspError, U16CString};
 
 use super::{FileContext, UsbPoolFs};
@@ -534,6 +537,10 @@ fn delete_cleanup_keeps_cached_ancestors_and_evicts_only_the_deleted_directory()
     let other_child = fs.pool.create_file("other/child.bin", 0).unwrap();
     fs.normalized_path(&other_child).unwrap();
     let file = create_file(fs, "\\parent\\doomed\\child.bin");
+    // opened() skips normalized_path when WinFsp supplies a zero-length name
+    // buffer, so prime the dentry cache for this file explicitly like other_child.
+    let file_entry = fs.pool.stat_id(file.file_id).unwrap();
+    fs.normalized_path(&file_entry).unwrap();
     let delete = winfsp::constants::FspCleanupFlags::FspCleanupDelete as u32;
     let epoch_before = fixture.fs.dentries.lock().unwrap().epoch;
 
@@ -589,5 +596,108 @@ fn normalized_path_falls_back_to_uncached_walk_after_repeated_epoch_churn() {
     assert_eq!(path, "\\churn\\file.txt");
     assert!(stat_calls > 3, "expected retries followed by an uncached walk");
     assert!(fixture.fs.dentries.lock().unwrap().entries.is_empty());
+    fixture.shutdown();
+}
+
+fn open_dir(fs: &UsbPoolFs, path: &str) -> FileContext {
+    // A zero-length optional normalized-name buffer is never written by open.
+    fs.open(
+        &name(path),
+        FILE_DIRECTORY_FILE,
+        0,
+        &mut empty_open_info(),
+    )
+    .unwrap()
+}
+
+fn dir_info_name(info: &DirInfo) -> String {
+    // DirInfo<255> is repr(C) and shares the FSP_FSCTL_DIR_INFO header layout:
+    // a u16 byte size followed by the FileInfo/union header and UTF-16 name.
+    let header = std::mem::size_of::<DirInfo<0>>();
+    let raw = info as *const DirInfo as *const u8;
+    let size = unsafe { std::ptr::read_unaligned(raw.cast::<u16>()) } as usize;
+    assert!(size >= header && (size - header) % 2 == 0);
+    let units = unsafe {
+        std::slice::from_raw_parts(raw.add(header).cast::<u16>(), (size - header) / 2)
+    };
+    String::from_utf16(units).unwrap()
+}
+
+fn assert_name_not_found(result: winfsp::Result<()>) {
+    match result {
+        Err(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND)) => {}
+        Err(error) => panic!("expected STATUS_OBJECT_NAME_NOT_FOUND, got {error:?}"),
+        Ok(()) => panic!("expected STATUS_OBJECT_NAME_NOT_FOUND, got success"),
+    }
+}
+
+#[test]
+fn get_dir_info_by_name_resolves_exact_children_case_insensitively() {
+    // Contract (2026-12-19): with pass_query_directory_filename and
+    // use_dir_info_by_name enabled, WinFsp's GetDirInfoByName callback must
+    // resolve one child through stat_child and report the stored name and
+    // metadata without enumerating the parent directory.
+    let fixture = CacheFixture::new(0, 60_000);
+    let fs = &fixture.fs;
+    fs.pool.create_dir("parent", 0).unwrap();
+    let child = fs.pool.create_file("parent/MiXeD.TXT", 0).unwrap();
+    assert_eq!(fs.pool.write_at(child.id, 0, b"abc").unwrap(), 3);
+    let parent = open_dir(fs, "\\parent");
+    let mut info = DirInfo::default();
+
+    fs.get_dir_info_by_name(&parent, &name("mixed.txt"), &mut info)
+        .unwrap();
+    assert_eq!(dir_info_name(&info), "MiXeD.TXT");
+    assert_eq!(info.file_info_mut().index_number, child.id);
+    assert_eq!(info.file_info_mut().file_size, 3);
+    assert_eq!(
+        info.file_info_mut().file_attributes & FILE_ATTRIBUTE_DIRECTORY,
+        0
+    );
+
+    assert_name_not_found(fs.get_dir_info_by_name(
+        &parent,
+        &name("missing.txt"),
+        &mut info,
+    ));
+    fs.close(parent);
+    fixture.shutdown();
+}
+
+#[test]
+fn get_dir_info_by_name_reports_dot_entries_only_inside_subdirectories() {
+    // Contract (2026-12-19): WinFsp forwards exact "."/".." lookups to
+    // GetDirInfoByName. A subdirectory reports those names with its own and its
+    // parent's metadata, the root has no dot entries, and invalid child names
+    // resolve as STATUS_OBJECT_NAME_NOT_FOUND.
+    let fixture = CacheFixture::new(0, 60_000);
+    let fs = &fixture.fs;
+    let parent = fs.pool.create_dir("parent", 0).unwrap();
+    let sub = fs.pool.create_dir("parent/sub", 0).unwrap();
+    let sub_ctx = open_dir(fs, "\\parent\\sub");
+    let mut info = DirInfo::default();
+
+    fs.get_dir_info_by_name(&sub_ctx, &name("."), &mut info)
+        .unwrap();
+    assert_eq!(dir_info_name(&info), ".");
+    assert_eq!(info.file_info_mut().index_number, sub.id);
+    assert_ne!(
+        info.file_info_mut().file_attributes & FILE_ATTRIBUTE_DIRECTORY,
+        0
+    );
+
+    fs.get_dir_info_by_name(&sub_ctx, &name(".."), &mut info)
+        .unwrap();
+    assert_eq!(dir_info_name(&info), "..");
+    assert_eq!(info.file_info_mut().index_number, parent.id);
+    assert_name_not_found(fs.get_dir_info_by_name(&sub_ctx, &name("a/b"), &mut info));
+    fs.close(sub_ctx);
+
+    let root = open_dir(fs, "\\");
+    assert_name_not_found(fs.get_dir_info_by_name(&root, &name("."), &mut info));
+    assert_name_not_found(fs.get_dir_info_by_name(&root, &name(".."), &mut info));
+    assert_name_not_found(fs.get_dir_info_by_name(&root, &name("a/b"), &mut info));
+    assert_name_not_found(fs.get_dir_info_by_name(&root, &name("missing"), &mut info));
+    fs.close(root);
     fixture.shutdown();
 }

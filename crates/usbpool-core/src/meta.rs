@@ -1637,6 +1637,20 @@ impl MetaStore {
         self.resolve(&parts).cloned()
     }
 
+    pub(crate) fn stat_security_path(&self, path: &str) -> Result<(NodeKind, u32)> {
+        let entry = self.resolve(&path_parts(path)?)?;
+        Ok((entry.kind, entry.attributes))
+    }
+
+    pub(crate) fn stat_child(&self, parent_id: u64, name: &str) -> Result<FileEntry> {
+        if !valid_name_for_load(name) {
+            return Err(PoolError::InvalidPath);
+        }
+        require_directory(self.entry(parent_id)?)?;
+        let id = self.child(parent_id, name).ok_or(PoolError::NotFound)?;
+        self.stat_id(id)
+    }
+
     pub fn stat_id(&self, id: u64) -> Result<FileEntry> {
         self.entry(id).cloned()
     }
@@ -3951,7 +3965,7 @@ pub(crate) fn valid_name(name: &str) -> bool {
     valid_name_for_load(name) && name.encode_utf16().count() <= MAX_NAME_UTF16_UNITS
 }
 
-fn valid_name_for_load(name: &str) -> bool {
+pub(crate) fn valid_name_for_load(name: &str) -> bool {
     !name.is_empty()
         && !name.ends_with(['.', ' '])
         && !name.chars().any(|ch| {

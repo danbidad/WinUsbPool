@@ -33,6 +33,8 @@ impl PoolEngine {
     dispatch! {
         fn manifest() -> &PoolManifest;
         fn stat_path(path: &str) -> Result<FileEntry>;
+        fn stat_security_path(path: &str) -> Result<(NodeKind, u32)>;
+        fn stat_child(parent_id: u64, name: &str) -> Result<FileEntry>;
         fn stat_id(file_id: u64) -> Result<FileEntry>;
         fn list_dir(path: &str) -> Result<Vec<FileEntry>>;
         fn list_dir_by_id(dir_id: u64) -> Result<Vec<FileEntry>>;

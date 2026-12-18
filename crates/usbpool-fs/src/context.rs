@@ -11,7 +11,7 @@ use windows_sys::Wdk::Storage::FileSystem::{FILE_DIRECTORY_FILE, FILE_NON_DIRECT
 use windows_sys::Win32::Foundation::{
     STATUS_ACCESS_DENIED, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
     STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_PARAMETER, STATUS_NOT_A_DIRECTORY,
-    STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_INVALID, UNICODE_STRING,
+    STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
@@ -70,7 +70,7 @@ pub(crate) struct UsbPoolFs {
     pub(crate) timing: Option<Arc<FsTiming>>,
 }
 
-const TIMED_CALLBACKS: [&str; 16] = [
+const TIMED_CALLBACKS: [&str; 17] = [
     "get_security_by_name",
     "create",
     "open",
@@ -87,6 +87,7 @@ const TIMED_CALLBACKS: [&str; 16] = [
     "rename",
     "read_directory",
     "get_file_info",
+    "get_dir_info_by_name",
 ];
 
 #[derive(Clone, Copy)]
@@ -107,6 +108,7 @@ enum TimedCallback {
     Rename,
     ReadDirectory,
     GetFileInfo,
+    GetDirInfoByName,
 }
 
 #[derive(Default)]
@@ -208,11 +210,13 @@ impl UsbPoolFs {
         created_new: bool,
         access: FILE_ACCESS_RIGHTS,
     ) -> Result<FileContext> {
-        let name: Vec<_> = self.normalized_path(&entry)?.encode_utf16().collect();
-        if name.len() * 2 < FSP_FSCTL_TRANSACT_RSP_BUFFER_SIZEMAX
-            && name.len() * 2 <= usize::from(info.normalized_name_size())
-        {
-            info.set_normalized_name(&name, None);
+        if info.normalized_name_size() > 0 {
+            let name: Vec<_> = self.normalized_path(&entry)?.encode_utf16().collect();
+            if name.len() * 2 < FSP_FSCTL_TRANSACT_RSP_BUFFER_SIZEMAX
+                && name.len() * 2 <= usize::from(info.normalized_name_size())
+            {
+                info.set_normalized_name(&name, None);
+            }
         }
         *info.as_mut() = file_info(&entry);
         Ok(FileContext {
@@ -368,11 +372,14 @@ impl FileSystemContext for UsbPoolFs {
         _resolve_reparse_point: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> Result<FileSecurity> {
         let _timer = self.time(TimedCallback::GetSecurityByName);
-        let entry = self.pool.stat_path(&path(file_name)?).map_err(pool_error)?;
+        let (kind, attributes) = self
+            .pool
+            .stat_security_path(&path(file_name)?)
+            .map_err(pool_error)?;
         Ok(FileSecurity {
             reparse: false,
             sz_security_descriptor: self.security.copy_to(descriptor)?,
-            attributes: attributes_for(entry.kind, entry.attributes),
+            attributes: attributes_for(kind, attributes),
         })
     }
 
@@ -766,26 +773,23 @@ impl FileSystemContext for UsbPoolFs {
             let lock = ctx.dir_buffer.acquire(true, None)?;
             let add = |name: &str, entry: &FileEntry| write_directory_entry(&lock, name, entry);
             if let Some(exact) = pattern.filter(|p| !p.contains(['*', '?', '<', '>', '"'])) {
-                let dir = self.pool.stat_id(ctx.file_id).map_err(pool_error)?;
                 match exact {
-                    "." if dir.id != dir.parent_id => add(".", &dir)?,
-                    ".." if dir.id != dir.parent_id => {
-                        let parent = self.pool.stat_id(dir.parent_id).map_err(pool_error)?;
-                        add("..", &parent)?;
-                    }
-                    name if !name.is_empty() && !name.contains(['/', '\\']) => {
-                        let mut child_path = self.normalized_path(&dir)?;
+                    "." | ".." => {
+                        let dir = self.pool.stat_id(ctx.file_id).map_err(pool_error)?;
                         if dir.id != dir.parent_id {
-                            child_path.push('\\');
-                        }
-                        child_path.push_str(name);
-                        match self.pool.stat_path(&child_path) {
-                            Ok(entry) => add(&entry.name, &entry)?,
-                            Err(PoolError::NotFound | PoolError::InvalidPath) => {}
-                            Err(error) => return Err(pool_error(error)),
+                            if exact == "." {
+                                add(".", &dir)?;
+                            } else {
+                                let parent = self.pool.stat_id(dir.parent_id).map_err(pool_error)?;
+                                add("..", &parent)?;
+                            }
                         }
                     }
-                    _ => {}
+                    name => match self.pool.stat_child(ctx.file_id, name) {
+                        Ok(entry) => add(&entry.name, &entry)?,
+                        Err(PoolError::NotFound | PoolError::InvalidPath) => {}
+                        Err(error) => return Err(pool_error(error)),
+                    },
                 }
             } else {
                 let compiled =
@@ -826,6 +830,49 @@ impl FileSystemContext for UsbPoolFs {
             snap.pattern = effective_pattern;
         }
         Ok(ctx.dir_buffer.read(marker, buffer))
+    }
+
+    fn get_dir_info_by_name(
+        &self,
+        ctx: &FileContext,
+        file_name: &U16CStr,
+        out_dir_info: &mut DirInfo,
+    ) -> Result<()> {
+        let _timer = self.time(TimedCallback::GetDirInfoByName);
+        let name = path(file_name)?;
+        let not_found = || FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND);
+        let (display_name, entry) = match name.as_str() {
+            "." | ".." => {
+                let dir = self.pool.stat_id(ctx.file_id).map_err(pool_error)?;
+                if dir.id == dir.parent_id {
+                    return Err(not_found());
+                }
+                if name == "." {
+                    (Some("."), dir)
+                } else {
+                    (
+                        Some(".."),
+                        self.pool.stat_id(dir.parent_id).map_err(pool_error)?,
+                    )
+                }
+            }
+            name => match self.pool.stat_child(ctx.file_id, name) {
+                Ok(entry) => (None, entry),
+                Err(PoolError::NotFound | PoolError::InvalidPath) => return Err(not_found()),
+                Err(error) => return Err(pool_error(error)),
+            },
+        };
+        let display_name = display_name.unwrap_or(entry.name.as_str());
+        let mut name_utf16 = [0; MAX_NAME_UTF16_UNITS];
+        let mut len = 0;
+        for unit in display_name.encode_utf16() {
+            let slot = name_utf16.get_mut(len).ok_or_else(not_found)?;
+            *slot = unit;
+            len += 1;
+        }
+        out_dir_info.set_name_raw(&name_utf16[..len])?;
+        *out_dir_info.file_info_mut() = file_info(&entry);
+        Ok(())
     }
 
     fn control(

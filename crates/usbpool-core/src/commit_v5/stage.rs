@@ -71,6 +71,7 @@ pub(super) struct Stage {
     unsynced_wal: bool,
     // Include legacy node rows even when no epoch was recorded for them.
     staged_node_ids: BTreeSet<u64>,
+    base_head: Option<Hash>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -150,6 +151,40 @@ struct Pending {
     versions: Vec<(u64, u64, u64)>,
 }
 
+pub(super) struct PendingBindings {
+    file_id: u64,
+    versions: Vec<u8>,
+    nodes: Vec<(u64, u64, bool)>,
+}
+
+impl PendingBindings {
+    pub fn new(versions: &[(u64, u64, u64)], nodes: &NodeEpochs) -> Self {
+        // Single-file pending rows use the legacy format, omitting each file ID.
+        let single_file = versions
+            .first()
+            .map(|&(file, _, _)| file)
+            .filter(|&first| versions.iter().all(|&(file, _, _)| file == first));
+        let row_size = if single_file.is_some() { 16 } else { 24 };
+        let mut encoded = Vec::with_capacity(4 + row_size * versions.len());
+        encoded.extend((versions.len() as u32).to_le_bytes());
+        for &(file, idx, version) in versions {
+            if single_file.is_none() {
+                encoded.extend(file.to_le_bytes());
+            }
+            encoded.extend(idx.to_le_bytes());
+            encoded.extend(version.to_le_bytes());
+        }
+        Self {
+            file_id: single_file.unwrap_or(0),
+            versions: encoded,
+            nodes: nodes
+                .iter()
+                .map(|(&id, &(epoch, truncates))| (id, epoch, truncates))
+                .collect(),
+        }
+    }
+}
+
 impl Stage {
     pub fn open(
         dir: &Path,
@@ -193,8 +228,11 @@ impl Stage {
             mask,
             unsynced_wal: false,
             staged_node_ids,
+            base_head: None,
         };
-        if let Some(pending) = stage.validate(scan, pool)? {
+        let (base_head, pending) = stage.validate(scan, pool)?;
+        stage.base_head = Some(base_head);
+        if let Some(pending) = pending {
             if index::commit_seq(committed, pending.tx)?.is_some() {
                 let ids = stage.pending_node_ids()?;
                 stage.complete(
@@ -389,6 +427,17 @@ impl Stage {
     }
 
     pub fn queue_delete(&mut self, id: u64, has_dirty: bool) -> Result<()> {
+        if !has_dirty && !self.staged_node_ids.contains(&id) {
+            if let Some(head) = self.base_head {
+                self.conn
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO v5_deletes (file_id, parent_hash) VALUES (?1, ?2)",
+                    )?
+                    .execute(params![id, head.as_slice()])?;
+                self.unsynced_wal = true;
+                return Ok(());
+            }
+        }
         let txn = self.conn.transaction()?;
         txn.prepare_cached(
             "INSERT OR IGNORE INTO v5_deletes
@@ -423,12 +472,13 @@ impl Stage {
             mask: None,
             unsynced_wal: false,
             staged_node_ids: BTreeSet::new(),
+            base_head: None,
         }
         .validate(scan, pool)?;
         Ok(())
     }
 
-    fn validate(&self, scan: &Scan, pool: Uuid) -> Result<Option<Pending>> {
+    fn validate(&self, scan: &Scan, pool: Uuid) -> Result<(Hash, Option<Pending>)> {
         let (base_pool, base, counter) = self
             .conn
             .query_row(
@@ -446,6 +496,7 @@ impl Stage {
         if base_pool != pool.as_bytes() {
             return Err(PoolError::StaleOrForked);
         }
+        let base: Hash = base.try_into().map_err(|_| PoolError::StaleOrForked)?;
         let mut stmt = self
             .conn
             .prepare_cached("SELECT tx_id,parent_hash,file_id,dirty_versions FROM v5_pending")?;
@@ -458,7 +509,7 @@ impl Stage {
             let parent: Hash = parent.try_into().map_err(|_| PoolError::StaleOrForked)?;
             let file: u64 = row.get(2)?;
             let raw_versions: Vec<u8> = row.get(3)?;
-            if rows.next()?.is_some() || parent != base.as_slice() || file == 1 {
+            if rows.next()?.is_some() || parent != base || file == 1 {
                 return Err(PoolError::StaleOrForked);
             }
             let versions = if file == 0 {
@@ -530,7 +581,7 @@ impl Stage {
                 return Err(PoolError::StaleOrForked);
             }
         }
-        Ok(pending)
+        Ok((base, pending))
     }
 
     pub fn prepare_entries(
@@ -916,8 +967,7 @@ impl Stage {
         &mut self,
         tx: Uuid,
         parent: Hash,
-        versions: &[(u64, u64, u64)],
-        nodes: &NodeEpochs,
+        bindings: &PendingBindings,
     ) -> Result<()> {
         self.conn.execute_batch("PRAGMA synchronous=FULL")?;
         let result = (|| -> Result<()> {
@@ -932,38 +982,17 @@ impl Stage {
             if base != parent || pending != 0 {
                 return Err(PoolError::StaleOrForked);
             }
-            // Use file_id=0 for multi-file or empty pending lists; single-file uses legacy format.
-            let single_file = versions
-                .first()
-                .map(|&(f, _, _)| f)
-                .filter(|&first| versions.iter().all(|&(f, _, _)| f == first));
-            let (file_col, encoded) = if let Some(f) = single_file {
-                let mut buf = (versions.len() as u32).to_le_bytes().to_vec();
-                for &(_, idx, version) in versions {
-                    buf.extend(idx.to_le_bytes());
-                    buf.extend(version.to_le_bytes());
-                }
-                (f, buf)
-            } else {
-                let mut buf = (versions.len() as u32).to_le_bytes().to_vec();
-                for &(f, idx, version) in versions {
-                    buf.extend(f.to_le_bytes());
-                    buf.extend(idx.to_le_bytes());
-                    buf.extend(version.to_le_bytes());
-                }
-                (0u64, buf)
-            };
             txn.prepare_cached("INSERT INTO v5_pending VALUES (?1,?2,?3,?4)")?
                 .execute(params![
                     tx.as_bytes().as_slice(),
                     parent.as_slice(),
-                    file_col,
-                    encoded
+                    bindings.file_id,
+                    bindings.versions.as_slice()
                 ])?;
-            if !nodes.is_empty() {
+            if !bindings.nodes.is_empty() {
                 let mut insert_node =
                     txn.prepare_cached("INSERT INTO v5_pending_nodes VALUES (?1,?2,?3)")?;
-                for (&id, &(epoch, truncates)) in nodes {
+                for &(id, epoch, truncates) in &bindings.nodes {
                     insert_node.execute(params![id, epoch, truncates])?;
                 }
             }
@@ -1087,6 +1116,7 @@ impl Stage {
             [head.as_slice()],
         )?;
         txn.commit()?;
+        self.base_head = Some(head);
         for id in removed_nodes {
             self.staged_node_ids.remove(&id);
         }
@@ -1177,6 +1207,7 @@ mod tests {
             mask: Some(PayloadMask::from_key([3; 32])),
             unsynced_wal: false,
             staged_node_ids: BTreeSet::new(),
+            base_head: Some(base),
         };
         let make_ram = |value| {
             BTreeMap::from([(
@@ -1201,7 +1232,11 @@ mod tests {
             .map(|&(idx, v)| (2, idx, v))
             .collect();
         stage
-            .pending(tx, base, &pending_versions, &NodeEpochs::new())
+            .pending(
+                tx,
+                base,
+                &PendingBindings::new(&pending_versions, &NodeEpochs::new()),
+            )
             .unwrap();
         stage.save(&make_ram(0x42), Some(2)).unwrap();
         stage
@@ -1249,6 +1284,7 @@ mod tests {
             mask: None,
             unsynced_wal: false,
             staged_node_ids: BTreeSet::new(),
+            base_head: Some(base),
         };
         let entries = (0..5u64)
             .map(|idx| {

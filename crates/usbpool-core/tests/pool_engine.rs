@@ -1109,3 +1109,101 @@ fn client_io_stats_exclude_internal_stage_destage_reads() {
     assert_eq!(after_read.client_bytes_written, data.len() as u64);
     assert_eq!(after_read.client_bytes_read, data.len() as u64);
 }
+
+#[test]
+fn stat_security_path_and_child_follow_v4_visibility_and_name_rules() {
+    // Contract (2026-12-19): stat_security_path and stat_child back the file
+    // system's GetSecurityByName and exact child lookups on v4 pools. They must
+    // share stat_path's case-insensitive resolution, visible attribute updates,
+    // hidden-delete behavior, directory-parent requirement, and invalid-name
+    // rejection, returning the same errors as the namespace operations.
+    let fixture = Fixture::new();
+    let pool = fixture.open();
+    let dir = pool.create_dir("Dir", 0x10).unwrap();
+    let file = pool.create_file(r"dir\MiXeD.TXT", 0x20).unwrap();
+
+    assert_eq!(
+        pool.stat_security_path("").unwrap(),
+        (NodeKind::Directory, 0x10)
+    );
+    assert_eq!(
+        pool.stat_security_path("/DIR/mixed.txt").unwrap(),
+        (NodeKind::File, 0x20)
+    );
+    assert_eq!(pool.stat_child(1, "dir").unwrap().id, dir.id);
+
+    let child = pool.stat_child(dir.id, "MIXED.txt").unwrap();
+    assert_eq!(child.id, file.id);
+    assert_eq!(child.name, "MiXeD.TXT");
+    assert_eq!(child.kind, NodeKind::File);
+    assert_eq!(child.attributes, 0x20);
+
+    pool.write_at(file.id, 0, b"abcde").unwrap();
+    pool.set_file_times_and_attrs(file.id, Some(0x21), Some(11), Some(22), Some(33))
+        .unwrap();
+    assert_eq!(
+        pool.stat_security_path("dir/MIXED.TXT").unwrap(),
+        (NodeKind::File, 0x21)
+    );
+    let updated = pool.stat_child(dir.id, "mixed.txt").unwrap();
+    assert_eq!(updated.size, 5);
+    assert_eq!(updated.attributes, 0x21);
+    assert_eq!(
+        (updated.created_ns, updated.modified_ns, updated.accessed_ns),
+        (11, 22, 33)
+    );
+
+    assert!(matches!(
+        pool.stat_security_path("bad*name"),
+        Err(PoolError::InvalidPath)
+    ));
+    assert!(matches!(
+        pool.stat_security_path("dir/mixed.txt/nested"),
+        Err(PoolError::NotADirectory)
+    ));
+    assert!(matches!(
+        pool.stat_security_path("dir/missing.txt"),
+        Err(PoolError::NotFound)
+    ));
+    assert!(matches!(
+        pool.stat_child(file.id, "child"),
+        Err(PoolError::NotADirectory)
+    ));
+    assert!(matches!(
+        pool.stat_child(dir.id, "missing.txt"),
+        Err(PoolError::NotFound)
+    ));
+    assert!(matches!(
+        pool.stat_child(999_999, "missing.txt"),
+        Err(PoolError::NotFound)
+    ));
+    for bad_name in ["", "bad/name", r"bad\name", "bad*name", "trailing."] {
+        assert!(
+            matches!(
+                pool.stat_child(dir.id, bad_name),
+                Err(PoolError::InvalidPath)
+            ),
+            "{bad_name:?} should be rejected before child lookup"
+        );
+    }
+
+    pool.delete_path("dir/mixed.txt").unwrap();
+    assert!(matches!(
+        pool.stat_security_path("dir/mixed.txt"),
+        Err(PoolError::NotFound)
+    ));
+    assert!(matches!(
+        pool.stat_child(dir.id, "mixed.txt"),
+        Err(PoolError::NotFound)
+    ));
+    pool.delete_path("dir").unwrap();
+    assert!(matches!(
+        pool.stat_security_path("dir"),
+        Err(PoolError::NotFound)
+    ));
+    assert!(matches!(
+        pool.stat_child(dir.id, "anything"),
+        Err(PoolError::NotFound)
+    ));
+    pool.shutdown().unwrap();
+}

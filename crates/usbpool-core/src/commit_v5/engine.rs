@@ -20,7 +20,7 @@ use super::storage::{Storage, VerificationReport};
 use super::writer::{self, FileStripes, Stripes, Writer};
 use super::{hex, invalid, LOG_NAME};
 use crate::io::{sync_parent, IoFlightSnapshot, PoolFaultInfo};
-use crate::meta::{name_key, now_ns, path_parts, valid_name};
+use crate::meta::{name_key, now_ns, path_parts, valid_name, valid_name_for_load};
 use crate::pool::{
     absolute_directory_path, check_meta_dir_overlap, hold_manifest_with_access,
     load_rebuild_members, prospective_canonical_path, read_manifest, resolve_meta_dir,
@@ -1194,6 +1194,45 @@ impl V5Pool {
         self.stat_visible(&state, &committed, id)
     }
 
+    pub(crate) fn stat_security_path(&self, path: &str) -> Result<(NodeKind, u32)> {
+        let state = self.lock_mutable();
+        let committed = self.committed.read().unwrap_or_else(|e| e.into_inner());
+        let id = state.overlay.lookup(&committed, path)?;
+        let node = state.overlay.node(&committed, id)?;
+        let attributes = if node.kind == NodeKind::File {
+            state
+                .overlay
+                .updated
+                .get(&id)
+                .map_or(node.attributes, |(_, updated)| updated.attributes)
+        } else {
+            node.attributes
+        };
+        Ok((node.kind, attributes))
+    }
+
+    pub(crate) fn stat_child(&self, parent_id: u64, name: &str) -> Result<FileEntry> {
+        if !valid_name_for_load(name) {
+            return Err(PoolError::InvalidPath);
+        }
+        let state = self.lock_mutable();
+        let committed = self.committed.read().unwrap_or_else(|e| e.into_inner());
+        if state.overlay.hidden(&committed, parent_id) {
+            return Err(PoolError::NotFound);
+        }
+        if state.overlay.node(&committed, parent_id)?.kind != NodeKind::Directory {
+            return Err(PoolError::NotADirectory);
+        }
+        if parent_id == 1 && super::reserved_import_name(name) {
+            return Err(PoolError::NotFound);
+        }
+        let id = state
+            .overlay
+            .lookup_child(&committed, parent_id, name)
+            .ok_or(PoolError::NotFound)?;
+        self.stat_visible(&state, &committed, id)
+    }
+
     pub fn stat_id(&self, id: u64) -> Result<FileEntry> {
         let state = self.lock_mutable();
         let committed = self.committed.read().unwrap_or_else(|e| e.into_inner());
@@ -1218,6 +1257,17 @@ impl V5Pool {
         Ok(self.snapshot_entry(state, committed, id)?())
     }
 
+    fn visible_file_size(state: &Mutable, committed: &View, node: &FileEntry, dirty_end: u64) -> u64 {
+        state
+            .overlay
+            .size_override
+            .get(&node.id)
+            .map(|&(_, size)| size)
+            .or_else(|| committed.nodes.get(&node.id).map(|entry| entry.size))
+            .unwrap_or(node.size)
+            .max(dirty_end)
+    }
+
     fn snapshot_entry(
         &self,
         state: &Mutable,
@@ -1225,13 +1275,11 @@ impl V5Pool {
         id: u64,
     ) -> Result<impl FnOnce() -> FileEntry + use<>> {
         let mut node = state.overlay.node(committed, id)?.clone();
-        let size = state
-            .overlay
-            .size_override
-            .get(&id)
-            .map(|&(_, size)| size)
-            .or_else(|| committed.nodes.get(&id).map(|entry| entry.size));
         let dirty = state.dirty_bounds.get(&id).copied();
+        if node.kind == NodeKind::File {
+            let dirty_end = dirty.map_or(0, |(end, _)| end);
+            node.size = Self::visible_file_size(state, committed, &node, dirty_end);
+        }
         let updated = state.overlay.updated.get(&id).map(|(_, entry)| {
             (
                 entry.modified_ns,
@@ -1243,9 +1291,7 @@ impl V5Pool {
         let tier = state.hot_files.get(&id).map(|hot| hot.tier);
         Ok(move || {
             if node.kind == NodeKind::File {
-                node.size = size.unwrap_or(node.size);
-                if let Some((end, modified)) = dirty {
-                    node.size = node.size.max(end);
+                if let Some((_, modified)) = dirty {
                     node.modified_ns = node.modified_ns.max(modified);
                 }
                 if let Some((modified, accessed, created, attributes)) = updated {
@@ -2563,7 +2609,9 @@ impl V5Pool {
             let (
                 mut stage_guard,
                 directory_state,
-                node,
+                id,
+                parent_id,
+                key,
                 local,
                 committed_on_usb,
                 staged_dirty,
@@ -2573,6 +2621,7 @@ impl V5Pool {
                 let state = self.lock_mutable();
                 state.require_writer()?;
                 let committed = self.committed.read().unwrap_or_else(|e| e.into_inner());
+                // Creates can change the namespace without taking the planning lock.
                 let id = state.overlay.lookup(&committed, path)?;
                 let staged_dirty = state.staged.contains_key(&id);
                 let staged_local = state.staged_local_nodes.contains(&id);
@@ -2585,7 +2634,7 @@ impl V5Pool {
                     continue;
                 }
                 state.guard_node(&committed, id)?;
-                let node = self.stat_visible(&state, &committed, id)?;
+                let node = state.overlay.node(&committed, id)?;
                 let local = state.overlay.created.contains_key(&id)
                     && !state.overlay.in_flight_created.contains(&id);
                 let committed_on_usb = committed.nodes.contains_key(&id);
@@ -2594,18 +2643,21 @@ impl V5Pool {
                 if is_dir && state.overlay.has_children(&committed, id) {
                     return Err(PoolError::NotEmpty);
                 }
+                let parent_id = node.parent_id;
+                let key = name_key(&node.name);
                 drop(committed);
                 break (
                     stage_guard,
                     is_dir.then_some(state),
-                    node,
+                    id,
+                    parent_id,
+                    key,
                     local,
                     committed_on_usb,
                     staged_dirty,
                     staged_local,
                 );
             };
-            let id = node.id;
             let result = match stage_guard.as_mut() {
                 Some(stage) if local && (staged_local || staged_dirty) => stage.delete_file_dirty(id),
                 Some(stage) if !local && committed_on_usb => stage.queue_delete(id, staged_dirty),
@@ -2626,12 +2678,15 @@ impl V5Pool {
                 return Err(error);
             }
             {
+                let is_dir = directory_state.is_some();
                 let mut state = directory_state.unwrap_or_else(|| self.lock_mutable());
                 let committed = self.committed.read().unwrap_or_else(|e| e.into_inner());
-                let old_size = if node.kind == NodeKind::File {
-                    self.stat_visible(&state, &committed, id)?.size
-                } else {
+                let old_size = if is_dir {
                     0
+                } else {
+                    let node = state.overlay.node(&committed, id)?;
+                    let dirty_end = state.dirty_bounds.get(&id).map_or(0, |&(end, _)| end);
+                    Self::visible_file_size(&state, &committed, node, dirty_end)
                 };
                 state.overlay.next_epoch();
                 state.staged_local_nodes.remove(&id);
@@ -2639,22 +2694,49 @@ impl V5Pool {
                 state.overlay.updated.remove(&id);
                 state.overlay.size_override.remove(&id);
                 state.overlay.truncate_floor.remove(&id);
-                state
-                    .overlay
-                    .hide_child(&committed, node.parent_id, name_key(&node.name));
+                state.overlay.hide_child(&committed, parent_id, key);
                 if !local {
                     state.overlay.deleted_set.insert(id);
                     state.overlay.deletes.push(id);
                 }
-                let had_ram = state.ram.remove(&id).is_some();
-                let had_staged = state.staged.remove(&id).is_some();
+                let ram = state.ram.remove(&id);
+                let staged = state.staged.remove(&id);
                 state.dirty_bounds.remove(&id);
                 state.raw_streaks.remove(&id);
-                let was_hot = state.hot_files.remove(&id).is_some();
+                if let Some(hot) = state.hot_files.remove(&id) {
+                    self.hot_files_count.fetch_sub(1, Relaxed);
+                    self.hot_tier_bytes.fetch_sub(hot.size, Relaxed);
+                }
                 state.random_writes.remove(&id);
                 state.last_write_end.remove(&id);
-                if had_ram || had_staged || was_hot {
-                    self.refresh_counters(&state);
+                if ram.is_some() || staged.is_some() {
+                    let ram_count = ram.as_ref().map_or(0, |rows| rows.len() as u64);
+                    let stage_count = staged.as_ref().map_or(0, |rows| rows.len() as u64);
+                    let ram_bytes = ram
+                        .iter()
+                        .flatten()
+                        .map(|(_, row)| row.data.len() as u64)
+                        .sum::<u64>();
+                    let mut stage_bytes = 0;
+                    let mut overlap = 0;
+                    let mut overlap_bytes = 0;
+                    // A stripe present in both tiers contributes its larger length to the union.
+                    for (&idx, meta) in staged.iter().flatten() {
+                        let len = stage::valid_len(self.storage.stripe, idx, meta.logical_end);
+                        stage_bytes += len as u64;
+                        if let Some(row) = ram.as_ref().and_then(|rows| rows.get(&idx)) {
+                            overlap += 1;
+                            overlap_bytes += len.min(row.data.len()) as u64;
+                        }
+                    }
+                    self.ram_dirty_bytes.fetch_sub(ram_bytes, Relaxed);
+                    self.stage_dirty_bytes.fetch_sub(stage_bytes, Relaxed);
+                    self.unique_local_bytes
+                        .fetch_sub(ram_bytes + stage_bytes - overlap_bytes, Relaxed);
+                    self.ram_dirty_stripes.fetch_sub(ram_count, Relaxed);
+                    self.stage_dirty_stripes.fetch_sub(stage_count, Relaxed);
+                    self.unique_local_stripes
+                        .fetch_sub(ram_count + stage_count - overlap, Relaxed);
                 }
                 let _ = self
                     .logical_usb_bytes
@@ -4124,13 +4206,14 @@ impl V5Pool {
         staged: &[(u64, u64, u64)],
         node_epochs: &NodeEpochs,
     ) -> Result<()> {
+        let bindings = stage::PendingBindings::new(staged, node_epochs);
         if let Some(stage) = self
             .stage_db
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
         {
-            stage.pending(tx, parent, staged, node_epochs)?;
+            stage.pending(tx, parent, &bindings)?;
         }
         Ok(())
     }

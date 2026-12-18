@@ -2109,6 +2109,14 @@ impl LegacyPoolEngine {
         self.with_meta(|meta| meta.stat_path(path))
     }
 
+    pub(crate) fn stat_security_path(&self, path: &str) -> Result<(NodeKind, u32)> {
+        self.with_meta(|meta| meta.stat_security_path(path))
+    }
+
+    pub(crate) fn stat_child(&self, parent_id: u64, name: &str) -> Result<FileEntry> {
+        self.with_meta(|meta| meta.stat_child(parent_id, name))
+    }
+
     pub fn stat_id(&self, file_id: u64) -> Result<FileEntry> {
         self.with_meta(|meta| meta.stat_id(file_id))
     }

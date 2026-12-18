@@ -102,6 +102,8 @@ impl MountedPool {
             .unicode_on_disk(true)
             .persistent_acls(false)
             .pass_query_directory_pattern(true)
+            .pass_query_directory_filename(true)
+            .allow_open_in_kernel_mode(true)
             .device_control(true)
             // The core removes file data on unlink, even when other handles are open.
             .supports_posix_unlink_rename(false)
@@ -122,7 +124,11 @@ impl MountedPool {
         let context = UsbPoolFs::new(Arc::clone(&pool), opts.volume_label)?;
         let timing = context.timing.clone();
         let mut host: FileSystemHost<UsbPoolFs> = FileSystemHost::new_with_options(
-            FileSystemParams::default_params_debug(volume, debug),
+            FileSystemParams {
+                use_dir_info_by_name: true,
+                volume_params: volume,
+                debug_mode: debug,
+            },
             context,
         )?;
         host.mount(opts.mount_point)?;
