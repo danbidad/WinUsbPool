@@ -242,7 +242,13 @@ export type Scan = {
   registered: boolean;
   deletable: boolean;
 };
+export type DirtyMemberVolume = { volume_guid: string; label: string; pool_id: string; pool_name: string; member_id: number; drive_letter?: string | null; filesystem: string; is_pool_mounted: boolean; is_pool_faulted: boolean; reason_code: string };
+export type ChkdskVolumeOutcome = { volume_guid: string; label: string; pool_name: string; member_id: number; succeeded: boolean; repaired: boolean; exit_code?: number | null; error?: string | null; output_summary?: string | null };
+export type ChkdskBatchSummary = { outcomes: ChkdskVolumeOutcome[]; remounted_pools: string[]; remount_errors: string[]; left_unmounted_pools: string[]; protection: Protection };
 export type Protection = {
+  volume_health_checked?: boolean;
+  volume_health_error?: string | null;
+  dirty_volumes?: DirtyMemberVolume[];
   antivirus_products: { display_name: string; active: boolean; is_defender: boolean }[];
   third_party_antivirus_active: boolean | null;
   antivirus_error: string | null;

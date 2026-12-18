@@ -4,6 +4,7 @@
 pub mod admin;
 pub mod autoplay;
 pub mod backup;
+pub mod chkdsk;
 pub mod error;
 pub mod hotplug;
 pub mod ipc;

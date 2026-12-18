@@ -32,6 +32,7 @@ use windows_sys::Win32::{
 
 use crate::{
     backup::{clear_user_data, inspect_data_for_fingerprint, UserDataCounts},
+    chkdsk::{repair_volume_chkdsk_with_inventory, ChkdskReport},
     mount_ops::{
         format_volume_exfat_with_inventory_progress, merge_disk_to_single_exfat_with_inventory_progress,
         mount_volume_to_folder_with_inventory, restore_volume_drive_letter_with_inventory,
@@ -85,6 +86,9 @@ pub enum AdminOp {
     },
     InspectProtection {
         backend_paths: Vec<PathBuf>,
+    },
+    RepairVolumeChkdsk {
+        volume_guid: String,
     },
 }
 
@@ -206,6 +210,17 @@ pub struct AdminBatchRequest {
     pub operations: Vec<AdminOp>,
 }
 
+impl AdminBatchRequest {
+    pub fn timeout(&self) -> Duration {
+        let repairs = self
+            .operations
+            .iter()
+            .filter(|op| matches!(op, AdminOp::RepairVolumeChkdsk { .. }))
+            .count();
+        Duration::from_secs(ADMIN_HELPER_TIMEOUT.as_secs() * (repairs as u64).clamp(1, 8))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AdminBatchResponse {
     pub results: Vec<AdminOpResult>,
@@ -221,6 +236,7 @@ pub enum AdminOpResult {
     ClearExfat,
     ApplyProtection(ProtectionApplyReport),
     InspectProtection(ProtectionStatus),
+    RepairVolumeChkdsk(ChkdskReport),
     Skipped(String),
     Error(String),
 }
@@ -375,6 +391,10 @@ fn execute_admin_batch_with_inventory_progress(
                 AdminOp::InspectProtection { backend_paths } => {
                     inspect_protection(backend_paths).map(AdminOpResult::InspectProtection)
                 }
+                AdminOp::RepairVolumeChkdsk { volume_guid } => {
+                    repair_volume_chkdsk_with_inventory(volume_guid, inventory(), on_progress)
+                        .map(AdminOpResult::RepairVolumeChkdsk)
+                }
             };
             if let Err(error) = &result {
                 if op.is_destructive() || matches!(op, AdminOp::MountToFolder { .. }) {
@@ -392,6 +412,33 @@ const RESPONSE: &str = "response.json";
 const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
 #[doc(hidden)]
 pub const ADMIN_HELPER_TIMEOUT: Duration = Duration::from_secs(960);
+
+pub fn admin_request_timeout(request_path: &Path) -> Duration {
+    fs::read(request_path)
+        .ok()
+        .and_then(|data| serde_json::from_slice::<AdminBatchRequest>(&data).ok())
+        .map_or(ADMIN_HELPER_TIMEOUT, |request| request.timeout())
+}
+
+#[cfg(test)]
+#[test]
+fn chkdsk_request_timeout_scales_and_is_capped() {
+    let path = tempfile::tempdir().unwrap();
+    let request_path = path.path().join("request.json");
+    for (repairs, minutes) in [(0, 16), (1, 16), (3, 48), (8, 128), (9, 128)] {
+        let mut operations = vec![AdminOp::InspectProtection { backend_paths: Vec::new() }];
+        operations.extend((0..repairs).map(|_| AdminOp::RepairVolumeChkdsk {
+            volume_guid: String::new(),
+        }));
+        let request = AdminBatchRequest { operations };
+        let expected = Duration::from_secs(minutes * 60);
+        assert_eq!(request.timeout(), expected);
+        fs::write(&request_path, serde_json::to_vec(&request).unwrap()).unwrap();
+        assert_eq!(admin_request_timeout(&request_path), expected);
+    }
+    fs::write(&request_path, b"malformed JSON").unwrap();
+    assert_eq!(admin_request_timeout(&request_path), ADMIN_HELPER_TIMEOUT);
+}
 #[doc(hidden)]
 pub const ADMIN_HELPER_TIMEOUT_EXIT_CODE: u32 = 124;
 
@@ -495,6 +542,7 @@ fn run_admin_batch_inner(
         ));
     }
     let helper = Handle(launch.hProcess);
+    let timeout = request.timeout();
     let started = Instant::now();
     let mut progress = ProgressReader::default();
     let mut read_progress = relay_progress;
@@ -510,18 +558,18 @@ fn run_admin_batch_inner(
         if wait == WAIT_OBJECT_0 {
             break;
         }
-        if started.elapsed() >= ADMIN_HELPER_TIMEOUT + Duration::from_secs(5) {
+        if started.elapsed() >= timeout + Duration::from_secs(5) {
             // The elevated GUI helper also has its own deadline in case this handle cannot terminate it.
             if unsafe { TerminateProcess(helper.0, ADMIN_HELPER_TIMEOUT_EXIT_CODE) } != 0 {
                 unsafe { WaitForSingleObject(helper.0, 200) };
             }
-            return Err(admin_helper_timeout());
+            return Err(admin_helper_timeout(timeout));
         }
     }
     let mut exit_code = 0;
     ok(unsafe { GetExitCodeProcess(helper.0, &mut exit_code) })?;
     if exit_code == ADMIN_HELPER_TIMEOUT_EXIT_CODE {
-        return Err(admin_helper_timeout());
+        return Err(admin_helper_timeout(timeout));
     }
     if exit_code != 0 {
         return Err(WinError::CommandFailed(format!(
@@ -537,10 +585,10 @@ fn run_admin_batch_inner(
     Ok(serde_json::from_reader(response)?)
 }
 
-fn admin_helper_timeout() -> WinError {
+fn admin_helper_timeout(timeout: Duration) -> WinError {
     WinError::CommandFailed(format!(
         "elevated helper timed out after {} seconds",
-        ADMIN_HELPER_TIMEOUT.as_secs()
+        timeout.as_secs()
     ))
 }
 
@@ -588,7 +636,7 @@ pub fn execute_admin_helper_with_progress(
     response_path: &Path,
     progress_path: Option<&Path>,
 ) -> Result<()> {
-    let deadline = Instant::now() + ADMIN_HELPER_TIMEOUT - Duration::from_secs(2);
+    let started = Instant::now();
     if !is_elevated() {
         return Err(WinError::InvalidInput(
             "the admin helper requires elevation".into(),
@@ -600,6 +648,7 @@ pub fn execute_admin_helper_with_progress(
         .map(|path| open_progress_file(request_path, path))
         .transpose()?;
     let request: AdminBatchRequest = serde_json::from_reader(request)?;
+    let deadline = started + request.timeout() - Duration::from_secs(2);
     let response_data = with_powershell_deadline(deadline, || {
         execute_admin_batch_with_progress(&request, &mut |step| {
             if let Some(file) = &mut progress {

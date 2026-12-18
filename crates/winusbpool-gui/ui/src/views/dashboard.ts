@@ -14,6 +14,7 @@ export type Dashboard = PoolSnapshot & {
   winfspError: string | null;
   protection?: Protection;
   protectionApplying: boolean;
+  chkdskRunning: boolean;
 };
 
 const activity = () => button(t('작업 기록', 'Activity'), 'activity', '', 'mini');
@@ -36,7 +37,20 @@ function poolMenuItem(label: string, action: string, key: string, disabled = fal
     data-action="${action}" data-key="${html(key)}" tabindex="-1" ${disabled ? 'disabled' : ''}>${html(label)}</button>`;
 }
 
-export function renderProtectionBanner(protection: Protection | undefined, preview: boolean, applying: boolean): string {
+function volumeReason(reason: string): string {
+  const reasons: Record<string, string> = {
+    dirty_bit: t('볼륨 오류 플래그(dirty bit) 감지', 'Volume dirty bit set'),
+    scan_needed: t('검사 필요', 'Scan needed'),
+    spot_fix_needed: t('부분 복구 필요', 'Spot fix needed'),
+    full_repair_needed: t('전체 복구 필요', 'Full repair needed'),
+    unhealthy: t('비정상 상태', 'Unhealthy'),
+    warning: t('경고 상태', 'Warning'),
+  };
+  return reasons[reason] ?? reason;
+}
+export function renderProtectionBanner(protection: Protection | undefined, preview: boolean, applying: boolean, chkdskRunning = false): string {
+  const dirtyVolumes = protection?.dirty_volumes ?? [];
+  const hasDirty = dirtyVolumes.length > 0;
   const { unregistered, defenderUnverified, defenderUnverifiedPaths } = protectionIssues(protection);
   const thirdParty = protection?.antivirus_products.filter(p => !p.is_defender) ?? [];
   const searchInactive = protection?.search_enabled === false;
@@ -47,7 +61,7 @@ export function renderProtectionBanner(protection: Protection | undefined, previ
   const hasCompressed = unregistered.some(path => path.ntfs_compressed === true);
   const needsExclusions = hasExclusionMissing || defenderUnverified;
   const needsProtection = needsExclusions || hasCompressed;
-  const warning = needsProtection || thirdParty.length > 0;
+  const warning = needsProtection || thirdParty.length > 0 || hasDirty;
   const action = hasCompressed && needsExclusions
     ? (applying ? t('보호 규칙 적용 중…', 'Applying protection rules…') : t('보호 규칙 적용', 'Apply protection rules'))
     : hasCompressed
@@ -70,6 +84,7 @@ export function renderProtectionBanner(protection: Protection | undefined, previ
     return badge(t('확인 불가', 'Unknown'));
   };
   const notes = [
+    [t('USB 파일시스템', 'USB filesystem'), protection?.volume_health_error],
     ['Windows Search', searchInactive ? undefined : protection?.search_error],
     ['Windows Defender', defenderInactive ? undefined : protection?.defender_error],
   ].filter(([, message]) => message);
@@ -83,13 +98,26 @@ export function renderProtectionBanner(protection: Protection | undefined, previ
           defenderInactive ? t('실시간 꺼짐', 'Off') : undefined)}</span>
         <span class="protection-check">${t('NTFS 압축', 'NTFS compression')} ${protection
           ? ntfsCompressionBadge(protectionCoverage(protection, 'ntfs_uncompressed')) : badge(t('확인 중', 'Checking'))}</span>
+        <span class="protection-check">${t('USB 파일시스템', 'USB filesystem')} ${hasDirty
+          ? badge(t(`chkdsk 필요 (${dirtyVolumes.length})`, `chkdsk needed (${dirtyVolumes.length})`), 'amber')
+          : protection?.volume_health_checked === true || (preview && protection?.volume_health_checked === undefined)
+            ? badge(t('정상', 'Healthy'), 'emerald')
+            : protection?.volume_health_error
+              ? badge(t('확인 불가', 'Unknown'))
+              : badge(t('확인 중', 'Checking'))}</span>
         ${thirdParty.length ? `<span class="protection-check">${t('서드파티 AV', 'Third-party AV')} ${badge(avNames, 'amber')}</span>` : ''}
       </div>
       <div class="actions">
-        ${needsProtection ? button(action, 'register-protection', '', 'mini primary', preview || applying) : ''}
+        ${hasDirty ? button(chkdskRunning ? t('chkdsk 복구 중…', 'Running chkdsk…') : t('chkdsk 자동 복구', 'Repair with chkdsk'), 'repair-dirty-volumes', '', 'mini primary', preview || applying || chkdskRunning) : ''}
+        ${needsProtection ? button(action, 'register-protection', '', 'mini primary', preview || applying || chkdskRunning) : ''}
         ${button(t('상세 진단', 'Details'), 'diagnostics', '', 'mini')}
       </div>
     </div>
+    ${hasDirty ? `<div class="protection-warning">
+      <p>${t('다음 USB 멤버 볼륨에 파일시스템 검사(chkdsk)가 필요합니다. 버튼을 누르면 관리자 권한(UAC)으로 자동 검사·복구를 실행합니다.', 'The following USB member volumes need a filesystem check (chkdsk). Click the button to run automatic repair with administrator privileges (UAC).')}</p>
+      <ul class="protection-missing-list">${dirtyVolumes.map(m => `<li>${html(m.label || t(`USB 멤버 ${m.member_id + 1}`, `USB member ${m.member_id + 1}`))} #${m.member_id + 1} · ${html(m.pool_name)} · ${html(m.drive_letter ? `${m.drive_letter}:` : m.filesystem)} · ${html(volumeReason(m.reason_code))}</li>`).join('')}</ul>
+      ${dirtyVolumes.some(m => m.is_pool_mounted) ? `<p>${t('실행 시 마운트된 풀은 먼저 안전 언마운트되며, 정상 복구 후 자동으로 다시 마운트됩니다.', 'Mounted pools will be safely unmounted first and automatically remounted after a successful repair.')}</p>` : ''}
+    </div>` : ''}
     ${thirdParty.length ? `<div class="protection-warning">
       <p>${t(
         `서드파티 안티바이러스(${html(avNames)})가 감지되었습니다. 해당 백신 설정에서 아래 경로를 검사 예외로 직접 등록해 주세요.`,
@@ -120,9 +148,9 @@ export function renderProtectionBanner(protection: Protection | undefined, previ
 }
 
 export function renderCreatePoolDashboard(builder: string, hasPools: boolean,
-  { protection, preview, protectionApplying }: Pick<Dashboard, 'protection' | 'preview' | 'protectionApplying'>): string {
+  { protection, preview, protectionApplying, chkdskRunning }: Pick<Dashboard, 'protection' | 'preview' | 'protectionApplying' | 'chkdskRunning'>): string {
   const description = t('USB를 선택해 풀을 만들거나 기존 풀을 검색하세요.', 'Select USB volumes to create a pool or scan for an existing pool.');
-  if (!hasPools) return renderProtectionBanner(protection, preview, protectionApplying) +
+  if (!hasPools) return renderProtectionBanner(protection, preview, protectionApplying, chkdskRunning) +
     header(t('대시보드', 'Dashboard'), description, activity() + scan()) + builder;
   return button(t('← 대시보드로 돌아가기', '← Back to dashboard'), 'cancel-create', '', 'back-link') +
     header(t('새 풀 만들기', 'Create a pool'), description, scan()) + builder;
@@ -186,7 +214,7 @@ function renderPoolStrip(data: Dashboard): string {
   </section>`;
 }
 
-export function renderDashboard(data: Dashboard, verification?: string): string {
+export function renderDashboard(data: Dashboard): string {
   const { detail, volumes, selected, pools, preview, winfspError } = data;
   const pool = pools.find(entry => entry.pool_id === selected)!;
   const status = poolStatus(data);
@@ -197,6 +225,7 @@ export function renderDashboard(data: Dashboard, verification?: string): string 
   const offline = status === 'offline';
   const canEditSettings = !preview && !draining && !mounting && (detail?.status === 'offline' || detail?.status === 'mounted');
   const canUnmount = !draining && !mounting && detail?.status === 'mounted';
+  const canRebuildMetadata = !!detail?.metadata_missing && detail.status === 'offline';
   const canMaintain = !preview && offline && !detail?.maintenance_pending;
   const menuLabel = t('풀 작업 메뉴', 'Pool actions');
   const members = poolSpace(data)?.members ?? [];
@@ -227,16 +256,7 @@ export function renderDashboard(data: Dashboard, verification?: string): string 
     ${button(t('멤버 제거', 'Remove member'), 'remove', String(volume.pool_membership?.member_id), 'mini danger',
       preview || detail?.status !== 'offline')}
   </div></li>`).join('');
-  const reason = preview ? t('장치 작업은 데스크톱 앱에서 실행하세요.', 'Run device operations in the desktop app.') :
-    draining ? t('안전 언마운트가 진행 중입니다.', 'Safe unmount is in progress.') :
-    mounting ? t('풀을 마운트하고 있어요.', 'Mounting pool.') :
-    mounted ? t('멤버를 변경하거나 검사하려면 먼저 안전 언마운트하세요.', 'Safely unmount the pool before maintenance.') :
-    detail?.maintenance_pending ? t('멤버 구성을 적용하는 작업이 중단됐어요. 유지보수를 재개해 주세요.', 'The pool update was interrupted. Resume maintenance.') :
-    detail?.format_version === 4 ? t('이 풀을 사용하려면 데이터를 v5 풀로 이관해 주세요.', 'Migrate the data to a v5 pool to use it here.') :
-    detail?.metadata_missing ? t('USB에 남은 데이터로 로컬 메타데이터를 재구성할 수 있어요.', 'You can rebuild local metadata from the data on the USB members.') :
-    faulted ? t('멤버 연결과 풀 오류를 확인한 뒤 유지보수를 실행하세요.', 'Check the member connections and pool error before maintenance.') :
-    status === 'checking' ? t('풀 상태를 확인하고 있어요.', 'Checking pool status.') : '';
-  return renderProtectionBanner(data.protection, preview, data.protectionApplying) +
+  return renderProtectionBanner(data.protection, preview, data.protectionApplying, data.chkdskRunning) +
     header(t('대시보드', 'Dashboard'), t('여러 USB 풀의 연결 상태, 용량, 실시간 처리량을 한곳에서 관리하세요.',
     'Manage your USB pools, capacity, and live throughput in one place.'),
     scan() + button(t('+ 새 풀 만들기', '+ Create a pool'), 'new-pool', '', 'primary')) +
@@ -254,7 +274,8 @@ export function renderDashboard(data: Dashboard, verification?: string): string 
         </div>
         <div class="actions pool-context-actions">
           ${button(canUnmount ? t('안전 언마운트', 'Safely unmount') : mounting ? t('마운트 중…', 'Mounting…') : t('마운트', 'Mount'),
-            canUnmount ? 'unmount' : 'mount', selected, canUnmount ? '' : 'primary', preview || mounting || (!canUnmount && (!offline || !!winfspError || !!detail?.maintenance_pending)))}
+            canUnmount ? 'unmount' : 'mount', selected, canUnmount || canRebuildMetadata ? '' : 'primary', preview || mounting || (!canUnmount && (!offline || !!winfspError || !!detail?.maintenance_pending)))}
+          ${canRebuildMetadata ? button(t('메타데이터 재구성', 'Rebuild metadata'), 'rebuild-metadata', selected, 'primary', preview) : ''}
           <div class="pool-menu-wrap">
             <button type="button" class="button pool-menu-trigger" data-action="toggle-pool-menu"
               aria-haspopup="menu" aria-expanded="false" aria-controls="poolActionMenu"
@@ -265,7 +286,6 @@ export function renderDashboard(data: Dashboard, verification?: string): string 
               ${poolMenuItem(t('작업 기록', 'Activity'), 'activity', '')}
               ${poolMenuItem(t('무결성 검사', 'Verify integrity'), 'verify', selected, !canMaintain)}
               ${poolMenuItem(t('리밸런스', 'Rebalance'), 'rebalance', selected, !canMaintain)}
-              ${poolMenuItem(t('검증 가져오기', 'Verified import'), 'verified-import', selected, !canMaintain)}
               ${detail?.maintenance_pending ? poolMenuItem(t('유지보수 재개', 'Resume maintenance'), 'resume-maintenance', selected, preview) : ''}
               <hr class="pool-menu-sep" role="separator">
               ${poolMenuItem(t('풀 포맷', 'Format pool'), 'format-pool', selected, !canMaintain, true)}
@@ -285,13 +305,6 @@ export function renderDashboard(data: Dashboard, verification?: string): string 
         ${branches || detectedBranches ? `<ul class="tree-branches">${branches || detectedBranches}</ul>`
           : empty(t('표시할 멤버 정보가 없어요.', 'Member details are unavailable.'))}
       </div>
-      ${reason || verification || (detail?.metadata_missing && detail.status === 'offline') ? `<section class="maintenance"><div><h3>${t('풀 유지보수', 'Pool maintenance')}</h3>
-        ${reason ? `<p class="small muted">${reason}</p>` : ''}
-        ${verification ? `<p class="small">${html(verification)}</p>` : ''}</div>
-        ${detail?.metadata_missing && detail.status === 'offline' ? `<div class="actions">
-          ${button(t('메타데이터 재구성', 'Rebuild metadata'), 'rebuild-metadata', selected, 'mini primary', preview)}
-        </div>` : ''}
-      </section>` : ''}
     </section>
       <section class="panel chart-panel">
         <header class="panel-head"><div><h2>${t('읽기 및 쓰기 처리량', 'Read and write throughput')}</h2>
@@ -392,8 +405,7 @@ export function updateDashboard(data: Dashboard, changedPool?: string): void {
   const pool = data.pools.find(entry => entry.pool_id === data.selected);
   const ramOnly = sample ? sample.stage_cache_cap_bytes === 0 : pool?.cache_mb === 0;
   const ramCache = sample
-    ? `${size(sample.ram_dirty_bytes + sample.ram_tail_bytes + sample.ram_clean_bytes)} / ${size(sample.ram_cache_cap_bytes)}
-      <small>· ${t('히트', 'Hits')} ${sample.ram_clean_hits.toLocaleString(document.documentElement.lang)}</small>`
+    ? `${size(sample.ram_dirty_bytes + sample.ram_tail_bytes + sample.ram_clean_bytes)} / ${size(sample.ram_cache_cap_bytes)}`
     : pool ? `${pool.ram_cache_mb} MiB` : '—';
   const diskCache = ramOnly ? t('RAM 전용 (비활성)', 'RAM-only (disabled)')
     : sample ? `${size(sample.pending_stage_bytes)} / ${size(sample.stage_cache_cap_bytes)}`
@@ -430,7 +442,7 @@ export function updateDashboard(data: Dashboard, changedPool?: string): void {
   }
   capacity.innerHTML = summary(capacityRows);
   throughput.innerHTML = summary([
-    [t('RAM 캐시 (L1)', 'RAM cache (L1)'), ramCache],
+    [`${t('RAM 캐시 (L1)', 'RAM cache (L1)')}${sample ? ` · <span class="mono">${t('히트', 'Hits')} ${sample.ram_clean_hits.toLocaleString(document.documentElement.lang)}</span>` : ''}`, ramCache],
     [t('로컬 디스크 캐시 (L2)', 'Local disk cache (L2)'), diskCache],
     [t('SSD 핫 티어', 'SSD hot tier'), size(ramOnly ? 0 : sample?.hot_tier_bytes)],
     [t('대기 중인 스트라이프', 'Pending stripes'), String(sample?.pending_dirty_stripes ?? '—')],

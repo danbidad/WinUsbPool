@@ -348,7 +348,7 @@ export function activityMarkup(logs: LogEntry[]): string {
 
 async function runJob<T>(command: string, args: (jobId: string) => Record<string, unknown>,
   done: (result: T) => void, refresh: () => Promise<void>,
-  options: { failed?: (message: string) => void; steps?: JobStep[] } = {}): Promise<void> {
+  options: { failed?: (message: string) => void; steps?: JobStep[]; keepOpen?: boolean } = {}): Promise<void> {
   busy = true;
   const jobId = crypto.randomUUID();
   const started = Date.now();
@@ -358,7 +358,7 @@ async function runJob<T>(command: string, args: (jobId: string) => Record<string
   showJob({ job_id: jobId, phase: t('작업 준비 중', 'Preparing operation'), completed: 0, total: 0, cancellable: false });
   try {
     done(await call<T>(command, args(jobId)));
-    if (dialogKind !== 'updates') dialog.close();
+    if (dialogKind !== 'updates' && !options.keepOpen) dialog.close();
   } catch (error) {
     const message = errorText(error);
     const title = cancelled(error) ? t('작업이 취소됐어요.', 'Operation canceled') : t('작업을 마치지 못했어요.', 'Operation did not finish');
@@ -1078,21 +1078,6 @@ export async function resumeMaintenanceDialog(pool: PoolDetail, refresh: () => P
     });
 }
 
-export function verifiedImportDialog(pool: PoolDetail, refresh: () => Promise<void>): void {
-  const title = t('검증 가져오기', 'Verified import');
-  show(title, `<p>${t('USB에 기록한 파일을 다시 읽어 원본과 일치하는지 확인한 뒤 풀에 표시해요.',
-    'The file appears in the pool after its USB copy has been read back and checked against the source.')}</p>
-    ${field(t('원본 파일의 전체 경로', 'Full source file path'), textInput('source', '', 'required'))}
-    ${field(t('풀 안의 대상 경로', 'Destination path in the pool'), textInput('target', '', 'required'))}
-    ${toggle(t('같은 이름의 파일 교체', 'Replace an existing file'), 'replace', false)}`,
-    submitButton(title), async values => runJob<{ bytes: number }>('import_verified_file', jobId => ({
-      poolId: pool.pool.pool_id, jobId, source: str(values, 'source'), target: str(values, 'target'),
-      replace: values.has('replace'),
-    }), result => {
-      toast(t(`가져오기 완료 · ${size(result.bytes)}`, `Import complete · ${size(result.bytes)}`), 'emerald');
-    }, refresh));
-}
-
 export function removeDialog(pool: PoolDetail, memberId: number, refresh: () => Promise<void>,
   expectedVolumeGuid?: string): void {
   const title = pool.space?.members.find(m => m.member_id === memberId)?.state === 'removing'
@@ -1113,7 +1098,7 @@ export function removeDialog(pool: PoolDetail, memberId: number, refresh: () => 
     }, refresh));
 }
 
-export function maintenanceDialog(pool: PoolDetail, verify: boolean, refresh: () => Promise<void>, verified: (message: string) => void): void {
+export function maintenanceDialog(pool: PoolDetail, verify: boolean, refresh: () => Promise<void>): void {
   const title = verify ? t('풀 무결성 검사', 'Verify pool integrity') : t('풀 리밸런스', 'Rebalance pool');
   const repairToggle = verify ? toggle(
     t('복구 가능한 손상 자동 수리', 'Automatically repair recoverable damage'),
@@ -1141,10 +1126,10 @@ export function maintenanceDialog(pool: PoolDetail, verify: boolean, refresh: ()
               ? t(`체크섬 손상 ${repaired}건 수리 완료`, `Checksum damage repaired · ${repaired}`)
               : result.repair_requested ? t('체크섬 정상', 'Checksums OK')
                 : t('체크섬 정상 (검사 전용)', 'Checksums OK (check only)');
-            const message = `${readability} · ${checksum}`;
-            verified(message);
-            toast(message, 'emerald');
-          }, refresh, { failed: message => verified(t('검사 실패', 'Verification failed') + ' · ' + message) });
+            show(t('무결성 검사 결과', 'Integrity verification results'),
+              `<p><strong>${html(pool.pool.name)}</strong></p><p>${html(readability)}</p><p>${html(checksum)}</p>`,
+              '', undefined, 'info');
+          }, refresh, { keepOpen: true });
         return;
       }
       await runJob<{ moved_bytes: number }>('rebalance_pool',

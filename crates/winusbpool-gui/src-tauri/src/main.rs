@@ -24,7 +24,7 @@ use std::{
 };
 
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
-use usbpool_win::admin::{ADMIN_HELPER_TIMEOUT, ADMIN_HELPER_TIMEOUT_EXIT_CODE};
+use usbpool_win::admin::{admin_request_timeout, ADMIN_HELPER_TIMEOUT_EXIT_CODE};
 
 use crate::{
     i18n::{resolved_language, set_language, t},
@@ -89,8 +89,9 @@ fn main() -> std::process::ExitCode {
         return match helper_paths(&args).and_then(|(request, response, progress)| {
             // This process only serves the elevated request. The GUI runs in the caller.
             let (finished, wait) = mpsc::channel::<()>();
+            let timeout = admin_request_timeout(&request);
             let watchdog = thread::spawn(move || {
-                if wait.recv_timeout(ADMIN_HELPER_TIMEOUT) == Err(mpsc::RecvTimeoutError::Timeout) {
+                if wait.recv_timeout(timeout) == Err(mpsc::RecvTimeoutError::Timeout) {
                     std::process::exit(ADMIN_HELPER_TIMEOUT_EXIT_CODE as i32);
                 }
             });
@@ -241,11 +242,11 @@ fn main() -> std::process::ExitCode {
             commands::rebalance_pool,
             commands::v5_maintenance_participants,
             commands::resume_pool_maintenance,
-            commands::import_verified_file,
             commands::verify_pool,
             commands::cancel_job,
             commands::inspect_protection,
             commands::apply_protection,
+            commands::repair_dirty_volumes,
             commands::get_logs,
             commands::clear_logs,
             commands::close_choice,

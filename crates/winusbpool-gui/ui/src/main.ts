@@ -3,7 +3,7 @@ import { call, desktop, on, windowAction } from './api';
 import { badge, element, errorText, html, poolStatus, protectionIssues, size, toast } from './components';
 import { activityMarkup, builder, chooseTargetPoolDialog, chooseVolume, closeChoice, confirm, formatDialog, formatPoolDialog, info, maintenanceDialog, mergeDiskDialog,
   legacyPoolDialog, poolSettingsDialog, rebuildMetadataDialog, removeDialog, resumeMaintenanceDialog, reviewPool, scanDialog, showJob, showUpdateProgress,
-  switchDialog, unregisterDialog, verifiedImportDialog,
+  switchDialog, unregisterDialog,
   updateBuilder, updateDialogInfo, updatesDialog } from './dialogs';
 import { languageOptions, setLocale, t, themeOptions } from './i18n';
 import { previewBenchmarks, previewConfig, previewDetails, previewHistory, previewProtection, previewVolumes,
@@ -11,7 +11,7 @@ import { previewBenchmarks, previewConfig, previewDetails, previewHistory, previ
 import { benchmarkable, volumeName, volumesView } from './views/catalog';
 import { renderCreatePoolDashboard, renderDashboard, renderProtectionBanner, updateDashboard, type Dashboard } from './views/dashboard';
 import { protectionView, settingsView } from './views/preferences';
-import type { Config, Drain, Job, Language, LogEntry, PoolDetail, PoolSnapshot, Protection, RegisteredPool, Settings, Telemetry, Theme,
+import type { ChkdskBatchSummary, Config, Drain, Job, Language, LogEntry, PoolDetail, PoolSnapshot, Protection, RegisteredPool, Settings, Telemetry, Theme,
   UpdateProgressEvent, View, Volume, VolumeBenchmarkProgress, VolumeBenchmarkResult, VolumeBenchmarkRun } from './types';
 
 const previewParams = new URLSearchParams(location.search);
@@ -38,11 +38,11 @@ let details = new Map<string, PoolDetail>();
 const telemetry = new Map<string, Telemetry>();
 const histories = new Map<string, Telemetry[]>();
 const drains = new Map<string, Drain>();
-const verification = new Map<string, string>();
 let logs: LogEntry[] = [];
 let protection: Protection | undefined = desktop ? undefined : previewProtection;
 let protectionRequest = 0;
 let protectionApplying = false;
+let chkdskRunning = false;
 let winfspError: string | null = null;
 let systemLanguage = navigator.language;
 let view: View = 'dashboard';
@@ -60,8 +60,8 @@ let refreshTimer: number | undefined;
 const storageActions = new Set([
   'mount', 'unmount', 'unmount-all', 'scan', 'folder', 'restore', 'format', 'merge-disk', 'add', 'add-to-pool',
   'remove', 'reset-assignment', 'rebalance', 'verify', 'rebuild-metadata', 'format-pool', 'unregister', 'apply-protection',
-  'resume-maintenance', 'verified-import',
-  'register-protection', 'toggle-hub-power',
+  'resume-maintenance',
+  'register-protection', 'repair-dirty-volumes', 'toggle-hub-power',
 ]);
 let storageActionInFlight = false;
 let savingSettings = false;
@@ -190,7 +190,7 @@ function dashboard(): Dashboard {
   return {
     pools: config.pools, selected, snapshot, ...snapshot(selected),
     history: (pausedHistories ?? histories).get(selected) ?? [], paused: !!pausedHistories, volumes, preview: !desktop, winfspError,
-    protection, protectionApplying,
+    protection, protectionApplying, chkdskRunning,
   };
 }
 
@@ -234,7 +234,7 @@ function render(focusHeading = false, preserveDraft = true): void {
   if (view === 'dashboard') {
     const data = dashboard();
     stage.innerHTML = !configReady ? `<p role="status">${t('풀 상태를 확인 중이에요…', 'Checking pool status…')}</p>`
-      : config.pools.length && !creatingPool ? renderDashboard(data, verification.get(selected))
+      : config.pools.length && !creatingPool ? renderDashboard(data)
       : renderCreatePoolDashboard(builder(config, volumes, letters, !desktop, draft), config.pools.length > 0, data);
     updateDashboard(data);
     const creation = draftForm('builderForm');
@@ -333,14 +333,13 @@ async function refreshDetails(): Promise<void> {
   applyTheme();
   details = new Map(results.map(result => [result.pool.pool_id, result]));
   if (!next.pools.some(p => p.pool_id === selected)) selected = next.pools[0]?.pool_id ?? '';
-  for (const id of new Set([...telemetry.keys(), ...histories.keys(), ...verification.keys()])) {
+  for (const id of new Set([...telemetry.keys(), ...histories.keys()])) {
     const current = details.get(id);
     if (current?.status !== 'mounted' && !drains.has(id)) telemetry.delete(id);
     if (!current || current.status === 'offline') {
       histories.delete(id);
       pausedHistories?.delete(id);
     }
-    if (!current) verification.delete(id);
   }
   render();
   if (diagnosticsDialog.open) renderDiagnostics();
@@ -445,7 +444,7 @@ function syncProtectionBanner(): void {
   if (!banner) return;
   const focused = document.activeElement;
   const focusedAction = focused instanceof HTMLButtonElement && banner.contains(focused) ? focused.dataset.action : undefined;
-  banner.outerHTML = renderProtectionBanner(protection, !desktop, protectionApplying);
+  banner.outerHTML = renderProtectionBanner(protection, !desktop, protectionApplying, chkdskRunning);
   if (expired) disableControls(element('protectionBanner'));
   if (focusedAction) {
     const buttons = [...element('protectionBanner').querySelectorAll<HTMLButtonElement>('button:enabled')];
@@ -454,7 +453,7 @@ function syncProtectionBanner(): void {
 }
 
 async function refreshProtection(): Promise<void> {
-  if (!desktop || protectionApplying) return;
+  if (!desktop || protectionApplying || chkdskRunning) return;
   const request = ++protectionRequest;
   try {
     const next = await call<Protection>('inspect_protection');
@@ -469,7 +468,7 @@ async function refreshProtection(): Promise<void> {
 }
 
 async function applyProtection(): Promise<void> {
-  if (!desktop || protectionApplying) return;
+  if (!desktop || protectionApplying || chkdskRunning) return;
   protectionRequest++;
   protectionApplying = true;
   syncProtectionBanner();
@@ -490,6 +489,31 @@ async function applyProtection(): Promise<void> {
     protectionApplying = false;
     syncProtectionBanner();
     if (diagnosticsDialog.open) renderDiagnostics();
+  }
+}
+
+async function repairDirtyVolumes(): Promise<void> {
+  if (!desktop || chkdskRunning || protectionApplying) return;
+  protectionRequest++;
+  chkdskRunning = true;
+  syncProtectionBanner();
+  try {
+    const summary = await call<ChkdskBatchSummary>('repair_dirty_volumes');
+    protection = summary.protection;
+    const failures = summary.outcomes.filter(o => !o.succeeded).map(o => {
+      const name = `${o.label || o.pool_name} #${o.member_id + 1}`;
+      if (o.error) return `${name}: ${o.error}`;
+      return o.exit_code != null ? `${name} (chkdsk ${o.exit_code})` : name;
+    });
+    if (failures.length || summary.remount_errors.length) toast([...failures, ...summary.remount_errors].join('; '), 'coral');
+    else if (summary.left_unmounted_pools.length) toast(`${t('복구가 완료되었어요. 다음 풀을 수동으로 다시 마운트해 주세요', 'Repair completed. Remount these pools manually')}: ${summary.left_unmounted_pools.join(', ')}`, 'amber');
+    else toast(t('USB 파일시스템 검사·복구(chkdsk)를 완료했어요.', 'USB filesystem check and repair (chkdsk) completed.'), 'emerald');
+  } finally {
+    chkdskRunning = false;
+    syncProtectionBanner();
+    if (diagnosticsDialog.open) renderDiagnostics();
+    await refreshDetails().catch(() => {});
+    await refreshVolumes().catch(() => {});
   }
 }
 
@@ -695,17 +719,13 @@ async function action(name: string, key: string): Promise<void> {
     case 'rebalance':
     case 'verify':
       if (pool?.format_version === 4) return legacyPoolDialog();
-      if (pool) maintenanceDialog(pool, name === 'verify', refresh, message => verification.set(pool.pool.pool_id, message));
+      if (pool) maintenanceDialog(pool, name === 'verify', refresh);
       break;
     case 'rebuild-metadata':
       if (pool?.metadata_missing) rebuildMetadataDialog(pool, refresh);
       break;
     case 'resume-maintenance':
       if (pool?.maintenance_pending) await resumeMaintenanceDialog(pool, refresh);
-      break;
-    case 'verified-import':
-      if (pool?.format_version === 4) return legacyPoolDialog();
-      if (pool) verifiedImportDialog(pool, refresh);
       break;
     case 'format-pool': {
       const target = config.pools.find(p => p.pool_id === (key || selected));
@@ -717,6 +737,15 @@ async function action(name: string, key: string): Promise<void> {
     case 'unregister':
       if (pool) unregisterDialog(pool, refresh);
       break;
+    case 'repair-dirty-volumes': {
+      const dirty = protection?.dirty_volumes ?? [];
+      const mounted = [...new Set(dirty.filter(m => m.is_pool_mounted).map(m => m.pool_name))];
+      if (mounted.length) confirm(t('USB 파일시스템 복구', 'Repair USB filesystem'),
+        `${t('다음 풀을 먼저 안전 언마운트한 뒤 관리자 권한(UAC)으로 chkdsk를 실행합니다. 정상 복구 후 자동으로 다시 마운트됩니다', 'The following pools will be safely unmounted and repaired after UAC approval. They will be automatically remounted after successful repair')}: ${mounted.join(', ')}`,
+        t('복구', 'Repair'), () => repairDirtyVolumes().catch(report));
+      else await repairDirtyVolumes();
+      break;
+    }
     case 'register-protection':
       await applyProtection();
       break;
