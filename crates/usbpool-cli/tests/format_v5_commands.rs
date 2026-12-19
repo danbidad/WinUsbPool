@@ -5,9 +5,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use usbpool_core::{
-    CacheMode, CompressionCodec, PoolEngine, PoolInitOptions, PoolOpenOptions, RaidMode,
-};
+use usbpool_core::{PoolEngine, PoolOpenOptions};
 
 fn paths(roots: &[PathBuf]) -> String {
     roots
@@ -120,78 +118,26 @@ fn verified_import_checks_source_sharing_and_rebuilds_replacement_from_usb() {
 }
 
 #[test]
-fn offline_migration_preserves_empty_directories_and_file_metadata() {
-    let root = tempfile::tempdir().unwrap();
-    let source = vec![root.path().join("original")];
-    let source_meta = root.path().join("original-meta");
-    PoolEngine::init(
-        &source,
-        PoolInitOptions {
-            stripe_size: 4096,
-            cache_mode: CacheMode::WriteThrough,
-            compression: CompressionCodec::None,
-            meta_dir: Some(source_meta.clone()),
-            reserve_percent: 0,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let original = PoolEngine::open(&source).unwrap();
-    let dir = original.create_dir("empty", 0x32).unwrap();
-    let file = original.create_file("file", 0).unwrap();
-    let bytes = vec![0x47; 9001];
-    original.write_at(file.id, 0, &bytes).unwrap();
-    let file = original
-        .set_file_times_and_attrs(file.id, Some(0x21), Some(12), Some(34), Some(56))
-        .unwrap();
-    original.shutdown().unwrap();
-    drop(original);
-    let target = vec![root.path().join("new-a"), root.path().join("new-b")];
-    let target_meta = root.path().join("new-meta");
-    PoolEngine::init(
-        &target,
-        PoolInitOptions {
-            format: usbpool_core::PoolFormat::V5,
-            raid_mode: RaidMode::Raid5,
-            stripe_size: 4096,
-            cache_mode: CacheMode::WriteThrough,
-            meta_dir: Some(target_meta.clone()),
-            reserve_percent: 0,
-            allow_shared_device_for_test: true,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    success(command(&[
-        "migrate-v4",
-        "--source-disks",
-        &paths(&source),
-        "--source-meta",
-        source_meta.to_str().unwrap(),
-        "--target-disks",
-        &paths(&target),
-        "--target-meta",
-        target_meta.to_str().unwrap(),
-    ]));
-    let pool = open(&target, &root.path().join("usb-only"));
-    assert!(pool.list_dir("empty").unwrap().is_empty());
-    assert_eq!(pool.stat_path("empty").unwrap().attributes, dir.attributes);
-    let dst = pool.stat_path("file").unwrap();
-    assert_eq!(
-        (
-            dst.attributes,
-            dst.created_ns,
-            dst.modified_ns,
-            dst.accessed_ns
-        ),
-        (
-            file.attributes,
-            file.created_ns,
-            file.modified_ns,
-            file.accessed_ns
-        )
-    );
-    let mut out = vec![0; bytes.len()];
-    pool.read_at(dst.id, 0, &mut out).unwrap();
-    assert!(out == bytes);
+fn legacy_commands_and_options_are_rejected_by_the_parser() {
+    for args in [
+        &["migrate-v4"][..],
+        &["init", "--format-version", "4"],
+        &["mount", "--require-usb-backup"],
+        &["daemon", "--require-usb-backup", "--pipe"],
+        &["scrub", "--incremental"],
+        &["scrub", "--resume"],
+        &["scrub", "--include-local-cache"],
+        &["scrub", "--stale-after-secs", "1"],
+        &["scrub", "--full-interval-secs", "1"],
+    ] {
+        let output = command(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        let rejected = if args[0] == "init" {
+            args[2]
+        } else {
+            args.get(1).copied().unwrap_or(args[0])
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(rejected), "{args:?}: {stderr}");
+    }
 }

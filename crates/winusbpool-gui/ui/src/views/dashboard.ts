@@ -24,10 +24,9 @@ const autoMount = (pool: RegisteredPool) => pool.auto_mount
   ? `<span class="auto-pill">${t('자동 마운트', 'Auto-mount')}</span>` : '';
 
 function raidBadge(pool: RegisteredPool, detail: PoolSnapshot['detail']): string {
-  const version = detail?.format_version ? ' · v' + detail.format_version : '';
   switch (detail?.raid_mode ?? pool.raid_mode) {
-    case 'raid0': return badge('RAID 0' + version);
-    case 'raid5': return badge('RAID 5' + version);
+    case 'raid0': return badge('RAID 0');
+    case 'raid5': return badge('RAID 5');
     default: return badge(t('RAID 설정 정보 없음', 'RAID configuration unavailable'));
   }
 }
@@ -234,7 +233,6 @@ export function renderDashboard(data: Dashboard): string {
     : [];
   const branches = members.map(member => {
     const volume = volumes.find(v => v.pool_membership?.pool_id === pool.pool_id && v.pool_membership.member_id === member.member_id);
-    const removing = member.state === 'removing';
     const missing = faulted && !volume && member.total_bytes === 0;
     return `<li data-member-id="${member.member_id}"><div class="device ${missing ? 'is-missing' : ''}"><span class="device-icon" aria-hidden="true">▤</span>
       <div><strong>${html(volume ? volumeName(volume) : t(`USB 멤버 ${member.member_id + 1}`, `USB member ${member.member_id + 1}`))}</strong>
@@ -242,9 +240,9 @@ export function renderDashboard(data: Dashboard): string {
       <div class="device-meter">
         <div class="track" aria-hidden="true"><span></span><span class="reserve"></span></div>
         <span class="mono small muted" data-member-capacity></span></div>
-      ${missing ? badge(t('장치 누락', 'Missing device'), 'coral') : removing ? badge(t('대피 재개 가능', 'Evacuation can resume'), 'amber') :
+      ${missing ? badge(t('장치 누락', 'Missing device'), 'coral') :
         volume ? badge(t('연결됨', 'Connected'), 'emerald') : badge(t('연결 확인', 'Check connection'), 'amber')}
-      ${members.length > (detail?.raid_mode === 'raid5' ? 2 : 1) ? button(removing ? t('대피 계속', 'Resume evacuation') : t('멤버 제거', 'Remove member'),
+      ${members.length > (detail?.raid_mode === 'raid5' ? 2 : 1) ? button(t('멤버 제거', 'Remove member'),
         'remove', String(member.member_id), 'mini danger', !canMaintain) : ''}
     </div></li>`;
   }).join('');

@@ -27,38 +27,6 @@ pub struct DeviceFaultDomainReport {
     pub protection_fault_domain_satisfied: bool,
 }
 
-/// Identity of the actual data directory, independent of its path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DataDirectoryIdentity {
-    volume: u64,
-    directory: u64,
-}
-
-pub(crate) fn data_directory_identity(path: &Path) -> std::io::Result<DataDirectoryIdentity> {
-    #[cfg(windows)]
-    {
-        windows::directory_identity(path)
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-
-        let info = std::fs::metadata(path)?;
-        if !info.is_dir() {
-            return Err(std::io::ErrorKind::NotADirectory.into());
-        }
-        Ok(DataDirectoryIdentity {
-            volume: info.dev(),
-            directory: info.ino(),
-        })
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = path;
-        Err(std::io::ErrorKind::Unsupported.into())
-    }
-}
-
 /// Probe the member's backing storage. Unknown identifiers are returned as `None`.
 pub fn probe_member_identity(root: &Path) -> MemberDeviceIdentity {
     #[cfg(windows)]
@@ -84,10 +52,11 @@ pub fn resolve_member_identity(
         #[cfg(windows)]
         let _quiet = windows::QuietVolumes::new();
 
-        if let Ok(canonical_root) = crate::pool::prospective_canonical_path(root) {
+        if let Ok(canonical_root) = crate::common::durable_fs::prospective_canonical_path(root) {
             let identity = overrides.get(&canonical_root).or_else(|| {
                 overrides.iter().find_map(|(path, identity)| {
-                    let canonical_path = crate::pool::prospective_canonical_path(path).ok()?;
+                    let canonical_path =
+                        crate::common::durable_fs::prospective_canonical_path(path).ok()?;
                     (canonical_path == canonical_root).then_some(identity)
                 })
             });
@@ -171,11 +140,10 @@ fn shared_groups(groups: impl Iterator<Item = Vec<usize>>) -> Vec<Vec<usize>> {
 
 #[cfg(windows)]
 mod windows {
-    use super::{DataDirectoryIdentity, MemberDeviceIdentity};
+    use super::MemberDeviceIdentity;
     use std::ffi::c_void;
     use std::fs;
-    use std::io::{self, ErrorKind};
-    use std::os::windows::fs::OpenOptionsExt;
+    use std::io::ErrorKind;
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -183,9 +151,7 @@ mod windows {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_DEVICE_DISK,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
+        GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, FILE_DEVICE_DISK, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -233,26 +199,6 @@ mod windows {
         }
     }
 
-    pub(super) fn directory_identity(path: &Path) -> io::Result<DataDirectoryIdentity> {
-        let _quiet = QuietVolumes::new();
-        let handle = fs::OpenOptions::new()
-            .access_mode(0)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)?;
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        if unsafe { GetFileInformationByHandle(handle.as_raw_handle(), &mut info) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
-            return Err(ErrorKind::NotADirectory.into());
-        }
-        Ok(DataDirectoryIdentity {
-            volume: u64::from(info.dwVolumeSerialNumber),
-            directory: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        })
-    }
-
     pub(super) fn probe(root: &Path) -> MemberDeviceIdentity {
         let _quiet = QuietVolumes::new();
         let Some(volume_id) = existing_canonical_ancestor(root).and_then(|path| volume_id(&path))
@@ -274,7 +220,7 @@ mod windows {
     }
 
     fn existing_canonical_ancestor(root: &Path) -> Option<PathBuf> {
-        let root = crate::pool::absolute_directory_path(root).ok()?;
+        let root = crate::common::durable_fs::absolute_directory_path(root).ok()?;
         if matches!(
             path_prefix(&root),
             Some(Prefix::UNC(..) | Prefix::VerbatimUNC(..))
@@ -283,7 +229,7 @@ mod windows {
         }
         for ancestor in root.ancestors() {
             match fs::symlink_metadata(ancestor) {
-                Ok(_) => return crate::pool::canonicalize(ancestor).ok(),
+                Ok(_) => return crate::common::durable_fs::canonicalize(ancestor).ok(),
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(_) => return None,
             }

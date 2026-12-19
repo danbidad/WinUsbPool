@@ -22,7 +22,6 @@ export type RegisteredPool = {
   raid_mode?: RaidMode | null;
   cache_mode: 'write-back' | 'write-through';
   batch_file_deletes?: boolean;
-  group_delete_sync?: boolean;
   ram_cache_mb: number;
   cache_mb: number;
   compression: 'none' | 'lz4' | 'zstd';
@@ -32,6 +31,7 @@ export type RegisteredPool = {
 export type Config = Settings & {
   pools: RegisteredPool[];
   hub_external_power?: Record<string, boolean>;
+  hub_write_limits?: Record<string, number>;
   volume_hub_overrides?: Record<string, string>;
   volume_registry: Record<string, {
     original_drive_letter: string | null;
@@ -146,7 +146,7 @@ export interface DiskDataReport {
 }
 export type Member = {
   member_id: number;
-  state: 'active' | 'removing';
+  state: 'active';
   root: string;
   total_bytes: number;
   free_bytes: number;
@@ -165,7 +165,6 @@ export type Space = {
 };
 export type PoolDetail = {
   maintenance_pending?: boolean;
-  format_version?: number;
   member_ids?: number[] | null;
   pool: RegisteredPool;
   raid_mode?: RaidMode | null;
@@ -229,7 +228,6 @@ export type UpdateProgressEvent = {
   total_bytes: number | null;
 };
 export type Scan = {
-  format_version?: number | null;
   pool_id: string;
   name: string;
   meta_dir: string;

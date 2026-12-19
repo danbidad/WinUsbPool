@@ -10,16 +10,15 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use usbpool_core::{
     resolve_pool_members, scan_pools, AutoTierConfig, CacheMode, CompressionCodec,
     FileRecoveryStatus, LostRangeKind, MemberState, MemberTarget, PoolEngine, PoolInitOptions,
-    PoolFormat, PoolManifest, PoolOpenOptions, PoolStatsSnapshot, RaidMode, RebuildReport, ScrubMode,
-    ScrubOptions, TransferProgress,
-    DEFAULT_COMPRESSION_LEVEL, DEFAULT_DESTAGE_GRACE_SECS, DEFAULT_RAM_CACHE_BYTES,
-    DEFAULT_RESERVE_PERCENT, DEFAULT_USB_SPEED_LIMIT_PERCENT,
+    PoolManifest, PoolOpenOptions, PoolStatsSnapshot, RaidMode, RebuildReport, ScrubOptions,
+    TransferProgress, DEFAULT_COMPRESSION_LEVEL, DEFAULT_DESTAGE_GRACE_SECS,
+    DEFAULT_RAM_CACHE_BYTES, DEFAULT_RESERVE_PERCENT, DEFAULT_USB_SPEED_LIMIT_PERCENT,
 };
 
 mod bench;
-mod format_v5;
 #[cfg(windows)]
 mod daemon;
+mod format_v5;
 #[cfg(windows)]
 mod mount;
 #[cfg(windows)]
@@ -38,8 +37,8 @@ struct Cli {
 enum Command {
     /// Initialize a pool in the member directories.
     Init {
-        /// Pool format version. Specify 4 only for legacy workflows.
-        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(4..=5))]
+        /// Pool format version (5).
+        #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(5..=5))]
         format_version: u32,
         #[arg(long, required = true, value_delimiter = ',', value_name = "PATH")]
         disks: Vec<PathBuf>,
@@ -103,17 +102,6 @@ enum Command {
         target: String,
         #[arg(long)]
         replace: bool,
-    },
-    /// Copy an offline v4 pool into a separate, empty v5 pool and verify it from USB.
-    MigrateV4 {
-        #[arg(long, required = true, value_delimiter = ',', value_name = "PATH")]
-        source_disks: Vec<PathBuf>,
-        #[arg(long, value_name = "DIR")]
-        source_meta: Option<PathBuf>,
-        #[arg(long, required = true, value_delimiter = ',', value_name = "PATH")]
-        target_disks: Vec<PathBuf>,
-        #[arg(long, value_name = "DIR")]
-        target_meta: Option<PathBuf>,
     },
     /// Rebuild lost metadata from the member directories.
     Rebuild {
@@ -199,18 +187,7 @@ enum Command {
         #[command(flatten)]
         pool: MaintenancePool,
         #[arg(long)]
-        incremental: bool,
-        #[arg(long)]
-        resume: bool,
-        #[arg(long)]
         verify_only: bool,
-        /// Include local SSD stage and tail data in the check.
-        #[arg(long)]
-        include_local_cache: bool,
-        #[arg(long)]
-        stale_after_secs: Option<u64>,
-        #[arg(long)]
-        full_interval_secs: Option<u64>,
     },
     /// Inspect and manage Windows volumes.
     #[cfg(windows)]
@@ -270,9 +247,6 @@ enum Command {
         no_auto_tier: bool,
         #[arg(long)]
         fast_unmount: bool,
-        /// Fail unmount if the latest metadata generation is unavailable on USB.
-        #[arg(long)]
-        require_usb_backup: bool,
         /// Allow read-only access when active members are missing.
         #[arg(long)]
         degraded: bool,
@@ -292,9 +266,6 @@ enum Command {
     Daemon {
         #[arg(long, default_value = usbpool_win::ipc::DEFAULT_PIPE_NAME)]
         pipe: String,
-        /// Require the latest USB metadata backup when closing daemon-managed mounts.
-        #[arg(long)]
-        require_usb_backup: bool,
     },
     /// Check whether the daemon responds.
     #[cfg(windows)]
@@ -469,32 +440,15 @@ fn main() -> ExitCode {
 
 fn print_rebuild_report(report: &RebuildReport) {
     if report.dry_run {
-        println!("Dry run: true (no files modified)");
+        println!("Dry run: true (no rebuilt metadata written)");
     }
-    if let Some(v5) = &report.v5 { format_v5::print_report(v5); }
+    if let Some(v5) = &report.v5 {
+        format_v5::print_report(v5);
+    }
     println!("Estimated meta bytes: {}", report.estimated_meta_bytes);
-    if report.estimated_parity_bytes > 0 {
-        println!("Estimated parity bytes: {}", report.estimated_parity_bytes);
-    }
-    if let Some(path) = &report.preserved_backup_dir {
-        println!("Preserved original metadata: {}", path.display());
-    }
-    let backup = report
-        .used_backup_gen
-        .map_or_else(|| "none".into(), |gen| gen.to_string());
-    println!("Backup generation: {backup}");
     println!("Recovered files: {}", report.recovered_files);
     println!("Partial files: {}", report.partial_files);
     println!("Lost bytes: {}", report.lost_bytes);
-    if report.stale_only_files > 0 {
-        println!("Stale-only files: {}", report.stale_only_files);
-    }
-    if report.unverifiable_files > 0 {
-        println!("Unverifiable files: {}", report.unverifiable_files);
-    }
-    if report.loss_bytes_unknown {
-        println!("Total loss includes an unknown number of bytes");
-    }
     if !report.missing_members.is_empty() {
         println!("Missing members: {:?}", report.missing_members);
     }
@@ -504,18 +458,13 @@ fn print_rebuild_report(report: &RebuildReport) {
             report.unrecoverable_files
         );
     }
-    println!("Recovered packs: {}", report.recovered_packs);
     println!("Recovered stripes: {}", report.recovered_stripes);
     if report.unprotected_stripes > 0 {
         println!("Unprotected stripes: {}", report.unprotected_stripes);
     }
-    if report.regenerated_parity_groups > 0 {
-        println!(
-            "Regenerated parity groups: {}",
-            report.regenerated_parity_groups
-        );
+    for warning in &report.warnings {
+        println!("{warning}");
     }
-    println!("Skipped corrupt: {}", report.skipped_corrupt);
     for file in &report.file_reports {
         if file.status == FileRecoveryStatus::Recovered {
             continue;
@@ -533,7 +482,6 @@ fn print_rebuild_report(report: &RebuildReport) {
         for range in &file.lost_ranges {
             let kind = match range.kind {
                 LostRangeKind::Missing => "missing",
-                LostRangeKind::StaleUsbAvailable => "stale-usb-available",
             };
             println!("  {}..{} {kind}", range.offset, range.offset + range.len);
         }
@@ -543,7 +491,7 @@ fn print_rebuild_report(report: &RebuildReport) {
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Init {
-            format_version,
+            format_version: _,
             disks,
             name,
             meta,
@@ -567,11 +515,10 @@ fn run(cli: Cli) -> Result<()> {
             force,
             allow_shared_device_for_test,
         } => {
-            let format = PoolFormat::try_from(format_version)?;
-            let mode = mode.unwrap_or(match format {
-                PoolFormat::V4 => Mode::Raid0,
-                PoolFormat::V5 => Mode::Raid5,
-            });
+            if force {
+                return Err("force-initialize is unsupported for format version 5".into());
+            }
+            let mode = mode.unwrap_or(Mode::Raid5);
             let max_cache_bytes = mib_allow_zero(cache_mb)?;
             let mut auto_tier = AutoTierConfig {
                 enabled: !no_auto_tier && max_cache_bytes != 0,
@@ -591,11 +538,9 @@ fn run(cli: Cli) -> Result<()> {
             let manifest = PoolEngine::init(
                 &disks,
                 PoolInitOptions {
-                    format,
                     pool_name: name,
                     stripe_size: kib(stripe_kb)?,
                     raid_mode: mode.into(),
-                    force,
                     meta_dir: meta,
                     cache_mode: cache_mode.into(),
                     ram_cache_bytes: mib(ram_cache_mb)?,
@@ -609,7 +554,6 @@ fn run(cli: Cli) -> Result<()> {
                     destage_cooldown_ms,
                     auto_tier,
                     payload_mask: !no_mask,
-                    pack_replication: 1,
                     allow_shared_device_for_test,
                     ..PoolInitOptions::default()
                 },
@@ -620,12 +564,14 @@ fn run(cli: Cli) -> Result<()> {
             println!("Meta dir: {}", manifest.meta_dir.display());
             print_device_topology(&PoolEngine::inspect_member_devices(&disks));
         }
-        Command::ImportVerified { pool, source, target, replace } => {
+        Command::ImportVerified {
+            pool,
+            source,
+            target,
+            replace,
+        } => {
             let members = pool.member_paths()?;
             format_v5::import_verified(&members, &pool.meta, &source, &target, replace)?;
-        }
-        Command::MigrateV4 { source_disks, source_meta, target_disks, target_meta } => {
-            format_v5::migrate(&source_disks, source_meta, &target_disks, target_meta)?;
         }
         Command::Rebuild {
             disks,
@@ -648,12 +594,8 @@ fn run(cli: Cli) -> Result<()> {
             }
             if !allow_partial
                 && (report.partial_files > 0
-                    || report.stale_only_files > 0
-                    || report.unverifiable_files > 0
                     || report.lost_bytes > 0
-                    || report.loss_bytes_unknown
-                    || report.unrecoverable_files > 0
-                    || report.skipped_corrupt > 0)
+                    || report.unrecoverable_files > 0)
             {
                 return Err("rebuild did not fully recover the pool".into());
             }
@@ -683,7 +625,6 @@ fn run(cli: Cli) -> Result<()> {
             for member in &info.members {
                 let state = match member.state {
                     MemberState::Active => "active",
-                    MemberState::Removing => "removing",
                 };
                 println!(
                     "Member {} {} ({state}): {} total / {} free / {} reserved",
@@ -733,14 +674,27 @@ fn run(cli: Cli) -> Result<()> {
             existing.push(new_disk);
             print_device_topology(&PoolEngine::inspect_member_devices(&existing));
         }
-        Command::ReplaceMember { pool, member_id, new_disk, allow_shared_device_for_test } => {
+        Command::ReplaceMember {
+            pool,
+            member_id,
+            new_disk,
+            allow_shared_device_for_test,
+        } => {
             let roots = pool.member_paths()?;
             let report = PoolEngine::replace_member_with_options(
-                &pool.meta, &roots, usbpool_core::MemberTarget::Id(member_id), &new_disk,
-                false, allow_shared_device_for_test, &std::sync::atomic::AtomicBool::new(false),
+                &pool.meta,
+                &roots,
+                usbpool_core::MemberTarget::Id(member_id),
+                &new_disk,
+                false,
+                allow_shared_device_for_test,
+                &std::sync::atomic::AtomicBool::new(false),
                 |progress| print_transfer("Replacing member", progress),
             )?;
-            println!("Replaced member {member_id}, moved {} stripes", report.moved_stripes);
+            println!(
+                "Replaced member {member_id}, moved {} stripes",
+                report.moved_stripes
+            );
         }
         Command::ResumeV5 { meta, disks } => {
             PoolEngine::resume_v5_maintenance(&meta, &disks)?;
@@ -798,10 +752,7 @@ fn run(cli: Cli) -> Result<()> {
             usbpool_win::admin::execute_admin_helper(&request, &response)?;
         }
         #[cfg(windows)]
-        Command::Daemon {
-            pipe,
-            require_usb_backup,
-        } => daemon::run(&pipe, require_usb_backup)?,
+        Command::Daemon { pipe } => daemon::run(&pipe)?,
         #[cfg(windows)]
         Command::DaemonPing { pipe } => {
             daemon::client(&pipe, usbpool_win::ipc::DaemonRequest::Ping)?
@@ -843,26 +794,23 @@ fn run(cli: Cli) -> Result<()> {
                 usbpool_win::ipc::DaemonRequest::Shutdown { drain: !fast },
             )?;
         }
-        Command::Scrub { pool, incremental, resume, verify_only, include_local_cache, stale_after_secs, full_interval_secs } => {
+        Command::Scrub { pool, verify_only } => {
             let cancel = std::sync::Arc::new(AtomicBool::new(false));
             #[cfg(windows)]
             {
                 let cancel = cancel.clone();
-                ctrlc::set_handler(move || cancel.store(true, std::sync::atomic::Ordering::Release))?;
+                ctrlc::set_handler(move || {
+                    cancel.store(true, std::sync::atomic::Ordering::Release)
+                })?;
             }
             let members = pool.member_paths()?;
-            let v5 = PoolEngine::member_format(&members)? == PoolFormat::V5;
-            if v5 && (incremental || resume || include_local_cache) {
-                return Err(usbpool_core::PoolError::UnsupportedV5Operation(
-                    "incremental scrub or local cache scrub",
-                ).into());
-            }
             let engine = PoolEngine::open_with_options(
                 &members,
                 PoolOpenOptions {
                     meta_dir_override: Some(pool.meta),
                     ..PoolOpenOptions::default()
-                }.with_read_only(v5 && verify_only),
+                }
+                .with_read_only(verify_only),
             )?;
             #[cfg(windows)]
             engine.set_member_hub_groups(usbpool_win::volumes::member_hub_groups_for_members(
@@ -870,31 +818,17 @@ fn run(cli: Cli) -> Result<()> {
             ));
             let report = engine.scrub_cancellable(
                 ScrubOptions {
-                    include_local_cache,
                     repair: !verify_only,
-                    mode: if incremental { ScrubMode::Incremental } else { ScrubMode::Full },
-                    stale_after: stale_after_secs.map(Duration::from_secs),
-                    full_scrub_interval: full_interval_secs.map(Duration::from_secs),
-                    resume,
-                    ..ScrubOptions::default()
                 },
                 &cancel,
             );
             let shutdown = engine.shutdown_with_mode(false);
             let report = report?;
-            if let Some(v5) = &report.v5 { format_v5::print_report(v5); }
-            println!("Scrub mode: {:?}", report.mode);
-            if report.promoted_to_full {
-                println!("Promoted to full: true");
+            if let Some(v5) = &report.v5 {
+                format_v5::print_report(v5);
             }
-            if report.resumed {
-                println!("Resumed: true");
-            }
-            if report.cancelled && report.checkpoint_saved {
-                println!("Cancelled: true (checkpoint saved)");
-            }
-            if report.skipped_unchanged_stripes > 0 {
-                println!("Skipped unchanged stripes: {}", report.skipped_unchanged_stripes);
+            if report.cancelled {
+                println!("Cancelled: true");
             }
             println!(
                 "Stripes checked: {}, corrupt: {}, repaired: {}",
@@ -904,29 +838,17 @@ fn run(cli: Cli) -> Result<()> {
                 "Parity checked: {}, corrupt: {}, repaired: {}",
                 report.parity_checked, report.parity_corrupt, report.parity_repaired
             );
-            println!(
-                "Packs checked: {}, corrupt: {}, repaired: {}",
-                report.packs_checked, report.packs_corrupt, report.packs_repaired
-            );
-            if include_local_cache {
-                println!(
-                    "Local SSD stage checked: {}, tails checked: {}, corrupt: {}, unverified: {}",
-                    report.local_stage_checked, report.local_tail_checked,
-                    report.local_corrupt, report.local_unverified,
-                );
-                if !report.local_corrupt_files.is_empty() {
-                    println!("Local SSD corrupt file IDs: {:?}", report.local_corrupt_files);
-                }
-            }
             for error in &report.errors {
                 println!("{error}");
             }
             shutdown?;
-            if !report.errors.is_empty()
+            if report.cancelled
+                || !report.errors.is_empty()
                 || report.stripes_corrupt > report.stripes_repaired
                 || report.parity_corrupt > report.parity_repaired
-                || report.packs_corrupt > report.packs_repaired
-                || report.v5.as_ref().is_some_and(|v5| v5.status != usbpool_core::commit_v5::RecoveryStatus::Complete)
+                || report.v5.as_ref().is_some_and(|v5| {
+                    v5.status != usbpool_core::v5::RecoveryStatus::Complete
+                })
             {
                 return Err("scrub found unrecovered corruption or errors".into());
             }
@@ -948,7 +870,6 @@ fn run(cli: Cli) -> Result<()> {
             cold_after_min,
             no_auto_tier,
             fast_unmount,
-            require_usb_backup,
             degraded,
             read_only,
             drain_hot_on_unmount,
@@ -987,7 +908,6 @@ fn run(cli: Cli) -> Result<()> {
                     stats_interval,
                     fast_unmount,
                     drain_hot_on_unmount,
-                    require_usb_backup,
                 )?;
             } else {
                 let disks = member_paths(open_options.meta_dir_override.as_deref(), &disks, &[])?;
@@ -999,7 +919,6 @@ fn run(cli: Cli) -> Result<()> {
                     stats_interval,
                     fast_unmount,
                     drain_hot_on_unmount,
-                    require_usb_backup,
                 )?;
             }
         }
@@ -1104,9 +1023,6 @@ fn scan(extra_dirs: &[PathBuf]) -> Result<()> {
         }
         if !pool.missing_member_ids.is_empty() {
             println!("Missing member IDs: {:?}", pool.missing_member_ids);
-        }
-        if !pool.removing_member_ids.is_empty() {
-            println!("Removing member IDs: {:?}", pool.removing_member_ids);
         }
     }
     Ok(())

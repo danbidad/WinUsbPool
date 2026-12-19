@@ -15,6 +15,7 @@ usbpool-core = { path = "../usbpool-core" }
 [target.'cfg(windows)'.dependencies]
 ctrlc = "3"
 serde_json = "1"
+usbpool-app = { path = "../usbpool-app" }
 usbpool-fs = { path = "../usbpool-fs" }
 usbpool-win = { path = "../usbpool-win" }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

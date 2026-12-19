@@ -4606,6 +4606,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "usbpool-app"
+version = "0.6.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "usbpool-core",
+ "usbpool-win",
+]
+
+[[package]]
 name = "usbpool-cli"
 version = "0.6.0"
 dependencies = [
@@ -4614,6 +4626,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "usbpool-app",
  "usbpool-core",
  "usbpool-fs",
  "usbpool-win",
@@ -5431,6 +5444,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tempfile",
+ "usbpool-app",
  "usbpool-core",
  "usbpool-fs",
  "usbpool-win",

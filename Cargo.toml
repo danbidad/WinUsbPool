@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/usbpool-app",
     "crates/usbpool-core",
     "crates/usbpool-fs",
     "crates/usbpool-cli",

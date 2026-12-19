@@ -148,8 +148,8 @@ impl Drop for MountingGuard<'_> {
 
 impl AppState {
     pub fn load() -> Result<Self> {
-        let config_path = GuiConfig::path()?;
-        let mut config = GuiConfig::load(&config_path)?;
+        let config_path = fallible(GuiConfig::path())?;
+        let mut config = fallible(GuiConfig::load(&config_path))?;
         config.launch_on_startup = fallible(usbpool_win::startup::read_startup())?.is_some();
         Ok(Self::new(config, config_path))
     }
@@ -234,7 +234,7 @@ impl AppState {
         let mut config = self.config.lock_recover();
         let mut updated = config.clone();
         if update(&mut updated)? {
-            updated.save(&self.config_path)?;
+            fallible(updated.save(&self.config_path))?;
             *config = updated;
         }
         Ok(config.clone())
@@ -478,7 +478,6 @@ impl From<MemberSpace> for MemberSnapshot {
             member_id: member.member_id,
             state: match member.state {
                 usbpool_core::MemberState::Active => "active",
-                usbpool_core::MemberState::Removing => "removing",
             },
             root: member.root,
             total_bytes: member.total_bytes,
@@ -575,13 +574,13 @@ fn telemetry_rates(
 fn sample_space(
     is_faulted: impl Fn() -> bool,
     volume_space: impl FnOnce() -> usbpool_core::Result<VolumeSpace>,
-) -> (Option<SpaceSnapshot>, bool, Option<String>) {
+) -> (Option<SpaceSnapshot>, bool, Option<usbpool_core::PoolError>) {
     if is_faulted() {
         return (None, true, None);
     }
     match volume_space() {
         Ok(space) => (Some(SpaceSnapshot::from(space)), is_faulted(), None),
-        Err(error) => (None, true, Some(error.to_string())),
+        Err(error) => (None, true, Some(error)),
     }
 }
 
@@ -651,8 +650,9 @@ fn sample(app: &AppHandle) {
             if let Some(member_labels) = member_labels {
                 let fault = core_faulted.then(|| engine.last_fault()).flatten();
                 let cause = commands::pool_fault_message(
-                    fault,
-                    space_error.unwrap_or_else(commands::generic_pool_fault),
+                    fault.as_ref(),
+                    space_error.as_ref(),
+                    &commands::generic_pool_fault(),
                     &member_labels,
                 );
                 let message = format!("{name} · {cause}");
@@ -783,7 +783,6 @@ mod tests {
             usb_speed_limit_percent: crate::config::default_usb_speed_limit_percent(),
             auto_tier_enabled: false,
             batch_file_deletes: false,
-            group_delete_sync: false,
         };
         let mut config = GuiConfig::default();
         config.pools.push(pool.clone());

@@ -1,4 +1,4 @@
-//! Set WINUSBPOOL_DELETE_BATCH=1 and WINUSBPOOL_PERF_GROUP_DELETE_SYNC=1 to group WAL syncs.
+//! Set WINUSBPOOL_DELETE_BATCH=1 to batch WriteBack deletions.
 //! WINUSBPOOL_PERF_DELETE_4K=1 uses 4 KiB files instead of empty files in the delete pass.
 //! Run against a fresh local metadata directory and fresh member directories.
 //! Use the same size, file count, and WINUSBPOOL_DESTAGE_BATCH_MIB for comparisons.
@@ -88,7 +88,6 @@ fn run() -> Result<String> {
             pool_name: "wup_perf".into(),
             stripe_size: STRIPE,
             raid_mode: raid,
-            force: false,
             meta_dir: Some(meta),
             cache_mode: CacheMode::WriteBack,
             ram_cache_bytes: 128 * MIB as u64,
@@ -124,7 +123,6 @@ fn run() -> Result<String> {
         &roots,
         PoolOpenOptions {
             destage_grace_ms: Some(grace_secs * 1000),
-            group_delete_sync: env::var("WINUSBPOOL_PERF_GROUP_DELETE_SYNC").as_deref() == Ok("1"),
             ..Default::default()
         },
     )?;
@@ -568,7 +566,6 @@ fn verify(
     if scrub.cancelled
         || !scrub.errors.is_empty()
         || scrub.stripes_corrupt != 0
-        || scrub.packs_corrupt != 0
         || scrub.parity_corrupt != 0
         || scrub.parity_degraded != 0
         || scrub.stripes_checked < size_bytes / STRIPE as u64
@@ -577,9 +574,9 @@ fn verify(
     }
     write!(
         summary,
-        " verified_bytes={} verified_deleted={} scrub_stripes={} scrub_packs={} scrub_parity={}",
+        " verified_bytes={} verified_deleted={} scrub_stripes={} scrub_scrub_parity={}",
         size_bytes + read_payload.len() as u64, count,
-        scrub.stripes_checked, scrub.packs_checked, scrub.parity_checked,
+        scrub.stripes_checked, scrub.parity_checked,
     )?;
     Ok(())
 }

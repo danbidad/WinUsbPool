@@ -15,6 +15,7 @@ default = ["custom-protocol"]
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
+usbpool-app = { path = "../../usbpool-app" }
 usbpool-core = { path = "../../usbpool-core" }
 usbpool-fs = { path = "../../usbpool-fs" }
 usbpool-win = { path = "../../usbpool-win" }

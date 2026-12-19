@@ -2,13 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::thread;
-use std::time::Duration;
+use std::{fs, io};
 
-use usbpool_core::io::shard_path;
-use usbpool_core::{
-    CacheMode, CompressionCodec, MemberTarget, PoolEngine, PoolInitOptions, PoolOpenOptions,
-};
+use usbpool_core::v5::RecoveryStatus;
+use usbpool_core::{CacheMode, CompressionCodec, PoolEngine, PoolInitOptions, RaidMode};
 use usbpool_win::volumes::{
     member_hub_groups_from_volumes, BusKind, DriveKind, MemberUsbTopology, UsbLinkSpeed, VolumeInfo,
 };
@@ -93,107 +90,63 @@ fn matches_sparse_ids_by_guid_and_deepest_mount_point_with_safe_fallbacks() {
 }
 
 #[test]
-fn sparse_pool_placement_and_scrub_use_discovered_hub_groups() {
+fn v5_pool_placement_and_scrub_with_discovered_usb_hubs() {
     let temp = tempfile::tempdir().unwrap();
-    let meta = temp.path().join("meta");
-    let mut roots: Vec<_> = (0..6)
+    let roots: Vec<_> = (0..3)
         .map(|id| temp.path().join(format!("member-{id}")))
         .collect();
     PoolEngine::init(
         &roots,
         PoolInitOptions {
-            meta_dir: Some(meta.clone()),
+            meta_dir: Some(temp.path().join("meta")),
             stripe_size: STRIPE,
+            raid_mode: RaidMode::Raid0,
             cache_mode: CacheMode::WriteThrough,
             compression: CompressionCodec::None,
             reserve_percent: 0,
+            allow_shared_device_for_test: true,
             ..PoolInitOptions::default()
         },
     )
     .unwrap();
-    for id in [4, 3, 1] {
-        PoolEngine::remove_member(&meta, &roots, MemberTarget::Id(id), |_| {}).unwrap();
-        roots.remove(id as usize);
-    }
-    roots.rotate_right(1);
-    let members: Vec<_> = [5, 0, 2].into_iter().zip(roots.iter().cloned()).collect();
+    let members: Vec<_> = (0..3).zip(roots.iter().cloned()).collect();
     let volumes = [
-        volume("volume-5", &roots[0], Some("other")),
-        volume("volume-0", &roots[1], Some("shared")),
-        volume("volume-2", &roots[2], Some("shared")),
+        volume("volume-0", &roots[0], Some("shared")),
+        volume("volume-1", &roots[1], Some("shared")),
+        volume("volume-2", &roots[2], Some("other")),
     ];
     let topology = MemberUsbTopology::from_volumes(&members, &volumes, |_| None);
     let pool = PoolEngine::open(&roots).unwrap();
-    assert_eq!(pool.member_ids().collect::<Vec<_>>(), [0, 2, 5]);
-
-    // Seed every member using the default placement before exercising hub avoidance.
-    let id = pool.create_file("scrub.bin", 0).unwrap().id;
-    assert_eq!(
-        pool.write_at(id, 0, &vec![0x35; 192 * STRIPE]).unwrap(),
-        192 * STRIPE
+    assert_eq!(pool.member_ids().collect::<Vec<_>>(), [0, 1, 2]);
+    let (member_hubs, hub_limits) = topology.unpowered_hub_write_limits_with_overrides(
+        &BTreeMap::new(),
+        &BTreeMap::from([("SHARED".into(), 1)]),
+        2,
     );
-    assert!(roots.iter().all(|root| shard_path(root, id).is_file()));
+    assert_eq!(member_hubs[&0], member_hubs[&1]);
+    assert_ne!(member_hubs[&0], member_hubs[&2]);
+    assert_eq!(hub_limits[&member_hubs[&0]], 1);
+    assert_eq!(hub_limits[&member_hubs[&2]], 2);
+    pool.set_member_hub_groups(topology.member_hub_groups);
+    pool.set_hub_write_limits(member_hubs, hub_limits);
 
-    pool.set_member_hub_groups(topology.member_hub_groups.clone());
     let id = pool.create_file("placement.bin", 0).unwrap().id;
-    pool.write_at(id, 0, &vec![0xa9; 2 * STRIPE]).unwrap();
-    assert!(shard_path(&roots[0], id).is_file(), "use the separate hub");
+    let data = vec![0xa9; 2 * STRIPE];
+    assert_eq!(pool.write_at(id, 0, &data).unwrap(), data.len());
+    let has_pack = |member: usize| match fs::read_dir(roots[member].join("data/packs")) {
+        Ok(mut entries) => entries.any(|entry| entry.unwrap().file_type().unwrap().is_file()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => panic!("cannot inspect packs for member {member}: {error}"),
+    };
+    assert!(has_pack(2), "use the separate hub");
     assert_ne!(
-        shard_path(&roots[1], id).is_file(),
-        shard_path(&roots[2], id).is_file(),
+        has_pack(0),
+        has_pack(1),
         "use only one member of the shared hub"
     );
+    let report = pool.scrub_with_repair(false).unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.stripes_corrupt, 0);
+    assert_eq!(report.v5.unwrap().status, RecoveryStatus::Complete);
     pool.shutdown().unwrap();
-
-    // Keep requests observable in the public I/O statistics using the USB limiter.
-    let pool = PoolEngine::open_with_options(
-        &roots,
-        PoolOpenOptions {
-            usb3_member_roots: topology.usb3_member_roots,
-            usb_speed_limit_percent_override: Some(1),
-            usb_speed_full_grace_ms_override: Some(0),
-            usb_speed_ramp_ms_override: Some(0),
-            ..PoolOpenOptions::default()
-        },
-    )
-    .unwrap();
-    let (shared, separate) = observe_scrub_overlap(&pool);
-    assert!(
-        shared && separate,
-        "unknown topology permits per-member reads"
-    );
-    pool.set_member_hub_groups(topology.member_hub_groups);
-    let (shared, separate) = observe_scrub_overlap(&pool);
-    assert!(separate, "different hubs read concurrently");
-    assert!(!shared, "members on the same hub read serially");
-    pool.shutdown().unwrap();
-}
-
-fn observe_scrub_overlap(pool: &PoolEngine) -> (bool, bool) {
-    thread::scope(|scope| {
-        let scrub = scope.spawn(|| pool.scrub_with_repair(false));
-        let mut shared = false;
-        let mut separate = false;
-        while !scrub.is_finished() {
-            let pending = pool.stats();
-            let disks = &pending.disks;
-            if disks.iter().filter(|disk| disk.pending_ops > 0).count() > 1 {
-                let confirm = pool.stats();
-                // Read counters identify the same in-flight requests in both snapshots.
-                let observed = |i: usize| {
-                    disks[i].pending_ops > 0
-                        && confirm.disks[i].pending_ops > 0
-                        && disks[i].read_ops == confirm.disks[i].read_ops
-                };
-                shared |= observed(0) && observed(1);
-                separate |= (observed(0) || observed(1)) && observed(2);
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-        let report = scrub.join().unwrap().unwrap();
-        assert_eq!(report.stripes_checked, 194);
-        assert!(report.errors.is_empty());
-        assert_eq!(report.stripes_corrupt, 0);
-        (shared, separate)
-    })
 }

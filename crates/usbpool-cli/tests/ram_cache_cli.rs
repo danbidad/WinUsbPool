@@ -55,8 +55,8 @@ impl Drop for TestDir {
 fn init_args(fixture: &TestDir) -> Vec<String> {
     vec![
         "init".into(),
-        "--format-version".into(),
-        "4".into(),
+        "--mode".into(),
+        "raid0".into(),
         "--disks".into(),
         fixture.member().display().to_string(),
         "--meta".into(),

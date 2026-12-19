@@ -10,7 +10,8 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use usbpool_core::{scan_pools, PoolEngine, PoolManifest, PoolOpenOptions, ShutdownOptions};
+use usbpool_app::drain::{drain_and_shutdown, DrainOptions};
+use usbpool_core::{scan_pools, PoolEngine, PoolManifest, PoolOpenOptions};
 use usbpool_fs::{MountOptions, MountedPool};
 use usbpool_win::hotplug::{HotplugEvent, HotplugWatcher};
 use usbpool_win::ipc::{
@@ -38,7 +39,6 @@ struct ActiveMount {
     mount_point: String,
     pool: Arc<PoolEngine>,
     mounted: MountedPool,
-    require_usb_backup: bool,
 }
 
 impl ActiveMount {
@@ -50,11 +50,10 @@ impl ActiveMount {
             mount_point,
             pool,
             mounted,
-            require_usb_backup: false,
         })
     }
 
-    fn close(self, drain: bool, drain_hot: bool) -> Result<Option<String>> {
+    fn close(self, drain: bool, drain_hot: bool) -> Result<()> {
         self.close_with_fast_shutdown(drain, drain_hot, fast_shutdown)
     }
 
@@ -63,56 +62,25 @@ impl ActiveMount {
         drain: bool,
         drain_hot: bool,
         fast_shutdown: impl Fn() -> bool,
-    ) -> Result<Option<String>> {
+    ) -> Result<()> {
         let pool = self.mounted.detach_host();
-        let shutdown = |drain| {
-            let report = pool.shutdown_with_options(ShutdownOptions {
+        drain_and_shutdown(
+            &pool,
+            DrainOptions {
                 drain,
-                require_usb_backup: self.require_usb_backup,
-            })?;
-            Ok(report.backup_warning())
-        };
-        if !drain || fast_shutdown() || pool.is_read_only() {
-            return shutdown(false);
-        }
-        thread::scope(|scope| {
-            let (send, receive) = mpsc::channel();
-            let engine = &pool;
-            scope.spawn(move || {
-                let result = if drain_hot {
-                    engine.drain_all()
-                } else {
-                    engine.drain_cache()
-                };
-                let _ = send.send(result);
-            });
-            loop {
-                if fast_shutdown() {
-                    return shutdown(false);
-                }
-                match receive.recv_timeout(SHUTDOWN_POLL) {
-                    Ok(result) => {
-                        if fast_shutdown() {
-                            return shutdown(false);
-                        }
-                        let outcome = shutdown(result.is_ok());
-                        result?;
-                        return outcome;
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(error) => {
-                        shutdown(false)?;
-                        return Err(error.into());
-                    }
-                }
-            }
-        })
+                drain_hot,
+                poll_interval: SHUTDOWN_POLL,
+            },
+            fast_shutdown,
+            |_| {},
+        )?;
+        Ok(())
     }
 }
 
 trait ManagedMount: Send + 'static {
     fn status(&self) -> (bool, bool);
-    fn close(self, drain: bool, cancelled: impl Fn() -> bool) -> Result<Option<String>>;
+    fn close(self, drain: bool, cancelled: impl Fn() -> bool) -> Result<()>;
 }
 
 impl ManagedMount for ActiveMount {
@@ -120,7 +88,7 @@ impl ManagedMount for ActiveMount {
         (self.pool.is_degraded(), self.pool.is_faulted())
     }
 
-    fn close(self, drain: bool, cancelled: impl Fn() -> bool) -> Result<Option<String>> {
+    fn close(self, drain: bool, cancelled: impl Fn() -> bool) -> Result<()> {
         self.close_with_fast_shutdown(drain, false, cancelled)
     }
 }
@@ -616,21 +584,11 @@ impl<M: ManagedMount> DaemonController<M> {
         let job = state.jobs.get_mut(&job_id).unwrap();
         (job.info.state, job.info.message) = match result {
             Err(error) => (DaemonJobState::Failed, error.to_string()),
-            Ok(warning) => {
-                let (state, mut message) = if cancelled.get() {
-                    (
-                        DaemonJobState::Cancelled,
-                        "Unmounted with fast shutdown".into(),
-                    )
-                } else {
-                    (DaemonJobState::Succeeded, format!("Unmounted {pool_id}"))
-                };
-                if let Some(warning) = warning {
-                    eprintln!("usbpool: {warning}");
-                    message.push_str(&format!(". {warning}"));
-                }
-                (state, message)
-            }
+            Ok(()) if cancelled.get() => (
+                DaemonJobState::Cancelled,
+                "Unmounted with fast shutdown".into(),
+            ),
+            Ok(()) => (DaemonJobState::Succeeded, format!("Unmounted {pool_id}")),
         };
         if job.info.message.len() > MAX_JOB_MESSAGE_BYTES {
             let end = job
@@ -803,16 +761,12 @@ fn job_result(job: &DaemonJobInfo) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn run(pipe: &str, require_usb_backup: bool) -> Result<()> {
+pub(crate) fn run(pipe: &str) -> Result<()> {
     let mut server = IpcServer::bind(pipe)?;
     let _notifications = ShutdownNotifications::register()?;
     let controller = DaemonController::new(fast_shutdown);
     let serving = server.serve_concurrent(fast_shutdown, |request| {
-        controller.handle(request, |request| {
-            let mut active = ActiveMount::from_request(request)?;
-            active.require_usb_backup = require_usb_backup;
-            Ok(active)
-        })
+        controller.handle(request, ActiveMount::from_request)
     });
     drop(server);
     let cleanup = controller.shutdown(false);
@@ -955,12 +909,8 @@ pub(crate) fn run_degraded(
     interval: u64,
     fast_unmount: bool,
     drain_hot: bool,
-    require_usb_backup: bool,
 ) -> Result<()> {
     let disks = degraded_members(open_options.meta_dir_override.as_deref(), disks)?;
-    if require_usb_backup && PoolEngine::member_format(&disks)? == usbpool_core::PoolFormat::V5 {
-        return Err(usbpool_core::PoolError::UnsupportedV5Operation("USB metadata backup").into());
-    }
     if open_options.meta_dir_override.is_none() {
         // Read a surviving manifest to supply the metadata override even if the disk
         // disappears between discovery and opening the pool.
@@ -986,8 +936,7 @@ pub(crate) fn run_degraded(
         }
     })?;
     let pool = Arc::new(mount::open_pool(&disks, open_options, true, read_only)?);
-    let mut active = ActiveMount::open(Arc::clone(&pool), mount_options)?;
-    active.require_usb_backup = require_usb_backup;
+    let active = ActiveMount::open(Arc::clone(&pool), mount_options)?;
     let drive = active.mount_point.clone();
     let started = Instant::now();
     let initial = pool.stats();
@@ -1015,9 +964,7 @@ pub(crate) fn run_degraded(
         }
     }
     drop(receive);
-    if let Some(warning) = active.close(!fast_unmount, drain_hot)? {
-        eprintln!("usbpool: {warning}");
-    }
+    active.close(!fast_unmount, drain_hot)?;
     println!("Total I/O");
     print_stats(&pool, &pool.stats(), Some((&initial, started.elapsed())));
     println!("Unmounted {drive}");
@@ -1144,7 +1091,7 @@ mod tests {
             (false, false)
         }
 
-        fn close(self, drain: bool, cancelled: impl Fn() -> bool) -> Result<Option<String>> {
+        fn close(self, drain: bool, cancelled: impl Fn() -> bool) -> Result<()> {
             self.0.calls.fetch_add(1, Ordering::AcqRel);
             if drain || self.0.hold_fast {
                 wait_for(|| {
@@ -1154,7 +1101,7 @@ mod tests {
                     self.0.released.load(Ordering::Acquire).then_some(())
                 });
             }
-            Ok(None)
+            Ok(())
         }
     }
 
@@ -1916,7 +1863,7 @@ mod tests {
         assert!(predicate_called.load(Ordering::Acquire));
         assert_eq!(unsafe { GetLogicalDrives() } & drive_bit, 0);
         assert!(
-            pool.stat_id(entry.id).is_err(),
+            pool.write_at(entry.id, 0, b"closed").is_err(),
             "pool engine remained open after close"
         );
     }

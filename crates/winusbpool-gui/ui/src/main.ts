@@ -2,13 +2,13 @@ import './styles.css';
 import { call, desktop, on, windowAction } from './api';
 import { badge, element, errorText, html, poolStatus, protectionIssues, size, toast } from './components';
 import { activityMarkup, builder, chooseTargetPoolDialog, chooseVolume, closeChoice, confirm, formatDialog, formatPoolDialog, info, maintenanceDialog, mergeDiskDialog,
-  legacyPoolDialog, poolSettingsDialog, rebuildMetadataDialog, removeDialog, resumeMaintenanceDialog, reviewPool, scanDialog, showJob, showUpdateProgress,
+  poolSettingsDialog, rebuildMetadataDialog, removeDialog, resumeMaintenanceDialog, reviewPool, scanDialog, showJob, showUpdateProgress,
   switchDialog, unregisterDialog,
   updateBuilder, updateDialogInfo, updatesDialog } from './dialogs';
 import { languageOptions, setLocale, t, themeOptions } from './i18n';
 import { previewBenchmarks, previewConfig, previewDetails, previewHistory, previewProtection, previewVolumes,
   runPreviewBenchmark } from './preview';
-import { benchmarkable, volumeName, volumesView } from './views/catalog';
+import { benchmarkable, hubWriteLimit, volumeName, volumesView } from './views/catalog';
 import { renderCreatePoolDashboard, renderDashboard, renderProtectionBanner, updateDashboard, type Dashboard } from './views/dashboard';
 import { protectionView, settingsView } from './views/preferences';
 import type { ChkdskBatchSummary, Config, Drain, Job, Language, LogEntry, PoolDetail, PoolSnapshot, Protection, RegisteredPool, Settings, Telemetry, Theme,
@@ -242,7 +242,8 @@ function render(focusHeading = false, preserveDraft = true): void {
   } else if (view === 'volumes') {
     const comparisonScroll = stage.querySelector('.benchmark-table-wrap')?.scrollLeft ?? 0;
     stage.innerHTML = volumesView(volumes, showEmpty, !desktop, config.pools, snapshot,
-      config.hub_external_power ?? {}, config.volume_hub_overrides ?? {}, benchmarkResults, benchmarkRun);
+      config.hub_external_power ?? {}, config.hub_write_limits ?? {}, config.volume_hub_overrides ?? {},
+      benchmarkResults, benchmarkRun);
     stage.querySelector('.benchmark-table-wrap')?.scrollTo(comparisonScroll, 0);
   } else {
     const old = draftForm('settingsForm');
@@ -312,6 +313,7 @@ async function refreshDetails(): Promise<void> {
   if (!desktop) return;
   const seq = ++detailRequest;
   const previousHubPower = config.hub_external_power;
+  const previousHubWriteLimits = config.hub_write_limits;
   const previousHubOverrides = config.volume_hub_overrides;
   const next = await call<Config>('get_config');
   const results = await Promise.all(next.pools.map(async p => {
@@ -325,6 +327,7 @@ async function refreshDetails(): Promise<void> {
   config = {
     ...next,
     hub_external_power: previousHubPower === config.hub_external_power ? next.hub_external_power : config.hub_external_power,
+    hub_write_limits: previousHubWriteLimits === config.hub_write_limits ? next.hub_write_limits : config.hub_write_limits,
     volume_hub_overrides: previousHubOverrides === config.volume_hub_overrides
       ? next.volume_hub_overrides : config.volume_hub_overrides,
   };
@@ -583,9 +586,10 @@ async function action(name: string, key: string): Promise<void> {
       const next = !current;
       if (desktop) {
         config = await call<Config>('set_hub_external_power', { hubId: key, powered: next });
+        const limit = hubWriteLimit(config.hub_write_limits?.[key]);
         toast(next
           ? t('허브 별도 전원 공급을 켰어요. 이 허브의 동시 쓰기 제한을 해제했어요.', 'External hub power enabled. Concurrent write limit removed for this hub.')
-          : t('허브 별도 전원 공급을 껐어요. 이 허브의 동시 쓰기를 최대 2개로 제한해요.', 'External hub power disabled. Concurrent writes on this hub are limited to 2.'), 'emerald');
+          : t(`허브 별도 전원 공급을 껐어요. 이 허브의 동시 쓰기를 최대 ${limit}개로 제한해요.`, `External hub power disabled. Concurrent writes on this hub are limited to ${limit}.`), 'emerald');
       } else {
         config.hub_external_power = { ...config.hub_external_power, [key]: next };
       }
@@ -597,7 +601,6 @@ async function action(name: string, key: string): Promise<void> {
     case 'benchmark-all': if (benchmarkRun) await stopBenchmark(); else await runBenchmark(); break;
     case 'refresh-protection': await refreshProtection(); break;
     case 'mount':
-      if (details.get(key)?.format_version === 4) return legacyPoolDialog();
       try {
         await call('mount_pool', { poolId: key });
         toast(t('풀을 마운트했어요.', 'Pool mounted.'), 'emerald');
@@ -626,7 +629,6 @@ async function action(name: string, key: string): Promise<void> {
       const target = config.pools.find(p => p.pool_id === (key || selected));
       const detail = target ? details.get(target.pool_id) : undefined;
       if (!target || drains.has(target.pool_id) || (detail?.status !== 'offline' && detail?.status !== 'mounted')) break;
-      if (detail.format_version === 4) return legacyPoolDialog();
       poolSettingsDialog(target, letters, !desktop, detail.status === 'mounted', refresh);
       break;
     }
@@ -653,7 +655,6 @@ async function action(name: string, key: string): Promise<void> {
       if (config.pools.some(p => p.pool_id === membership.pool_id)) {
         const owner = details.get(membership.pool_id);
         if (!drains.has(membership.pool_id) && owner?.status === 'offline') {
-          if (owner.format_version === 4) return legacyPoolDialog();
           const members = owner.space?.members;
           const minMembers = owner.raid_mode === 'raid5' ? 2 : 1;
           if (members && members.length <= minMembers) {
@@ -705,20 +706,17 @@ async function action(name: string, key: string): Promise<void> {
     case 'add-to-pool': {
       const target = config.pools.find(p => p.pool_id === key);
       if (target && poolStatus(snapshot(key)) === 'offline') {
-        if (details.get(key)?.format_version === 4) return legacyPoolDialog();
         chooseVolume(volumes, v => formatDialog(v, config, [target], target.pool_id, refresh, snapshot(target.pool_id).detail));
       }
       break;
     }
     case 'remove': {
       const target = details.get(selected);
-      if (target?.format_version === 4) return legacyPoolDialog();
       if (target) removeDialog(target, Number(key), refresh);
       break;
     }
     case 'rebalance':
     case 'verify':
-      if (pool?.format_version === 4) return legacyPoolDialog();
       if (pool) maintenanceDialog(pool, name === 'verify', refresh);
       break;
     case 'rebuild-metadata':
@@ -730,7 +728,6 @@ async function action(name: string, key: string): Promise<void> {
     case 'format-pool': {
       const target = config.pools.find(p => p.pool_id === (key || selected));
       if (!desktop || !target || drains.has(target.pool_id) || poolStatus(snapshot(target.pool_id)) !== 'offline') break;
-      if (details.get(target.pool_id)?.format_version === 4) return legacyPoolDialog();
       formatPoolDialog(target, refresh);
       break;
     }
@@ -884,6 +881,30 @@ async function setVolumeHub(control: HTMLSelectElement): Promise<void> {
   }
 }
 
+async function setHubWriteLimit(control: HTMLSelectElement): Promise<void> {
+  const hubId = control.dataset.key!;
+  if (storageActionInFlight) {
+    control.value = String(hubWriteLimit(config.hub_write_limits?.[hubId]));
+    toast(t('진행 중인 저장소 작업이 끝난 뒤 다시 시도해 주세요.', 'Wait for the active storage operation to finish.'), 'amber');
+    return;
+  }
+  const limit = Number(control.value);
+  storageActionInFlight = true;
+  try {
+    if (desktop) {
+      const next = await call<Config>('set_hub_write_limit', { hubId, maxConcurrent: limit });
+      config.hub_write_limits = next.hub_write_limits;
+    } else {
+      config.hub_write_limits = { ...config.hub_write_limits, [hubId]: limit };
+    }
+    toast(t(`이 허브의 동시 쓰기를 최대 ${limit}개로 설정했어요.`,
+      `Concurrent writes on this hub are limited to ${limit}.`), 'emerald');
+  } finally {
+    storageActionInFlight = false;
+    render();
+  }
+}
+
 document.addEventListener('change', event => {
   const control = event.target;
   if ((control instanceof HTMLInputElement || control instanceof HTMLSelectElement) && control.form?.id === 'builderForm') {
@@ -891,6 +912,10 @@ document.addEventListener('change', event => {
     element('builderError').textContent = '';
   }
   if (!(control instanceof HTMLSelectElement)) return;
+  if (control.dataset.action === 'set-hub-write-limit') {
+    void setHubWriteLimit(control).catch(report);
+    return;
+  }
   if (control.dataset.action === 'set-volume-hub') {
     void setVolumeHub(control).catch(error => report(error));
     return;

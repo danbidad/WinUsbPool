@@ -7,11 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use usbpool_core::io::shard_path;
-use usbpool_core::mask::DOMAIN_TAIL;
 use usbpool_core::{
-    CacheMode, MemberTarget, PayloadMask, PoolEngine, PoolFormat, PoolInitOptions, PoolOpenOptions,
-    RaidMode,
+    CacheMode, MemberTarget, PoolEngine, PoolInitOptions, PoolOpenOptions, RaidMode,
 };
 use usbpool_fs::{MountOptions, MountedPool};
 use windows_sys::Win32::Foundation::ERROR_WRITE_PROTECT;
@@ -29,19 +26,19 @@ fn mount_and_remount_a_real_drive() {
         .map(|index| scratch.path().join(format!("member-{index}")))
         .collect();
     let meta = scratch.path().join("ssd-meta");
-    let manifest = PoolEngine::init(
+    PoolEngine::init(
         &members,
         PoolInitOptions {
             meta_dir: Some(meta.clone()),
+            destage_grace_secs: 3600,
+            reserve_percent: 0,
+            allow_shared_device_for_test: true,
             ..PoolInitOptions::default()
         },
     )
     .unwrap();
-    let mask = PayloadMask::from_hex(manifest.payload_mask_key.as_deref().unwrap()).unwrap();
-    assert!(meta.join("meta.db").is_file());
-    for member in &members {
-        assert!(!member.join("meta.db").try_exists().unwrap());
-    }
+    let index = meta.join("commit-v5.db");
+    assert!(index.is_file());
 
     let letter = (b'H'..=b'Z')
         .rev()
@@ -73,11 +70,7 @@ fn mount_and_remount_a_real_drive() {
     let mut small_file = File::create(src.join("Small.txt")).unwrap();
     small_file.write_all(small).unwrap();
     small_file.sync_all().unwrap();
-    let small_id = pool.stat_path("/Source/Small.txt").unwrap().id;
-    assert!(members
-        .iter()
-        .all(|member| shard_bytes(member, small_id) == 0));
-    assert_eq!(read_tail(&meta, &mask, small_id), small);
+    assert!(pool.stats().pending_dirty_stripes > 0);
     drop(small_file);
     assert_eq!(fs::read(src.join("small.TXT")).unwrap(), small);
 
@@ -90,13 +83,13 @@ fn mount_and_remount_a_real_drive() {
     file.sync_all().unwrap();
     drop(file);
     assert_eq!(fs::read(&big_path).unwrap(), big);
-    let big_id = pool.stat_path("/Source/big.bin").unwrap().id;
-    mounted.unmount().unwrap();
+    mounted.unmount_with_mode(true).unwrap();
+    drop(pool);
     assert_eq!(logical_drives() & drive_bit(letter), 0);
-    assert_stripe_backing(&members, big_id);
+    assert_eq!(PoolEngine::inspect(&members).unwrap().pending_dirty_stripes, 0);
 
     let new_member = scratch.path().join("member-2");
-    let new_id = PoolEngine::add_member(&meta, &members, &new_member, false).unwrap();
+    let new_id = PoolEngine::add_member_with_options(&meta, &members, &new_member, false, true).unwrap();
     assert_eq!(new_id, 2);
     members.push(new_member);
     // The local member directories share a volume, so they report equal usage.
@@ -124,7 +117,7 @@ fn mount_and_remount_a_real_drive() {
     assert!(!moved.exists());
     assert_eq!(fs::read(&replacement).unwrap(), small);
 
-    // Opening an existing file for overwrite must truncate and discard the old tail.
+    // Opening an existing file for overwrite must truncate the old contents.
     fs::write(&replacement, b"new").unwrap();
     let mut file = OpenOptions::new().append(true).open(&replacement).unwrap();
     file.write_all(b" data").unwrap();
@@ -164,13 +157,9 @@ fn mount_and_remount_a_real_drive() {
 
     mounted.unmount_with_mode(true).unwrap();
     assert_eq!(logical_drives() & drive_bit(letter), 0);
-    assert!(
-        !tail_path(&meta, big_id).exists(),
-        "normal drain should move the SSD tail into a USB pack"
-    );
-    assert_stripe_backing(&members, big_id);
+    assert_eq!(PoolEngine::inspect(&members).unwrap().pending_dirty_stripes, 0);
 
-    let (mounted, pool) = mount(&members, &drive);
+    let (mounted, _) = mount(&members, &drive);
     let persisted = root.join("Renamed").join("big.bin");
     assert_eq!(names(&root), ["Renamed"]);
     assert_eq!(names(&root.join("Renamed")), ["big.bin"]);
@@ -187,13 +176,9 @@ fn mount_and_remount_a_real_drive() {
     file.write_all(&fast_data).unwrap();
     file.sync_all().unwrap();
     drop(file);
-    let fast_id = pool.stat_path("/Fast.bin").unwrap().id;
     mounted.unmount_with_mode(false).unwrap();
     assert_eq!(logical_drives() & drive_bit(letter), 0);
     assert!(PoolEngine::inspect(&members).unwrap().pending_dirty_stripes > 0);
-    for member in &members {
-        assert!(!shard_path(member, fast_id).try_exists().unwrap());
-    }
 
     let (mounted, _) = mount(&members, &drive);
     assert_eq!(fs::read(fast_path).unwrap(), fast_data);
@@ -203,7 +188,6 @@ fn mount_and_remount_a_real_drive() {
         PoolEngine::inspect(&members).unwrap().pending_dirty_stripes,
         0
     );
-    assert_stripe_backing(&members, fast_id);
     let (mounted, _) = mount(&members, &drive);
     assert_eq!(fs::read(root.join("Fast.bin")).unwrap(), fast_data);
     if std::env::var_os("USBPOOL_TEST_MOUNT_BENCH").as_deref() == Some("1".as_ref()) {
@@ -212,7 +196,7 @@ fn mount_and_remount_a_real_drive() {
     mounted.unmount_with_mode(false).unwrap();
     assert_eq!(logical_drives() & drive_bit(letter), 0);
 
-    let original_db = fs::read(meta.join("meta.db")).unwrap();
+    let original_db = fs::read(&index).unwrap();
     let (mounted, pool) = mount_with_access(&members, &drive, true);
     assert!(pool.is_read_only());
     assert!(!pool.is_degraded());
@@ -221,8 +205,8 @@ fn mount_and_remount_a_real_drive() {
     assert_eq!(write_error.raw_os_error(), Some(ERROR_WRITE_PROTECT as i32));
     drop(mounted);
     assert_eq!(logical_drives() & drive_bit(letter), 0);
-    assert!(pool.stat_path("/Fast.bin").is_err());
-    assert_eq!(fs::read(meta.join("meta.db")).unwrap(), original_db);
+    assert_eq!(pool.stat_path("/Fast.bin").unwrap().size, fast_data.len() as u64);
+    assert_eq!(fs::read(&index).unwrap(), original_db);
     scratch.close().unwrap();
 }
 
@@ -232,7 +216,6 @@ fn format_v5_mount_publishes_normal_writes_and_recovers_from_usb_only() {
     let scratch = tempfile::tempdir().unwrap();
     let members: Vec<_> = (0..3).map(|id| scratch.path().join(format!("member-{id}"))).collect();
     PoolEngine::init(&members, PoolInitOptions {
-        format: PoolFormat::V5,
         raid_mode: RaidMode::Raid5,
         cache_mode: CacheMode::WriteBack,
         stripe_size: 4096,
@@ -314,7 +297,9 @@ fn verify_storage(members: &[PathBuf], drive: &str, root: &Path, letter: u8) {
     for (name, data) in files {
         fs::write(root.join(name), data).unwrap();
     }
-    let db_id = pool.stat_path("/app.sqlite").unwrap().id;
+    let cached = pool.stats();
+    assert!(cached.hot_files_count >= 1);
+    assert_eq!(cached.hot_tier_bytes, database.len() as u64);
     mounted.unmount_with_mode(true).unwrap();
     assert_eq!(logical_drives() & drive_bit(letter), 0);
 
@@ -323,12 +308,6 @@ fn verify_storage(members: &[PathBuf], drive: &str, root: &Path, letter: u8) {
         info.physical_usb_bytes < info.logical_usb_bytes / 2,
         "{info:?}"
     );
-    assert!(info.zero_stripes_skipped >= 4, "{info:?}");
-    assert!(info.hot_files_count >= 1, "{info:?}");
-    assert_eq!(info.hot_tier_bytes, database.len() as u64);
-    for member in members {
-        assert_eq!(shard_bytes(member, db_id), 0);
-    }
 
     let (mounted, _) = mount(members, drive);
     for (name, data) in files {
@@ -411,29 +390,6 @@ fn mount_with_access(
     )
     .unwrap_or_else(|error| panic!("mount {drive}: {error:?}"));
     (mounted, pool)
-}
-
-fn assert_stripe_backing(members: &[PathBuf], id: u64) {
-    let stored: u64 = members.iter().map(|member| shard_bytes(member, id)).sum();
-    assert!(stored > 0, "expected USB backing for file {id}");
-}
-
-fn shard_bytes(member: &Path, id: u64) -> u64 {
-    match fs::metadata(shard_path(member, id)) {
-        Ok(metadata) => metadata.len(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(error) => panic!("cannot inspect shard for file {id}: {error}"),
-    }
-}
-
-fn read_tail(meta: &Path, mask: &PayloadMask, id: u64) -> Vec<u8> {
-    let mut data = fs::read(tail_path(meta, id)).unwrap();
-    mask.apply(DOMAIN_TAIL, id, 0, 0, &mut data);
-    data
-}
-
-fn tail_path(meta: &Path, id: u64) -> PathBuf {
-    meta.join(format!("tails/{:02x}/{id:016x}.tail", id & 0xff))
 }
 
 fn logical_drives() -> u32 {

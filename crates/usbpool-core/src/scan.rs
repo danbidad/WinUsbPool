@@ -5,10 +5,12 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::config::validate_manifest_set;
-use crate::meta::MetaStore;
-use crate::pool::{canonicalize, check_member_ids, disk_space, read_manifest, MANIFEST_NAME};
-use crate::{MemberState, PoolError, Result};
+use crate::common::durable_fs::{
+    absolute_directory_path, canonicalize, disk_space, prospective_canonical_path,
+};
+use crate::common::manifest::validate_manifest_set;
+use crate::common::manifest::{read_manifest, MANIFEST_NAME};
+use crate::{PoolError, Result};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScannedMember {
@@ -28,7 +30,6 @@ pub struct ScannedPool {
     pub found_members: Vec<ScannedMember>,
     pub expected_member_ids: Option<Vec<u32>>,
     pub missing_member_ids: Vec<u32>,
-    pub removing_member_ids: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,7 +46,6 @@ pub enum ScanFailureStage {
     Canonicalize,
     DiskSpace,
     DuplicateMemberId,
-    MetaInspect,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -58,12 +58,11 @@ pub enum ScanFailureKind {
     CanonicalizeFailed,
     DiskSpaceFailed,
     DuplicateMemberId,
-    MetaInspectFailed,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScanDiagnostic {
-    /// Candidate directory, or the metadata directory for `MetaInspect`.
+    /// Candidate member directory.
     pub path: PathBuf,
     pub source: ScanCandidateSource,
     pub stage: ScanFailureStage,
@@ -140,7 +139,6 @@ struct DiscoveredPool {
     pool: ScannedPool,
     manifest: crate::PoolManifest,
     incompatible: bool,
-    source: ScanCandidateSource,
     member_roots: BTreeMap<u32, PathBuf>,
 }
 
@@ -238,20 +236,14 @@ impl PoolScan {
                     found_members: Vec::new(),
                     expected_member_ids: None,
                     missing_member_ids: Vec::new(),
-                    removing_member_ids: Vec::new(),
                 },
                 manifest: manifest.clone(),
                 incompatible: false,
-                source,
                 member_roots: BTreeMap::new(),
             });
-        if manifest.format_version != discovered.manifest.format_version
-            || (manifest.format_version == crate::config::FORMAT_VERSION_V5 && {
-                let mut expected = discovered.manifest.clone();
-                expected.member_id = manifest.member_id;
-                manifest != expected
-            })
-        {
+        let mut expected = discovered.manifest.clone();
+        expected.member_id = manifest.member_id;
+        if manifest != expected {
             discovered.incompatible = true;
             self.diagnostics.push(member_failure(
                 ScanFailureStage::ManifestValidate,
@@ -284,52 +276,24 @@ impl PoolScan {
     fn finish(mut self) -> ScanPoolsReport {
         let mut pools = Vec::with_capacity(self.pools.len());
         for discovered in self.pools.into_values() {
-            if discovered.incompatible { continue; }
+            if discovered.incompatible {
+                continue;
+            }
             let DiscoveredPool {
                 mut pool,
                 manifest,
-                source,
                 member_roots,
                 ..
             } = discovered;
             pool.found_members
                 .sort_by(|a, b| (a.member_id, &a.root).cmp(&(b.member_id, &b.root)));
-            if let Some(ids) = manifest.member_ids.filter(|_| manifest.format_version == crate::config::FORMAT_VERSION_V5) {
-                pool.missing_member_ids = ids.iter().copied().filter(|id| !member_roots.contains_key(id)).collect();
-                pool.expected_member_ids = Some(ids);
-                pools.push(pool);
-                continue;
-            }
-            match MetaStore::inspect_members(&pool.meta_dir) {
-                Ok((id, members)) if id == pool.pool_id => {
-                    pool.expected_member_ids = Some(members.iter().map(|m| m.member_id).collect());
-                    pool.missing_member_ids = members
-                        .iter()
-                        .filter(|m| !member_roots.contains_key(&m.member_id))
-                        .map(|m| m.member_id)
-                        .collect();
-                    pool.removing_member_ids = members
-                        .iter()
-                        .filter(|m| m.state == MemberState::Removing)
-                        .map(|m| m.member_id)
-                        .collect();
-                }
-                result => {
-                    let detail = match result {
-                        Ok((id, _)) => format!("metadata belongs to pool {id}"),
-                        Err(error) => error.to_string(),
-                    };
-                    self.diagnostics.push(ScanDiagnostic {
-                        path: pool.meta_dir.clone(),
-                        source,
-                        stage: ScanFailureStage::MetaInspect,
-                        kind: ScanFailureKind::MetaInspectFailed,
-                        pool_id: Some(pool.pool_id.clone()),
-                        member_id: None,
-                        detail,
-                    });
-                }
-            }
+            let ids = manifest.member_ids;
+            pool.missing_member_ids = ids
+                .iter()
+                .copied()
+                .filter(|id| !member_roots.contains_key(id))
+                .collect();
+            pool.expected_member_ids = Some(ids);
             pools.push(pool);
         }
         self.diagnostics.sort_by(|a, b| {
@@ -347,13 +311,10 @@ fn manifest_failure(error: &PoolError) -> (ScanFailureStage, ScanFailureKind) {
     use ScanFailureStage::{ManifestOpen, ManifestParse, ManifestValidate};
 
     match error {
-        PoolError::Io(_) => (ManifestOpen, IoError),
+        PoolError::Io(_) | PoolError::MemberIo { .. } => (ManifestOpen, IoError),
         PoolError::Json(error) if error.is_io() => (ManifestOpen, IoError),
         PoolError::Json(_) => (ManifestParse, CorruptJson),
         PoolError::UnsupportedFormat(_) => (ManifestValidate, UnsupportedVersion),
-        PoolError::InvalidConfig(detail) if detail.starts_with("unsupported pool format version ") => {
-            (ManifestValidate, UnsupportedVersion)
-        }
         _ => (ManifestValidate, InvalidManifest),
     }
 }
@@ -366,55 +327,43 @@ pub fn resolve_pool_members(
     if !explicit_disks.is_empty() {
         return Ok(explicit_disks.to_vec());
     }
-    if !meta_dir.join(crate::meta::DB_NAME).try_exists()? || crate::commit_v5::has_local_index(meta_dir)? {
-        if meta_dir.join(crate::meta::DB_NAME).try_exists()? {
-            return Err(PoolError::StaleOrForked);
+    let id = crate::v5::local_pool_id(meta_dir)?;
+    let expected_path = prospective_canonical_path(&absolute_directory_path(meta_dir)?)?;
+    if let Some(pool) = scan_pools(extra_scan_dirs)?.into_iter().find(|pool| {
+        id.as_ref().map_or_else(
+            || prospective_canonical_path(&pool.meta_dir).is_ok_and(|path| path == expected_path),
+            |id| *id == pool.pool_id,
+        )
+    }) {
+        if pool.missing_member_ids.len() > 1 {
+            return Err(PoolError::MissingMembers {
+                member_ids: pool.missing_member_ids,
+            });
         }
-        let id = crate::commit_v5::local_pool_id(meta_dir)?;
-        let expected_path = crate::pool::prospective_canonical_path(&crate::pool::absolute_directory_path(meta_dir)?)?;
-        if let Some(pool) = scan_pools(extra_scan_dirs)?.into_iter().find(|pool| {
-            pool.format_version == crate::config::FORMAT_VERSION_V5 && id.as_ref().map_or_else(
-                || crate::pool::prospective_canonical_path(&pool.meta_dir).is_ok_and(|path| path == expected_path),
-                |id| *id == pool.pool_id,
-            )
-        }) {
-            if pool.missing_member_ids.len() > 1 {
-                return Err(PoolError::MemberMismatch(format!("missing member IDs {:?}", pool.missing_member_ids)));
+        let mut seen = BTreeSet::new();
+        for member in &pool.found_members {
+            if !seen.insert(member.member_id) {
+                return Err(PoolError::DuplicateMember {
+                    member_id: member.member_id,
+                    paths: pool
+                        .found_members
+                        .iter()
+                        .filter(|found| found.member_id == member.member_id)
+                        .map(|found| found.root.clone())
+                        .collect(),
+                });
             }
-            let mut seen = BTreeSet::new();
-            let mut roots = Vec::new();
-            for member in pool.found_members {
-                if !seen.insert(member.member_id) {
-                    return Err(PoolError::MemberMismatch(format!("multiple roots for member ID {}", member.member_id)));
-                }
-                roots.push(member.root);
-            }
-            return Ok(roots);
         }
-        if id.is_some() {
-            return Err(PoolError::MemberMismatch("no members found for the v5 index".into()));
-        }
+        let roots = pool
+            .found_members
+            .into_iter()
+            .map(|member| member.root)
+            .collect();
+        return Ok(roots);
     }
-    let (id, members) = MetaStore::inspect_members(meta_dir)?;
-    let expected: BTreeSet<_> = members.iter().map(|m| m.member_id).collect();
-    let mut found = BTreeMap::new();
-    if let Some(pool) = scan_pools(extra_scan_dirs)?
-        .into_iter()
-        .find(|p| p.pool_id == id)
-    {
-        for member in pool.found_members {
-            if expected.contains(&member.member_id)
-                && found.insert(member.member_id, member.root).is_some()
-            {
-                return Err(PoolError::MemberMismatch(format!(
-                    "multiple roots for member ID {}",
-                    member.member_id
-                )));
-            }
-        }
-    }
-    check_member_ids(&members, &found.keys().copied().collect::<Vec<_>>())?;
-    Ok(found.into_values().collect())
+    Err(PoolError::MemberMismatch(
+        "no members found for the selected metadata directory".into(),
+    ))
 }
 
 #[cfg(not(windows))]

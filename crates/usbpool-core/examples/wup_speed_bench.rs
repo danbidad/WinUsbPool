@@ -66,7 +66,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use usbpool_core::{
-    CacheMode, CompressionCodec, PoolEngine, PoolError, PoolFormat, PoolInitOptions,
+    CacheMode, CompressionCodec, PoolEngine, PoolError, PoolInitOptions,
     PoolOpenOptions, RaidMode,
 };
 
@@ -325,7 +325,6 @@ fn run() -> Result<()> {
     PoolEngine::init(
         &roots,
         PoolInitOptions {
-            format: PoolFormat::V5,
             pool_name: "wup_speed_bench".into(),
             stripe_size: STRIPE,
             raid_mode: raid,
@@ -449,7 +448,6 @@ fn wup_free_total() -> Option<u64> {
     let mut total_free: u64 = 0;
     let mut found = false;
     loop {
-        let mut label = vec![0u16; 64];
         let mut volume_name = vec![0u16; 64];
         let mut serial: u32 = 0;
         let mut max_comp: u32 = 0;
@@ -1190,7 +1188,6 @@ fn run_sim_scenario(scenario: &SimScenario, members: usize) -> Result<()> {
         PoolEngine::init(
             &roots,
             PoolInitOptions {
-                format: PoolFormat::V5,
                 pool_name: "wup_speed_bench_sim".into(),
                 stripe_size: STRIPE,
                 raid_mode: RaidMode::Raid5,

@@ -1,13 +1,11 @@
-use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tempfile::{tempdir, TempDir};
-use usbpool_core::io::shard_path;
 use usbpool_core::{
-    AutoTierConfig, CompressionCodec, PoolEngine, PoolInitOptions, PoolOpenOptions,
+    AutoTierConfig, CompressionCodec, PoolEngine, PoolError, PoolInitOptions, PoolOpenOptions,
 };
 use windows_sys::Win32::Foundation::{STATUS_DISK_FULL, STATUS_OBJECT_NAME_NOT_FOUND};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -24,16 +22,10 @@ const STRIPE: usize = 4096;
 struct CacheFixture {
     _temp: TempDir,
     fs: UsbPoolFs,
-    member: PathBuf,
-    meta: PathBuf,
 }
 
 impl CacheFixture {
     fn new(stage_cap: u64, grace_ms: u64) -> Self {
-        Self::new_with_cooldown(stage_cap, grace_ms, None)
-    }
-
-    fn new_with_cooldown(stage_cap: u64, grace_ms: u64, cooldown_ms: Option<u64>) -> Self {
         crate::check_winfsp().unwrap();
         let temp = tempdir().unwrap();
         let member = temp.path().join("member");
@@ -47,7 +39,7 @@ impl CacheFixture {
                 compression: CompressionCodec::None,
                 payload_mask: false,
                 reserve_percent: 0,
-                meta_dir: Some(meta.clone()),
+                meta_dir: Some(meta),
                 auto_tier: AutoTierConfig {
                     enabled: false,
                     ..AutoTierConfig::default()
@@ -61,7 +53,6 @@ impl CacheFixture {
                 std::slice::from_ref(&member),
                 PoolOpenOptions {
                     destage_grace_ms: Some(grace_ms),
-                    destage_cooldown_ms_override: cooldown_ms,
                     ..PoolOpenOptions::default()
                 },
             )
@@ -70,18 +61,11 @@ impl CacheFixture {
         Self {
             _temp: temp,
             fs: UsbPoolFs::new(pool, Some("LIFECYCLE TEST".into())).unwrap(),
-            member,
-            meta,
         }
     }
 
     fn shutdown(&self) {
         self.fs.pool.shutdown_with_mode(false).unwrap();
-    }
-
-    fn stage_path(&self, id: u64) -> PathBuf {
-        self.meta
-            .join(format!("stage/{:02x}/{id:016x}.stg", id & 0xff))
     }
 }
 
@@ -122,14 +106,6 @@ fn write_file(fs: &UsbPoolFs, ctx: &FileContext, bytes: &[u8]) {
     );
 }
 
-fn wait_for(mut condition: impl FnMut() -> bool, message: &str) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !condition() {
-        assert!(Instant::now() < deadline, "{message}");
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
 #[test]
 fn allocation_checks_reuse_available_space_then_report_disk_full() {
     let fixture = CacheFixture::new(8 * STRIPE as u64, 60_000);
@@ -160,16 +136,8 @@ fn allocation_checks_reuse_available_space_then_report_disk_full() {
 
 #[test]
 fn writes_spill_from_ram_to_ssd_and_only_explicit_flush_spills_the_remaining_ram() {
-    // The FS adapter must retain the current two-stripe L1 window, spill overflow into L2, and leave RAM dirty on cleanup; WinFsp cleanup is not a durability request, while explicit flush is.
-    let fixture = CacheFixture::new_with_cooldown(4 * STRIPE as u64, 60_000, Some(60_000));
-    // Start a background cooldown so force does not race the cleanup and flush assertions.
-    let primer = create_file(&fixture.fs, "\\primer.bin");
-    write_file(&fixture.fs, &primer, &[0x42; STRIPE]);
-    wait_for(
-        || fixture.fs.pool.stats().logical_usb_bytes == STRIPE as u64,
-        "priming stripe did not reach USB",
-    );
-    fixture.fs.close(primer);
+    let fixture = CacheFixture::new(4 * STRIPE as u64, 60_000);
+    let before_write = fixture.fs.pool.stats();
     let path = name("\\pressure.bin");
     let ctx = fixture
         .fs
@@ -186,7 +154,22 @@ fn writes_spill_from_ram_to_ssd_and_only_explicit_flush_spills_the_remaining_ram
         )
         .unwrap();
     let expected = vec![0x6d; 3 * STRIPE];
-    write_file(&fixture.fs, &ctx, &expected);
+    write_file(&fixture.fs, &ctx, &expected[..2 * STRIPE]);
+    let mut write_info = FileInfo::default();
+    assert_eq!(
+        fixture
+            .fs
+            .write(
+                &ctx,
+                &expected[2 * STRIPE..],
+                (2 * STRIPE) as u64,
+                false,
+                false,
+                &mut write_info,
+            )
+            .unwrap(),
+        STRIPE as u32
+    );
 
     let file_id = fixture.fs.pool.stat_path("pressure.bin").unwrap().id;
     let written = fixture.fs.pool.stats();
@@ -197,8 +180,7 @@ fn writes_spill_from_ram_to_ssd_and_only_explicit_flush_spills_the_remaining_ram
         written.pending_stage_bytes > 0,
         "RAM pressure should spill into L2"
     );
-    assert!(fixture.stage_path(file_id).is_file());
-    assert!(!shard_path(&fixture.member, file_id).exists());
+    assert_eq!(written.destage_committed_bytes, before_write.destage_committed_bytes);
 
     fixture.fs.cleanup(&ctx, None, 0);
     fixture.fs.close(ctx);
@@ -224,7 +206,7 @@ fn writes_spill_from_ram_to_ssd_and_only_explicit_flush_spills_the_remaining_ram
     let after_flush = fixture.fs.pool.stats();
     assert_eq!(after_flush.ram_dirty_bytes, 0);
     assert!(after_flush.pending_stage_bytes >= expected.len() as u64);
-    assert!(!shard_path(&fixture.member, file_id).exists());
+    assert_eq!(after_flush.destage_committed_bytes, written.destage_committed_bytes);
     fixture.fs.cleanup(&flush_ctx, None, 0);
     fixture.fs.close(flush_ctx);
     fixture.shutdown();
@@ -271,6 +253,7 @@ fn writes_follow_winfsp_eof_and_constrained_io_semantics() {
             &mut empty_open_info(),
         )
         .unwrap();
+    let tracked_before_write = empty.dirty_handle.load(Ordering::Acquire);
     let mut empty_info = FileInfo::default();
     assert_eq!(
         fs.write(&empty, b"ignored", 100, false, true, &mut empty_info)
@@ -279,7 +262,10 @@ fn writes_follow_winfsp_eof_and_constrained_io_semantics() {
         "ConstrainedIo past EOF should be a successful zero-byte write"
     );
     assert_eq!(empty_info.file_size, 0);
-    assert!(!empty.dirty_handle.load(Ordering::Acquire));
+    assert_eq!(
+        empty.dirty_handle.load(Ordering::Acquire),
+        tracked_before_write
+    );
     assert_eq!(
         fs.write(&ctx, b"ignored", 0, true, true, &mut info).unwrap(),
         0,
@@ -296,8 +282,8 @@ fn writes_follow_winfsp_eof_and_constrained_io_semantics() {
 
 #[test]
 fn cleanup_then_close_releases_one_dirty_hint_and_close_alone_is_a_fallback() {
-    // Create and first-write each add one writable-handle hint; cleanup followed by close may release only one, so a second open writer must continue deferring tail packing.
-    let fixture = CacheFixture::new(0, 200);
+    // A replacement must stay blocked until both tracked handles have been released.
+    let fixture = CacheFixture::new(8 * STRIPE as u64, 60_000);
     let path = name("\\handles.bin");
     let created = fixture
         .fs
@@ -319,33 +305,41 @@ fn cleanup_then_close_releases_one_dirty_hint_and_close_alone_is_a_fallback() {
         .open(&path, 0, FILE_WRITE_DATA, &mut empty_open_info())
         .unwrap();
     write_file(&fixture.fs, &second, b"keep open until cleanup");
-    assert!(fixture.fs.pool.stats().pending_tail_bytes > 0);
+    let replacement = fixture.fs.pool.create_file("replacement.bin", 0).unwrap();
 
     fixture.fs.cleanup(&created, None, 0);
     fixture.fs.close(created);
-    thread::sleep(Duration::from_millis(350));
-    assert!(
-        fixture.fs.pool.stats().pending_tail_bytes > 0,
-        "cleanup plus close released the second handle's hint"
-    );
+    assert!(matches!(
+        fixture.fs.pool.rename("replacement.bin", "handles.bin", true),
+        Err(PoolError::Busy)
+    ));
 
     fixture.fs.cleanup(&second, None, 0);
     fixture.fs.close(second);
-    wait_for(
-        || fixture.fs.pool.stats().pending_tail_bytes == 0,
-        "dirty handle cleanup did not release the tail for background packing",
-    );
+    fixture
+        .fs
+        .pool
+        .rename("replacement.bin", "handles.bin", true)
+        .unwrap();
+    assert!(matches!(
+        fixture.fs.pool.stat_id(file_id),
+        Err(PoolError::NotFound)
+    ));
 
     // Closing without cleanup is WinFsp's fallback path and must release the created dirty handle.
     let fallback = create_file(&fixture.fs, "\\close-fallback.bin");
     write_file(&fixture.fs, &fallback, b"closed without cleanup");
     let fallback_id = fixture.fs.pool.stat_path("close-fallback.bin").unwrap().id;
     fixture.fs.close(fallback);
-    wait_for(
-        || fixture.fs.pool.stats().pending_tail_bytes == 0,
-        "close fallback did not release the dirty handle for background packing",
-    );
-    assert!(fixture.fs.pool.stat_id(fallback_id).is_ok());
+    fixture
+        .fs
+        .pool
+        .rename("handles.bin", "close-fallback.bin", true)
+        .unwrap();
+    assert!(matches!(
+        fixture.fs.pool.stat_id(fallback_id),
+        Err(PoolError::NotFound)
+    ));
 
     // Delete cleanup still removes the node; the following close is harmless after cleanup completed.
     let deleted_path = name("\\delete-cleanup.bin");
@@ -374,8 +368,8 @@ fn cleanup_then_close_releases_one_dirty_hint_and_close_alone_is_a_fallback() {
     assert!(fixture.fs.pool.stat_id(deleted_id).is_err());
 
     assert_eq!(
-        fixture.fs.pool.stat_id(file_id).unwrap().name,
-        "handles.bin"
+        fixture.fs.pool.stat_id(replacement.id).unwrap().name,
+        "close-fallback.bin"
     );
     fixture.shutdown();
 }

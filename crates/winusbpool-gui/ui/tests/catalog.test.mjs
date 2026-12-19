@@ -28,8 +28,8 @@ const hub = volume('Hub volume', 2, 1, {
   usb_hub_is_external: true, usb_hub_id: 'HUB-A', usb_hub_name: 'Detected hub',
 });
 
-function sections(volumes, overrides = {}) {
-  const markup = volumesView(volumes, false, true, [], () => ({}), {}, overrides);
+function sections(volumes, overrides = {}, power = {}, limits = {}) {
+  const markup = volumesView(volumes, false, true, [], () => ({}), power, limits, overrides);
   return markup.split(/(?=<tr class="volume-hub-row)/).slice(1);
 }
 
@@ -75,4 +75,22 @@ test('a single volume keeps its row selector and a disk-only group keeps its dis
   const [, direct] = sections([hub, first, mixedDiskRow, diskOnly, single]);
   assert.deepEqual(hubGuids(direct), [['Partition-A'], ['disk:3'], ['Single']]);
   assert.match(direct, /<strong>Single<\/strong>[^]*?<select[^>]+data-key="Single"/);
+});
+
+test('hub write limits default to one and keep powered hubs unlimited', () => {
+  const other = { ...hub, disk_number: 3, usb_hub_id: 'HUB-B' };
+  const [defaultHub, poweredHub] = sections([hub, other], {}, { 'HUB-B': true }, { 'HUB-B': 3 });
+  assert.match(defaultHub, /Max 1 concurrent write/);
+  assert.match(defaultHub, /data-action="set-hub-write-limit" data-key="HUB-A"[^>]+>\s*<option value="1" selected>/);
+  assert.match(poweredHub, /No write limit/);
+  assert.match(poweredHub, /data-action="set-hub-write-limit" data-key="HUB-B"[^>]+ disabled>/);
+  assert.match(poweredHub, /<option value="3" selected>/);
+});
+
+test('hub write limit and options are capped at sixteen', () => {
+  const devices = Array.from({ length: 17 }, (_, i) => ({ ...hub, volume_guid: `hub-${i}`, disk_number: i }));
+  const [section] = sections(devices, {}, {}, { 'HUB-A': 25 });
+  assert.match(section, /Max 16 concurrent writes/);
+  assert.match(section, /<option value="16" selected>/);
+  assert.doesNotMatch(section, /<option value="17">/);
 });

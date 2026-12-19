@@ -5,39 +5,10 @@ pub(crate) fn duration_us(duration: Duration) -> u64 {
     duration.as_micros().min(u128::from(u64::MAX)) as u64
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct TimedCount {
-    total_us: AtomicU64,
-    count: AtomicU64,
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TimedCountSnapshot {
     pub total_us: u64,
     pub count: u64,
-}
-
-impl TimedCount {
-    pub(crate) fn record(&self, elapsed: Duration) {
-        self.total_us.fetch_add(duration_us(elapsed), Relaxed);
-        self.count.fetch_add(1, Relaxed);
-    }
-
-    fn snapshot(&self) -> TimedCountSnapshot {
-        TimedCountSnapshot {
-            total_us: self.total_us.load(Relaxed),
-            count: self.count.load(Relaxed),
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct MetadataCostStats {
-    pub commit: TimedCount,
-    pub commit_full_path: TimedCount,
-    pub checkpoint_passive: TimedCount,
-    pub checkpoint_truncate: TimedCount,
-    pub save_undo_bytes: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -53,29 +24,6 @@ pub struct MetadataCostStatsSnapshot {
     pub checkpoint_truncate: TimedCountSnapshot,
     /// Payload bytes passed to successful save_undo calls.
     pub save_undo_bytes: u64,
-}
-
-impl MetadataCostStats {
-    pub(crate) fn snapshot(&self) -> MetadataCostStatsSnapshot {
-        MetadataCostStatsSnapshot {
-            commit: self.commit.snapshot(),
-            commit_full_path: self.commit_full_path.snapshot(),
-            checkpoint_passive: self.checkpoint_passive.snapshot(),
-            checkpoint_truncate: self.checkpoint_truncate.snapshot(),
-            save_undo_bytes: self.save_undo_bytes.load(Relaxed),
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct PoolCostStats {
-    pub state_lock: TimedCount,
-    pub destage_compression_us: AtomicU64,
-    pub parity_prepare_us: AtomicU64,
-    pub recovery_replication_wait_us: AtomicU64,
-    pub recovery_replication_input_frames: AtomicU64,
-    pub destage_rate_wait_requested_us: AtomicU64,
-    pub destage_cooldown_wait_requested_us: AtomicU64,
 }
 
 /// Cumulative costs for this pool instance. Counters are read independently.
@@ -96,21 +44,6 @@ pub struct PoolCostStatsSnapshot {
     pub destage_rate_wait_requested_us: u64,
     /// Cooldown portion of the destager's requested wait timeouts.
     pub destage_cooldown_wait_requested_us: u64,
-}
-
-impl PoolCostStats {
-    pub(crate) fn snapshot(&self, metadata: MetadataCostStatsSnapshot) -> PoolCostStatsSnapshot {
-        PoolCostStatsSnapshot {
-            metadata,
-            state_lock: self.state_lock.snapshot(),
-            destage_compression_us: self.destage_compression_us.load(Relaxed),
-            parity_prepare_us: self.parity_prepare_us.load(Relaxed),
-            recovery_replication_wait_us: self.recovery_replication_wait_us.load(Relaxed),
-            recovery_replication_input_frames: self.recovery_replication_input_frames.load(Relaxed),
-            destage_rate_wait_requested_us: self.destage_rate_wait_requested_us.load(Relaxed),
-            destage_cooldown_wait_requested_us: self.destage_cooldown_wait_requested_us.load(Relaxed),
-        }
-    }
 }
 
 #[derive(Debug, Default)]
@@ -178,18 +111,6 @@ pub struct CodecCompressionStatsSnapshot {
 }
 
 impl CodecCompressionStats {
-    pub(crate) fn record_batch(&self, batch: CodecCompressionStatsSnapshot) {
-        self.input_bytes.fetch_add(batch.input_bytes, Relaxed);
-        self.stored_bytes.fetch_add(batch.stored_bytes, Relaxed);
-        self.encode_time_ns.fetch_add(batch.encode_time_ns, Relaxed);
-        self.stripes_compressed
-            .fetch_add(batch.stripes_compressed, Relaxed);
-        self.stripes_incompressible
-            .fetch_add(batch.stripes_incompressible, Relaxed);
-        self.stripes_skipped
-            .fetch_add(batch.stripes_skipped, Relaxed);
-    }
-
     fn snapshot(&self) -> CodecCompressionStatsSnapshot {
         CodecCompressionStatsSnapshot {
             input_bytes: self.input_bytes.load(Relaxed),
@@ -425,37 +346,6 @@ impl PoolStats {
         Self {
             disks: (0..disks).map(|_| DiskStats::default()).collect(),
             ..Self::default()
-        }
-    }
-
-    pub(crate) fn record_ssd_read(
-        &self,
-        requested: u64,
-        file_read: u64,
-        verified: u64,
-        cache_hit: u64,
-    ) {
-        self.ssd_read_requested_bytes.fetch_add(requested, Relaxed);
-        if file_read != 0 {
-            self.ssd_file_read_bytes.fetch_add(file_read, Relaxed);
-        }
-        if verified != 0 {
-            self.ssd_verified_bytes.fetch_add(verified, Relaxed);
-        }
-        if cache_hit != 0 {
-            self.ssd_cache_hit_bytes.fetch_add(cache_hit, Relaxed);
-        }
-    }
-
-    pub(crate) fn record_client_read(&self, bytes: u64) {
-        if bytes != 0 {
-            self.client_bytes_read.fetch_add(bytes, Relaxed);
-        }
-    }
-
-    pub(crate) fn record_client_write(&self, bytes: u64) {
-        if bytes != 0 {
-            self.client_bytes_written.fetch_add(bytes, Relaxed);
         }
     }
 

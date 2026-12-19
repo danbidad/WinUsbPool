@@ -1,6 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
-use usbpool_core::{PoolEngine, ShutdownOptions, ShutdownReport};
+use usbpool_core::{FsBackend, PoolEngine, ShutdownOptions, ShutdownReport};
 use winfsp::host::{DebugMode, FileSystemHost, FileSystemParams, VolumeParams};
 use winfsp::{FspError, Result};
 
@@ -79,7 +79,7 @@ pub fn check_winfsp() -> Result<()> {
 impl MountedPool {
     pub fn mount(pool: Arc<PoolEngine>, opts: MountOptions) -> Result<Self> {
         check_winfsp()?;
-        let manifest = pool.manifest();
+        let manifest = FsBackend::manifest(pool.as_ref());
         let serial = manifest
             .pool_id
             .bytes()
@@ -115,7 +115,7 @@ impl MountedPool {
             let prefix = network_volume_prefix(label, &manifest.pool_id);
             volume.prefix(&prefix);
         }
-        volume.read_only_volume(pool.is_read_only());
+        volume.read_only_volume(FsBackend::is_read_only(pool.as_ref()));
         let debug = if opts.debug {
             DebugMode::all()
         } else {
@@ -145,15 +145,12 @@ impl MountedPool {
     }
 
     pub fn unmount_with_mode(self, drain: bool) -> Result<()> {
-        self.unmount_with_options(ShutdownOptions {
-            drain,
-            ..Default::default()
-        })
-        .map(|_| ())
+        self.unmount_with_options(ShutdownOptions { drain })
+            .map(|_| ())
     }
 
     pub fn unmount_with_options(self, options: ShutdownOptions) -> Result<ShutdownReport> {
-        shutdown_and_warn(&self.detach_host(), options).map_err(pool_error)
+        FsBackend::shutdown_with_options(self.detach_host().as_ref(), options).map_err(pool_error)
     }
 
     /// Remove the WinFsp mount and hand pool shutdown over to the caller.
@@ -180,22 +177,13 @@ impl MountedPool {
 impl Drop for MountedPool {
     fn drop(&mut self) {
         if self.stop_host() {
-            if let Err(error) = shutdown_and_warn(&self.pool, ShutdownOptions::default()) {
+            if let Err(error) =
+                FsBackend::shutdown_with_options(self.pool.as_ref(), ShutdownOptions::default())
+            {
                 eprintln!("usbpool: shutdown after unmount: {error}");
             }
         }
     }
-}
-
-fn shutdown_and_warn(
-    pool: &PoolEngine,
-    options: ShutdownOptions,
-) -> usbpool_core::Result<ShutdownReport> {
-    let report = pool.shutdown_with_options(options)?;
-    if let Some(warning) = report.backup_warning() {
-        eprintln!("usbpool: {warning}");
-    }
-    Ok(report)
 }
 
 #[cfg(test)]

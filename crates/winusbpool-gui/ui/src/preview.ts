@@ -83,6 +83,7 @@ export const previewConfig: Config = {
   pools: [pool, archive, media],
   volume_registry: {},
   hub_external_power: {},
+  hub_write_limits: {},
   volume_hub_overrides: {},
 };
 

@@ -556,7 +556,9 @@ tbody tr:last-child td { border-bottom: 0; }
 .volume-hub-title { min-width: 0; }
 .volume-hub-title strong { font-weight: 650; overflow-wrap: anywhere; }
 .volume-hub-title .tag { white-space: normal; }
-.volume-hub-controls { margin-inline-start: auto; color: var(--muted); }
+.volume-hub-controls { flex-wrap: wrap; margin-inline-start: auto; color: var(--muted); }
+.hub-write-limit { display: inline-flex; align-items: center; gap: 6px; }
+.hub-write-limit select { width: auto; min-width: 54px; }
 .button.hub-power-toggle {
   min-width: 45px;
   border-color: var(--line-strong);

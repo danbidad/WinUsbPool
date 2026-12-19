@@ -331,12 +331,25 @@ function volumeRow(v: Volume, partitionCount: number, preview: boolean, pools: R
   </tr>`;
 }
 
+export function hubWriteLimit(value?: number): number {
+  return Math.min(16, Math.max(1, value ?? 1));
+}
+
+type HubControls = { key: string; powered: boolean; maxConcurrentWrites: number };
+
 function hubHeaderRow(name: string, deviceCount: number, colCount: number,
-  hub?: { key: string; powered: boolean }, hasDisconnectedHub = false): string {
+  hub?: HubControls, hasDisconnectedHub = false): string {
+  const maxConcurrentWrites = hub?.maxConcurrentWrites ?? 1;
   const limit = hub && !hub.powered
-    ? badge(t('동시 쓰기 최대 2개', 'Max 2 concurrent writes'), 'amber')
+    ? badge(t(`동시 쓰기 최대 ${maxConcurrentWrites}개`,
+      maxConcurrentWrites === 1 ? 'Max 1 concurrent write' : `Max ${maxConcurrentWrites} concurrent writes`), 'amber')
     : badge(t('동시 쓰기 제한 없음', 'No write limit'), hub ? 'emerald' : '');
   const powerLabel = t('별도 전원 공급', 'External power');
+  const writeLabel = t('동시 쓰기', 'Concurrent writes');
+  const choices = hub ? Array.from({ length: Math.min(16, Math.max(8, deviceCount, maxConcurrentWrites)) }, (_, i) => {
+    const value = i + 1;
+    return `<option value="${value}"${value === maxConcurrentWrites ? ' selected' : ''}>${value}</option>`;
+  }).join('') : '';
   return `<tr class="volume-hub-row${hub ? '' : ' is-direct'}" role="row">
     <td role="cell" colspan="${colCount}">
       <div class="volume-hub-head">
@@ -350,6 +363,11 @@ function hubHeaderRow(name: string, deviceCount: number, colCount: number,
           <button type="button" class="button mini hub-power-toggle" data-action="toggle-hub-power"
             data-key="${html(hub.key)}" aria-label="${html(`${name} · ${powerLabel}`)}"
             aria-pressed="${hub.powered}">${hub.powered ? 'ON' : 'OFF'}</button>
+          <label class="small hub-write-limit">
+            ${html(writeLabel)}
+            <select data-action="set-hub-write-limit" data-key="${html(hub.key)}"
+              aria-label="${html(`${name} · ${writeLabel}`)}"${hub.powered ? ' disabled' : ''}>${choices}</select>
+          </label>
         </div>` : ''}
       </div>
     </td>
@@ -387,7 +405,8 @@ function volumeHubSelect(deviceName: string, deviceKey: string, guids: string[],
 
 export function volumesView(volumes: Volume[], showEmpty: boolean, preview: boolean, pools: RegisteredPool[],
   snapshot: (poolId: string) => PoolSnapshot, hubExternalPower: Record<string, boolean>,
-  volumeHubOverrides: Record<string, string>, benchmarks: ReadonlyMap<string, VolumeBenchmarkResult> = new Map(),
+  hubWriteLimits: Record<string, number>, volumeHubOverrides: Record<string, string>,
+  benchmarks: ReadonlyMap<string, VolumeBenchmarkResult> = new Map(),
   run?: VolumeBenchmarkRun): string {
   const hasOfflinePool = pools.some(p => poolStatus(snapshot(p.pool_id)) === 'offline');
   const connected = volumes.filter(v => v.has_media).length;
@@ -443,14 +462,18 @@ export function volumesView(volumes: Volume[], showEmpty: boolean, preview: bool
     return diskGroupHeaderRow(group, preview, columns.length, inHub, diskTitle, hubSelect) + group.volumes.map((v, i) =>
       row(v, '', { isLast: i === group.volumes.length - 1 })).join('');
   }).join('');
-  const renderSection = (name: string, groups: HubVolumeGroup[], hub?: { key: string; powered: boolean },
+  const renderSection = (name: string, groups: HubVolumeGroup[], hub?: HubControls,
     hasDisconnectedHub = false): string => {
     const deviceCount = groups.filter(({ group }) => group.kind === 'single'
       ? group.volume.has_media : group.volumes.some(v => v.has_media)).length;
     return hubHeaderRow(name, deviceCount, columns.length, hub, hasDisconnectedHub) + renderGroups(groups, Boolean(hub));
   };
   const hubRows = detectedHubs.map(({ key, title }) =>
-    renderSection(title, groupsByHub.get(key)!, { key, powered: Boolean(hubExternalPower[key]) })).join('');
+    renderSection(title, groupsByHub.get(key)!, {
+      key,
+      powered: Boolean(hubExternalPower[key]),
+      maxConcurrentWrites: hubWriteLimit(hubWriteLimits[key]),
+    })).join('');
   const hasDisconnectedHub = directGroups.some(({ selectedHub }) => Boolean(selectedHub));
   const directRows = directGroups.length && (detectedHubs.length || hasDisconnectedHub)
     ? renderSection(directTitle, directGroups, undefined, hasDisconnectedHub)

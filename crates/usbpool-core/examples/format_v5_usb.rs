@@ -1,4 +1,4 @@
-//! Offline v4/v5 comparison on explicitly selected USB test directories.
+//! Offline v5 benchmark on explicitly selected USB test directories.
 //! The format v5 performance protocol uses eight members.
 //! Set WUP_V5_TEST_ROOTS (semicolon-separated) and WUP_V5_TEST_META to empty locations.
 //! Set WUP_V5_TEST_CASE to a trial label to run that trial in isolation.
@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use usbpool_core::{
-    rebuild_meta_from_members, CacheMode, CompressionCodec, PoolEngine, PoolFormat,
-    PoolInitOptions, PoolOpenOptions, RaidMode,
+    rebuild_meta_from_members, CacheMode, CompressionCodec, PoolEngine, PoolInitOptions,
+    PoolOpenOptions, RaidMode,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -80,52 +80,44 @@ fn main() -> Result<()> {
     }
     for cache in modes {
         for run in 0..repeats {
-            let formats = if run % 2 == 0 {
-                [PoolFormat::V4, PoolFormat::V5]
-            } else {
-                [PoolFormat::V5, PoolFormat::V4]
+            let label = format!("v5-{cache:?}-{run}");
+            if selected.as_ref().is_some_and(|case| *case != label) {
+                continue;
+            }
+            let members: Vec<_> = roots.iter().map(|root| root.join(&label)).collect();
+            let local = meta.join(&label);
+            let settings = Run {
+                cache,
+                stripe,
+                bytes,
+                operations,
+                full_read,
+                sync_each_batch,
             };
-            for format in formats {
-                let label = format!("v{}-{cache:?}-{run}", format as u32);
-                if selected.as_ref().is_some_and(|case| *case != label) {
-                    continue;
+            if verify_only {
+                let mut input = vec![0; BATCH];
+                fill(&mut input, SEED);
+                let mut expected = input.clone();
+                let mut seed = SEED;
+                let mut patch = [0; 4096];
+                for _ in 0..operations {
+                    let offset = random_patch(&mut seed, &mut patch);
+                    expected[offset..offset + patch.len()].copy_from_slice(&patch);
                 }
-                let members: Vec<_> = roots.iter().map(|root| root.join(&label)).collect();
-                let local = meta.join(&label);
-                let settings = Run {
-                    format,
-                    cache,
-                    stripe,
-                    bytes,
-                    operations,
-                    full_read,
-                    sync_each_batch,
-                };
-                if verify_only {
-                    let mut input = vec![0; BATCH];
-                    fill(&mut input, SEED);
-                    let mut expected = input.clone();
-                    let mut seed = SEED;
-                    let mut patch = [0; 4096];
-                    for _ in 0..operations {
-                        let offset = random_patch(&mut seed, &mut patch);
-                        expected[offset..offset + patch.len()].copy_from_slice(&patch);
-                    }
-                    println!(
-                        "verification {}",
-                        verify(&members, &local, settings, &input, &expected)?
-                    );
-                    return Ok(());
-                }
-                println!("starting {label}");
-                let report = measure(&members, &local, settings, &hubs, hub_limit)?;
                 println!(
-                    "{}",
-                    json!({"run": run, "label": label, "measurements": report})
+                    "verification {}",
+                    verify(&members, &local, settings, &input, &expected)?
                 );
-                if selected.is_some() {
-                    return Ok(());
-                }
+                return Ok(());
+            }
+            println!("starting {label}");
+            let report = measure(&members, &local, settings, &hubs, hub_limit)?;
+            println!(
+                "{}",
+                json!({"run": run, "label": label, "measurements": report})
+            );
+            if selected.is_some() {
+                return Ok(());
             }
         }
     }
@@ -137,7 +129,6 @@ fn main() -> Result<()> {
 
 #[derive(Clone, Copy)]
 struct Run {
-    format: PoolFormat,
     cache: CacheMode,
     stripe: usize,
     bytes: usize,
@@ -154,7 +145,6 @@ fn measure(
     hub_limit: usize,
 ) -> Result<Value> {
     let mut settings = PoolInitOptions {
-        format: run.format,
         stripe_size: run.stripe,
         raid_mode: RaidMode::Raid5,
         cache_mode: run.cache,
@@ -205,10 +195,7 @@ fn measure(
             latency(elapsed, run.bytes, usb_wait_times)
         );
     }
-    println!(
-        "phase {:?} {:?} sequential {}",
-        run.format, run.cache, sequential
-    );
+    println!("phase v5 {:?} sequential {}", run.cache, sequential);
 
     let start = Instant::now();
     let mut small_times = Vec::new();
@@ -220,7 +207,7 @@ fn measure(
     }
     pool.drain_all()?;
     let small = latency(start.elapsed(), run.operations * 4096, small_times);
-    println!("phase {:?} {:?} small {}", run.format, run.cache, small);
+    println!("phase v5 {:?} small {}", run.cache, small);
 
     let mut expected = input.clone();
     pool.write_at(mixed, 0, &expected)?;
@@ -238,35 +225,24 @@ fn measure(
     }
     pool.drain_all()?;
     let random = latency(start.elapsed(), run.operations * 4096, random_times);
-    println!("phase {:?} {:?} random {}", run.format, run.cache, random);
+    println!("phase v5 {:?} random {}", run.cache, random);
     let stats = pool.stats();
     let v5 = pool.v5_publication_metrics().ok();
     if let Some(metrics) = v5 {
         assert_eq!(metrics.log_appends, metrics.commits * 2);
         assert_eq!(metrics.log_syncs, metrics.commits * 2);
     }
-    let mut verified_import_ms = None;
-    if run.format == PoolFormat::V5 {
-        let start = Instant::now();
-        let hash = Sha256::digest(&input).into();
-        let import = pool.begin_import("verified.bin", input.len() as u64, hash, false)?;
-        pool.append_import(import, &input)?;
-        pool.finish_import(import)?;
-        verified_import_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
-    }
+    let start = Instant::now();
+    let hash = Sha256::digest(&input).into();
+    let import = pool.begin_import("verified.bin", input.len() as u64, hash, false)?;
+    pool.append_import(import, &input)?;
+    pool.finish_import(import)?;
+    let verified_import_ms = start.elapsed().as_secs_f64() * 1000.0;
     let mut report = json!({
-        "format": run.format as u32, "cache": format!("{:?}", run.cache), "stripe": run.stripe,
+        "format": manifest.format_version, "cache": format!("{:?}", run.cache), "stripe": run.stripe,
         "pool_id": manifest.pool_id, "sequential": sequential, "small": small, "random": random,
         "engine_reported_allocated_bytes": stats.allocated_usb_bytes,
         "verified_import_ms": verified_import_ms, "v5": v5,
-        "v4": (run.format == PoolFormat::V4).then(|| json!({
-            "data_syncs": stats.disks.iter().map(|d| d.shard_sync_count).sum::<u64>(),
-            "data_sync_us": stats.disks.iter().map(|d| d.shard_sync_us).sum::<u64>(),
-            "parity_syncs": stats.disks.iter().map(|d| d.parity_sync_count).sum::<u64>(),
-            "parity_sync_us": stats.disks.iter().map(|d| d.parity_sync_us).sum::<u64>(),
-            "metadata_full_path_count": stats.costs.metadata.commit_full_path.count,
-            "metadata_full_path_us": stats.costs.metadata.commit_full_path.total_us,
-        })),
     });
     if let Err(error) = pool.shutdown() {
         println!("flushed workload {report}");
@@ -293,7 +269,7 @@ fn verify(
     if run.full_read {
         let target = local.join("usb-only");
         let report = rebuild_meta_from_members(members, &target, false)?;
-        if report.lost_bytes != 0 || report.loss_bytes_unknown {
+        if report.lost_bytes != 0 || report.v5.as_ref().is_some_and(|v5| v5.uncertain_tail) {
             return Err(io::Error::other("USB-only rebuild detected loss").into());
         }
         let restored = PoolEngine::open_with_options(
@@ -327,8 +303,7 @@ fn verify(
             .map(|byte| format!("{byte:02x}"))
             .collect();
         println!(
-            "verified {:?} {:?} head={} random_sha256={hash}",
-            run.format,
+            "verified v5 {:?} head={} random_sha256={hash}",
             run.cache,
             json!(head)
         );

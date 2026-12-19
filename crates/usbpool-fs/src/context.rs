@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use usbpool_core::meta::MAX_NAME_UTF16_UNITS;
-use usbpool_core::{FileEntry, NodeKind, PoolEngine, PoolError, SpaceReservationGuard};
+use usbpool_core::{
+    FileEntry, FsBackend, NodeKind, PoolEngine, PoolError, SpaceReservationGuard, MAX_NAME_UTF16_UNITS,
+};
 use windows_sys::Wdk::Storage::FileSystem::{FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE};
 use windows_sys::Win32::Foundation::{
     STATUS_ACCESS_DENIED, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
@@ -62,8 +63,8 @@ unsafe extern "system" {
     fn RtlUpcaseUnicodeChar(c: u16) -> u16;
 }
 
-pub(crate) struct UsbPoolFs {
-    pool: Arc<PoolEngine>,
+pub(crate) struct UsbPoolFs<B: FsBackend = PoolEngine> {
+    pool: Arc<B>,
     label: String,
     security: SecurityDescriptor,
     dentries: Mutex<DentryCache>,
@@ -181,8 +182,8 @@ struct AllocationReservation {
     guard: SpaceReservationGuard,
 }
 
-impl UsbPoolFs {
-    pub(crate) fn new(pool: Arc<PoolEngine>, label: Option<String>) -> Result<Self> {
+impl<B: FsBackend> UsbPoolFs<B> {
+    pub(crate) fn new(pool: Arc<B>, label: Option<String>) -> Result<Self> {
         Ok(Self {
             label: label.unwrap_or_else(|| pool.manifest().pool_name.clone()),
             pool,
@@ -351,7 +352,7 @@ impl UsbPoolFs {
     }
 }
 
-impl FileSystemContext for UsbPoolFs {
+impl<B: FsBackend> FileSystemContext for UsbPoolFs<B> {
     type FileContext = FileContext;
 
     fn get_volume_info(&self, info: &mut VolumeInfo) -> Result<()> {
@@ -396,8 +397,7 @@ impl FileSystemContext for UsbPoolFs {
     ) -> Result<FileContext> {
         let _timer = self.time(TimedCallback::Open);
         let entry = self.pool.stat_path_opened(&path(file_name)?).map_err(pool_error)?;
-        let tracked = entry.kind == NodeKind::File
-            && self.pool.manifest().format_version == usbpool_core::config::FORMAT_VERSION_V5;
+        let tracked = entry.kind == NodeKind::File;
         let id = entry.id;
         let result = match entry.kind {
             NodeKind::Directory if create_options & FILE_NON_DIRECTORY_FILE != 0 => {
@@ -1107,7 +1107,7 @@ mod tests {
 
     #[test]
     fn v5_writeback_flush_keeps_new_file_in_ram_until_reopened() {
-        use usbpool_core::{CacheMode, PoolFormat, RaidMode};
+        use usbpool_core::{CacheMode, RaidMode};
 
         crate::check_winfsp().unwrap();
         let temp = tempdir().unwrap();
@@ -1115,7 +1115,6 @@ mod tests {
         PoolEngine::init(
             &roots,
             PoolInitOptions {
-                format: PoolFormat::V5,
                 raid_mode: RaidMode::Raid0,
                 cache_mode: CacheMode::WriteBack,
                 destage_grace_secs: 3600,
@@ -1501,6 +1500,7 @@ mod tests {
                 fs.pool.create_dir(name, 0).unwrap();
             }
             let root = fs.pool.stat_path("\\").unwrap().id;
+            fs.pool.drain_cache().unwrap();
             let snapshot = fs.pool.list_dir_shared_by_id(root).unwrap();
 
             for (rate, pattern, step) in [(1, "ITEM-*.TXT", 100), (100, "ITEM-*", 1)] {
@@ -1677,7 +1677,7 @@ mod tests {
     #[test]
     fn setting_the_current_eof_does_not_dirty_a_clean_handle() {
         // F-06 contract: setting EOF to the current logical size is a no-op and must not turn a
-        // clean writable handle into a dirty one, so unrelated opens do not delay tail packing.
+        // clean writable handle into a tracked one.
         let fixture = Fixture::new();
         let entry = fixture.fs.pool.create_file("same-eof.bin", 0).unwrap();
         fixture.fs.pool.write_at(entry.id, 0, b"existing contents").unwrap();
@@ -1914,6 +1914,7 @@ mod tests {
                 reserve_percent: 0,
                 cache_mode: usbpool_core::CacheMode::WriteThrough,
                 compression: usbpool_core::CompressionCodec::None,
+                allow_shared_device_for_test: true,
                 ..Default::default()
             },
         )
@@ -1972,3 +1973,6 @@ mod tests {
 #[cfg(test)]
 #[path = "context/lifecycle_tests.rs"]
 mod lifecycle_tests;
+
+#[cfg(test)]
+mod mock_backend_tests;

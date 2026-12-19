@@ -12,7 +12,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::{config::GuiConfig, i18n::t, Result};
+use crate::{config::GuiConfig, fallible, i18n::t, Result};
 
 const LOG_LIMIT: u64 = 1024 * 1024;
 static LOG_WRITE: Mutex<()> = Mutex::new(());
@@ -44,7 +44,7 @@ fn append(path: &Path, event: &str, message: fmt::Arguments<'_>) -> io::Result<(
 }
 
 pub fn log(event: &str, message: fmt::Arguments<'_>) {
-    let result = GuiConfig::path().and_then(|path| {
+    let result = fallible(GuiConfig::path()).and_then(|path| {
         append(&path.with_file_name("gui.log"), event, message).map_err(|error| error.to_string())
     });
     if let Err(error) = result {

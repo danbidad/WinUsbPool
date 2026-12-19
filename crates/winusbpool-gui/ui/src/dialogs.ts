@@ -159,14 +159,6 @@ export function info(title: string, body: string): void {
   }
 }
 
-const legacyPoolMessage = () => `<p>${t(
-    '이 앱에서는 v5 풀만 사용할 수 있어요. 기존 데이터를 사용하려면 별도의 v5 풀로 이관해 주세요.',
-    'This app uses v5 pools. Migrate the existing data to a separate v5 pool to use it here.')}</p>`;
-
-export function legacyPoolDialog(): void {
-  info(t('기존 풀 사용 불가', 'Legacy pool unavailable'), legacyPoolMessage());
-}
-
 type UpdateDialogInfo = { currentVersion: string; validUntil: string; expired: boolean };
 
 export function updateDialogInfo({ currentVersion, validUntil, expired }: UpdateDialogInfo): boolean {
@@ -552,7 +544,6 @@ function exfatFields(defaultLabel: string): string {
 export async function formatDialog(v: Volume, cfg: Config, pools: RegisteredPool[], selected: string | undefined,
   refresh: () => Promise<void>, detail?: PoolDetail | null): Promise<void> {
   const adding = selected !== undefined;
-  if (adding && detail?.format_version === 4) return legacyPoolDialog();
   const canClear = !adding && isExfat(v);
   const title = adding ? t('멤버 추가·교체', 'Add or replace member') : canClear ? t('데이터 지우기', 'Clear data') : t('exFAT 포맷', 'Format as exFAT');
   const volumeInfo = `${targetDescription(v)}<div class="small muted">${usedCapacity(Math.max(0, v.total_bytes - v.free_bytes))}</div>`;
@@ -813,12 +804,6 @@ export function poolSettingsDialog(pool: RegisteredPool, letters: string[], prev
       ${field(t('쓰기 캐시 모드', 'Write cache mode'), select('cache_mode', ['write-back', 'write-through'].map(mode => choice(mode, mode, pool.cache_mode)).join('')))}
       <div id="batchFileDeletesControl"${pool.cache_mode === 'write-back' ? '' : ' hidden'}>
         ${toggle(t('빠른 일괄 삭제', 'Fast batch deletes'), 'batch_file_deletes', pool.batch_file_deletes ?? false)}
-        <div id="groupDeleteSyncControl" hidden>
-          ${toggle(t('로컬 동기화도 묶기 (가장 빠름)', 'Group local syncs (fastest)'), 'group_delete_sync', pool.group_delete_sync ?? false)}
-          <p class="notice warning">${t(
-            '여러 파일의 삭제 기록을 한 번에 디스크에 저장합니다. 저장 전에 전원이 끊기면 최근 삭제한 파일이 다시 나타날 수 있습니다.',
-            'Sync several deletions to disk at once. A power loss before the sync can undo recent deletions.')}</p>
-        </div>
         <p id="batchFileDeletesWarning" class="notice warning" role="status"${pool.batch_file_deletes ? '' : ' hidden'}>${t(
           '삭제 기록은 먼저 로컬 DB에 저장됩니다. USB에 복제되기 전에 로컬 DB까지 손실되면 삭제한 파일이 다시 복구될 수 있습니다.',
           'Deletion records are saved to the local database first. If the local database is also lost before the records are copied to USB, deleted files may reappear.')}</p>
@@ -839,12 +824,11 @@ export function poolSettingsDialog(pool: RegisteredPool, letters: string[], prev
     const compression = str(values, 'compression');
     const cacheMode = str(values, 'cache_mode');
     const batchFileDeletes = cacheMode === 'write-back' && values.has('batch_file_deletes');
-    const groupDeleteSync = batchFileDeletes && values.has('group_delete_sync');
     const usbSpeedLimitPercent = Number(values.get('usb_speed_limit_percent'));
     const driveLetter = str(values, 'letter').toUpperCase() || undefined;
     const mountMode = selectedMountMode(values);
     await call<boolean>('update_pool_cache', {
-      poolId: pool.pool_id, ramCacheMb, cacheMb, autoTierEnabled, autoMount, compression, cacheMode, batchFileDeletes, groupDeleteSync,
+      poolId: pool.pool_id, ramCacheMb, cacheMb, autoTierEnabled, autoMount, compression, cacheMode, batchFileDeletes,
       usbSpeedLimitPercent, driveLetter, mountMode,
     });
     if (dialogKind !== 'updates') dialog.close();
@@ -861,7 +845,6 @@ export function poolSettingsDialog(pool: RegisteredPool, letters: string[], prev
     const enabled = batchDeleteMode.value === 'write-back';
     batchDeleteControl.hidden = !enabled;
     batchDeleteWarning.hidden = !enabled || !batchDeletes.checked;
-    element('groupDeleteSyncControl').hidden = batchDeleteWarning.hidden;
   };
   batchDeleteMode.addEventListener('change', syncBatchDeletes);
   batchDeletes.addEventListener('change', syncBatchDeletes);
@@ -992,10 +975,6 @@ export async function scanDialog(refresh: () => Promise<void>, onRegistered?: (p
     ${toggle(t('Windows 시작 시 자동 마운트', 'Auto-mount at Windows startup'), 'auto', false)}</div>` : ''}` :
     empty(t('발견된 풀이 없어요.', 'No existing pools found.')),
     letters.length ? submitButton(t('선택한 풀 등록', 'Register selected pool')) : '', async values => {
-      if (found.some(p => p.pool_id === str(values, 'pool') && p.format_version === 4)) {
-        show(t('기존 풀 사용 불가', 'Legacy pool unavailable'), legacyPoolMessage(), '', undefined, 'info');
-        return;
-      }
       const p = await call<RegisteredPool>('register_scanned_pool', {
         poolId: str(values, 'pool'), driveLetter: str(values, 'letter'), autoMount: values.has('auto'),
       });
@@ -1034,7 +1013,6 @@ export function rebuildMetadataDialog(pool: PoolDetail, refresh: () => Promise<v
       progress.textContent = t('메타데이터를 재구성하고 있어요…', 'Rebuilding metadata…');
       progress.hidden = false;
       const report = await call<{
-        used_backup_gen: number | null;
         recovered_files: number;
         partial_files: number;
         unrecoverable_files: number;
@@ -1056,8 +1034,6 @@ export function rebuildMetadataDialog(pool: PoolDetail, refresh: () => Promise<v
       ].filter(Boolean);
       show(t('메타데이터 재구성 결과', 'Metadata rebuild results'),
         `<p>${t(`복구된 파일 ${report.recovered_files}개`, `Recovered files: ${report.recovered_files}`)}</p>
-        ${report.used_backup_gen === null ? '' : `<p>${t(`사용한 백업 세대 ${report.used_backup_gen}`,
-          `Backup generation used: ${report.used_backup_gen}`)}</p>`}
         ${issues.length ? `<ul class="notice warning">${issues.map(issue => `<li>${html(issue)}</li>`).join('')}</ul>` : ''}`,
         '', undefined, 'info');
     });
@@ -1080,8 +1056,7 @@ export async function resumeMaintenanceDialog(pool: PoolDetail, refresh: () => P
 
 export function removeDialog(pool: PoolDetail, memberId: number, refresh: () => Promise<void>,
   expectedVolumeGuid?: string): void {
-  const title = pool.space?.members.find(m => m.member_id === memberId)?.state === 'removing'
-    ? t('멤버 대피 계속', 'Resume member evacuation') : t('멤버 제거 및 대피', 'Remove and evacuate member');
+  const title = t('멤버 제거 및 대피', 'Remove and evacuate member');
   show(title, `<p><strong>${html(pool.pool.name)}</strong> · ${t('멤버', 'Member')} ${memberId}</p>
     <p class="notice warning">${t(
       '남은 멤버로 모든 데이터를 다시 기록하므로 남은 USB에 충분한 여유 공간이 필요합니다. 제거된 USB의 기존 데이터는 보관되며 풀 멤버십만 해제됩니다.',
@@ -1115,13 +1090,12 @@ export function maintenanceDialog(pool: PoolDetail, verify: boolean, refresh: ()
           bytes: number;
           stripes_repaired: number;
           parity_repaired: number;
-          packs_repaired: number;
           repair_requested: boolean;
         }>('verify_pool',
           jobId => ({ poolId: pool.pool.pool_id, jobId, repair: values.has('repair') }), result => {
             const readability = t(`읽기 정상 · ${result.files}개 · ${size(result.bytes)}`,
               `Read OK · ${result.files} files · ${size(result.bytes)}`);
-            const repaired = result.stripes_repaired + result.parity_repaired + result.packs_repaired;
+            const repaired = result.stripes_repaired + result.parity_repaired;
             const checksum = repaired > 0
               ? t(`체크섬 손상 ${repaired}건 수리 완료`, `Checksum damage repaired · ${repaired}`)
               : result.repair_requested ? t('체크섬 정상', 'Checksums OK')
@@ -1298,7 +1272,7 @@ export function reviewPool(values: FormData, cfg: Config, volumes: Volume[], ref
       if (!reports) return;
       await runJob<Mutation>('create_pool_wizard', job_id => ({ req: {
         job_id, name, drive_letter, compression: str(values, 'compression'), cache_mode: str(values, 'cache'),
-        raid_mode: raidMode, format_version: 5,
+        raid_mode: raidMode,
         mount_mode: selectedMountMode(final),
         reserve_percent: Number(str(values, 'reserve')), usb_speed_limit_percent: Number(str(values, 'limit')),
         ram_cache_mb, cache_mb, auto_tier_enabled: cache_mb > 0 && values.has('tier'),

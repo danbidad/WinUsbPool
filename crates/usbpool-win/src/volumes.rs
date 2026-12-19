@@ -200,6 +200,9 @@ pub fn volume_guid_exists(guid: &str) -> Result<bool> {
     }
 }
 
+/// Upper bound for concurrent writes configured through the GUI or its saved settings.
+pub const HUB_WRITE_LIMIT_MAX: usize = 16;
+
 pub fn list_volumes(include_empty_readers: bool) -> Result<Vec<VolumeInfo>> {
     let _quiet = QuietVolumes::new()?;
     let protection = ProtectionInventory::read();
@@ -447,11 +450,22 @@ impl MemberUsbTopology {
         hub_external_power: &BTreeMap<String, bool>,
         max_concurrent: usize,
     ) -> (BTreeMap<u32, u32>, BTreeMap<u32, usize>) {
+        self.unpowered_hub_write_limits_with_overrides(
+            hub_external_power,
+            &BTreeMap::new(),
+            max_concurrent,
+        )
+    }
+
+    /// Build write limits using the saved override for each unpowered external hub.
+    pub fn unpowered_hub_write_limits_with_overrides(
+        &self,
+        hub_external_power: &BTreeMap<String, bool>,
+        hub_write_limits: &BTreeMap<String, usize>,
+        default_max_concurrent: usize,
+    ) -> (BTreeMap<u32, u32>, BTreeMap<u32, usize>) {
         let mut member_hubs = BTreeMap::new();
         let mut hub_limits = BTreeMap::new();
-        if max_concurrent == 0 {
-            return (member_hubs, hub_limits);
-        }
 
         let mut groups = BTreeMap::<&str, Vec<u32>>::new();
         for (&member_id, hub_id) in &self.member_external_hubs {
@@ -459,9 +473,16 @@ impl MemberUsbTopology {
                 groups.entry(hub_id).or_default().push(member_id);
             }
         }
-        for (group_id, members) in (1u32..).zip(groups.into_values()) {
+        let limited_groups = groups.into_iter().filter_map(|(hub_id, members)| {
+            let limit = hub_write_limits
+                .get(hub_id)
+                .copied()
+                .unwrap_or(default_max_concurrent);
+            (limit > 0).then_some((members, limit))
+        });
+        for (group_id, (members, limit)) in (1u32..).zip(limited_groups) {
             member_hubs.extend(members.into_iter().map(|member_id| (member_id, group_id)));
-            hub_limits.insert(group_id, max_concurrent);
+            hub_limits.insert(group_id, limit);
         }
         (member_hubs, hub_limits)
     }
@@ -649,6 +670,33 @@ mod tests {
     }
 
     #[test]
+    fn unpowered_hub_write_limits_use_overrides_only_for_unpowered_hubs() {
+        let topology = MemberUsbTopology {
+            member_external_hubs: BTreeMap::from([
+                (2, "HUB-A".into()),
+                (4, "HUB-A".into()),
+                (6, "HUB-B".into()),
+                (8, "HUB-C".into()),
+                (10, "HUB-D".into()),
+            ]),
+            ..MemberUsbTopology::default()
+        };
+        let power = BTreeMap::from([("HUB-A".into(), false), ("HUB-C".into(), true)]);
+        let overrides = BTreeMap::from([
+            ("HUB-A".into(), 3),
+            ("HUB-C".into(), 4),
+            ("HUB-D".into(), 0),
+        ]);
+        assert_eq!(
+            topology.unpowered_hub_write_limits_with_overrides(&power, &overrides, 1),
+            (
+                BTreeMap::from([(2, 1), (4, 1), (6, 2)]),
+                BTreeMap::from([(1, 3), (2, 1)])
+            )
+        );
+    }
+
+    #[test]
     fn unpowered_hub_write_limits_cover_only_external_usb_hubs() {
         let volumes = [
             volume(1, BusKind::Usb, Some(" hub-b "), false),
@@ -670,12 +718,15 @@ mod tests {
 
         assert_eq!(
             topology.unpowered_hub_write_limits(&BTreeMap::new(), max),
-            (BTreeMap::from([(1, 2), (2, 2), (7, 1)]), BTreeMap::from([(1, 2), (2, 2)]))
+            (
+                BTreeMap::from([(1, 2), (2, 2), (7, 1)]),
+                BTreeMap::from([(1, max), (2, max)]),
+            )
         );
         let power = BTreeMap::from([("HUB-A".into(), true), ("HUB-B".into(), false)]);
         assert_eq!(
             topology.unpowered_hub_write_limits(&power, max),
-            (BTreeMap::from([(1, 1), (2, 1)]), BTreeMap::from([(1, 2)]))
+            (BTreeMap::from([(1, 1), (2, 1)]), BTreeMap::from([(1, max)]))
         );
         assert_eq!(
             topology.unpowered_hub_write_limits(&power, 0),
@@ -731,13 +782,13 @@ mod tests {
             topology.unpowered_hub_write_limits(&BTreeMap::new(), max),
             (
                 BTreeMap::from([(1, 2), (2, 2), (3, 2), (4, 1)]),
-                BTreeMap::from([(1, 2), (2, 2)]),
+                BTreeMap::from([(1, max), (2, max)]),
             )
         );
         let power = BTreeMap::from([("HUB-A".into(), true)]);
         assert_eq!(
             topology.unpowered_hub_write_limits(&power, max),
-            (BTreeMap::from([(4, 1)]), BTreeMap::from([(1, 2)]))
+            (BTreeMap::from([(4, 1)]), BTreeMap::from([(1, max)]))
         );
 
         let direct = MemberUsbTopology::from_volumes(&members, &volumes, |_| None);
