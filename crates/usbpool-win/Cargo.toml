@@ -1,6 +1,6 @@
 [package]
 name = "usbpool-win"
-version = "0.7.0"
+version = "0.7.5"
 edition = "2021"
 
 [target.'cfg(windows)'.dependencies]

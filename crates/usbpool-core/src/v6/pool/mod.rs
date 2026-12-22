@@ -231,6 +231,9 @@ pub(crate) struct State {
     wb_flush_requests: usize,
     wb_sealed_tails: BTreeSet<u64>,
     quarantine_rows: BTreeMap<RowKey, QuarantineEntry>,
+    quarantine_fifo: VecDeque<RowKey>,
+    quarantine_slots: BTreeMap<RowKey, u128>,
+    wb_transitioning: bool,
     admitting_rows: BTreeSet<RowKey>,
     conservative_small_writable: Option<u64>,
     draining_files: BTreeSet<u64>,
@@ -789,6 +792,7 @@ impl V6Pool {
         }
         if repair {
             self.inner.drain_locked(None, "scrub_repair")?;
+            self.with(|s| s.checkpoint_released_rows())?;
         }
         let rows: Vec<(u32,u8)> = self.with(|s| {
             s.flush_pending_usb_batch()?;

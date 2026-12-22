@@ -102,16 +102,16 @@ impl SequentialStreamTracker {
         }
     }
 
-    pub(crate) fn close(&mut self, file: u64, at: Instant) {
+    pub(crate) fn close(&mut self, file: u64, at: Instant) -> bool {
         if self.closed_by_file.contains_key(&file) {
-            return;
+            return false;
         }
         let Some(stream) = self
             .streams
             .get(&file)
             .filter(|stream| !stream.bytes.is_empty())
         else {
-            return;
+            return false;
         };
         self.close_generation += 1;
         self.closed_clusters += stream.unstaged_clusters();
@@ -119,6 +119,7 @@ impl SequentialStreamTracker {
             .insert(file, (at, self.close_generation));
         self.closed_small_files
             .insert((at, self.close_generation, file));
+        true
     }
 
     pub(crate) fn reopen(&mut self, file: u64) -> Option<Instant> {

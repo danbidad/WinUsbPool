@@ -305,6 +305,9 @@ impl State {
             wb_flush_requests: 0,
             wb_sealed_tails: BTreeSet::new(),
             quarantine_rows: BTreeMap::new(),
+            quarantine_fifo: VecDeque::new(),
+            quarantine_slots: BTreeMap::new(),
+            wb_transitioning: false,
             admitting_rows: BTreeSet::new(),
             conservative_small_writable: None,
             timings,
@@ -1090,18 +1093,21 @@ impl V6Pool {
             for (name, maintenance) in [("v6-drain", false), ("v6-maintenance", true)] {
                 let inner = Arc::clone(&pool.inner);
                 let stop = Arc::clone(&pool.stop);
+                let mut reclaim_again = false;
                 let worker = thread::Builder::new()
                     .name(name.into())
                     .spawn(move || loop {
                         if maintenance {
-                            let (done, _) = stop
-                                .1
-                                .wait_timeout_while(
-                                    stop.0.lock().unwrap(),
-                                    Duration::from_secs(1),
-                                    |done| !*done,
-                                )
-                                .unwrap();
+                            let mut done = stop.0.lock().unwrap();
+                            if !*done
+                                && (!reclaim_again
+                                    || inner.foreground_writes.load(Ordering::Acquire) != 0)
+                            {
+                                (done, _) = stop
+                                    .1
+                                    .wait_timeout_while(done, Duration::from_secs(1), |done| !*done)
+                                    .unwrap();
+                            }
                             if *done {
                                 break;
                             }
@@ -1113,9 +1119,12 @@ impl V6Pool {
                             };
                             let timeout = inner
                                 .with(|state| {
+                                    let now = Instant::now();
                                     let poll = state
-                                        .wb_small_wait(Instant::now())
-                                        .map_or(poll, |wait| poll.min(wait));
+                                        .wb_small_wait(now)
+                                        .into_iter()
+                                        .chain(state.wb_quarantine_wait(now))
+                                        .fold(poll, Duration::min);
                                     Ok(state.wt_drain_grace.as_ref().map_or(poll, |grace| {
                                         poll.min(
                                             grace
@@ -1139,6 +1148,7 @@ impl V6Pool {
                         if *stop.0.lock().unwrap() {
                             break;
                         }
+                        reclaim_again = false;
                         let result = if maintenance {
                             if inner.foreground_writes.load(Ordering::Acquire) != 0 {
                                 continue;
@@ -1148,7 +1158,7 @@ impl V6Pool {
                             };
                             inner.with(|state| {
                                 if inner.foreground_writes.load(Ordering::Acquire) == 0 {
-                                    state.background_maintenance()?;
+                                    reclaim_again = state.background_maintenance()?;
                                 }
                                 Ok(())
                             })

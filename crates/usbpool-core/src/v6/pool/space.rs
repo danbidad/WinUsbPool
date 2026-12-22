@@ -345,6 +345,7 @@ impl State {
             };
             !self.wb_rows.contains_key(&key)
                 && !self.quarantine_rows.contains_key(&key)
+                && !self.quarantine_slots.contains_key(&key)
                 && !self.admitting_rows.contains(&key)
         });
         self.reload_stage_cleanup()
@@ -384,8 +385,18 @@ impl State {
             }
             self.stripe_masks_cache.insert(key, new);
             if new != 0 {
-                removed.insert(key);
+                if old == 0 {
+                    removed.insert(key);
+                }
                 freed.remove(&key);
+                let released = old & !new;
+                if self.cache_mode == CacheMode::WriteBack && released != 0 {
+                    let (slab_id, stripe_idx) = key;
+                    *self
+                        .quarantine_slots
+                        .entry(RowKey { slab_id, stripe_idx })
+                        .or_default() |= released;
+                }
             } else if old != 0 {
                 freed.insert(key);
             }
@@ -400,7 +411,8 @@ impl State {
                     stripe_idx,
                 };
                 self.debit_small_row(key);
-                self.quarantine_rows.insert(
+                self.quarantine_slots.remove(&key);
+                self.quarantine_row(
                     key,
                     QuarantineEntry {
                         intent_cleared: true,
@@ -437,19 +449,36 @@ impl State {
     pub(super) fn refresh_disk_free(&mut self) -> Result<()> {
         let _timer = diagnostics::time(&self.timings, "v6.space.refresh_disk_free.inclusive", None);
         let commitments = self.sparse_commitments();
+        let mut seen = BTreeSet::new();
+        let roots: Vec<_> = self
+            .roots
+            .values()
+            .map(|member| &member.location)
+            .filter(|root| !self.stale.contains(&root.member_id) && seen.insert(&root.root))
+            .cloned()
+            .collect();
+        let probe = |root: &MemberRoot| {
+            placement_disk_space(&root.root, commitments.get(&root.root).map(Vec::as_slice))
+                .map_err(|e| root.error(MemberOp::Space, e))
+        };
+        let values: Vec<_> = if roots.len() < 2 {
+            roots.iter().map(probe).collect()
+        } else {
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = roots
+                    .iter()
+                    .map(|root| scope.spawn(move || probe(root)))
+                    .collect();
+                workers
+                    .into_iter()
+                    .map(|worker| worker.join().unwrap())
+                    .collect()
+            })
+        };
         let mut disk = BTreeMap::new();
-        for root in self.roots.values().cloned().collect::<Vec<_>>() {
-            if !disk.contains_key(&root.location.root)
-                && !self.stale.contains(&root.location.member_id)
-            {
-                let value = placement_disk_space(
-                    &root.location.root,
-                    commitments.get(&root.location.root).map(Vec::as_slice),
-                )
-                .map_err(|e| root.location.error(MemberOp::Space, e));
-                let (_, free) = self.observe(value)?;
-                disk.insert(root.location.root, free);
-            }
+        for (root, value) in roots.into_iter().zip(values) {
+            let (_, free) = self.observe(value)?;
+            disk.insert(root.root, free);
         }
         self.invalidate_capacity();
         self.disk_free_cache = Some((Instant::now(), disk));
@@ -531,6 +560,11 @@ impl State {
                 .chain(self.wb_reserved.keys())
                 .chain(&self.admitting_rows)
                 .map(|key| (key.slab_id, key.stripe_idx)),
+        );
+        allocator.exclude_slots(
+            self.quarantine_slots
+                .iter()
+                .map(|(key, &mask)| ((key.slab_id, key.stripe_idx), mask)),
         );
         Ok(allocator)
     }
@@ -709,7 +743,7 @@ impl State {
         self.check_write_members()?;
         let speeds = self.io.member_write_speeds();
         self.apply_placement_eligibility(allocator.members_mut());
-        let slab = match allocator.allocate_slab(id, kind) {
+        let mut slab = match allocator.allocate_slab(id, kind) {
             Ok(slab) => slab,
             Err(PoolError::OutOfSpace(_)) => {
                 self.refresh_disk_free()?;
@@ -727,12 +761,27 @@ impl State {
             }
             Err(error) => return Err(error),
         };
-        if kind == SlabKind::Large
-            && allocator.small_writable_bytes() < self.pending_write_bytes(None, None)?
-        {
-            return Err(PoolError::OutOfSpace(
-                "large slab would consume space promised to small writes".into(),
-            ));
+        if kind == SlabKind::Large {
+            let pending = self.pending_write_bytes(None, None)?;
+            if allocator.small_writable_bytes() < pending {
+                let promised_space = || {
+                    PoolError::OutOfSpace(
+                        "large slab would consume space promised to small writes".into(),
+                    )
+                };
+                if !self.has_quarantine() {
+                    return Err(promised_space());
+                }
+                self.sync_meta_wal_and_release_quarantine()?;
+                let mut retry = self.allocator()?;
+                self.apply_placement_eligibility(retry.members_mut());
+                let retry_slab = retry.allocate_slab(id, kind)?;
+                if retry.small_writable_bytes() < pending {
+                    return Err(promised_space());
+                }
+                *allocator = retry;
+                slab = retry_slab;
+            }
         }
         self.ensure_slab_id_unused(&slab)?;
         let members: Vec<_> = slab
@@ -865,17 +914,12 @@ impl State {
             return Ok(key);
         }
         let eligible = self.placement_members();
-        for &(slab_id, stripe_idx) in &self.free_rows_fifo {
-            let key = RowKey {
-                slab_id,
-                stripe_idx,
-            };
-            let slab = &self.slab_cache[&slab_id];
-            if !self.general_busy_row(key)
-                && slab.kind == kind
-                && slab.state == SlabState::Active
-                && slab.members.iter().all(|id| eligible.contains(id))
-            {
+        if let Some(key) = self.free_wb_row(kind, &eligible) {
+            return Ok(key);
+        }
+        if self.has_placeable_quarantined_row(kind, &eligible) {
+            self.sync_meta_wal_and_release_quarantine()?;
+            if let Some(key) = self.free_wb_row(kind, &eligible) {
                 return Ok(key);
             }
         }
@@ -884,6 +928,33 @@ impl State {
         Ok(RowKey {
             slab_id: slab.slab_id,
             stripe_idx: 0,
+        })
+    }
+
+    fn free_wb_row(&self, kind: SlabKind, eligible: &BTreeSet<u32>) -> Option<RowKey> {
+        self.free_rows_fifo
+            .iter()
+            .map(|&(slab_id, stripe_idx)| RowKey { slab_id, stripe_idx })
+            .find(|&key| !self.general_busy_row(key) && self.row_placeable(key, kind, eligible))
+    }
+
+    pub(super) fn has_placeable_quarantined_row(
+        &self,
+        kind: SlabKind,
+        eligible: &BTreeSet<u32>,
+    ) -> bool {
+        self.quarantine_rows.iter().any(|(&key, entry)| {
+            entry.intent_cleared
+                && !self.scheduler.has_pending_row(key)
+                && self.row_placeable(key, kind, eligible)
+        })
+    }
+
+    fn row_placeable(&self, key: RowKey, kind: SlabKind, eligible: &BTreeSet<u32>) -> bool {
+        self.slab_cache.get(&key.slab_id).is_some_and(|slab| {
+            slab.kind == kind
+                && slab.state == SlabState::Active
+                && slab.members.iter().all(|id| eligible.contains(id))
         })
     }
 
@@ -1069,6 +1140,12 @@ impl State {
         let requested = self.pending_write_bytes(except, Some((file, ranges)))?;
         if requested <= writable || requested <= self.pending_write_bytes(except, None)? {
             return Ok(());
+        }
+        if self.has_quarantine() {
+            self.sync_meta_wal_and_release_quarantine()?;
+            if requested <= self.small_writable_cached(requested)? {
+                return Ok(());
+            }
         }
         self.refresh_disk_free()?;
         if requested <= self.small_writable_cached(requested)? {

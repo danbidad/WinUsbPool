@@ -417,3 +417,343 @@ fn wb_stop_wakes_forced_flush_and_releases_request() {
         drop(permit);
     });
 }
+
+#[test]
+fn t4_published_spill_is_protected_until_namespace_commit_is_durable() {
+    for operation in [
+        "partial-zero",
+        "full-zero",
+        "write-zero",
+        "delete",
+        "replace",
+    ] {
+        let fx = Fixture::new();
+        let pool = fx.init();
+        stop_cleanup_workers(&pool);
+        let file = make(&pool, "target");
+        let source = make(&pool, "source");
+        let data = vec![0x51; ROW];
+        pool.write_at(file, 0, &data).unwrap();
+        let flight = pool.inner.scheduler.pop_next_submittable(0).unwrap();
+        let key = flight.key;
+        let members = pool
+            .with(|state| {
+                state.sync_wb_locally(Some(file))?;
+                let row = &state.wb_rows[&key];
+                assert!(row.prepared.is_none());
+                assert!(!state.db.has_unsynced_normal());
+                assert!(row.members.iter().all(|&id| state.scheduler.spill_durable(
+                    id,
+                    key,
+                    flight.epoch
+                )));
+                Ok(row.members.clone())
+            })
+            .unwrap();
+        let mutate = || match operation {
+            "partial-zero" => pool.zero_range(file, CLUSTER, 2 * CLUSTER),
+            "full-zero" => pool.zero_range(file, 0, ROW as u64),
+            "write-zero" => pool.write_at(file, 0, &vec![0; ROW]).map(|written| {
+                assert_eq!(written, ROW);
+            }),
+            "delete" => pool.delete_path("target"),
+            "replace" => pool.rename("source", "target", true),
+            _ => unreachable!(),
+        };
+        if operation.ends_with("zero") {
+            pool.with(|state| {
+                state.db.connection().execute_batch(
+                    "CREATE TEMP TABLE t4_parent(id INTEGER PRIMARY KEY);
+                     CREATE TEMP TABLE t4_child(id INTEGER REFERENCES t4_parent
+                         DEFERRABLE INITIALLY DEFERRED);
+                     CREATE TEMP TRIGGER t4_fail AFTER UPDATE ON main.stripe_alloc
+                     BEGIN INSERT INTO t4_child VALUES (1); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        } else {
+            inject_node_commit_failure(&pool, "DELETE");
+        }
+        let error = mutate().unwrap_err();
+        assert!(
+            error.to_string().contains("FOREIGN KEY constraint failed"),
+            "{operation}: {error}"
+        );
+        pool.with(|state| {
+            assert!(state.wb_rows.contains_key(&key));
+            assert!(members
+                .iter()
+                .all(|&id| state.scheduler.spill_durable(id, key, flight.epoch)));
+            if operation.ends_with("zero") {
+                state.db.connection().execute_batch(
+                    "DROP TRIGGER t4_fail; DROP TABLE t4_child; DROP TABLE t4_parent;",
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        if !operation.ends_with("zero") {
+            remove_node_commit_failure(&pool);
+        }
+
+        let timings = measure_meta_commits(&pool);
+        mutate().unwrap();
+        assert!(
+            meta_commits(&timings, "v6.meta.commit_full.sql") >= 1,
+            "{operation}"
+        );
+        pool.with(|state| {
+            assert!(!state.db.has_unsynced_normal());
+            assert!(state.general_busy_row(key));
+            assert!(state.scheduler.has_pending_row(key));
+            assert!(!state.quarantine_slots.contains_key(&key));
+            if operation == "partial-zero" {
+                assert!(state.wb_rows.contains_key(&key));
+                assert!(members.iter().all(|&id| state.scheduler.spill_durable(
+                    id,
+                    key,
+                    flight.epoch
+                )));
+                // The live extent still needs its spill. Reopen below drives replay.
+                assert!(state.locate(file, 1)?.is_none());
+            } else {
+                assert!(!state.wb_rows.contains_key(&key));
+                assert!(state.quarantine_rows[&key].db_synced);
+                assert!(members
+                    .iter()
+                    .filter(|&&id| id != 0)
+                    .all(|&id| { !state.scheduler.spill_durable(id, key, flight.epoch) }));
+                assert_ne!(state.allocate_wb_fresh_row(SlabKind::Large)?, key);
+                state
+                    .scheduler
+                    .complete_inflight(0, key, flight.epoch, true)?;
+                state.release_quarantine(false);
+                assert!(!state.general_busy_row(key));
+                assert!(state
+                    .free_rows_fifo
+                    .contains(&(key.slab_id, key.stripe_idx)));
+            }
+            Ok(())
+        })
+        .unwrap();
+        drop(pool);
+        let reopened = fx.open("local", None);
+        stop_cleanup_workers(&reopened);
+        assert!(reopened.missing_members().is_empty(), "{operation}");
+        reopened
+            .with(|state| {
+                assert!(!state.wb_rows.contains_key(&key));
+                assert!(!state.scheduler.has_pending_row(key));
+                Ok(())
+            })
+            .unwrap();
+        match operation {
+            "partial-zero" => {
+                let mut expected = data;
+                expected[CLUSTER_SIZE..2 * CLUSTER_SIZE].fill(0);
+                assert_eq!(read(&reopened, file), expected);
+            }
+            "full-zero" | "write-zero" => assert_eq!(read(&reopened, file), vec![0; ROW]),
+            "delete" => assert!(matches!(
+                reopened.stat_path("target"),
+                Err(PoolError::NotFound)
+            )),
+            "replace" => assert_eq!(reopened.stat_path("target").unwrap().id, source),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn t4_on_usb_partial_release_promotes_to_unsynced_row() {
+    let fx = Fixture::new();
+    let pool = fx.init();
+
+    let file = make(&pool, "target");
+    pool.write_at(file, 0, &vec![0x51; ROW]).unwrap();
+    pool.drain_all().unwrap();
+    stop_cleanup_workers(&pool);
+    let freed = address(&pool, file, 1);
+    let key = RowKey {
+        slab_id: freed.slab,
+        stripe_idx: freed.row,
+    };
+    pool.with(|state| {
+        assert!(!state.wb_rows.contains_key(&key));
+        assert!(!state.scheduler.has_pending_row(key));
+        Ok(())
+    })
+    .unwrap();
+    let timings = measure_meta_commits(&pool);
+    pool.zero_range(file, CLUSTER, 2 * CLUSTER).unwrap();
+    pool.with(|state| {
+        assert_eq!(state.quarantine_slots[&key], 1 << freed.slot);
+        assert!(state.db.has_unsynced_normal());
+        Ok(())
+    })
+    .unwrap();
+    pool.delete_path("target").unwrap();
+    assert_eq!(meta_commits(&timings, "v6.meta.commit_full.sql"), 0);
+    pool.with(|state| {
+        assert!(!state.quarantine_slots.contains_key(&key));
+        assert!(!state.quarantine_rows[&key].db_synced);
+        assert!(state.general_busy_row(key));
+        assert!(state.sync_meta_wal_and_release_quarantine()?);
+        assert!(!state.general_busy_row(key));
+        assert!(state
+            .free_rows_fifo
+            .contains(&(key.slab_id, key.stripe_idx)));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn t4_inflight_quarantine_does_not_trigger_a_placement_barrier() {
+    let fx = Fixture::new();
+    let pool = fx.init();
+    stop_cleanup_workers(&pool);
+    let file = make(&pool, "pending");
+    pool.write_at(file, 0, &vec![0x51; ROW]).unwrap();
+    let flight = pool.inner.scheduler.pop_next_submittable(0).unwrap();
+    let key = flight.key;
+    pool.with(|state| state.clear_wb_reservations()).unwrap();
+    pool.delete_path("pending").unwrap();
+    let timings = measure_meta_commits(&pool);
+    pool.with(|state| {
+        assert_eq!(state.quarantine_rows.len(), 1);
+        assert!(state.quarantine_rows[&key].intent_cleared);
+        assert!(!state.quarantine_rows[&key].db_synced);
+        assert!(state.scheduler.has_pending_row(key));
+        let eligible = state.placement_members();
+        let slab = state.slab(key.slab_id)?;
+        assert_eq!(slab.kind, SlabKind::Large);
+        assert!(slab.members.iter().all(|id| eligible.contains(id)));
+        assert!(!state.has_placeable_quarantined_row(SlabKind::Large, &eligible));
+
+        // Restrict the fixture to the pending row so placement cannot bypass
+        // the quarantine decision by finding a different reusable row.
+        state.free_rows_fifo.clear();
+        state.config.member_quota_bytes = Some(SLAB_DISK_BYTES);
+        assert!(matches!(
+            state.allocate_wb_fresh_row(SlabKind::Large),
+            Err(PoolError::OutOfSpace(_))
+        ));
+        assert!(state.db.has_unsynced_normal());
+        state
+            .scheduler
+            .complete_inflight(0, key, flight.epoch, true)?;
+        assert!(state.has_placeable_quarantined_row(SlabKind::Large, &eligible));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(meta_commits(&timings, "v6.meta.commit_full.sql"), 0);
+}
+
+#[test]
+fn t2_wt_transition_blocks_wb_admission_and_syncs_stage() {
+    let fx = Fixture::new();
+    let pool = fx.init();
+    let (blocked, limiter) = prepare_blocked_wb_write(&pool);
+    let staged = make(&pool, "staged");
+    let concurrent = make(&pool, "concurrent");
+    let ram = pool.with(|state| Ok(state.ram_cache_bytes)).unwrap();
+    pool.override_cache(None, Some(0), None).unwrap();
+    pool.write_at(staged, 0, b"before transition").unwrap();
+    pool.with(|state| {
+        assert!(state.stage.has_unsynced_normal());
+        Ok(())
+    })
+    .unwrap();
+    pool.override_cache(None, Some(ram), None).unwrap();
+
+    thread::scope(|scope| {
+        let permit = limiter.acquire(Some(WB_TEST_HUB));
+        pool.write_at(blocked, 0, &vec![0x53; ROW]).unwrap();
+        let transition =
+            scope.spawn(|| pool.override_cache(Some(CacheMode::WriteThrough), None, None));
+        wait_for_wb_test(|| {
+            pool.with(|state| Ok(state.wb_transitioning && state.wb_flush_requests > 0))
+                .unwrap()
+        });
+        assert!(!transition.is_finished());
+        pool.with(|state| {
+            assert_eq!(state.cache_mode, CacheMode::WriteBack);
+            assert!(!state.wb_enabled());
+            Ok(())
+        })
+        .unwrap();
+
+        let writer = scope.spawn(|| pool.write_at(concurrent, 0, &vec![0x62; ROW]));
+        assert!(wait_for_state(&pool, |state| {
+            state.cache_mode == CacheMode::WriteBack
+                && state.wb_transitioning
+                && (state.streams.get(concurrent).is_some()
+                    || state.stage.has_file(concurrent)
+                    || state.wb_extents.contains_key(&concurrent)
+                    || state.locate(concurrent, 0).unwrap().is_some())
+        }));
+        pool.with(|state| {
+            assert!(!state.wb_extents.contains_key(&concurrent));
+            assert!(state
+                .wb_rows
+                .values()
+                .all(|row| !row.files.contains(&concurrent)));
+            Ok(())
+        })
+        .unwrap();
+        drop(permit);
+        transition.join().unwrap().unwrap();
+        assert_eq!(writer.join().unwrap().unwrap(), ROW);
+    });
+    pool.with(|state| {
+        assert_eq!(state.cache_mode, CacheMode::WriteThrough);
+        assert!(!state.wb_transitioning);
+        assert!(!state.stage.has_unsynced_normal());
+        assert!(state.wb_rows.is_empty() && state.wb_extents.is_empty());
+        Ok(())
+    })
+    .unwrap();
+    pool.set_file_size(staged, 0).unwrap();
+    drop(pool);
+    let pool = fx.open("local", None);
+    stop_cleanup_workers(&pool);
+    assert!(read(&pool, staged).is_empty());
+    assert_eq!(read(&pool, concurrent), vec![0x62; ROW]);
+    pool.set_file_size(staged, CLUSTER).unwrap();
+    assert_eq!(read(&pool, staged), vec![0; CLUSTER_SIZE]);
+}
+
+#[test]
+fn t4_wt_transition_syncs_stage_debt_without_a_new_stage_write() {
+    let fx = Fixture::new();
+    let pool = fx.init();
+    stop_cleanup_workers(&pool);
+    pool.override_cache(Some(CacheMode::WriteBack), Some(0), None)
+        .unwrap();
+    let file = make(&pool, "stage-debt");
+    pool.write_at(file, 0, b"unsynced stage data").unwrap();
+    let timings = Arc::new(Timings::default());
+    pool.with(|state| {
+        assert!(state.stage.has_unsynced_normal());
+        assert!(state.stage.has_file(file));
+        assert!(state.wb_rows.is_empty());
+        assert!(state.streams.ids().is_empty());
+        state.stage.timings = Some(timings.clone());
+        Ok(())
+    })
+    .unwrap();
+    pool.override_cache(Some(CacheMode::WriteThrough), None, None)
+        .unwrap();
+    pool.with(|state| {
+        assert_eq!(state.cache_mode, CacheMode::WriteThrough);
+        assert!(!state.stage.has_unsynced_normal());
+        assert!(state.streams.ids().is_empty());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(meta_commits(&timings, "v6.stage.write.commit_sql"), 0);
+    assert_eq!(meta_commits(&timings, "v6.stage.wal_barrier.commit_sql"), 1);
+    assert_eq!(read(&pool, file), b"unsynced stage data");
+}

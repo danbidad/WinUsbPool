@@ -528,6 +528,37 @@ impl SlabAllocator {
         self.free_rows.retain(|key| !excluded.contains(key));
     }
 
+    /// Excludes slot masks supplied in ascending row-key order.
+    pub(crate) fn exclude_slots(&mut self, slots: impl ExactSizeIterator<Item = ((u32, u8), u128)>) {
+        let mut touched = std::collections::HashSet::new();
+        if slots.len().saturating_mul(16) >= self.free_clusters.len() {
+            let mut slots = slots.peekable();
+            for (&key, free) in self.free_clusters.iter_mut() {
+                while let Some((slot_key, mask)) = slots.next_if(|(slot_key, _)| *slot_key <= key) {
+                    if slot_key == key && mask != 0 {
+                        *free &= !mask;
+                        touched.insert(key);
+                    }
+                }
+                if slots.peek().is_none() {
+                    break;
+                }
+            }
+        } else {
+            for (key, mask) in slots {
+                if mask != 0 {
+                    if let Some(free) = self.free_clusters.get_mut(&key) {
+                        *free &= !mask;
+                        touched.insert(key);
+                    }
+                }
+            }
+        }
+        if !touched.is_empty() {
+            self.free_rows.retain(|row| !touched.contains(row));
+        }
+    }
+
     pub(crate) fn new_row_clusters(&self) -> usize {
         let free: Vec<_> = self
             .capacities

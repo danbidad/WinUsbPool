@@ -247,7 +247,7 @@ impl State {
 
     fn zero(&mut self, file: u64, start: u64, end: u64, new_size: Option<u64>) -> Result<()> {
         self.can_write()?;
-        if self.wb_enabled() && self.wb_rows.values().any(|row| row.files.contains(&file)) {
+        if !self.wb_rows.is_empty() && self.wb_rows.values().any(|row| row.files.contains(&file)) {
             self.sync_wb_locally(Some(file))?;
         }
         let size = self.require_file(file)?.size;
@@ -269,7 +269,13 @@ impl State {
             return Ok(());
         }
         self.flush_pending_usb_batch()?;
-        self.spill_stream(file)?;
+        let drop_stream = new_size.is_some()
+            && self.streams.get(file).is_some_and(|stream| {
+                stream.offset >= start && stream.offset + stream.bytes.len() as u64 <= end
+            });
+        if !drop_stream {
+            self.spill_stream(file)?;
+        }
         let mut ranges = Vec::new();
         let mut staged = Vec::new();
         if start < end {
@@ -295,6 +301,14 @@ impl State {
                 }
             }
         }
+        let mut stage_ranges = Vec::new();
+        for &(lo, hi) in &ranges {
+            if self.stage.overlaps(file, lo..hi)? {
+                stage_ranges.push((file, lo, hi, self.stage.generation()));
+            }
+        }
+        let has_staged_size = new_size.is_some() && self.stage.staged_size(file).is_some();
+        let needs_cleanup = has_staged_size || !stage_ranges.is_empty();
         let seq = self.next_tx()?;
         // The partial edge writes and any released physical slots must survive
         // together with the committed shrink or punch.
@@ -303,12 +317,11 @@ impl State {
             self.stage.set_sync_full(true)?;
             self.stage.stage_write(file, seq, &staged)?;
         }
-        let stage_gen = self.stage.generation();
         let mut masks = MaskChanges::default();
-        let mode = if ranges.is_empty() && staged.is_empty() {
-            self.foreground_sync()
-        } else {
+        let mode = if needs_cleanup || !staged.is_empty() || self.has_published_wb_file(file) {
             SyncMode::Full
+        } else {
+            self.foreground_sync()
         };
         self.commit_with_sync(mode, |tx| {
             for &(lo, hi) in &ranges {
@@ -318,75 +331,120 @@ impl State {
                     &meta_db::remove_extent_range(tx, file, lo, hi - lo)?,
                     seq,
                 )?;
-                queue_cleanup(tx, &[(file, lo, hi, stage_gen)])?;
+            }
+            if !stage_ranges.is_empty() {
+                queue_cleanup(tx, &stage_ranges)?;
             }
             if let Some(size) = new_size {
                 tx.execute(
                     "UPDATE nodes SET size=?1,modified_ns=?2 WHERE file_id=?3",
                     params![size, now_ns(), file],
                 )?;
-                queue_size_cleanup(tx, file)?;
+                if has_staged_size {
+                    queue_size_cleanup(tx, file)?;
+                }
             }
             Ok(())
         })?;
+        if drop_stream {
+            self.streams.forget(file);
+        }
         self.apply_mask_changes(masks);
+        // A durable range update can return its slots immediately. Pending
+        // member writes still keep ownership of their rows.
+        if mode == SyncMode::Full && !self.db.has_unsynced_normal() {
+            self.release_quarantine(true);
+        }
         if new_size.is_some() {
             self.nodes.get_mut().remove(file);
+        }
+        if has_staged_size {
             self.pending_size_cleanup.insert(file);
         }
-        self.has_pending_range_cleanup |= !ranges.is_empty();
-        self.has_pending_stage_cleanup |= new_size.is_some() || !ranges.is_empty();
-        self.clean_stage()
+        self.has_pending_range_cleanup |= !stage_ranges.is_empty();
+        self.has_pending_stage_cleanup |= needs_cleanup;
+        if needs_cleanup {
+            self.clean_stage()?;
+        }
+        Ok(())
     }
 
     fn deletable(&self, id: u64) -> Result<()> {
         if id == ROOT {
             return Err(PoolError::InvalidPath);
         }
-        let children = self.db.connection().query_row(
-            "SELECT EXISTS(SELECT 1 FROM nodes WHERE parent_id=?1)",
-            [id],
-            |r| r.get::<_, bool>(0),
-        )?;
+        let children = self
+            .db
+            .connection()
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM nodes WHERE parent_id=?1)")?
+            .query_row([id], |r| r.get::<_, bool>(0))?;
         if children {
             return Err(PoolError::NotEmpty);
         }
         Ok(())
     }
 
+    fn deletable_node(&self, id: u64, kind: u8) -> Result<()> {
+        if id != ROOT && kind == 0 {
+            return Ok(());
+        }
+        self.deletable(id)
+    }
+
     fn delete(&mut self, path: &str) -> Result<()> {
+        let _timer = diagnostics::time(&self.timings, "v6.delete.total", None);
         self.can_write()?;
         self.flush_pending_usb_batch()?;
-        let id = self.walk(&path_parts(path)?)?.id;
-        self.deletable(id)?;
+        let walk_check = diagnostics::time(&self.timings, "v6.delete.walk_check", None);
+        let node = self.walk_node(&path_parts(path)?)?;
+        let id = node.file_id;
+        self.deletable_node(id, node.kind)?;
+        let has_stage_clusters = self.stage.has_file(id);
+        let has_stage_size = self.stage.staged_size(id).is_some();
+        let needs_cleanup = has_stage_clusters || has_stage_size;
+        let cancel_keys = self.wb_single_file_rows(id);
+        drop(walk_check);
         let seq = self.next_tx()?;
         let stage_gen = self.stage.generation();
         let mut masks = MaskChanges::default();
-        let mode = if self.stage.has_file(id)
-            || self.stage.staged_size(id).is_some()
-            || self.db.connection().query_row(
-                "SELECT EXISTS(SELECT 1 FROM file_extents WHERE file_id=?1)",
-                [id],
-                |row| row.get::<_, bool>(0),
-            )? {
+        let mode = if needs_cleanup || self.has_published_wb_file(id) {
             SyncMode::Full
         } else {
             self.foreground_sync()
         };
+        let timings = self.timings.clone();
         self.commit_with_sync(mode, |tx| {
+            let _timer = diagnostics::time(&timings, "v6.delete.tx_body", None);
             release_runs(tx, &mut masks, &meta_db::delete_node(tx, id)?, seq)?;
-            queue_size_cleanup(tx, id)?;
-            queue_cleanup(tx, &[(id, 0, SQLITE_END, stage_gen)])
+            delete_cancelled_wb_intents(tx, &cancel_keys)?;
+            if has_stage_size {
+                queue_size_cleanup(tx, id)?;
+            }
+            if has_stage_clusters {
+                queue_cleanup(tx, &[(id, 0, SQLITE_END, stage_gen)])?;
+            }
+            Ok(())
         })?;
+        let post_apply = diagnostics::time(&self.timings, "v6.delete.post_apply", None);
         self.apply_mask_changes(masks);
-        self.cancel_wb_file(id)?;
-        self.has_pending_stage_cleanup = true;
-        self.has_pending_range_cleanup = true;
-        self.pending_size_cleanup.insert(id);
+        let cancelled = self.finish_cancel_wb_file(id, &cancel_keys);
+        if mode == SyncMode::Full && !self.db.has_unsynced_normal() {
+            self.release_quarantine(true);
+        }
+        self.has_pending_stage_cleanup |= needs_cleanup;
+        self.has_pending_range_cleanup |= has_stage_clusters;
+        if has_stage_size {
+            self.pending_size_cleanup.insert(id);
+        }
         self.nodes.get_mut().remove(id);
         self.extent_free_files.remove(&id);
         self.streams.forget(id);
-        self.clean_stage()
+        drop(post_apply);
+        cancelled?;
+        if needs_cleanup {
+            self.clean_stage()?;
+        }
+        Ok(())
     }
 
     fn rename(&mut self, old: &str, new: &str, replace: bool) -> Result<()> {
@@ -425,7 +483,11 @@ impl State {
         let seq = self.next_tx()?;
         let stage_gen = self.stage.generation();
         let mut masks = MaskChanges::default();
-        let mode = if target.is_some() {
+        let has_stage_clusters = target.is_some_and(|id| self.stage.has_file(id));
+        let has_stage_size = target.is_some_and(|id| self.stage.staged_size(id).is_some());
+        let needs_cleanup = has_stage_clusters || has_stage_size;
+        let cancel_keys = target.map_or_else(Vec::new, |id| self.wb_single_file_rows(id));
+        let mode = if needs_cleanup || target.is_some_and(|id| self.has_published_wb_file(id)) {
             SyncMode::Full
         } else {
             self.foreground_sync()
@@ -433,8 +495,13 @@ impl State {
         self.commit_with_sync(mode, |tx| {
             if let Some(id) = target {
                 release_runs(tx, &mut masks, &meta_db::delete_node(tx, id)?, seq)?;
-                queue_size_cleanup(tx, id)?;
-                queue_cleanup(tx, &[(id, 0, SQLITE_END, stage_gen)])?;
+                delete_cancelled_wb_intents(tx, &cancel_keys)?;
+                if has_stage_size {
+                    queue_size_cleanup(tx, id)?;
+                }
+                if has_stage_clusters {
+                    queue_cleanup(tx, &[(id, 0, SQLITE_END, stage_gen)])?;
+                }
             }
             tx.execute(
                 "UPDATE nodes SET parent_id=?1,name=?2,name_folded=?3 WHERE file_id=?4",
@@ -443,21 +510,43 @@ impl State {
             Ok(())
         })?;
         self.apply_mask_changes(masks);
-        if let Some(id) = target {
-            self.cancel_wb_file(id)?;
+        let cancelled = if let Some(id) = target {
+            let cancelled = self.finish_cancel_wb_file(id, &cancel_keys);
             self.nodes.get_mut().remove(id);
             self.extent_free_files.remove(&id);
-            self.has_pending_stage_cleanup = true;
-            self.has_pending_range_cleanup = true;
-            self.pending_size_cleanup.insert(id);
+            self.has_pending_stage_cleanup |= needs_cleanup;
+            self.has_pending_range_cleanup |= has_stage_clusters;
+            if has_stage_size {
+                self.pending_size_cleanup.insert(id);
+            }
             self.streams.forget(id);
+            cancelled
+        } else {
+            Ok(())
+        };
+        if mode == SyncMode::Full && !self.db.has_unsynced_normal() {
+            self.release_quarantine(true);
         }
         node.parent_id = parent;
         node.name = name.into();
         node.name_folded = name_key(name);
         self.nodes.get_mut().insert(node);
-        self.clean_stage()
+        cancelled?;
+        if needs_cleanup {
+            self.clean_stage()?;
+        }
+        Ok(())
     }
+}
+
+fn delete_cancelled_wb_intents(tx: &Transaction<'_>, keys: &[RowKey]) -> Result<()> {
+    for key in keys {
+        tx.execute(
+            "DELETE FROM write_intent_bitmap WHERE slab_id=?1 AND stripe_idx=?2",
+            params![key.slab_id, key.stripe_idx],
+        )?;
+    }
+    Ok(())
 }
 
 impl V6Pool {
@@ -477,8 +566,11 @@ impl V6Pool {
                     s.open_files.remove(&id);
                     s.writable()?;
                     if s.wb_enabled() {
-                        s.streams.close(id, Instant::now());
-                        return Ok(DrainAction::Wake);
+                        return Ok(if s.streams.close(id, Instant::now()) {
+                            DrainAction::Wake
+                        } else {
+                            DrainAction::None
+                        });
                     }
                     if let Err(error) = s.spill_stream(id) {
                         s.remember(&error);
@@ -566,8 +658,11 @@ impl V6Pool {
     }
 
     pub fn zero_range(&self, file: u64, start: u64, end: u64) -> Result<()> {
-        self.inner
-            .with_file(file, |s| s.zero(file, start, end, None))
+        self.inner.with_file(file, |s| {
+            s.zero(file, start, end, None)?;
+            self.wake_namespace_barrier(s);
+            Ok(())
+        })
     }
 
     pub fn set_file_size(&self, file: u64, size: u64) -> Result<FileEntry> {
@@ -577,6 +672,7 @@ impl V6Pool {
         self.inner.with_file(file, |s| {
             let old = s.require_file(file)?.size;
             s.zero(file, size, size.max(old), Some(size))?;
+            self.wake_namespace_barrier(s);
             s.stat_id(file)
         })
     }
@@ -640,19 +736,36 @@ impl V6Pool {
                 };
                 Ok([Some(source), target])
             },
-            |s| s.rename(old, new, replace),
+            |s| {
+                s.rename(old, new, replace)?;
+                self.wake_namespace_barrier(s);
+                Ok(())
+            },
         )
     }
 
     pub fn can_delete_path(&self, path: &str) -> Result<()> {
-        self.with(|s| s.deletable(s.walk(&path_parts(path)?)?.id))
+        self.with(|s| {
+            let node = s.walk_node(&path_parts(path)?)?;
+            s.deletable_node(node.file_id, node.kind)
+        })
     }
 
     pub fn delete_path(&self, path: &str) -> Result<()> {
         self.inner.with_paths(
             |s| Ok([Some(s.walk(&path_parts(path)?)?.id), None]),
-            |s| s.delete(path),
+            |s| {
+                s.delete(path)?;
+                self.wake_namespace_barrier(s);
+                Ok(())
+            },
         )
+    }
+
+    fn wake_namespace_barrier(&self, state: &State) {
+        if state.wb_quarantine_wait(Instant::now()).is_some() {
+            self.inner.wake_drain();
+        }
     }
 
     pub fn format_contents(&self) -> Result<()> {

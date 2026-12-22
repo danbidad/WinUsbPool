@@ -283,7 +283,11 @@ impl<B: FsBackend> FileSystemContext for UsbPoolFs<B> {
 
     fn cleanup(&self, ctx: &FileContext, file_name: Option<&U16CStr>, flags: u32) {
         let _timer = self.time(TimedCallback::Cleanup);
-        let result = if FspCleanupFlags::FspCleanupDelete.is_flagged(flags) {
+        let delete = FspCleanupFlags::FspCleanupDelete.is_flagged(flags);
+        let _del_timer = delete
+            .then(|| self.time(TimedCallback::CleanupDelete))
+            .flatten();
+        let result = if delete {
             file_name.map(|name| {
                 let name = path(name)?;
                 // Only directories can appear as ancestors in the cache.
@@ -506,6 +510,7 @@ impl<B: FsBackend> FileSystemContext for UsbPoolFs<B> {
 
     fn set_delete(&self, _ctx: &FileContext, file_name: &U16CStr, delete_file: bool) -> Result<()> {
         if delete_file {
+            let _timer = self.time(TimedCallback::SetDelete);
             self.can_delete(file_name)?;
         }
         Ok(())

@@ -193,7 +193,7 @@ fn idle_snapshot_follows_the_runtime_setting() {
             let now = Instant::now();
             s.last_activity = now - DRAIN_IDLE;
             s.backup_at = now - BACKUP_INTERVAL;
-            s.background_maintenance()?;
+            assert!(!s.background_maintenance()?);
             Ok(snapshot_generation(s))
         })
         .unwrap()
@@ -210,6 +210,34 @@ fn idle_snapshot_follows_the_runtime_setting() {
     pool.set_auto_backup_snapshot(false).unwrap();
     pool.create_file("second", 0).unwrap();
     assert_eq!(idle_maintenance(), backed_up);
+}
+
+// Contract: each idle pass reclaims one empty Small slab and requests an immediate retry.
+// After all the empty Small slabs are gone, maintenance returns to its regular cadence.
+#[test]
+fn idle_maintenance_requests_an_immediate_retry_after_each_empty_small_slab() {
+    let fx = Fixture::new();
+    let pool = fx.init();
+    pool.with(|state| {
+        let mut allocator = state.allocator()?;
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let slab = state.create_slab(&mut allocator, SlabKind::Small)?;
+            assert!(fx.bin(slab.members[0], slab.slab_id).exists());
+            ids.push(slab.slab_id);
+        }
+        state.last_activity = Instant::now() - DRAIN_IDLE;
+
+        while let Some(id) = ids.pop() {
+            assert!(state.background_maintenance()?);
+            assert!(!state.slab_cache.contains_key(&id));
+            fx.assert_removed(id);
+            assert!(ids.iter().all(|id| state.slab_cache.contains_key(id)));
+        }
+        assert!(!state.background_maintenance()?);
+        Ok(())
+    })
+    .unwrap();
 }
 
 #[test]

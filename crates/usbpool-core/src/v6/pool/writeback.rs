@@ -4,6 +4,19 @@ use super::*;
 use super::write_drain::update_size;
 use crate::v6::{degraded::RowPreparation, STRIPE_CLUSTERS};
 
+struct WbTransitionGuard<'a>(Option<&'a Inner>);
+
+impl Drop for WbTransitionGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.0 {
+            let mut guard = inner.state.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(state) = guard.as_mut() {
+                state.wb_transitioning = false;
+            }
+        }
+    }
+}
+
 struct WbFlushRequest<'a>(&'a Inner);
 
 impl Drop for WbFlushRequest<'_> {
@@ -473,7 +486,7 @@ impl State {
             for &key in &keys {
                 self.wb_reserved.remove(&key);
                 self.admitting_rows.remove(&key);
-                self.quarantine_rows.insert(key, QuarantineEntry::default());
+                self.quarantine_row(key, QuarantineEntry::default());
                 if let Err(cancel_error) = self.scheduler.cancel_row(key) {
                     self.remember(&cancel_error);
                 }
@@ -621,6 +634,7 @@ impl State {
         self.wb_rows
             .keys()
             .chain(self.quarantine_rows.keys())
+            .chain(self.quarantine_slots.keys())
             .chain(&self.admitting_rows)
             .any(|key| key.slab_id == slab_id)
     }
@@ -641,33 +655,91 @@ impl State {
     }
 
     pub(crate) fn checkpoint_released_rows(&mut self) -> Result<()> {
-        if !self.quarantine_rows.is_empty() {
+        if self.has_quarantine() || self.db.has_unsynced_normal() {
             self.db.flush_durable()?;
             self.release_quarantine(true);
         }
         Ok(())
     }
 
+    pub(super) fn has_quarantine(&self) -> bool {
+        !self.quarantine_rows.is_empty() || !self.quarantine_slots.is_empty()
+    }
+
+    pub(super) fn quarantine_row(&mut self, key: RowKey, entry: QuarantineEntry) {
+        if self.quarantine_rows.insert(key, entry).is_none() {
+            self.quarantine_fifo.push_back(key);
+        }
+    }
+
+    pub(super) fn sync_meta_wal_and_release_quarantine(&mut self) -> Result<bool> {
+        if self.db.has_unsynced_normal() {
+            let seq = self.alloc_seq()?;
+            self.db.ensure_wal_synced(seq)?;
+            self.tx_seq = seq;
+        } else if !self.has_quarantine() {
+            return Ok(false);
+        }
+        self.release_quarantine(true);
+        Ok(true)
+    }
+
     pub(super) fn release_quarantine(&mut self, synced: bool) {
-        let before = self.quarantine_rows.len();
+        let slots_cleared = synced && !self.quarantine_slots.is_empty();
+        if slots_cleared {
+            self.quarantine_slots.clear();
+        }
+        let mut released = HashSet::new();
         self.quarantine_rows.retain(|key, entry| {
             entry.db_synced |= synced;
             if entry.intent_cleared && entry.db_synced && !self.scheduler.has_pending_row(*key) {
-                let row = (key.slab_id, key.stripe_idx);
-                if !self.free_rows_fifo.contains(&row) {
-                    self.free_rows_fifo.push_back(row);
-                }
+                released.insert(*key);
                 false
             } else {
                 true
             }
         });
-        if self.quarantine_rows.len() != before {
+        if !released.is_empty() {
+            let existing: HashSet<_> = self.free_rows_fifo.iter().copied().collect();
+            // The WAL barrier can release several delete transactions at once.
+            self.quarantine_fifo.retain(|key| {
+                if !released.contains(key) {
+                    return true;
+                }
+                let row = (key.slab_id, key.stripe_idx);
+                if !existing.contains(&row) {
+                    self.free_rows_fifo.push_back(row);
+                }
+                false
+            });
+        }
+        if slots_cleared || !released.is_empty() {
+            self.invalidate_capacity();
             self.scheduler.wb_wake.notify();
         }
     }
 
-    pub(super) fn cancel_wb_file(&mut self, file: u64) -> Result<()> {
+    /// Published rows can still need their spill for recovery until USB writes finish.
+    pub(super) fn has_published_wb_file(&self, file: u64) -> bool {
+        self.wb_rows
+            .values()
+            .any(|row| row.prepared.is_none() && row.files.contains(&file))
+    }
+
+    pub(super) fn wb_single_file_rows(&self, file: u64) -> Vec<RowKey> {
+        self.wb_rows
+            .iter()
+            .filter_map(|(&key, row)| {
+                (row.files.len() == 1 && row.files.contains(&file)).then_some(key)
+            })
+            .collect()
+    }
+
+    pub(super) fn finish_cancel_wb_file(
+        &mut self,
+        file: u64,
+        cancelled_keys: &[RowKey],
+    ) -> Result<()> {
         self.wb_sealed_tails.remove(&file);
         let mut changed = self.wb_extents.remove(&file).is_some();
         for row in self.wb_rows.values_mut() {
@@ -678,38 +750,27 @@ impl State {
                 }
             }
         }
-        let keys: Vec<_> = self
-            .wb_rows
-            .iter()
-            .filter_map(|(&key, row)| row.files.contains(&file).then_some(key))
-            .collect();
-        if keys.is_empty() {
-            if changed {
-                self.scheduler.wb_wake.notify();
+        let mut failure = None;
+        for &key in cancelled_keys {
+            if self.wb_rows.remove(&key).is_none() {
+                continue;
             }
-            return Ok(());
-        }
-        self.commit(|tx| {
-            for key in &keys {
-                tx.execute(
-                    "DELETE FROM write_intent_bitmap WHERE slab_id=?1 AND stripe_idx=?2",
-                    params![key.slab_id, key.stripe_idx],
-                )?;
-            }
-            Ok(())
-        })?;
-        for key in keys {
-            self.wb_rows.remove(&key);
-            self.quarantine_rows.insert(
+            self.quarantine_row(
                 key,
                 QuarantineEntry {
                     intent_cleared: true,
                     db_synced: false,
                 },
             );
-            self.scheduler.cancel_row(key)?;
+            changed = true;
+            if let Err(error) = self.scheduler.cancel_row(key) {
+                failure.get_or_insert(error);
+            }
         }
-        Ok(())
+        if changed {
+            self.scheduler.wb_wake.notify();
+        }
+        failure.map_or(Ok(()), Err)
     }
 
     pub(super) fn sync_wb_locally(&mut self, file: Option<u64>) -> Result<()> {
@@ -797,11 +858,7 @@ impl State {
             self.db.flush_durable()?;
             self.release_quarantine(true);
         } else if self.db.has_unsynced_normal() {
-            let seq = self.alloc_seq()?;
-            if self.db.ensure_wal_synced(seq)? {
-                self.tx_seq = seq;
-                self.release_quarantine(true);
-            }
+            self.sync_meta_wal_and_release_quarantine()?;
         }
         Ok(())
     }
@@ -957,6 +1014,19 @@ impl State {
         self.cache_mode == CacheMode::WriteBack
             && self.config.max_cache_bytes != 0
             && !self.read_only
+            && !self.wb_transitioning
+    }
+
+    pub(super) fn wb_quarantine_wait(&self, now: Instant) -> Option<Duration> {
+        // After the barrier, rows still owned by USB writes are released by
+        // the scheduler's completion path.
+        (self.cache_mode == CacheMode::WriteBack
+            && !self.read_only
+            && !self.wb_transitioning
+            && (self.db.has_unsynced_normal()
+                || !self.quarantine_slots.is_empty()
+                || self.quarantine_rows.values().any(|row| !row.db_synced)))
+        .then(|| (self.last_activity + WB_SMALL_DEADLINE).saturating_duration_since(now))
     }
 
     pub(super) fn wb_ram_used(&self) -> u64 {
@@ -1055,7 +1125,17 @@ impl State {
             return Ok(());
         }
 
-        let key = self.allocate_wb_fresh_row(SlabKind::Small)?;
+        let key = match self.allocate_wb_fresh_row(SlabKind::Small) {
+            Ok(key) => key,
+            Err(PoolError::OutOfSpace(_)) => {
+                if !self.quarantine_slots.is_empty() {
+                    self.sync_meta_wal_and_release_quarantine()?;
+                }
+                let file = self.streams.closed_files().next().unwrap();
+                return self.spill_stream(file);
+            }
+            Err(error) => return Err(error),
+        };
         let slab = self.slab(key.slab_id)?;
         let width = slab.row_clusters(self.config.raid_mode);
         let copies = if layout(self.config.raid_mode, slab.kind) == SlabLayout::Mirror2 {
@@ -1196,21 +1276,7 @@ impl V6Pool {
         ram_bytes: Option<u64>,
         max_bytes: Option<u64>,
     ) -> Result<()> {
-        if mode == Some(CacheMode::WriteThrough) {
-            self.inner.wait_wb_usb()?;
-        }
-        self.with(|s| {
-            if let Some(mode) = mode {
-                if mode == CacheMode::WriteThrough {
-                    s.clear_wb_reservations()?;
-                }
-                s.stage.set_sync_full(mode == CacheMode::WriteThrough)?;
-                if mode == CacheMode::WriteThrough {
-                    s.db.set_sync_mode(SyncMode::Full)?;
-                }
-                s.cache_mode = mode;
-                s.invalidate_capacity();
-            }
+        let apply_budgets = |s: &mut State| {
             if let Some(bytes) = ram_bytes {
                 s.ram_cache_bytes = bytes;
             }
@@ -1220,6 +1286,50 @@ impl V6Pool {
             }
             s.scheduler
                 .set_budgets(s.ram_cache_bytes, s.config.max_cache_bytes);
+        };
+        let _drain = mode.map(|_| self.inner.lock_drain("override_cache"));
+        if mode == Some(CacheMode::WriteThrough) {
+            self.with(|s| {
+                s.wb_transitioning = true;
+                Ok(())
+            })?;
+            let mut transition = WbTransitionGuard(Some(&self.inner));
+            loop {
+                let done = self.with(|s| {
+                    for id in s.streams.ids() {
+                        s.stage_stream_tail(id, false, SyncMode::Full)?;
+                        s.streams.forget(id);
+                    }
+                    if !s.wb_rows.is_empty()
+                        || s.quarantine_rows.keys().any(|&key| s.scheduler.has_pending_row(key))
+                    {
+                        return Ok(false);
+                    }
+                    s.clear_wb_reservations()?;
+                    s.sync_meta_wal_and_release_quarantine()?;
+                    s.stage.ensure_wal_synced()?;
+                    s.stage.set_sync_full(true)?;
+                    s.db.set_sync_mode(SyncMode::Full)?;
+                    s.cache_mode = CacheMode::WriteThrough;
+                    s.wb_transitioning = false;
+                    s.invalidate_capacity();
+                    apply_budgets(s);
+                    Ok(true)
+                })?;
+                if done {
+                    transition.0 = None;
+                    return Ok(());
+                }
+                self.inner.wait_wb_usb()?;
+            }
+        }
+        self.with(|s| {
+            if let Some(CacheMode::WriteBack) = mode {
+                s.stage.set_sync_full(false)?;
+                s.cache_mode = CacheMode::WriteBack;
+                s.invalidate_capacity();
+            }
+            apply_budgets(s);
             Ok(())
         })
     }

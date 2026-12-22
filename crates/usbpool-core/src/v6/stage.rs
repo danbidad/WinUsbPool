@@ -297,8 +297,12 @@ impl StageStore {
         Ok(())
     }
 
+    pub(crate) fn has_unsynced_normal(&self) -> bool {
+        self.has_unsynced_normal
+    }
+
     pub(crate) fn ensure_wal_synced(&mut self) -> Result<()> {
-        if self.has_unsynced_normal {
+        if self.has_unsynced_normal() {
             self.set_sync_full(true)?;
             self.run_tx("v6.stage.wal_barrier.commit_sql", |tx, _| {
                 if tx.execute(

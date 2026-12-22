@@ -169,6 +169,8 @@ impl MetaDb {
         }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(None, "cache_size", -16384)?;
+        conn.pragma_update(None, "wal_autocheckpoint", 8192)?;
         Ok(Self {
             conn,
             path,
@@ -496,8 +498,10 @@ fn read_node(r: &rusqlite::Row<'_>) -> rusqlite::Result<Node> {
 /// Returns detached extents for the caller to release after the FULL commit.
 pub fn delete_node(tx: &Transaction<'_>, file_id: u64) -> Result<Vec<ExtentRun>> {
     let runs = extents(tx, file_id)?;
-    tx.execute("DELETE FROM file_extents WHERE file_id=?1", [file_id])?;
-    tx.execute("DELETE FROM nodes WHERE file_id=?1", [file_id])?;
+    tx.prepare_cached("DELETE FROM file_extents WHERE file_id=?1")?
+        .execute([file_id])?;
+    tx.prepare_cached("DELETE FROM nodes WHERE file_id=?1")?
+        .execute([file_id])?;
     Ok(runs)
 }
 
@@ -533,8 +537,8 @@ impl ExtentRun {
 }
 
 pub fn extents(conn: &Connection, file_id: u64) -> Result<Vec<ExtentRun>> {
-    let mut stmt =
-        conn.prepare("SELECT * FROM file_extents WHERE file_id=?1 ORDER BY logical_cluster")?;
+    let mut stmt = conn
+        .prepare_cached("SELECT * FROM file_extents WHERE file_id=?1 ORDER BY logical_cluster")?;
     let rows = stmt.query_map([file_id], |r| {
         Ok(ExtentRun {
             file_id: r.get(0)?,
@@ -660,28 +664,31 @@ pub fn set_stripe_mask(
     mask: u128,
 ) -> Result<()> {
     validate_stripe(stripe_idx)?;
-    tx.execute("INSERT INTO stripe_alloc VALUES (?1,?2,?3,?4)
-        ON CONFLICT(slab_id,stripe_idx) DO UPDATE SET used_mask=excluded.used_mask,live_clusters=excluded.live_clusters",
-        params![slab_id,stripe_idx,mask.to_le_bytes(),mask.count_ones()])?;
+    tx.prepare_cached(
+        "INSERT INTO stripe_alloc VALUES (?1,?2,?3,?4)
+         ON CONFLICT(slab_id,stripe_idx) DO UPDATE SET used_mask=excluded.used_mask,live_clusters=excluded.live_clusters",
+    )?
+    .execute(params![
+        slab_id,
+        stripe_idx,
+        mask.to_le_bytes(),
+        mask.count_ones()
+    ])?;
     Ok(())
 }
 
 pub fn stripe_mask(conn: &Connection, slab_id: u32, stripe_idx: u8) -> Result<Option<u128>> {
     validate_stripe(stripe_idx)?;
-    let bytes: Option<Vec<u8>> = conn
-        .query_row(
-            "SELECT used_mask FROM stripe_alloc WHERE slab_id=?1 AND stripe_idx=?2",
-            params![slab_id, stripe_idx],
-            |r| r.get(0),
-        )
-        .optional()?;
-    bytes
-        .map(|b| {
-            b.try_into()
-                .map(u128::from_le_bytes)
-                .map_err(|_| invalid("invalid stripe bitmap length"))
-        })
-        .transpose()
+    let mut stmt = conn
+        .prepare_cached("SELECT used_mask FROM stripe_alloc WHERE slab_id=?1 AND stripe_idx=?2")?;
+    let bytes: Option<[u8; 16]> = stmt
+        .query_row(params![slab_id, stripe_idx], |r| r.get(0))
+        .optional()
+        .map_err(|error| match error {
+            rusqlite::Error::FromSqlConversionFailure(..) => invalid("invalid stripe bitmap length"),
+            error => error.into(),
+        })?;
+    Ok(bytes.map(u128::from_le_bytes))
 }
 
 pub fn set_write_intent(

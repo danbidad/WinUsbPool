@@ -368,3 +368,46 @@ fn mirror_crash_child() {
     }
     panic!("crash point was not reached: {point}");
 }
+
+fn measure_meta_commits(pool: &V6Pool) -> Arc<Timings> {
+    let timings = Arc::new(Timings::default());
+    pool.with(|state| {
+        state.db.timings = Some(timings.clone());
+        Ok(())
+    })
+    .unwrap();
+    timings
+}
+
+fn meta_commits(timings: &Timings, operation: &str) -> u64 {
+    timings
+        .snapshot()
+        .iter()
+        .filter(|row| row.operation == operation)
+        .map(|row| row.count)
+        .sum()
+}
+
+fn inject_node_commit_failure(pool: &V6Pool, event: &str) {
+    pool.with(|state| {
+        state.db.connection().execute_batch(&format!(
+            "CREATE TEMP TABLE t2_parent(id INTEGER PRIMARY KEY);
+             CREATE TEMP TABLE t2_child(id INTEGER REFERENCES t2_parent
+                 DEFERRABLE INITIALLY DEFERRED);
+             CREATE TEMP TRIGGER t2_fail_commit AFTER {event} ON main.nodes
+             BEGIN INSERT INTO t2_child VALUES (1); END;"
+        ))?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn remove_node_commit_failure(pool: &V6Pool) {
+    pool.with(|state| {
+        state.db.connection().execute_batch(
+            "DROP TRIGGER t2_fail_commit; DROP TABLE t2_child; DROP TABLE t2_parent;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}

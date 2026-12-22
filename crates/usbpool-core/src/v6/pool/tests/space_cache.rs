@@ -173,3 +173,293 @@ fn space_cache_intents_distinguish_reserved_and_live_rows() {
     .unwrap();
     assert_eq!(pool.stats_nonblocking().unwrap().dirty_write_intent_rows, 1);
 }
+
+fn t2_seed_small(pool: &V6Pool, clusters: usize) -> (u64, Address) {
+    let file = make(pool, "seed");
+    pool.with(|state| {
+        let seq = state.next_tx()?;
+        let data = (0..clusters)
+            .map(|i| (i as u64, vec![0x41; CLUSTER_SIZE]))
+            .collect::<Vec<_>>();
+        state.stage.stage_write_with_size_and_clear(
+            file,
+            seq,
+            &data,
+            clusters as u64 * CLUSTER,
+            None,
+            &[],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    pool.drain_all().unwrap();
+    pool.with(|state| {
+        state.clear_wb_reservations()?;
+        assert!(state.wb_rows.is_empty());
+        Ok(())
+    })
+    .unwrap();
+    (file, address(pool, file, 0))
+}
+
+// Saturate the other rows synthetically so the regression exercises a single
+// partially occupied row without writing a full slab of fixture data.
+fn t2_limit_small_slots(pool: &V6Pool, addr: Address, live: u128) {
+    pool.with(|state| {
+        let width = state.slab(addr.slab)?.row_clusters(state.config.raid_mode);
+        let full = u128::MAX >> (128 - width);
+        state.commit(|tx| {
+            for row in 0..SLAB_STRIPES as u8 {
+                meta_db::set_stripe_mask(
+                    tx,
+                    addr.slab,
+                    row,
+                    if row == addr.row { live } else { full },
+                )?;
+            }
+            tx.execute("DELETE FROM free_rows WHERE slab_id=?1", [addr.slab])?;
+            Ok(())
+        })?;
+        state.reload_allocation_cache()
+    })
+    .unwrap();
+}
+
+#[test]
+fn t2_partial_slot_reuse_requires_full_barrier() {
+    let fx = Fixture::new();
+    let pool = fx.init();
+    stop_cleanup_workers(&pool);
+    let (file, first) = t2_seed_small(&pool, 2);
+    let freed = address(&pool, file, 1);
+    assert_eq!((first.slab, first.row), (freed.slab, freed.row));
+    let key = RowKey {
+        slab_id: freed.slab,
+        stripe_idx: freed.row,
+    };
+    pool.set_file_size(file, CLUSTER).unwrap();
+    pool.with(|state| {
+        let bit = 1 << freed.slot;
+        assert_eq!(state.quarantine_slots[&key], bit);
+        assert!(state.db.has_unsynced_normal());
+        let mut before = state.allocator()?;
+        while let Ok(slot) = before.allocate_clusters(SlabKind::Small, 1) {
+            assert!(
+                slot.slab_id != freed.slab
+                    || slot.stripe_idx != freed.row
+                    || slot.cluster_mask != bit
+            );
+        }
+        assert!(state.sync_meta_wal_and_release_quarantine()?);
+        assert!(state.quarantine_slots.is_empty());
+        let after = state.allocator()?.allocate_clusters(SlabKind::Small, 1)?;
+        assert_eq!(
+            (after.slab_id, after.stripe_idx, after.cluster_mask),
+            (freed.slab, freed.row, bit)
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn t2_drain_replans_partial_allocation_and_adds_small_slab_without_aliases() {
+    let fx = Fixture::new();
+    let pool = fx.init();
+    stop_cleanup_workers(&pool);
+    let (seed, first) = t2_seed_small(&pool, 2);
+    let freed = address(&pool, seed, 1);
+    let full = pool
+        .with(|s| Ok((1u128 << s.slab(first.slab)?.row_clusters(s.config.raid_mode)) - 1))
+        .unwrap();
+    let free = full.trailing_ones() - 1;
+    assert_ne!(free, freed.slot as u32);
+    t2_limit_small_slots(&pool, first, full & !(1 << free));
+    pool.set_file_size(seed, CLUSTER).unwrap();
+    let file = make(&pool, "batch");
+    pool.with(|state| {
+        let mut initial = state.allocator()?;
+        assert_eq!(
+            initial.allocate_clusters(SlabKind::Small, 1)?.cluster_mask,
+            1 << free
+        );
+        assert!(matches!(
+            initial.allocate_clusters(SlabKind::Small, 1),
+            Err(PoolError::OutOfSpace(_))
+        ));
+        // Make the first new-slab attempt refresh disk capacity after two
+        // slots have already been consumed in the pass-1 allocator.
+        let (sampled, available) = state.disk_free_cache.as_mut().unwrap();
+        *sampled = Instant::now();
+        available.values_mut().for_each(|bytes| *bytes = 0);
+        assert!(matches!(
+            state.allocator()?.allocate_slab(u32::MAX, SlabKind::Small),
+            Err(PoolError::OutOfSpace(_))
+        ));
+        assert!(state.has_quarantine());
+        let seq = state.next_tx()?;
+        state.stage.stage_write_with_size_and_clear(
+            file,
+            seq,
+            &(0..3)
+                .map(|i| (i, vec![0x60 + i as u8; CLUSTER_SIZE]))
+                .collect::<Vec<_>>(),
+            3 * CLUSTER,
+            None,
+            &[],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    {
+        // The public drain_all synchronizes before planning. Enter through
+        // the locked drain used by the background worker to exercise pass 0.
+        let _drain = pool.inner.lock_drain("t2_partial_replan");
+        pool.inner.drain_locked(None, "t2_partial_replan").unwrap();
+    }
+    pool.with(|state| {
+        assert!(state
+            .disk_free_cache
+            .as_ref()
+            .unwrap()
+            .1
+            .values()
+            .all(|&bytes| bytes > 0));
+        Ok(())
+    })
+    .unwrap();
+    let positions: BTreeSet<_> = (0..3)
+        .map(|i| {
+            let addr = address(&pool, file, i);
+            (addr.slab, addr.row, addr.slot)
+        })
+        .collect();
+    assert_eq!(positions.len(), 3);
+    assert!(!positions.contains(&(first.slab, first.row, first.slot)));
+    assert!(positions.contains(&(freed.slab, freed.row, freed.slot)));
+    assert!(positions.contains(&(first.slab, first.row, free as u8)));
+    assert_eq!(
+        positions
+            .iter()
+            .map(|addr| addr.0)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        2
+    );
+    assert_eq!(
+        read(&pool, file),
+        (0..3)
+            .flat_map(|i| vec![0x60 + i; CLUSTER_SIZE])
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn t2_large_slab_retry_redebits_candidate_before_checking_small_promises() {
+    for fits_after_retry in [true, false] {
+        let fx = Fixture::new();
+        let pool = fx.init();
+        stop_cleanup_workers(&pool);
+        let (file, first) = t2_seed_small(&pool, 2);
+        let freed = address(&pool, file, 1);
+        let full = pool
+            .with(|s| Ok((1u128 << s.slab(first.slab)?.row_clusters(s.config.raid_mode)) - 1))
+            .unwrap();
+        t2_limit_small_slots(&pool, first, full);
+        pool.set_file_size(file, CLUSTER).unwrap();
+        pool.with(|state| {
+            let mut probe = state.allocator()?;
+            let before = probe.small_writable_bytes();
+            probe.allocate_slab(u32::MAX, SlabKind::Large)?;
+            let after = probe.small_writable_bytes();
+            assert!(before > after);
+            let pending = after
+                + if fits_after_retry {
+                    CLUSTER
+                } else {
+                    2 * CLUSTER
+                };
+            assert!(pending <= before);
+            Ok(pending)
+        })
+        .and_then(|pending| {
+            let _hold = pool.reserve_write_space(None, None, pending)?;
+            pool.with(|state| {
+                assert_eq!(
+                    state.quarantine_slots.values().copied().sum::<u128>(),
+                    1 << freed.slot
+                );
+                let mut allocator = state.allocator()?;
+                let result = state.begin_create_slab(&mut allocator, SlabKind::Large);
+                assert!(state.quarantine_slots.is_empty());
+                if fits_after_retry {
+                    let (_, slab) = result?;
+                    state.finish_creating(&slab, false)?;
+                } else {
+                    assert!(matches!(result, Err(PoolError::OutOfSpace(message))
+                        if message.contains("space promised to small writes")));
+                }
+                Ok(())
+            })
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn t2_small_assembly_falls_back_with_only_partial_slots() {
+    for quarantined in [true, false] {
+        let fx = Fixture::new();
+        let pool = fx.init();
+        stop_cleanup_workers(&pool);
+        let (file, first) = t2_seed_small(&pool, 2);
+        let freed = address(&pool, file, 1);
+        let full = pool
+            .with(|s| Ok((1u128 << s.slab(first.slab)?.row_clusters(s.config.raid_mode)) - 1))
+            .unwrap();
+        // Leave one already-reusable partial slot so the foreground write can
+        // pass admission without consuming the quarantine barrier.
+        let open_slot = full.trailing_ones() - 1;
+        t2_limit_small_slots(&pool, first, full & !(1 << open_slot));
+        pool.with(|state| {
+            state.config.member_quota_bytes = Some(SLAB_DISK_BYTES);
+            state.invalidate_capacity();
+            Ok(())
+        })
+        .unwrap();
+        pool.set_file_size(file, CLUSTER).unwrap();
+        if !quarantined {
+            pool.with(|state| state.sync_meta_wal_and_release_quarantine())
+                .unwrap();
+        }
+        let tail = make(&pool, "tail");
+        pool.note_file_opened(tail);
+        pool.write_at(tail, 0, &[0x51; CLUSTER_SIZE]).unwrap();
+        pool.note_file_closed(tail);
+        pool.with(|state| {
+            assert!(state.free_rows_fifo.is_empty());
+            assert_eq!(
+                state.quarantine_slots.values().copied().sum::<u128>(),
+                if quarantined { 1 << freed.slot } else { 0 }
+            );
+            assert!(matches!(
+                state.allocator()?.allocate_slab(u32::MAX, SlabKind::Small),
+                Err(PoolError::OutOfSpace(_))
+            ));
+            assert!(state.streams.get(tail).is_some());
+            state.assemble_wb_small_row()?;
+            assert!(state.streams.get(tail).is_none());
+            assert!(state.stage.contains_cluster(tail, 0));
+            assert!(state.quarantine_slots.is_empty());
+            Ok(())
+        })
+        .unwrap();
+        pool.drain_all().unwrap();
+        let reused = address(&pool, tail, 0);
+        assert_eq!(
+            (reused.slab, reused.row, reused.slot),
+            (freed.slab, freed.row, freed.slot)
+        );
+        assert_eq!(read(&pool, tail), vec![0x51; CLUSTER_SIZE]);
+    }
+}

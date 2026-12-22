@@ -103,6 +103,9 @@ impl Inner {
     pub(super) fn background_drain(&self) -> Result<()> {
         self.with(|state| {
             state.writable()?;
+            if state.wb_quarantine_wait(Instant::now()) == Some(Duration::ZERO) {
+                state.sync_meta_wal_and_release_quarantine()?;
+            }
             for _ in 0..WB_ADMISSION_ROWS {
                 if state.wb_small_wait(Instant::now()) != Some(Duration::ZERO) {
                     break;
@@ -727,6 +730,14 @@ impl State {
             })
             .collect::<rusqlite::Result<_>>()?
         };
+        if self.db.has_unsynced_normal() {
+            for &(file, start, end, _) in &ranges {
+                if self.stage.overlaps(file, start..end)? {
+                    self.sync_meta_wal_and_release_quarantine()?;
+                    break;
+                }
+            }
+        }
         if let Err(error) = self.stage.remove_ranges(&ranges) {
             self.pending = true;
             return Err(error);
@@ -745,6 +756,7 @@ impl State {
         self.clean_stage_ranges()?;
         if !self.pending_size_cleanup.is_empty() {
             let sizes: Vec<_> = self.pending_size_cleanup.iter().copied().collect();
+            self.sync_before_stage_size_cleanup(&sizes)?;
             let mut timer = diagnostics::time(&self.timings, "v6.stage.size_cleanup.execute", None);
             if let Some(timer) = &mut timer {
                 timer.batch.files = sizes.len() as u64;
@@ -754,6 +766,15 @@ impl State {
                 .append(&mut self.pending_size_cleanup);
         }
         self.has_pending_stage_cleanup = false;
+        Ok(())
+    }
+
+    fn sync_before_stage_size_cleanup(&mut self, sizes: &[u64]) -> Result<()> {
+        if self.db.has_unsynced_normal()
+            && sizes.iter().any(|&id| self.stage.staged_size(id).is_some())
+        {
+            self.sync_meta_wal_and_release_quarantine()?;
+        }
         Ok(())
     }
 
@@ -1316,7 +1337,7 @@ impl State {
         rows: Vec<(u32, u8, RedoKind, Vec<RedoMemberWrite>, Publish)>,
     ) -> Result<()> {
         let _timer = diagnostics::time(&self.timings, "v6.write.full_rows", None);
-        if self.cache_mode == CacheMode::WriteBack && self.config.max_cache_bytes != 0 {
+        if self.wb_enabled() {
             return self.queue_wb_rows(rows);
         }
         let rows = self.prepare_records(rows)?;
@@ -1530,6 +1551,7 @@ impl State {
         offset: u64,
         data: &[u8],
         touch_mtime: bool,
+        wake_quarantine: &mut bool,
     ) -> Result<()> {
         self.stage_bytes_with_sync(
             file,
@@ -1537,6 +1559,7 @@ impl State {
             data,
             touch_mtime.then(now_ns),
             self.foreground_sync(),
+            Some(wake_quarantine),
         )
     }
 
@@ -1547,6 +1570,7 @@ impl State {
         data: &[u8],
         modified: Option<i64>,
         mode: SyncMode,
+        wake_quarantine: Option<&mut bool>,
     ) -> Result<()> {
         let _timer = diagnostics::time(&self.timings, "v6.write.stage", None);
         let mut write = Vec::new();
@@ -1592,6 +1616,7 @@ impl State {
             } else {
                 Vec::new()
             };
+            self.sync_before_stage_size_cleanup(&clear_files)?;
             self.stage.stage_write_with_size_and_clear(
                 file,
                 seq,
@@ -1608,29 +1633,58 @@ impl State {
                 self.has_pending_range_cleanup || !self.pending_size_cleanup.is_empty();
             return Ok(());
         }
+        let has_staged_size = self.stage.staged_size(file).is_some();
         let (staged_size, staged_mtime) = if self.pending_size_cleanup.contains(&file) {
             (0, None)
         } else {
             self.stage.staged_size(file).unwrap_or_default()
         };
         let stage_gen = self.stage.generation();
+        let mut stage_zero = Vec::new();
+        for &(first, last) in &zero {
+            if self.stage.overlaps(file, first..last)? {
+                stage_zero.push((file, first, last, stage_gen));
+            }
+        }
+        let needs_cleanup = has_staged_size || !stage_zero.is_empty();
+        let zero_mode = if needs_cleanup || self.has_published_wb_file(file) {
+            SyncMode::Full
+        } else {
+            mode
+        };
         let mut masks = MaskChanges::default();
-        self.commit(|tx| {
+        self.commit_with_sync(zero_mode, |tx| {
             for &(first, last) in &zero {
                 let detached = meta_db::remove_extent_range(tx, file, first, last - first)?;
                 release_runs(tx, &mut masks, &detached, seq)?;
-                queue_cleanup(tx, &[(file, first, last, stage_gen)])?;
+            }
+            if !stage_zero.is_empty() {
+                queue_cleanup(tx, &stage_zero)?;
             }
             update_size(tx, file, end.max(staged_size), modified.or(staged_mtime))?;
-            queue_size_cleanup(tx, file)?;
+            if has_staged_size {
+                queue_size_cleanup(tx, file)?;
+            }
             Ok(())
         })?;
         self.nodes.get_mut().remove(file);
+        if zero_mode == SyncMode::Normal && self.cache_mode == CacheMode::WriteBack {
+            if let Some(wake) = wake_quarantine {
+                *wake |= masks.0.iter().any(|(_, old, new)| old & !new != 0);
+            }
+        }
         self.apply_mask_changes(masks);
-        self.has_pending_range_cleanup = true;
-        self.has_pending_stage_cleanup = true;
-        self.pending_size_cleanup.insert(file);
-        self.clean_stage()?;
+        if zero_mode == SyncMode::Full && !self.db.has_unsynced_normal() {
+            self.release_quarantine(true);
+        }
+        self.has_pending_range_cleanup |= !stage_zero.is_empty();
+        self.has_pending_stage_cleanup |= needs_cleanup;
+        if has_staged_size {
+            self.pending_size_cleanup.insert(file);
+        }
+        if needs_cleanup {
+            self.clean_stage()?;
+        }
         if !write.is_empty() {
             self.flush_range_cleanup(Some(file), mode)?;
             self.stage.set_sync_full(mode == SyncMode::Full)?;
@@ -1651,7 +1705,7 @@ impl State {
                 let data = stream.bytes[(start - stream.offset) as usize..].to_vec();
                 let end = stream.offset + stream.bytes.len() as u64;
                 let modified = stream.last_write_ns;
-                self.stage_bytes_with_sync(file, start, &data, Some(modified), mode)?;
+                self.stage_bytes_with_sync(file, start, &data, Some(modified), mode, None)?;
                 self.streams.mark_staged(file, end);
             }
         }
@@ -1748,7 +1802,7 @@ impl State {
         }
         let eligible = self.placement_members();
         while self.streams.active(file) && !self.row_write_pressure() {
-            let wb = self.cache_mode == CacheMode::WriteBack && self.config.max_cache_bytes != 0;
+            let wb = self.wb_enabled();
             let room = if wb {
                 WB_ADMISSION_ROWS
             } else {
@@ -1767,9 +1821,8 @@ impl State {
                     if !rows.is_empty() {
                         break;
                     }
-                    if self.free_rows_fifo.is_empty() && !self.quarantine_rows.is_empty() {
-                        self.db.flush_durable()?;
-                        self.release_quarantine(true);
+                    if self.has_placeable_quarantined_row(SlabKind::Large, &eligible) {
+                        self.sync_meta_wal_and_release_quarantine()?;
                         if self.free_large_rows(&eligible).next().is_some() {
                             continue;
                         }
@@ -1835,7 +1888,7 @@ impl State {
                     previous
                         .publish
                         .clear_range(range.0, range.1, range.2, stage_gen);
-                } else {
+                } else if self.stage.overlaps(file, range.1..range.2)? {
                     self.commit(|tx| {
                         update_size(tx, file, size, modified)?;
                         queue_cleanup(tx, &[(range.0, range.1, range.2, stage_gen)])
@@ -1844,6 +1897,9 @@ impl State {
                     self.has_pending_stage_cleanup = true;
                     self.has_pending_range_cleanup = true;
                     self.clean_stage()?;
+                } else {
+                    self.commit_foreground(|tx| update_size(tx, file, size, modified))?;
+                    self.nodes.get_mut().remove(file);
                 }
             } else {
                 self.commit_full_rows(rows)?;
@@ -1891,7 +1947,7 @@ impl State {
 
         // The caller holds the state lock through selection, S admission and publication.
         // Rows skipped at backpressure and plans rejected by S admission stay in the FIFO.
-        let wb = self.cache_mode == CacheMode::WriteBack && self.config.max_cache_bytes != 0;
+        let wb = self.wb_enabled();
         let room = if wb {
             WB_ADMISSION_ROWS
         } else {
@@ -1987,7 +2043,13 @@ impl State {
         Ok(Some(consumed.saturating_sub(prefix.len())))
     }
 
-    pub(super) fn write(&mut self, file: u64, offset: u64, data: &[u8]) -> Result<WriteStep> {
+    fn write(
+        &mut self,
+        file: u64,
+        offset: u64,
+        data: &[u8],
+        wake_quarantine: &mut bool,
+    ) -> Result<WriteStep> {
         // write_at_info validates the file under the same state lock.
         self.can_write()?;
         let end = offset
@@ -2118,7 +2180,13 @@ impl State {
                 let len = (data.len() - cursor).min(max_batch).min(budget as usize);
                 if len == 0 {
                     self.spill_stream(file)?;
-                    self.stage_bytes(file, fragment_offset, &data[cursor..], true)?;
+                    self.stage_bytes(
+                        file,
+                        fragment_offset,
+                        &data[cursor..],
+                        true,
+                        wake_quarantine,
+                    )?;
                     cursor = data.len();
                     break;
                 }
@@ -2139,6 +2207,7 @@ impl State {
                         bytes,
                         Some(modified),
                         self.foreground_sync(),
+                        Some(wake_quarantine),
                     )?;
                 }
                 self.streams.append(file, fragment_offset, bytes, modified);
@@ -2162,7 +2231,13 @@ impl State {
                     .is_some_and(|s| s.bytes.len() >= K_MAX * STRIPE_SIZE)
                 {
                     self.spill_stream(file)?;
-                    self.stage_bytes(file, offset + cursor as u64, &data[cursor..], true)?;
+                    self.stage_bytes(
+                        file,
+                        offset + cursor as u64,
+                        &data[cursor..],
+                        true,
+                        wake_quarantine,
+                    )?;
                     cursor = data.len();
                     break;
                 }
@@ -2172,7 +2247,7 @@ impl State {
             }
         } else {
             self.spill_stream(file)?;
-            self.stage_bytes(file, offset, data, true)?;
+            self.stage_bytes(file, offset, data, true, wake_quarantine)?;
             cursor = data.len();
         }
         if self.cache_mode == CacheMode::WriteThrough {
@@ -2268,68 +2343,90 @@ impl State {
                 entry.insert(meta_db::extents(self.db.connection(), id)?);
             }
         }
-        let mut allocator = None;
+        let clusters: Vec<_> = clusters.into_iter().collect();
         if !self.wb_reserved.is_empty()
             && self.allocator()?.small_writable_bytes()
                 < (clusters.len() as u64).saturating_mul(CLUSTER)
         {
             self.clear_wb_reservations()?;
         }
-        let mut physical = BTreeMap::<(u32, u8), Vec<_>>::new();
-        let mut sparse = Vec::new();
+        enum Placement {
+            Skip,
+            Sparse,
+            Physical(Address, bool),
+        }
+        let mut planned = Vec::with_capacity(clusters.len());
         let mut allocation_error = None;
-        for ((id, logical), (dirty, extend)) in clusters {
-            let runs = &by_extent[&id];
-            let index = runs.partition_point(|run| run.logical_cluster <= logical);
-            let existing = index.checked_sub(1).and_then(|i| {
-                let run = runs[i];
-                (logical - run.logical_cluster < u64::from(run.cluster_len))
-                    .then(|| Address::from_run(run, logical))
-            });
-            if self
-                .locate_wb(id, logical)
-                .or(existing)
-                .is_some_and(|addr| {
-                    self.general_busy_row(RowKey {
-                        slab_id: addr.slab,
-                        stripe_idx: addr.row,
+        'attempt: for attempt in 0..2 {
+            let mut allocator = None;
+            planned.clear();
+            allocation_error = None;
+            for &((id, logical), (ref dirty, extend)) in &clusters {
+                let runs = &by_extent[&id];
+                let index = runs.partition_point(|run| run.logical_cluster <= logical);
+                let existing = index.checked_sub(1).and_then(|i| {
+                    let run = runs[i];
+                    (logical - run.logical_cluster < u64::from(run.cluster_len))
+                        .then(|| Address::from_run(run, logical))
+                });
+                if self
+                    .locate_wb(id, logical)
+                    .or(existing)
+                    .is_some_and(|addr| {
+                        self.general_busy_row(RowKey {
+                            slab_id: addr.slab,
+                            stripe_idx: addr.row,
+                        })
                     })
-                })
-            {
-                if extend.is_some() {
-                    return Ok(None);
+                {
+                    if extend.is_some() {
+                        return Ok(None);
+                    }
+                    planned.push(Placement::Skip);
+                    continue;
                 }
-                continue;
-            }
-            if existing.is_none() && extend.is_some() && dirty.data.iter().all(|&byte| byte == 0) {
-                sparse.push((dirty, extend.unwrap()));
-                continue;
-            }
-            let addr = match existing {
-                Some(addr) => addr,
-                None => {
+                let placement = if let Some(addr) = existing {
+                    Placement::Physical(addr, false)
+                } else if extend.is_some() && dirty.data.iter().all(|&byte| byte == 0) {
+                    Placement::Sparse
+                } else {
                     if allocation_error.is_some() {
+                        planned.push(Placement::Skip);
                         continue;
                     }
                     if allocator.is_none() {
                         allocator = Some(self.allocator()?);
                     }
-                    match self.allocate_small(allocator.as_mut().unwrap(), true) {
-                        Ok(addr) => addr,
+                    match self.allocate_small(allocator.as_mut().unwrap(), attempt == 1) {
+                        Ok(addr) => Placement::Physical(addr, true),
+                        Err(PoolError::OutOfSpace(_)) if attempt == 0 => {
+                            if self.has_quarantine() {
+                                self.sync_meta_wal_and_release_quarantine()?;
+                            }
+                            continue 'attempt;
+                        }
                         Err(error @ PoolError::OutOfSpace(_)) => {
                             allocation_error = Some(error);
-                            continue;
+                            Placement::Skip
                         }
                         Err(error) => return Err(error),
                     }
-                }
-            };
-            physical.entry((addr.slab, addr.row)).or_default().push((
-                addr,
-                dirty,
-                existing.is_none(),
-                extend,
-            ));
+                };
+                planned.push(placement);
+            }
+            break;
+        }
+        let mut physical = BTreeMap::<(u32, u8), Vec<_>>::new();
+        let mut sparse = Vec::new();
+        for (placement, (_, (dirty, extend))) in planned.into_iter().zip(clusters) {
+            match placement {
+                Placement::Skip => {}
+                Placement::Sparse => sparse.push((dirty, extend.unwrap())),
+                Placement::Physical(addr, new) => physical
+                    .entry((addr.slab, addr.row))
+                    .or_default()
+                    .push((addr, dirty, new, extend)),
+            }
         }
         if physical.is_empty() && sparse.is_empty() && allocation_error.is_none() {
             return Ok(None);
@@ -2421,7 +2518,7 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn background_maintenance(&mut self) -> Result<()> {
+    pub(super) fn background_maintenance(&mut self) -> Result<bool> {
         self.writable()?;
         let idle = self.last_activity.elapsed() >= self.drain_idle();
         let dirty = self.stage.used_bytes()? != 0 || self.streams.non_empty_count() != 0;
@@ -2441,8 +2538,11 @@ impl State {
                     .collect();
                 for id in ids {
                     let (deleted, more) = self.compact_small_batch(id, 30)?;
-                    if more || deleted != 0 {
-                        return Ok(());
+                    if deleted != 0 && !more {
+                        return Ok(true);
+                    }
+                    if more {
+                        return Ok(false);
                     }
                 }
                 self.reclaim_empty_large_slabs()?;
@@ -2456,7 +2556,7 @@ impl State {
                 self.snapshot()?;
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     fn drain_idle(&self) -> Duration {
@@ -2609,7 +2709,7 @@ impl V6Pool {
         let mut resume_rows = false;
         loop {
             let wb_members = self.with(|s| {
-                if s.cache_mode != CacheMode::WriteBack || s.config.max_cache_bytes == 0 {
+                if !s.wb_enabled() {
                     return Ok(None);
                 }
                 let eligible = s.placement_members();
@@ -2627,6 +2727,7 @@ impl V6Pool {
                     self.with(|s| s.writable())?;
                 }
             }
+            let mut wake_quarantine = false;
             let step = self.inner.with_file_for_write(file, |s| {
                 s.writable()?;
                 let size = s.require_file(file)?.size;
@@ -2669,7 +2770,7 @@ impl V6Pool {
                 }
                 if remaining.is_empty() {
                     let action = if written == 0 {
-                        s.write(file, position, remaining)?;
+                        s.write(file, position, remaining, &mut wake_quarantine)?;
                         DrainAction::None
                     } else {
                         s.after_write(file)?
@@ -2682,8 +2783,8 @@ impl V6Pool {
                 if s.row_write_pressure() {
                     return Ok(WriteStep::FlushQueued);
                 }
-                let step = s.write(file, position, remaining)?;
-                if s.unflushed_rows >= FLUSH_BATCH_ROWS {
+                let step = s.write(file, position, remaining, &mut wake_quarantine)?;
+                if !wake_quarantine && s.unflushed_rows >= FLUSH_BATCH_ROWS {
                     self.inner.wake_drain();
                 }
                 if let WriteStep::Progress {
@@ -2697,8 +2798,12 @@ impl V6Pool {
                     }
                 }
                 Ok(step)
-            })?;
-            match step {
+            });
+            // Even a subsequent stage write failure can leave the NORMAL commit in place.
+            if wake_quarantine && !matches!(step, Ok(WriteStep::Done(_, DrainAction::Wake))) {
+                self.inner.wake_drain();
+            }
+            match step? {
                 WriteStep::Progress {
                     len,
                     create_large_slab,
@@ -2743,6 +2848,7 @@ impl V6Pool {
     pub fn flush_all_usb(&self) -> Result<()> {
         let _drain = self.inner.lock_drain("flush_all");
         self.inner.wait_wb_usb()?;
+        self.release_quarantine_before_drain()?;
         self.inner.drain_locked(None, "flush_all")?;
         self.inner.wait_wb_usb()?;
         self.with(|s| s.clear_wb_reservations())?;
@@ -2770,10 +2876,20 @@ impl V6Pool {
         })
     }
 
+    fn release_quarantine_before_drain(&self) -> Result<()> {
+        self.with(|state| {
+            if state.has_quarantine() {
+                state.sync_meta_wal_and_release_quarantine()?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn drain_all(&self) -> Result<()> {
         let _drain = self.inner.lock_drain("drain_all");
         self.with(|state| state.writable())?;
         self.inner.wait_wb_usb()?;
+        self.release_quarantine_before_drain()?;
         self.inner.drain_locked(None, "drain_all")?;
         self.finish_durable_flush()
     }

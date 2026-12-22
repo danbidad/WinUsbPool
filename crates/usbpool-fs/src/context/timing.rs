@@ -6,7 +6,7 @@ use usbpool_core::FsBackend;
 
 use super::UsbPoolFs;
 
-const TIMED_CALLBACKS: [&str; 16] = [
+const TIMED_CALLBACKS: [&str; 18] = [
     "fs.GetSecurityByName",
     "fs.Create",
     "fs.Open",
@@ -23,6 +23,8 @@ const TIMED_CALLBACKS: [&str; 16] = [
     "fs.ReadDirectory",
     "fs.GetFileInfo",
     "fs.GetDirInfoByName",
+    "fs.SetDelete",
+    "fs.CleanupDelete",
 ];
 
 #[derive(Clone, Copy)]
@@ -43,6 +45,8 @@ pub(super) enum TimedCallback {
     ReadDirectory,
     GetFileInfo,
     GetDirInfoByName,
+    SetDelete,
+    CleanupDelete,
 }
 
 #[derive(Default)]
