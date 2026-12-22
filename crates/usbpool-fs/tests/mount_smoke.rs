@@ -7,9 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use usbpool_core::{
-    CacheMode, MemberTarget, PoolEngine, PoolInitOptions, PoolOpenOptions, RaidMode,
+use usbpool_core::v6::pool::{
+    diagnostic_snapshot,
+    diagnostics::{self, TimingRow},
 };
+use usbpool_core::{CacheMode, PoolEngine, PoolInitOptions, PoolOpenOptions, RaidMode};
 use usbpool_fs::{MountOptions, MountedPool};
 use windows_sys::Win32::Foundation::ERROR_WRITE_PROTECT;
 use windows_sys::Win32::Storage::FileSystem::{GetLogicalDrives, FILE_FLAG_NO_BUFFERING};
@@ -22,7 +24,7 @@ fn mount_and_remount_a_real_drive() {
     let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
     fs::create_dir_all(&target).unwrap();
     let scratch = tempfile::tempdir_in(target).unwrap();
-    let mut members: Vec<_> = (0..2)
+    let members: Vec<_> = (0..2)
         .map(|index| scratch.path().join(format!("member-{index}")))
         .collect();
     let meta = scratch.path().join("ssd-meta");
@@ -30,14 +32,13 @@ fn mount_and_remount_a_real_drive() {
         &members,
         PoolInitOptions {
             meta_dir: Some(meta.clone()),
-            destage_grace_secs: 3600,
             reserve_percent: 0,
             allow_shared_device_for_test: true,
             ..PoolInitOptions::default()
         },
     )
     .unwrap();
-    let index = meta.join("commit-v5.db");
+    let index = meta.join("meta_core.db");
     assert!(index.is_file());
 
     let letter = (b'H'..=b'Z')
@@ -70,7 +71,7 @@ fn mount_and_remount_a_real_drive() {
     let mut small_file = File::create(src.join("Small.txt")).unwrap();
     small_file.write_all(small).unwrap();
     small_file.sync_all().unwrap();
-    assert!(pool.stats().pending_dirty_stripes > 0);
+    assert_eq!(pool.stats().staged_bytes, 0);
     drop(small_file);
     assert_eq!(fs::read(src.join("small.TXT")).unwrap(), small);
 
@@ -86,19 +87,12 @@ fn mount_and_remount_a_real_drive() {
     mounted.unmount_with_mode(true).unwrap();
     drop(pool);
     assert_eq!(logical_drives() & drive_bit(letter), 0);
-    assert_eq!(PoolEngine::inspect(&members).unwrap().pending_dirty_stripes, 0);
-
-    let new_member = scratch.path().join("member-2");
-    let new_id = PoolEngine::add_member_with_options(&meta, &members, &new_member, false, true).unwrap();
-    assert_eq!(new_id, 2);
-    members.push(new_member);
-    // The local member directories share a volume, so they report equal usage.
-    PoolEngine::rebalance(&meta, &members, |_| {}).unwrap();
-    let removed = PoolEngine::remove_member(&meta, &members, MemberTarget::Id(0), |_| {}).unwrap();
-    assert_eq!(removed.removed_member_id, 0);
-    assert!(removed.moved_stripes > 0);
-    let removed_root = members.remove(0);
-    assert!(!removed_root.join("pool.json").try_exists().unwrap());
+    assert_eq!(
+        PoolEngine::inspect(&members)
+            .unwrap()
+            .dirty_write_intent_rows,
+        0
+    );
 
     let (mounted, _) = mount(&members, &drive);
     assert_eq!(fs::read(&big_path).unwrap(), big);
@@ -157,7 +151,12 @@ fn mount_and_remount_a_real_drive() {
 
     mounted.unmount_with_mode(true).unwrap();
     assert_eq!(logical_drives() & drive_bit(letter), 0);
-    assert_eq!(PoolEngine::inspect(&members).unwrap().pending_dirty_stripes, 0);
+    assert_eq!(
+        PoolEngine::inspect(&members)
+            .unwrap()
+            .dirty_write_intent_rows,
+        0
+    );
 
     let (mounted, _) = mount(&members, &drive);
     let persisted = root.join("Renamed").join("big.bin");
@@ -178,20 +177,31 @@ fn mount_and_remount_a_real_drive() {
     drop(file);
     mounted.unmount_with_mode(false).unwrap();
     assert_eq!(logical_drives() & drive_bit(letter), 0);
-    assert!(PoolEngine::inspect(&members).unwrap().pending_dirty_stripes > 0);
 
     let (mounted, _) = mount(&members, &drive);
     assert_eq!(fs::read(fast_path).unwrap(), fast_data);
     mounted.unmount_with_mode(true).unwrap();
     assert_eq!(logical_drives() & drive_bit(letter), 0);
     assert_eq!(
-        PoolEngine::inspect(&members).unwrap().pending_dirty_stripes,
+        PoolEngine::inspect(&members)
+            .unwrap()
+            .dirty_write_intent_rows,
         0
     );
-    let (mounted, _) = mount(&members, &drive);
+    let (mounted, pool) = mount(&members, &drive);
     assert_eq!(fs::read(root.join("Fast.bin")).unwrap(), fast_data);
     if std::env::var_os("USBPOOL_TEST_MOUNT_BENCH").as_deref() == Some("1".as_ref()) {
-        measure_mounted_write(&root);
+        let trace = diagnostics::enabled();
+        let before_fs = mounted.timing_snapshot();
+        let before_core = core_timings(&pool);
+        let rate = measure_mounted_write(&root, trace);
+        if trace {
+            print_timings("WinFsp", &before_fs, mounted.timing_snapshot());
+            print_timings("mounted Core", &before_core, core_timings(&pool));
+            measure_core_write(&pool);
+        }
+        verify_mounted_write(&root);
+        assert!(rate >= 150.0, "WinFsp write throughput below 150 MiB/s");
     }
     mounted.unmount_with_mode(false).unwrap();
     assert_eq!(logical_drives() & drive_bit(letter), 0);
@@ -203,29 +213,38 @@ fn mount_and_remount_a_real_drive() {
     assert_eq!(fs::read(root.join("Fast.bin")).unwrap(), fast_data);
     let write_error = fs::write(root.join("blocked.bin"), b"blocked").unwrap_err();
     assert_eq!(write_error.raw_os_error(), Some(ERROR_WRITE_PROTECT as i32));
+    assert_eq!(
+        pool.stat_path("/Fast.bin").unwrap().size,
+        fast_data.len() as u64
+    );
     drop(mounted);
     assert_eq!(logical_drives() & drive_bit(letter), 0);
-    assert_eq!(pool.stat_path("/Fast.bin").unwrap().size, fast_data.len() as u64);
     assert_eq!(fs::read(&index).unwrap(), original_db);
     scratch.close().unwrap();
 }
 
 #[test]
-fn format_v5_mount_publishes_normal_writes_and_recovers_from_usb_only() {
+fn mount_publishes_writes_and_restores_a_writable_degraded_pool() {
     let _mount_slot = MOUNT_TEST.lock().unwrap_or_else(|error| error.into_inner());
     let scratch = tempfile::tempdir().unwrap();
-    let members: Vec<_> = (0..3).map(|id| scratch.path().join(format!("member-{id}"))).collect();
-    PoolEngine::init(&members, PoolInitOptions {
-        raid_mode: RaidMode::Raid5,
-        cache_mode: CacheMode::WriteBack,
-        stripe_size: 4096,
-        destage_grace_secs: 3600,
-        reserve_percent: 0,
-        meta_dir: Some(scratch.path().join("local")),
-        allow_shared_device_for_test: true,
-        ..PoolInitOptions::default()
-    }).unwrap();
-    let letter = (b'H'..=b'Z').rev()
+    let members: Vec<_> = (0..3)
+        .map(|id| scratch.path().join(format!("member-{id}")))
+        .collect();
+    PoolEngine::init(
+        &members,
+        PoolInitOptions {
+            raid_mode: RaidMode::Raid5,
+            cache_mode: CacheMode::WriteBack,
+            stripe_size: 262_144,
+            reserve_percent: 0,
+            meta_dir: Some(scratch.path().join("local")),
+            allow_shared_device_for_test: true,
+            ..PoolInitOptions::default()
+        },
+    )
+    .unwrap();
+    let letter = (b'H'..=b'Z')
+        .rev()
         .find(|&letter| logical_drives() & drive_bit(letter) == 0)
         .expect("no free drive letter from H: through Z:");
     let drive = format!("{}:", char::from(letter));
@@ -236,18 +255,10 @@ fn format_v5_mount_publishes_normal_writes_and_recovers_from_usb_only() {
     let target = root.join("dir/published.bin");
     let data: Vec<_> = (0..8303).map(|index| (index % 253) as u8).collect();
     let mut file = File::create(&first).unwrap();
-    let before_write = pool.stats();
     file.write_all(&data).unwrap();
     file.sync_all().unwrap();
     let id = pool.stat_path("dir/source.bin").unwrap().id;
-    assert!(pool.stats().pending_dirty_stripes > 0);
-    pool.sync_usb(id).unwrap();
-    let after_write = pool.stats();
-    assert!(after_write.client_bytes_written - before_write.client_bytes_written >= data.len() as u64);
-    assert!(
-        after_write.disks.iter().map(|disk| disk.bytes_written).sum::<u64>()
-            > before_write.disks.iter().map(|disk| disk.bytes_written).sum::<u64>()
-    );
+    assert_eq!(pool.stats().staged_bytes, 0);
     drop(file);
     fs::write(&target, b"old target").unwrap();
     fs::rename(&first, &target).unwrap();
@@ -255,7 +266,6 @@ fn format_v5_mount_publishes_normal_writes_and_recovers_from_usb_only() {
     #[repr(align(4096))]
     struct Aligned([u8; 8192]);
     let mut buffer = Aligned([0; 8192]);
-    let before_read = pool.stats().client_bytes_read;
     OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_NO_BUFFERING)
@@ -264,25 +274,49 @@ fn format_v5_mount_publishes_normal_writes_and_recovers_from_usb_only() {
         .read_exact(&mut buffer.0)
         .unwrap();
     assert_eq!(&buffer.0[..], &data[..buffer.0.len()]);
-    assert!(pool.stats().client_bytes_read - before_read >= buffer.0.len() as u64);
     let deleted = root.join("dir/deleted.bin");
     fs::write(&deleted, b"discarded").unwrap();
     fs::remove_file(&deleted).unwrap();
     assert!(!deleted.exists());
-    mounted.unmount().unwrap();
+    let report = mounted
+        .unmount_with_options(usbpool_core::ShutdownOptions {
+            drain: true,
+            backup_snapshot: true,
+        })
+        .unwrap();
+    assert_eq!(report.pending_stage_bytes, 0);
+    assert!(report.snapshot_backed_up);
+    assert!(report.local_synced);
     drop(pool);
-    let restored = PoolEngine::open_with_options(&members[1..], PoolOpenOptions {
-        meta_dir_override: Some(scratch.path().join("usb-only")),
-        ..PoolOpenOptions::default()
-    }.with_read_only(true)).unwrap();
+    let restored = PoolEngine::open_degraded(
+        &members[1..],
+        PoolOpenOptions {
+            meta_dir_override: Some(scratch.path().join("usb-only")),
+            ..fixture_open_options(&members)
+        },
+    )
+    .unwrap();
     assert_eq!(restored.list_dir("dir").unwrap().len(), 1);
     let mut read = vec![0; data.len()];
     assert_eq!(restored.read_at(id, 0, &mut read).unwrap(), data.len());
     assert_eq!(read, data);
+
+    let restored = Arc::new(restored);
+    assert!(restored.is_degraded());
+    assert!(!restored.is_read_only());
+    assert_eq!(restored.missing_members(), vec![0]);
+    let mounted = mount_engine(&restored, &drive);
+    let degraded = root.join("dir/degraded.bin");
+    let mut file = File::create(&degraded).unwrap();
+    file.write_all(b"written while degraded").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert_eq!(fs::read(degraded).unwrap(), b"written while degraded");
+    mounted.unmount_with_mode(false).unwrap();
 }
 
 fn verify_storage(members: &[PathBuf], drive: &str, root: &Path, letter: u8) {
-    let text = b"usbpool compression works across stripes\r\n".repeat(55_000);
+    let text = b"usbpool writes across stripes\r\n".repeat(55_000);
     let zeros = vec![0; 1024 * 1024];
     let database: Vec<_> = (0_u32..(512 * 1024 + 123))
         .map(|index| (index.wrapping_mul(2_654_435_761) >> 19) as u8)
@@ -293,21 +327,12 @@ fn verify_storage(members: &[PathBuf], drive: &str, root: &Path, letter: u8) {
         ("app.sqlite", database.as_slice()),
     ];
 
-    let (mounted, pool) = mount(members, drive);
+    let (mounted, _) = mount(members, drive);
     for (name, data) in files {
         fs::write(root.join(name), data).unwrap();
     }
-    let cached = pool.stats();
-    assert!(cached.hot_files_count >= 1);
-    assert_eq!(cached.hot_tier_bytes, database.len() as u64);
     mounted.unmount_with_mode(true).unwrap();
     assert_eq!(logical_drives() & drive_bit(letter), 0);
-
-    let info = PoolEngine::inspect(members).unwrap();
-    assert!(
-        info.physical_usb_bytes < info.logical_usb_bytes / 2,
-        "{info:?}"
-    );
 
     let (mounted, _) = mount(members, drive);
     for (name, data) in files {
@@ -322,13 +347,15 @@ fn verify_storage(members: &[PathBuf], drive: &str, root: &Path, letter: u8) {
     assert_eq!(logical_drives() & drive_bit(letter), 0);
 }
 
-fn measure_mounted_write(root: &Path) {
-    const BLOCK: usize = 64 * 1024;
-    const BLOCKS: usize = 1024;
+const BLOCK: usize = 64 * 1024;
+const BLOCKS: usize = 1024;
+const BENCHMARK_FILE: &str = "benchmark.bin";
+
+fn measure_mounted_write(root: &Path, trace: bool) -> f64 {
     #[repr(align(4096))]
     struct Aligned([u8; BLOCK]);
 
-    let path = root.join("benchmark.bin");
+    let path = root.join(BENCHMARK_FILE);
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -341,22 +368,99 @@ fn measure_mounted_write(root: &Path) {
         data.0[..size_of::<usize>()].copy_from_slice(&index.to_le_bytes());
         file.write_all(&data.0).unwrap();
     }
+    let write_done = trace.then(Instant::now);
     file.sync_all().unwrap();
+    let flush_done = trace.then(Instant::now);
     drop(file);
-    let rate = 64.0 / start.elapsed().as_secs_f64();
+    let end = Instant::now();
+    let rate = 64.0 / (end - start).as_secs_f64();
     println!("WinFsp 64 MiB / 64 KiB, including flush and close: {rate:.2} MiB/s");
+    if let (Some(write_done), Some(flush_done)) = (write_done, flush_done) {
+        print_write_phases("WinFsp", start, write_done, flush_done, end);
+    }
+    rate
+}
+
+fn verify_mounted_write(root: &Path) {
+    let path = root.join(BENCHMARK_FILE);
     let mut file = File::open(&path).unwrap();
+    let mut data = vec![0; BLOCK];
     assert_eq!(file.metadata().unwrap().len(), (BLOCK * BLOCKS) as u64);
     for index in 0..BLOCKS {
-        file.read_exact(&mut data.0).unwrap();
-        assert_eq!(&data.0[..size_of::<usize>()], &index.to_le_bytes());
-        assert!(data.0[size_of::<usize>()..]
-            .iter()
-            .all(|&byte| byte == 0x5a));
+        file.read_exact(&mut data).unwrap();
+        assert_eq!(&data[..size_of::<usize>()], &index.to_le_bytes());
+        assert!(data[size_of::<usize>()..].iter().all(|&byte| byte == 0x5a));
     }
     drop(file);
     fs::remove_file(path).unwrap();
-    assert!(rate >= 150.0, "WinFsp write throughput below 150 MiB/s");
+}
+
+fn measure_core_write(pool: &PoolEngine) {
+    let path = "/benchmark-core.bin";
+    let file = pool.create_file_opened(path, 0).unwrap().id;
+    let mut data = vec![0x5a; BLOCK];
+    let before = core_timings(pool);
+    let start = Instant::now();
+    for index in 0..BLOCKS {
+        data[..size_of::<usize>()].copy_from_slice(&index.to_le_bytes());
+        assert_eq!(
+            pool.write_at(file, (index * BLOCK) as u64, &data).unwrap(),
+            BLOCK
+        );
+    }
+    let write_done = Instant::now();
+    pool.flush_file(file).unwrap();
+    let flush_done = Instant::now();
+    pool.note_file_closed(file);
+    let end = Instant::now();
+    let rate = 64.0 / (end - start).as_secs_f64();
+    println!("Core 64 MiB / 64 KiB, including flush and close: {rate:.2} MiB/s");
+    print_write_phases("Core", start, write_done, flush_done, end);
+    print_timings("direct Core", &before, core_timings(pool));
+    assert_eq!(pool.stat_id(file).unwrap().size, (BLOCK * BLOCKS) as u64);
+    for index in 0..BLOCKS {
+        assert_eq!(
+            pool.read_at(file, (index * BLOCK) as u64, &mut data)
+                .unwrap(),
+            BLOCK
+        );
+        assert_eq!(&data[..size_of::<usize>()], &index.to_le_bytes());
+        assert!(data[size_of::<usize>()..].iter().all(|&byte| byte == 0x5a));
+    }
+    pool.delete_path(path).unwrap();
+}
+
+fn print_write_phases(label: &str, start: Instant, write: Instant, flush: Instant, end: Instant) {
+    let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+    println!(
+        "{label} phases: write {:.2} ms, flush {:.2} ms, close {:.2} ms",
+        ms(write - start),
+        ms(flush - write),
+        ms(end - flush)
+    );
+}
+
+fn core_timings(pool: &PoolEngine) -> Vec<TimingRow> {
+    let metadata = pool.metadata();
+    diagnostic_snapshot(&metadata.pool_id, &metadata.meta_dir)
+        .unwrap()
+        .map_or_else(Vec::new, |snapshot| snapshot.operations)
+}
+
+fn print_timings(label: &str, before: &[TimingRow], after: Vec<TimingRow>) {
+    for row in after {
+        let previous = before.iter().find(|sample| {
+            sample.operation == row.operation && sample.drain_reason == row.drain_reason
+        });
+        let count = row.count - previous.map_or(0, |sample| sample.count);
+        if count != 0 {
+            let ms = (row.total_us - previous.map_or(0.0, |sample| sample.total_us)) / 1000.0;
+            println!(
+                "{label} {} {:?}: {count} calls, {ms:.2} ms total",
+                row.operation, row.drain_reason
+            );
+        }
+    }
 }
 
 fn mount(members: &[PathBuf], drive: &str) -> (MountedPool, Arc<PoolEngine>) {
@@ -371,16 +475,39 @@ fn mount_with_access(
     let pool = Arc::new(
         PoolEngine::open_with_options(
             members,
-            PoolOpenOptions {
-                destage_grace_ms: Some(60_000),
-                ..PoolOpenOptions::default()
-            }
-            .with_read_only(read_only),
+            fixture_open_options(members).with_read_only(read_only),
         )
         .unwrap(),
     );
-    let mounted = MountedPool::mount(
-        Arc::clone(&pool),
+    (mount_engine(&pool, drive), pool)
+}
+
+fn fixture_open_options(members: &[PathBuf]) -> PoolOpenOptions {
+    PoolOpenOptions {
+        device_identity_overrides: members
+            .iter()
+            .enumerate()
+            .map(|(id, root)| {
+                (
+                    root.clone(),
+                    usbpool_core::MemberDeviceIdentity {
+                        volume_id: Some(format!("mount-volume-{id}")),
+                        physical_disk_id: Some(id as u32),
+                        transport: usbpool_core::device_id::StorageTransport::Usb {
+                            device_id: format!("mount-usb-{id}"),
+                            hub_id: format!("mount-hub-{id}"),
+                        },
+                    },
+                )
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn mount_engine(pool: &Arc<PoolEngine>, drive: &str) -> MountedPool {
+    MountedPool::mount(
+        Arc::clone(pool),
         MountOptions {
             mount_point: drive.into(),
             volume_label: Some("USB Pool Test".into()),
@@ -388,8 +515,7 @@ fn mount_with_access(
             network_mode: false,
         },
     )
-    .unwrap_or_else(|error| panic!("mount {drive}: {error:?}"));
-    (mounted, pool)
+    .unwrap_or_else(|error| panic!("mount {drive}: {error:?}"))
 }
 
 fn logical_drives() -> u32 {

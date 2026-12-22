@@ -17,8 +17,8 @@ use usbpool_win::{
         BackupVerificationLevel, UserDataCounts, CURRENT_MANIFEST_VERSION,
     },
     mount_ops::{
-        format_volume_exfat, mount_volume_to_folder, restore_volume_drive_letter,
-        verify_volume_before_format,
+        format_volume_ntfs, mount_volume_to_folder, restore_volume_drive_letter,
+        validate_ntfs_format, verify_volume_before_format, DEFAULT_NTFS_CLUSTER_BYTES,
     },
     protection::apply_protection,
     volumes::{mount_point_volume_guid, verify_ntfs_mount_root},
@@ -65,7 +65,7 @@ fn detects_only_user_entries_and_limits_samples() {
 }
 
 #[test]
-fn remove_orphan_usbpool_dir_protects_manifest() {
+fn remove_orphan_usbpool_dir_protects_superblock() {
     let temp = tempdir().unwrap();
     let root = temp.path();
     let usbpool_dir = root.join(".usbpool");
@@ -80,7 +80,7 @@ fn remove_orphan_usbpool_dir_protects_manifest() {
     assert!(!usbpool_dir.exists());
 
     fs::create_dir(&usbpool_dir).unwrap();
-    fs::write(usbpool_dir.join("pool.json"), b"{}").unwrap();
+    fs::write(usbpool_dir.join(usbpool_core::v6::SUPERBLOCK_FILE), b"{}").unwrap();
 
     let report = inspect_existing_data(root).unwrap();
     assert!(report.has_usbpool_dir);
@@ -169,23 +169,26 @@ fn format_review_rejects_same_size_source_content_change() {
 }
 
 #[test]
-fn format_review_rejects_pool_directory_even_when_its_manifest_is_broken() {
-    // Formatting must stop at the pool marker itself, even when pool.json cannot be parsed.
-    let temp = tempdir().unwrap();
-    let source = temp.path();
-    let pool = source.join(".usbpool");
-    fs::create_dir(&pool).unwrap();
-    fs::write(pool.join("pool.json"), b"{not valid json").unwrap();
-    let reviewed = inspect_reviewed_data(source, &AtomicBool::new(false)).unwrap();
-
-    assert!(matches!(
-        verify_volume_before_format(
-            source,
-            Some(reviewed.user_data_counts()),
-            Some(&reviewed.fingerprint),
-        ),
-        Err(WinError::ProtectedVolume(_))
-    ));
+fn format_review_protects_both_superblock_locations_even_if_corrupt() {
+    for nested in [true, false] {
+        let temp = tempdir().unwrap();
+        let source = temp.path();
+        let pool = if nested {
+            source.join(".usbpool")
+        } else {
+            source.to_path_buf()
+        };
+        fs::create_dir_all(&pool).unwrap();
+        let marker = pool.join(usbpool_core::v6::SUPERBLOCK_FILE);
+        fs::write(&marker, b"invalid superblock").unwrap();
+        let reviewed = inspect_reviewed_data(source, &AtomicBool::new(false)).unwrap();
+        assert!(reviewed.has_pool_manifest);
+        assert!(matches!(
+            verify_volume_before_format(source, None, Some(&reviewed.fingerprint)),
+            Err(WinError::ProtectedVolume(_))
+        ));
+        assert!(marker.exists());
+    }
 }
 
 #[test]
@@ -439,9 +442,32 @@ fn unsafe_volume_is_denied_before_a_mount_or_format_is_attempted() {
         Err(WinError::ProtectedVolume(_))
     ));
     assert!(matches!(
-        format_volume_exfat(GUID, "label", 131_072),
+        format_volume_ntfs(GUID, "label", 16_384),
         Err(WinError::ProtectedVolume(_))
     ));
+}
+
+#[test]
+fn ntfs_format_validates_utf16_labels_and_cluster_sizes() {
+    assert_eq!(DEFAULT_NTFS_CLUSTER_BYTES, 16_384);
+    for label in ["USB Pool".to_owned(), "가".repeat(32), "💾".repeat(16)] {
+        assert!(validate_ntfs_format(&label, DEFAULT_NTFS_CLUSTER_BYTES).is_ok());
+    }
+    for label in ["가".repeat(33), "💾".repeat(17), "USB\0Pool".to_owned()] {
+        assert!(matches!(
+            validate_ntfs_format(&label, DEFAULT_NTFS_CLUSTER_BYTES),
+            Err(WinError::InvalidInput(_))
+        ));
+    }
+    for ch in "<>:\"/\\|?*\n".chars() {
+        assert!(validate_ntfs_format(&format!("USB{ch}Pool"), DEFAULT_NTFS_CLUSTER_BYTES).is_err());
+    }
+    for cluster in [4096, 8192, 16_384, 32_768, 65_536] {
+        assert!(validate_ntfs_format("USB", cluster).is_ok(), "{cluster}");
+    }
+    for cluster in [0, 512, 2048, 12_288, 65_537, 131_072] {
+        assert!(validate_ntfs_format("USB", cluster).is_err(), "{cluster}");
+    }
 }
 
 #[test]
@@ -469,18 +495,18 @@ fn admin_batch_request_and_response_survive_json_round_trip() {
                 preferred_letter: Some('W'),
                 managed_mount_root: Path::new(r"C:\Pool").into(),
             },
-            AdminOp::FormatExfat {
+            AdminOp::FormatNtfs {
                 volume_guid: GUID.into(),
                 label: "USB".into(),
-                cluster_bytes: 131_072,
+                cluster_bytes: 16_384,
                 expected_data: Some(UserDataCounts::default()),
                 expected_fingerprint: None,
                 storage_paths: Vec::new(),
             },
-            AdminOp::FormatExfat {
+            AdminOp::FormatNtfs {
                 volume_guid: GUID.into(),
                 label: "USB2".into(),
-                cluster_bytes: 131_072,
+                cluster_bytes: 16_384,
                 expected_data: None,
                 expected_fingerprint: Some("reviewed-fingerprint".into()),
                 storage_paths: vec![Path::new(r"C:\Pool\backups").into()],
@@ -495,6 +521,7 @@ fn admin_batch_request_and_response_survive_json_round_trip() {
     };
     let encoded = serde_json::to_value(request).unwrap();
     let encoded_operations = encoded["operations"].as_array().unwrap();
+    assert_eq!(encoded_operations[2]["op"], "format_ntfs");
     assert!(encoded_operations[2].get("expected_fingerprint").is_none());
     assert_eq!(
         encoded_operations[3]["expected_fingerprint"],
@@ -510,9 +537,15 @@ fn admin_batch_request_and_response_survive_json_round_trip() {
         results: vec![
             AdminOpResult::RestoreDriveLetter('E'),
             AdminOpResult::Error("test".into()),
+            AdminOpResult::FormatNtfs,
+            AdminOpResult::MergeDiskNtfs,
+            AdminOpResult::ClearVolume,
         ],
     };
     let encoded = serde_json::to_value(response).unwrap();
+    assert_eq!(encoded["results"][2]["result"], "format_ntfs");
+    assert_eq!(encoded["results"][3]["result"], "merge_disk_ntfs");
+    assert_eq!(encoded["results"][4]["result"], "clear_volume");
     let decoded: AdminBatchResponse = serde_json::from_value(encoded.clone()).unwrap();
     assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
 }

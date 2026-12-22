@@ -1,10 +1,9 @@
 import { normalizeProtectionKey } from './components';
-import type { BenchmarkStage, Config, Member, PoolDetail, Protection, Telemetry, Volume,
+import type { BenchmarkStage, Config, Member, PoolDetail, Protection, Telemetry, Throughput, Volume,
   VolumeBenchmarkProgress, VolumeBenchmarkResult } from './types';
 
 const GB = 1e9;
 const MB = 1e6;
-const MIB = 1024 * 1024;
 const pool = {
   pool_id: 'preview-pool',
   name: 'MainPool',
@@ -15,9 +14,7 @@ const pool = {
   cache_mode: 'write-back',
   ram_cache_mb: 512,
   cache_mb: 4096,
-  compression: 'zstd',
-  usb_speed_limit_percent: 100,
-  auto_tier_enabled: true,
+  compression: 'none',
 } as const;
 
 function makeMembers(name: string, capacities: number[]): Member[] {
@@ -35,8 +32,13 @@ function makeMembers(name: string, capacities: number[]): Member[] {
 }
 const members = makeMembers(pool.name, [96, 64, 48]);
 const space = {
-  total_bytes: 112 * GB * 0.85,
-  free_bytes: 112 * GB * 0.17,
+  total_bytes: 104 * GB * 0.85,
+  free_bytes: 104 * GB * 0.17,
+  theoretical_free_bytes: 104 * GB * 0.17,
+  conservative_writable_bytes: 104 * GB * 0.17,
+  small_writable_bytes: 104 * GB * 0.17,
+  large_writable_bytes: 112 * GB * 0.17,
+  reserved_write_bytes: 0,
   physical_total_bytes: 208 * GB * 0.85,
   physical_free_bytes: 208 * GB * 0.17,
   reserved_bytes: 208 * GB * 0.15,
@@ -46,18 +48,23 @@ const space = {
 const archive = {
   ...pool, pool_id: 'preview-archive', name: 'ArchivePool', mount_point: 'Y:',
   meta_dir: '%LOCALAPPDATA%\\winusbpool\\pools\\ArchivePool', auto_mount: false,
-  raid_mode: 'raid0', ram_cache_mb: 256, cache_mb: 1024, compression: 'lz4',
+  raid_mode: 'raid0', ram_cache_mb: 256, cache_mb: 1024, compression: 'none',
 } as const;
 const media = {
   ...pool, pool_id: 'preview-media', name: 'MediaScratch', mount_point: 'X:',
   meta_dir: '%LOCALAPPDATA%\\winusbpool\\pools\\MediaScratch', auto_mount: false,
-  raid_mode: 'raid0', ram_cache_mb: 256, cache_mb: 0, compression: 'none', auto_tier_enabled: false,
+  raid_mode: 'raid0', ram_cache_mb: 256, cache_mb: 0, compression: 'none',
 } as const;
 const archiveMembers = makeMembers(archive.name, [128, 64]);
 const mediaMembers = makeMembers(media.name, [64, 0]);
 const archiveSpace = {
   total_bytes: 192 * GB * 0.85,
   free_bytes: 192 * GB * 0.17,
+  theoretical_free_bytes: 192 * GB * 0.17,
+  conservative_writable_bytes: 192 * GB * 0.17,
+  small_writable_bytes: 192 * GB * 0.17,
+  large_writable_bytes: 192 * GB * 0.17,
+  reserved_write_bytes: 0,
   physical_total_bytes: 192 * GB * 0.85,
   physical_free_bytes: 192 * GB * 0.17,
   reserved_bytes: 192 * GB * 0.15,
@@ -66,6 +73,11 @@ const archiveSpace = {
 const mediaSpace = {
   total_bytes: 64 * GB * 0.85,
   free_bytes: 64 * GB * 0.17,
+  theoretical_free_bytes: 64 * GB * 0.17,
+  conservative_writable_bytes: 64 * GB * 0.17,
+  small_writable_bytes: 64 * GB * 0.17,
+  large_writable_bytes: 64 * GB * 0.17,
+  reserved_write_bytes: 0,
   physical_total_bytes: 64 * GB * 0.85,
   physical_free_bytes: 64 * GB * 0.17,
   reserved_bytes: 64 * GB * 0.15,
@@ -80,6 +92,8 @@ export const previewConfig: Config = {
   language: 'auto',
   close_action: 'ask',
   launch_on_startup: false,
+  backup_metadata_on_unmount: false,
+  auto_backup_metadata_while_mounted: false,
   pools: [pool, archive, media],
   volume_registry: {},
   hub_external_power: {},
@@ -107,33 +121,34 @@ export const previewProtection: Protection = {
 };
 
 export const previewDetails: PoolDetail[] = [
-  { pool, raid_mode: pool.raid_mode, space, status: 'mounted', masking: true, reserve_percent: 15 },
-  { pool: archive, raid_mode: archive.raid_mode, space: archiveSpace, status: 'offline', masking: true, reserve_percent: 15 },
-  { pool: media, raid_mode: media.raid_mode, space: mediaSpace, status: 'offline', faulted: true, masking: null, reserve_percent: 15 },
+  { pool, raid_mode: pool.raid_mode, space, status: 'mounted', format_version: 6, reserve_percent: 15 },
+  { pool: archive, raid_mode: archive.raid_mode, space: archiveSpace, status: 'offline', format_version: 6, reserve_percent: 15 },
+  { pool: media, raid_mode: media.raid_mode, space: mediaSpace, status: 'offline', faulted: true, format_version: 6, missing_member_ids: [1], reserve_percent: 15 },
 ];
-export const previewHistory: Telemetry[] = Array.from({ length: 60 }, (_, i) => ({
+export const previewHistory: Throughput[] = Array.from({ length: 60 }, (_, i) => ({
   pool_id: pool.pool_id,
-  read_mbps: 72 + 28 * Math.sin(i / 5) + (i * 47 % 23),
-  write_mbps: 120 + 27 * Math.cos(i / 4) + (i * 39 % 19),
-  destage_mbps: 24 + (i % 17 < 8 ? 34 : 0),
-  ram_cache_cap_bytes: pool.ram_cache_mb * MIB,
-  ram_dirty_bytes: 64 * MIB,
-  ram_clean_bytes: 32 * MIB,
-  ram_tail_bytes: 2 * MIB,
-  ram_clean_hits: 720 + 8 * i,
-  stage_cache_cap_bytes: pool.cache_mb * MIB,
-  pending_stage_bytes: 128 * MB,
-  pending_tail_bytes: 2 * MIB,
-  pending_drain_bytes: 66 * MIB + 128 * MB,
-  clean_cache_hits: 210 + 3 * i,
-  pending_dirty_stripes: 128,
-  hot_tier_bytes: 410 * MB,
-  hot_files_count: 12,
-  compression_saved_bytes: 48.2 * GB,
-  compressed_original_bytes: 120.5 * GB,
+  file_read_mbps: 72 + 28 * Math.sin(i / 5) + (i * 47 % 23),
+  file_write_mbps: 120 + 27 * Math.cos(i / 4) + (i * 39 % 19),
+  usb_read_mbps: 58 + 22 * Math.sin(i / 5) + (i * 47 % 23),
+  usb_write_mbps: 108 + 22 * Math.cos((i - 2) / 4) + (i * 39 % 19),
+}));
+export const previewTelemetry: Telemetry = {
+  pool_id: pool.pool_id,
+  staged_bytes: 128 * MB,
+  slabs_large: 1200,
+  slabs_small: 84,
+  large_used_bytes: 45.6 * GB,
+  small_used_bytes: 2.6 * GB,
+  dirty_write_intent_rows: 0,
+  compacted_slabs: 12,
+  logical_usb_bytes: 48.2 * GB,
+  physical_usb_bytes: 68.5 * GB,
+  disks: [],
+  stats_incomplete: false,
+  last_stats_error: null,
   faulted: false,
   space,
-}));
+};
 
 export const previewVolumes: Volume[] = [
   ...previewDetails.flatMap(({ pool: owner, space }) => (space?.members ?? []).filter(m => m.total_bytes > 0).map(m => ({
@@ -141,7 +156,7 @@ export const previewVolumes: Volume[] = [
     drive_letter: null,
     mount_folders: [m.root],
     label: `${owner.name} USB ${m.member_id + 1}`,
-    filesystem: 'exFAT',
+    filesystem: 'NTFS',
     drive_type: 'Removable',
     bus_type: 'Usb',
     product_name: 'USB Flash Storage',
@@ -162,7 +177,7 @@ export const previewVolumes: Volume[] = [
     pool_membership: { pool_id: owner.pool_id, pool_name: owner.name, member_id: m.member_id },
   }))),
   ...[
-    { letter: 'E', name: 'SanDisk Ultra Fit', capacity: 128, free: 101, filesystem: 'exFAT' },
+    { letter: 'E', name: 'SanDisk Ultra Fit', capacity: 128, free: 101, filesystem: 'NTFS' },
     { letter: 'F', name: 'Kingston DataTraveler', capacity: 64, free: 48, filesystem: 'NTFS' },
   ].map((usb, i) => ({
     volume_guid: `preview-free-${usb.letter}`, drive_letter: usb.letter, mount_folders: [], label: usb.name,

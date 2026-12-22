@@ -169,10 +169,10 @@ fn invalid_multi_operation_volume_guids_fail_without_creating_paths() {
                 volume_guid: "not-a-volume-guid".into(),
                 folder: mount_folder.clone(),
             },
-            AdminOp::FormatExfat {
+            AdminOp::FormatNtfs {
                 volume_guid: "also-not-a-volume-guid".into(),
                 label: "USB".into(),
-                cluster_bytes: 131_072,
+                cluster_bytes: 16_384,
                 expected_data: None,
                 expected_fingerprint: None,
                 storage_paths: vec![temp.path().join("protected-backups")],
@@ -195,6 +195,213 @@ fn invalid_multi_operation_volume_guids_fail_without_creating_paths() {
 }
 
 #[test]
+fn failed_pool_format_reports_verification_and_skips_mount() {
+    let temp = tempdir().unwrap();
+    let mount_folder = temp.path().join("must-not-be-created");
+    let request = AdminBatchRequest {
+        operations: vec![
+            AdminOp::FormatPoolMemberNtfs {
+                volume_guid: "not-a-volume-guid".into(),
+                expected_pool_id: String::new(),
+                expected_member_id: 3,
+                label: "WUP4".into(),
+                cluster_bytes: 16_384,
+                storage_paths: Vec::new(),
+                concurrency_group: None,
+                concurrency_limit: None,
+            },
+            AdminOp::MountToFolder {
+                volume_guid: "not-a-volume-guid".into(),
+                folder: mount_folder.clone(),
+            },
+        ],
+    };
+    let mut events = Vec::new();
+    let response = execute_admin_batch_with_inventory_progress(
+        &request,
+        ProtectionInventory::empty,
+        &mut |step| events.push(step.to_owned()),
+    );
+    assert!(matches!(
+        response.results.as_slice(),
+        [AdminOpResult::Error(_), AdminOpResult::Skipped(_)]
+    ));
+    assert_eq!(events, ["pool_format_verify:3"]);
+    assert!(!mount_folder.exists());
+}
+
+fn test_pool_format_pair(id: u32, group: Option<&str>, limit: Option<usize>) -> [AdminOp; 2] {
+    let volume_guid = format!("volume-{id}");
+    [
+        AdminOp::FormatPoolMemberNtfs {
+            volume_guid: volume_guid.clone(),
+            expected_pool_id: "pool".into(),
+            expected_member_id: id,
+            label: format!("WUP{id}"),
+            cluster_bytes: 16_384,
+            storage_paths: Vec::new(),
+            concurrency_group: group.map(str::to_owned),
+            concurrency_limit: limit,
+        },
+        AdminOp::MountToFolder {
+            volume_guid,
+            folder: PathBuf::from(format!("mount-{id}")),
+        },
+    ]
+}
+
+#[test]
+fn pool_format_limits_pairs_on_the_same_hub() {
+    let operations = [
+        test_pool_format_pair(0, Some("HUB A"), Some(1)),
+        test_pool_format_pair(1, Some("hub a"), Some(1)),
+        test_pool_format_pair(2, Some("HUB A"), Some(1)),
+    ]
+    .concat();
+    let active = AtomicUsize::new(0);
+    let peak = AtomicUsize::new(0);
+    let pairs = pool_format_pairs(&operations);
+    let outcomes = run_pool_format_pairs(&pairs, &mut |_| {}, |_, _| {
+        let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(count, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(25));
+        active.fetch_sub(1, Ordering::SeqCst);
+        Ok(((0, "guid".into()), Ok(AdminOpResult::FormatNtfs)))
+    });
+    assert_eq!(outcomes.len(), 3);
+    assert_eq!(peak.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn pool_format_runs_independent_pairs_and_records_failure_in_request_order() {
+    let mut operations = [
+        test_pool_format_pair(0, Some("HUB A"), Some(1)),
+        test_pool_format_pair(1, Some("HUB B"), Some(1)),
+    ]
+    .concat();
+    operations.push(AdminOp::ApplyProtection {
+        backend_paths: vec![],
+    });
+    let inventory = ProtectionInventory::empty();
+    let failed = AtomicBool::new(false);
+    let active = AtomicUsize::new(0);
+    let mut events = Vec::new();
+    let response = execute_preflighted_admin_batch(
+        &AdminBatchRequest { operations },
+        || &inventory,
+        &ProtectionInventory::empty,
+        &mut |event| events.push(event.to_owned()),
+        None,
+        |pair, _, progress| {
+            let AdminOp::FormatPoolMemberNtfs {
+                expected_member_id: id,
+                ..
+            } = pair[0]
+            else {
+                unreachable!()
+            };
+            active.fetch_add(1, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            // Keep both workers active until they have entered. The timeout also catches serialization.
+            while active.load(Ordering::SeqCst) < 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the pairs did not run concurrently"
+                );
+                thread::yield_now();
+            }
+            if *id == 1 {
+                progress("failed");
+                failed.store(true, Ordering::Release);
+                return Err(WinError::InvalidInput("second pair failed".into()));
+            }
+            while !failed.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "the second pair did not finish");
+                thread::yield_now();
+            }
+            progress("mounted");
+            Ok((
+                (0, "new-guid".into()),
+                Ok(AdminOpResult::MountToFolder(
+                    crate::mount_ops::MountSwitchResult {
+                        volume_guid: "new-guid".into(),
+                        previous_drive_letter: None,
+                        mount_folder: PathBuf::from("mount-0"),
+                    },
+                )),
+            ))
+        },
+    );
+    assert_eq!(events, ["failed", "mounted"]);
+    assert!(matches!(response.results.as_slice(), [
+        AdminOpResult::FormatNtfs,
+        AdminOpResult::MountToFolder(mount),
+        AdminOpResult::Error(error),
+        AdminOpResult::Skipped(reason),
+        AdminOpResult::Skipped(protection_reason),
+    ] if mount.volume_guid == "new-guid"
+        && error.contains("second pair failed")
+        && reason == protection_reason));
+}
+
+#[test]
+fn pool_format_parallel_batch_stops_before_any_progress_when_preflight_fails() {
+    let request = AdminBatchRequest {
+        operations: [
+            test_pool_format_pair(0, None, None),
+            test_pool_format_pair(1, None, None),
+        ]
+        .concat(),
+    };
+    let response = execute_admin_batch_with_inventory_progress(
+        &request,
+        ProtectionInventory::empty,
+        &mut |event| panic!("preflight failure emitted progress: {event}"),
+    );
+    assert_eq!(response.results.len(), 4);
+    assert!(response.results.iter().all(|result| matches!(result,
+        AdminOpResult::Skipped(reason) if reason.contains("before any changes")
+    )));
+}
+
+#[test]
+fn legacy_pool_format_json_omits_concurrency_metadata() {
+    let value = serde_json::json!({
+        "op": "format_pool_member_ntfs",
+        "volume_guid": "volume",
+        "expected_pool_id": "pool",
+        "expected_member_id": 0,
+        "label": "WUP1",
+        "cluster_bytes": 16384
+    });
+    let operation: AdminOp = serde_json::from_value(value).unwrap();
+    assert!(matches!(
+        &operation,
+        AdminOp::FormatPoolMemberNtfs {
+            concurrency_group: None,
+            concurrency_limit: None,
+            ..
+        }
+    ));
+    let encoded = serde_json::to_value(operation).unwrap();
+    assert!(encoded.get("concurrency_group").is_none());
+    assert!(encoded.get("concurrency_limit").is_none());
+}
+
+#[test]
+fn pool_member_format_progress_scopes_the_format_event() {
+    let mut events = Vec::new();
+    with_pool_member_format_progress(3, &mut |step| events.push(step.to_owned()), |emit| {
+        emit("format_ntfs");
+        emit("other_step");
+    });
+    assert_eq!(
+        events,
+        ["pool_format_verify:3", "pool_format_ntfs:3", "other_step"]
+    );
+}
+
+#[test]
 fn mixed_destructive_operations_preflight_before_mounting_for_each_format_operation() {
     // W-08: when at least two destructive operations are requested, every destructive kind participates in preflight; any invalid preflight skips the whole batch before a mount can create its folder.
     let temp = tempdir().unwrap();
@@ -203,10 +410,10 @@ fn mixed_destructive_operations_preflight_before_mounting_for_each_format_operat
         volume_guid: "not-a-volume-guid".into(),
         folder: mount_folder.clone(),
     };
-    let invalid_format_exfat = || AdminOp::FormatExfat {
+    let invalid_format_ntfs = || AdminOp::FormatNtfs {
         volume_guid: "not-a-volume-guid".into(),
         label: "USB".into(),
-        cluster_bytes: 131_072,
+        cluster_bytes: 16_384,
         expected_data: None,
         expected_fingerprint: None,
         storage_paths: Vec::new(),
@@ -218,9 +425,9 @@ fn mixed_destructive_operations_preflight_before_mounting_for_each_format_operat
             storage_paths: Vec::new(),
         },
         label: "USB".into(),
-        cluster_bytes: 131_072,
+        cluster_bytes: 16_384,
     };
-    let invalid_merge_disk = || AdminOp::MergeDiskExfat {
+    let invalid_merge_disk = || AdminOp::MergeDiskNtfs {
         target: ReviewedDisk {
             disk_number: u32::MAX,
             disk_path: None,
@@ -228,9 +435,9 @@ fn mixed_destructive_operations_preflight_before_mounting_for_each_format_operat
             storage_paths: Vec::new(),
         },
         label: "invalid/label".into(),
-        cluster_bytes: 131_072,
+        cluster_bytes: 16_384,
     };
-    let invalid_clear = || AdminOp::ClearExfat {
+    let invalid_clear = || AdminOp::ClearVolume {
         target: ReviewedVolume {
             volume_guid: "not-a-volume-guid".into(),
             fingerprint: "reviewed-fingerprint".into(),
@@ -243,12 +450,12 @@ fn mixed_destructive_operations_preflight_before_mounting_for_each_format_operat
             "expected a volume GUID",
         ),
         (
-            vec![invalid_format_exfat(), invalid_merge_disk()],
+            vec![invalid_format_ntfs(), invalid_merge_disk()],
             "expected a volume GUID",
         ),
         (
-            vec![invalid_merge_disk(), invalid_format_exfat()],
-            "exFAT label",
+            vec![invalid_merge_disk(), invalid_format_ntfs()],
+            "NTFS label",
         ),
         (
             vec![invalid_clear(), invalid_merge_disk()],
@@ -260,13 +467,11 @@ fn mixed_destructive_operations_preflight_before_mounting_for_each_format_operat
         let mut operations = vec![mount()];
         operations.extend(pair);
         let reads = AtomicUsize::new(0);
-        let response = execute_admin_batch_with_inventory(
-            &AdminBatchRequest { operations },
-            || {
+        let response =
+            execute_admin_batch_with_inventory(&AdminBatchRequest { operations }, || {
                 reads.fetch_add(1, Ordering::Relaxed);
                 ProtectionInventory::read()
-            },
-        );
+            });
 
         assert_eq!(reads.load(Ordering::Relaxed), 1);
         assert_eq!(response.results.len(), 3);
@@ -289,7 +494,7 @@ fn failed_single_merge_disk_operation_skips_a_following_mount() {
     let mount_folder = temp.path().join("must-not-be-created");
     let request = AdminBatchRequest {
         operations: vec![
-            AdminOp::MergeDiskExfat {
+            AdminOp::MergeDiskNtfs {
                 target: ReviewedDisk {
                     disk_number: u32::MAX,
                     disk_path: None,
@@ -297,7 +502,7 @@ fn failed_single_merge_disk_operation_skips_a_following_mount() {
                     storage_paths: Vec::new(),
                 },
                 label: "invalid/label".into(),
-                cluster_bytes: 131_072,
+                cluster_bytes: 16_384,
             },
             AdminOp::MountToFolder {
                 volume_guid: "not-a-volume-guid".into(),
@@ -321,15 +526,15 @@ fn format_admin_storage_paths_still_trigger_volume_protection() {
     let guid = crate::volumes::containing_volume_guid(temp.path()).unwrap();
     let target = crate::volumes::resolve_volume(&guid).unwrap();
     let storage_path = temp.path().join("future-backups");
-    let operation = AdminOp::FormatExfat {
+    let operation = AdminOp::FormatNtfs {
         volume_guid: target.volume_guid.clone(),
         label: "USB".into(),
-        cluster_bytes: 131_072,
+        cluster_bytes: 16_384,
         expected_data: None,
         expected_fingerprint: None,
         storage_paths: vec![storage_path.clone()],
     };
-    let AdminOp::FormatExfat { storage_paths, .. } = operation else {
+    let AdminOp::FormatNtfs { storage_paths, .. } = operation else {
         unreachable!();
     };
 

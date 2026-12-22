@@ -3,19 +3,19 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     mem,
-    ptr::{null, null_mut},
+    ptr::null_mut,
 };
 
 use serde::{Deserialize, Serialize};
-use windows_sys::{
-    core::GUID,
-    Win32::{
-        Foundation::GENERIC_WRITE,
-        System::{
-            Ioctl::{FILE_DEVICE_UNKNOWN, GUID_DEVINTERFACE_DISK},
-            Registry::{REG_DWORD, REG_SZ},
-            IO::DeviceIoControl,
-        },
+use usbpool_core::device_id::windows::{
+    interface_instance, present_interfaces, usb_ancestry, GUID_DEVINTERFACE_USB_HUB,
+};
+use windows_sys::Win32::{
+    Foundation::GENERIC_WRITE,
+    System::{
+        Ioctl::{FILE_DEVICE_UNKNOWN, GUID_DEVINTERFACE_DISK},
+        Registry::{REG_DWORD, REG_SZ},
+        IO::DeviceIoControl,
     },
 };
 
@@ -203,79 +203,32 @@ impl DeviceInventory {
     }
 
     fn inspect(&self, disk_number: u32) -> Option<UsbTopologyInfo> {
-        let mut child = *self.disks.get(&disk_number)?;
-        // Walk through USBSTOR, UASP/SCSI and composite functions to the nearest hub.
-        let mut seen = HashSet::new();
-        while seen.insert(child) {
-            let mut parent = 0;
-            if unsafe { CM_Get_Parent(&mut parent, child, 0) } != CR_SUCCESS {
-                return None;
-            }
-            if let Some(hub) = self.hubs.get(&parent) {
-                let mut info = UsbTopologyInfo {
-                    hub_id: Some(hub.instance_id.clone()),
-                    hub_name: hub.name.clone(),
-                    hub_is_root: is_root_hub_instance_id(&hub.instance_id),
-                    port_number: usb_port_number(child),
-                    ..Default::default()
-                };
-                if let Some((speed, supports_usb3)) = info
-                    .port_number
-                    .and_then(|port| probe_port(&open_device(&hub.interface, GENERIC_WRITE)?, port))
-                {
-                    info.link_speed = speed;
-                    info.speed_warning = usb_speed_warning(speed, supports_usb3);
-                }
-                return Some(info);
-            }
-            child = parent;
+        let disk = *self.disks.get(&disk_number)?;
+        let (child, parent) = usb_ancestry(disk, |parent| self.hubs.contains_key(&parent))??;
+        let hub = &self.hubs[&parent];
+        let mut info = UsbTopologyInfo {
+            hub_id: Some(hub.instance_id.clone()),
+            hub_name: hub.name.clone(),
+            hub_is_root: is_root_hub_instance_id(&hub.instance_id),
+            port_number: usb_port_number(child),
+            ..Default::default()
+        };
+        if let Some((speed, supports_usb3)) = info
+            .port_number
+            .and_then(|port| probe_port(&open_device(&hub.interface, GENERIC_WRITE)?, port))
+        {
+            info.link_speed = speed;
+            info.speed_warning = usb_speed_warning(speed, supports_usb3);
         }
-        None
+        Some(info)
     }
 }
 
 const CR_SUCCESS: u32 = 0;
 const CR_BUFFER_SMALL: u32 = 0x1a;
-const GUID_DEVINTERFACE_USB_HUB: GUID = GUID::from_u128(0xf18a0e88_c30c_11d0_8815_00a0c906bed8);
-
-#[repr(C)]
-struct DevPropKey {
-    format: GUID,
-    id: u32,
-}
-
-const DEVICE_INSTANCE_ID: DevPropKey = DevPropKey {
-    format: GUID::from_u128(0x78c34fc8_104a_4aca_9ea4_524d52996e57),
-    id: 256,
-};
-
-// Narrow cfgmgr32.h bindings for resolving active interfaces and their device tree.
-// The rest of the Windows calls use the crate's existing windows-sys features.
+// Narrow cfgmgr32.h binding for hub names and USB port numbers.
 #[link(name = "cfgmgr32")]
 extern "system" {
-    fn CM_Get_Device_Interface_List_SizeW(
-        length: *mut u32,
-        class: *const GUID,
-        instance: *const u16,
-        flags: u32,
-    ) -> u32;
-    fn CM_Get_Device_Interface_ListW(
-        class: *const GUID,
-        instance: *const u16,
-        buffer: *mut u16,
-        length: u32,
-        flags: u32,
-    ) -> u32;
-    fn CM_Get_Device_Interface_PropertyW(
-        interface: *const u16,
-        key: *const DevPropKey,
-        data_type: *mut u32,
-        buffer: *mut u8,
-        length: *mut u32,
-        flags: u32,
-    ) -> u32;
-    fn CM_Locate_DevNodeW(instance: *mut DevInst, id: *mut u16, flags: u32) -> u32;
-    fn CM_Get_Parent(parent: *mut DevInst, child: DevInst, flags: u32) -> u32;
     fn CM_Get_DevNode_Registry_PropertyW(
         instance: DevInst,
         property: u32,
@@ -284,61 +237,6 @@ extern "system" {
         length: *mut u32,
         flags: u32,
     ) -> u32;
-}
-
-fn present_interfaces(class: &GUID) -> Vec<Vec<u16>> {
-    const PRESENT: u32 = 0;
-    // An arriving device may enlarge the list between the size and data calls.
-    for _ in 0..2 {
-        let mut length = 0;
-        if unsafe { CM_Get_Device_Interface_List_SizeW(&mut length, class, null(), PRESENT) }
-            != CR_SUCCESS
-            || length == 0
-        {
-            return Vec::new();
-        }
-        let mut buffer = vec![0; length as usize];
-        match unsafe {
-            CM_Get_Device_Interface_ListW(class, null(), buffer.as_mut_ptr(), length, PRESENT)
-        } {
-            CR_SUCCESS => {
-                return buffer
-                    .split(|&ch| ch == 0)
-                    .take_while(|path| !path.is_empty())
-                    .map(|path| path.iter().copied().chain([0]).collect())
-                    .collect();
-            }
-            CR_BUFFER_SMALL => {}
-            _ => break,
-        }
-    }
-    Vec::new()
-}
-
-fn interface_instance(path: &[u16]) -> Option<(DevInst, String)> {
-    const MAX_DEVICE_ID_LEN: usize = 200;
-    const DEVPROP_TYPE_STRING: u32 = 0x12;
-    let mut id = [0u16; MAX_DEVICE_ID_LEN];
-    let mut length = mem::size_of_val(&id) as u32;
-    let mut data_type = 0;
-    let status = unsafe {
-        CM_Get_Device_Interface_PropertyW(
-            path.as_ptr(),
-            &DEVICE_INSTANCE_ID,
-            &mut data_type,
-            id.as_mut_ptr().cast(),
-            &mut length,
-            0,
-        )
-    };
-    if status != CR_SUCCESS || data_type != DEVPROP_TYPE_STRING || id[0] == 0 || !id.contains(&0) {
-        return None;
-    }
-    let mut instance = 0;
-    if unsafe { CM_Locate_DevNodeW(&mut instance, id.as_mut_ptr(), 0) } != CR_SUCCESS {
-        return None;
-    }
-    Some((instance, from_wide(&id).to_string_lossy().into_owned()))
 }
 
 fn hub_name(instance: DevInst) -> Option<String> {
@@ -353,7 +251,12 @@ fn device_registry_string(instance: DevInst, property: u32) -> Option<String> {
     let mut data_type = 0;
     let status = unsafe {
         CM_Get_DevNode_Registry_PropertyW(
-            instance, property, &mut data_type, null_mut(), &mut length, 0,
+            instance,
+            property,
+            &mut data_type,
+            null_mut(),
+            &mut length,
+            0,
         )
     };
     if !matches!(status, CR_SUCCESS | CR_BUFFER_SMALL) || length == 0 || length % 2 != 0 {
@@ -362,7 +265,12 @@ fn device_registry_string(instance: DevInst, property: u32) -> Option<String> {
     let mut buffer = vec![0u16; (length / 2) as usize];
     let status = unsafe {
         CM_Get_DevNode_Registry_PropertyW(
-            instance, property, &mut data_type, buffer.as_mut_ptr().cast(), &mut length, 0,
+            instance,
+            property,
+            &mut data_type,
+            buffer.as_mut_ptr().cast(),
+            &mut length,
+            0,
         )
     };
     if status != CR_SUCCESS || data_type != REG_SZ || length % 2 != 0 {

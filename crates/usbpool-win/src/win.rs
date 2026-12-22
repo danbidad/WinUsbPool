@@ -5,6 +5,7 @@ use std::{
     io::{self, BufRead, BufReader, Read},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
+        io::AsRawHandle,
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -17,27 +18,34 @@ use std::{
 
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, ERROR_INVALID_FUNCTION, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, HANDLE,
-        INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DRIVE,
+        ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND,
+        GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
     },
     Storage::FileSystem::{
-        CreateFileW, FindClose, FindFirstFileW, FindNextFileW, GetFileAttributesW,
-        SetFileAttributesW, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
-        INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, WIN32_FIND_DATAW,
+        CreateFileW, FindClose, FindFirstFileW, FindNextFileW, FlushFileBuffers, GetDriveTypeW,
+        GetFileAttributesW, GetVolumeInformationW, SetFileAttributesW, FILE_ATTRIBUTE_COMPRESSED,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
+        FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_WRITE_DATA, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+        WIN32_FIND_DATAW,
     },
     System::{
         Diagnostics::Debug::{GetThreadErrorMode, SetThreadErrorMode, SEM_FAILCRITICALERRORS},
-        IO::DeviceIoControl,
-        Ioctl::FSCTL_SET_COMPRESSION,
+        Ioctl::{FSCTL_SET_COMPRESSION, FSCTL_SET_SPARSE},
         SystemInformation::GetSystemDirectoryW,
         Threading::CREATE_NO_WINDOW,
+        WindowsProgramming::DRIVE_REMOTE,
+        IO::DeviceIoControl,
     },
 };
 
-use crate::{Result, WinError};
+use crate::{
+    admin::is_elevated,
+    volumes::{containing_volume_root, mount_point_volume_guid},
+    Result, WinError,
+};
 
 pub(crate) fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain([0]).collect()
@@ -85,6 +93,118 @@ impl Drop for Handle {
         unsafe { CloseHandle(self.0) };
     }
 }
+
+/// Set the sparse attribute on an open file using the caller's existing handle.
+pub fn set_file_sparse(file: &fs::File) -> Result<()> {
+    let mut bytes_returned = 0;
+    ok(unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            null(),
+            0,
+            null_mut(),
+            0,
+            &mut bytes_returned,
+            null_mut(),
+        )
+    })?;
+    Ok(())
+}
+
+/// Flush a local volume. A false result allows the caller to sync individual files.
+pub fn flush_volume_buffers(path_in_volume: &Path) -> Result<bool> {
+    if !is_elevated() {
+        return Ok(false);
+    }
+    let _quiet = QuietVolumes::new()?;
+    let root = match containing_volume_root(path_in_volume) {
+        Ok(root) => root,
+        Err(error) => return unavailable_volume_flush(error),
+    };
+    let root = path_with_slash(Path::new(&root));
+    if unsafe { GetDriveTypeW(wide(&root).as_ptr()) } == DRIVE_REMOTE {
+        return Ok(false);
+    }
+    let guid = match mount_point_volume_guid(Path::new(&root)) {
+        Ok(guid) => guid,
+        Err(error) => return unavailable_volume_flush(error),
+    };
+    let volume = guid
+        .strip_prefix(r"\\?\")
+        .and_then(|name| name.strip_suffix('\\'))
+        .ok_or_else(|| WinError::CommandFailed("unexpected volume GUID path".into()))?;
+    let device = wide(format!(r"\\.\{volume}"));
+    let handle = unsafe {
+        CreateFileW(
+            device.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return volume_flush_result(Err(io::Error::last_os_error()));
+    }
+    let handle = Handle(handle);
+    volume_flush_result(ok(unsafe { FlushFileBuffers(handle.0) }))
+}
+
+fn unavailable_volume_flush(error: WinError) -> Result<bool> {
+    match error {
+        WinError::Io(ref error)
+            if matches!(
+                error.raw_os_error().map(|code| code as u32),
+                Some(
+                    ERROR_FILE_NOT_FOUND
+                        | ERROR_INVALID_DRIVE
+                        | ERROR_INVALID_FUNCTION
+                        | ERROR_PATH_NOT_FOUND
+                        | ERROR_NOT_SUPPORTED
+                )
+            ) =>
+        {
+            Ok(false)
+        }
+        WinError::Io(error) => volume_flush_result(Err(error)),
+        error => Err(error),
+    }
+}
+
+fn volume_flush_result(result: io::Result<()>) -> Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Return the Windows filesystem name for the volume containing the path.
+pub fn volume_filesystem_name(path: &Path) -> Result<String> {
+    let _quiet = QuietVolumes::new()?;
+    let root = containing_volume_root(path)?;
+    let mut filesystem = [0u16; 64];
+    ok(unsafe {
+        GetVolumeInformationW(
+            wide(path_with_slash(Path::new(&root))).as_ptr(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            filesystem.as_mut_ptr(),
+            filesystem.len() as u32,
+        )
+    })?;
+    Ok(from_wide(&filesystem).to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+#[path = "../tests/phase3b/ntfs_helpers.rs"]
+mod ntfs_helpers_tests;
 
 pub(crate) struct QuietVolumes(u32);
 impl QuietVolumes {
@@ -225,7 +345,7 @@ impl Drop for RestoreReadonly<'_> {
     }
 }
 
-fn clear_ntfs_compression_entry(path: &Path) -> Result<()> {
+pub(crate) fn clear_ntfs_compression_entry(path: &Path) -> Result<()> {
     let flags = attributes(path)?;
     if flags & FILE_ATTRIBUTE_REPARSE_POINT != 0 || flags & FILE_ATTRIBUTE_COMPRESSED == 0 {
         return Ok(());
@@ -547,7 +667,13 @@ mod ntfs_compression_tests {
                 null_mut(),
             )
         };
-        assert_ne!(result, 0, "compress {}: {}", path.display(), io::Error::last_os_error());
+        assert_ne!(
+            result,
+            0,
+            "compress {}: {}",
+            path.display(),
+            io::Error::last_os_error()
+        );
         assert_ne!(
             attributes(path).unwrap() & FILE_ATTRIBUTE_COMPRESSED,
             0,
@@ -557,10 +683,7 @@ mod ntfs_compression_tests {
     }
 
     fn set_readonly(path: &Path) {
-        ok(unsafe {
-            SetFileAttributesW(wide(path).as_ptr(), FILE_ATTRIBUTE_READONLY)
-        })
-        .unwrap();
+        ok(unsafe { SetFileAttributesW(wide(path).as_ptr(), FILE_ATTRIBUTE_READONLY) }).unwrap();
         assert_eq!(
             attributes(path).unwrap() & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_READONLY),
             FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_READONLY,
@@ -570,11 +693,7 @@ mod ntfs_compression_tests {
     }
 
     fn create_junction(link: &Path, target: &Path) {
-        let command = format!(
-            "mklink /J \"{}\" \"{}\"",
-            link.display(),
-            target.display()
-        );
+        let command = format!("mklink /J \"{}\" \"{}\"", link.display(), target.display());
         let output = Command::new("cmd.exe")
             .args(["/D", "/C"])
             .raw_arg(command.as_str())
@@ -614,7 +733,11 @@ mod ntfs_compression_tests {
         clear_ntfs_compression(&root).unwrap();
 
         for path in [&root, &child, &regular, &readonly] {
-            assert!(!is_ntfs_compressed(path).unwrap(), "{} remained compressed", path.display());
+            assert!(
+                !is_ntfs_compressed(path).unwrap(),
+                "{} remained compressed",
+                path.display()
+            );
             assert_eq!(
                 attributes(path).unwrap() & FILE_ATTRIBUTE_COMPRESSED,
                 0,
@@ -630,7 +753,10 @@ mod ntfs_compression_tests {
 
         let created_after_clear = child.join("created-after-clear.bin");
         fs::write(&created_after_clear, vec![0x2a; 8192]).unwrap();
-        assert_eq!(attributes(&created_after_clear).unwrap() & FILE_ATTRIBUTE_COMPRESSED, 0);
+        assert_eq!(
+            attributes(&created_after_clear).unwrap() & FILE_ATTRIBUTE_COMPRESSED,
+            0
+        );
     }
 
     #[test]
@@ -680,6 +806,9 @@ mod ntfs_compression_tests {
         clear_ntfs_compression(&root).unwrap();
         assert!(is_ntfs_compressed(&target).unwrap());
         assert_ne!(attributes(&target).unwrap() & FILE_ATTRIBUTE_COMPRESSED, 0);
-        assert_ne!(attributes(&target_file).unwrap() & FILE_ATTRIBUTE_COMPRESSED, 0);
+        assert_ne!(
+            attributes(&target_file).unwrap() & FILE_ATTRIBUTE_COMPRESSED,
+            0
+        );
     }
 }

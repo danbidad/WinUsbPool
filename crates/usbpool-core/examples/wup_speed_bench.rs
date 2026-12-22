@@ -1,59 +1,8 @@
-//! Reproducible v5 speed benchmark harness (Round 1 baseline, task T1).
-//!
-//! Measures, under one fixed configuration:
-//!   1. small-file create/write/attrs: 2,000 x 4 KiB files (ops/s, MB/s)
-//!   2. committed-file batch delete: 2,000 files (files/s, per-call p99 ms)
-//!   3. 1024 MiB sequential write + drain + read with 1-second window
-//!      throughput statistics (min/p10/avg/max and coefficient of variation,
-//!      CV%); the drain phase is windowed separately because client writes
-//!      can hide inside the 512 MiB RAM cache
-//!   4. shutdown + reopen integrity verification (big file byte-compare,
-//!      deleted small files stay deleted)
-//!   5. heterogeneous-USB simulation scenarios (Round 1 T4): with the T2
-//!      per-member rate-limit hook, a 512 MiB sequential write measures the
-//!      sustained aggregate efficiency vs the theoretical RAID5 ceiling
-//!      (sum of member write limits x (N-1)/N): (a) uniform 8 x 20 MB/s,
-//!      (b) heterogeneous 7 x 25 MB/s + 1 x 4 MB/s. Both report the
-//!      drain-window efficiency (%) and 1-second window CV (%).
-//!      Round 2 T6: drain progress is measured precisely from the
-//!      `destage_committed_bytes` counter delta taken at drain_all start
-//!      (populated since Round 2 T5 publication-completion accounting),
-//!      replacing the Round 1 pending-stripe approximation.
-//!      Round 3 T8: the same drain sampling loop also tracks
-//!      `sum(disks[i].bytes_written)` (physical member bytes actually
-//!      written) so the sim scenarios additionally report physical USB
-//!      streaming throughput + 1-second CV (%). Contract/reason: logical
-//!      committed bytes advance in discrete epoch-sized steps (a 1-second
-//!      window catches 1 vs 2 epochs by phase alone, inflating logical CV
-//!      even under perfectly steady writes), whereas per-member
-//!      `bytes_written` advances per written slice; separating the two
-//!      shows whether USB writes themselves are steady or whether only
-//!      epoch-boundary quantization makes logical commits look bursty.
-//!
-//! Run (release profile is mandatory for meaningful numbers):
-//!   cargo run --release -p usbpool-core --example wup_speed_bench
-//!
-//! Optional env overrides (defaults reproduce the T1 baseline conditions):
-//!   WUP_BENCH_MEMBERS      member count (default 8, RAID5; <3 falls back to RAID0)
-//!   WUP_BENCH_SMALL_COUNT  small file count (default 2000)
-//!   WUP_BENCH_SMALL_BYTES  small file size bytes (default 4096)
-//!   WUP_BENCH_BIG_MIB      sequential file size MiB (default 1024; raised from
-//!                          512 because 512 MiB exactly fills the RAM cache and
-//!                          yields zero full 1-second windows client-side)
-//!   WUP_BENCH_CHUNK_MIB    sequential chunk MiB (default 1)
-//!   WUP_BENCH_DIR          working directory (default: fresh dir under temp)
-//!   WUP_BENCH_USB_SIM      heterogeneous-USB simulation scenarios, comma list
-//!                          of `uniform8x20` / `hetero7x25_1x4` (default: both,
-//!                          only when members == 8; empty value disables)
-//!   WUP_BENCH_SIM_MIB      simulated-scenario sequential file size MiB
-//!                          (default 512)
-//!   --live-dir <path>     T14 live mode: measure the mounted pool through
-//!   WUP_BENCH_LIVE_DIR   the WinFsp path with std::fs (no PoolEngine open,
-//!                          no pool/mount mutation). Sizes come from
-//!                          WUP_BENCH_SMALL_COUNT (default 1000),
-//!                          WUP_BENCH_BIG_MIB (default 256) and
-//!                          WUP_BENCH_COMMITTED_COUNT (default 200).
-//!                          See run_live_bench for the contract.
+//! v6.1 small-file, sequential I/O, and reopen benchmark.
+//! Run with cargo run --release -p usbpool-core --example wup_speed_bench.
+//! WUP_BENCH_LIVE_DIR (or --live-dir) measures a mounted pool via std::fs.
+//! WUP_BENCH_USB_SIM selects uniform8 or heterogeneous8 quota scenarios
+//! on eight local member directories. An empty value disables the scenarios.
 
 use std::env;
 use std::error::Error;
@@ -66,21 +15,23 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use usbpool_core::{
-    CacheMode, CompressionCodec, PoolEngine, PoolError, PoolInitOptions,
-    PoolOpenOptions, RaidMode,
+    CacheMode, CompressionCodec, PoolEngine, PoolError, PoolInitOptions, PoolOpenOptions, RaidMode,
 };
 
 const MIB: usize = 1024 * 1024;
 const STRIPE: usize = 256 * 1024;
 const RAM_CACHE_BYTES: u64 = 512 * MIB as u64;
 const MAX_CACHE_BYTES: u64 = 1024 * MIB as u64;
-const DESTAGE_GRACE_MS: u64 = 15_000;
+
 const PAYLOAD_SEED: u64 = 0x57ab_03fe_c903_21d1;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 fn env_usize(name: &str, default: usize) -> usize {
-    env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 /// Deterministic xorshift payload fill (incompressible, stream-regenerable
@@ -153,10 +104,15 @@ fn window_stats(samples: &[(f64, u64)], window_secs: f64) -> WindowStats {
     let overall = total_bytes as f64 / MIB as f64 / total_secs.max(f64::MIN_POSITIVE);
     let full = (total_secs / window_secs).floor() as usize;
     if full == 0 {
-        return WindowStats { avg: overall, ..empty };
+        return WindowStats {
+            avg: overall,
+            ..empty
+        };
     }
     let bytes_at = |t: f64| -> f64 {
-        match samples.binary_search_by(|(st, _)| st.partial_cmp(&t).unwrap_or(std::cmp::Ordering::Equal)) {
+        match samples
+            .binary_search_by(|(st, _)| st.partial_cmp(&t).unwrap_or(std::cmp::Ordering::Equal))
+        {
             Ok(i) => samples[i].1 as f64,
             Err(0) => 0.0,
             Err(i) => samples[i - 1].1 as f64,
@@ -193,23 +149,19 @@ fn fmt_windows(stats: &WindowStats) -> String {
     )
 }
 
-/// One heterogeneous-USB simulation scenario (Round 1 T4, T2 hook):
-/// per-member write limits in decimal MB/s, in member-id order. Applied via
-/// `WINUSBPOOL_TEST_MEMBER_WRITE_MBPS` because `PoolEngine` exposes no
-/// programmatic `set_member_rate_limits` (that method lives on `V5Pool`,
-/// reachable only crate-internally); the env hook is read at pool open.
+/// Per-member quota proportions for an eight-member local RAID5 fixture.
 struct SimScenario {
     name: &'static str,
-    write_mb_s: &'static [u64],
+    quota_weights: [u64; 8],
 }
 
-const SIM_UNIFORM_8X20: SimScenario = SimScenario {
-    name: "uniform8x20",
-    write_mb_s: &[20, 20, 20, 20, 20, 20, 20, 20],
+const SIM_UNIFORM: SimScenario = SimScenario {
+    name: "uniform8",
+    quota_weights: [38; 8],
 };
-const SIM_HETERO_7X25_1X4: SimScenario = SimScenario {
-    name: "hetero7x25_1x4",
-    write_mb_s: &[25, 25, 25, 25, 25, 25, 25, 4],
+const SIM_HETERO: SimScenario = SimScenario {
+    name: "heterogeneous8",
+    quota_weights: [15, 15, 15, 30, 57, 57, 57, 57],
 };
 
 /// Parse `WUP_BENCH_USB_SIM` (comma list of scenario names). Unset defaults
@@ -217,7 +169,7 @@ const SIM_HETERO_7X25_1X4: SimScenario = SimScenario {
 fn sim_scenarios(members: usize) -> Result<Vec<SimScenario>> {
     match env::var("WUP_BENCH_USB_SIM") {
         Err(_) => Ok(if members == 8 {
-            vec![SIM_UNIFORM_8X20, SIM_HETERO_7X25_1X4]
+            vec![SIM_UNIFORM, SIM_HETERO]
         } else {
             Vec::new()
         }),
@@ -226,11 +178,11 @@ fn sim_scenarios(members: usize) -> Result<Vec<SimScenario>> {
             for token in value.split(',') {
                 match token.trim() {
                     "" => {}
-                    "uniform8x20" if members == 8 => out.push(SIM_UNIFORM_8X20),
-                    "hetero7x25_1x4" if members == 8 => out.push(SIM_HETERO_7X25_1X4),
+                    "uniform8" if members == 8 => out.push(SIM_UNIFORM),
+                    "heterogeneous8" if members == 8 => out.push(SIM_HETERO),
                     other => {
                         return Err(format!(
-                            "unknown WUP_BENCH_USB_SIM scenario {other:?} (members={members}; use uniform8x20,hetero7x25_1x4 on an 8-member pool)"
+                            "unknown WUP_BENCH_USB_SIM scenario {other:?} (members={members}; use uniform8,heterogeneous8 on an 8-member pool)"
                         )
                         .into())
                     }
@@ -239,18 +191,6 @@ fn sim_scenarios(members: usize) -> Result<Vec<SimScenario>> {
             Ok(out)
         }
     }
-}
-
-/// Theoretical RAID5 logical ceiling in bytes/s: sum of per-member write
-/// limits scaled by (N-1)/N (one member of every stripe carries parity).
-/// The T2 hook defines 1 MB/s as 1,000,000 B/s, so limits stay decimal.
-fn theoretical_raid5_bytes_per_sec(write_mb_s: &[u64]) -> u64 {
-    let members = write_mb_s.len() as u64;
-    if members < 2 {
-        return 0;
-    }
-    let sum: u64 = write_mb_s.iter().sum();
-    sum.saturating_mul(1_000_000).saturating_mul(members - 1) / members
 }
 
 fn main() -> ExitCode {
@@ -285,20 +225,6 @@ fn run() -> Result<()> {
     if let Some(dir) = live_dir_arg() {
         return run_live_bench(&dir);
     }
-    // Sim-child mode (set by run_sim_scenario's parent re-exec): the T2 env
-    // hook is already in place, so run exactly one scenario and exit without
-    // recursing into the baseline phases or spawning further children.
-    if let Ok(active) = env::var("WUP_BENCH_USB_SIM_ACTIVE") {
-        let members = env_usize("WUP_BENCH_MEMBERS", 8).max(1);
-        let scenario = match active.as_str() {
-            "uniform8x20" => SIM_UNIFORM_8X20,
-            "hetero7x25_1x4" => SIM_HETERO_7X25_1X4,
-            other => {
-                return Err(format!("unknown WUP_BENCH_USB_SIM_ACTIVE {other:?}").into());
-            }
-        };
-        return run_sim_scenario(&scenario, members);
-    }
     let started = Instant::now();
     let members = env_usize("WUP_BENCH_MEMBERS", 8).max(1);
     let small_count = env_usize("WUP_BENCH_SMALL_COUNT", 2000);
@@ -309,12 +235,18 @@ fn run() -> Result<()> {
 
     let work = fresh_work_dir()?;
     let cleanup = env::var("WUP_BENCH_DIR").is_err();
-    let roots: Vec<PathBuf> = (0..members).map(|i| work.join(format!("member-{i}"))).collect();
+    let roots: Vec<PathBuf> = (0..members)
+        .map(|i| work.join(format!("member-{i}")))
+        .collect();
     let meta = work.join("local");
-    let raid = if members >= 3 { RaidMode::Raid5 } else { RaidMode::Raid0 };
+    let raid = if members >= 3 {
+        RaidMode::Raid5
+    } else {
+        RaidMode::Raid0
+    };
 
     println!(
-        "BENCH_CONFIG members={members} raid={} stripe={STRIPE} cache=writeback codec=zstd mask=true ram_mib={} stage_mib={} grace_ms={DESTAGE_GRACE_MS} small_count={small_count} small_bytes={small_bytes} big_mib={big_mib} chunk_mib={} work={}",
+        "BENCH_CONFIG members={members} raid={} stripe={STRIPE} cache=writeback codec=none format=6 ram_mib={} stage_mib={} small_count={small_count} small_bytes={small_bytes} big_mib={big_mib} chunk_mib={} work={}",
         if raid == RaidMode::Raid5 { "raid5" } else { "raid0" },
         RAM_CACHE_BYTES / MIB as u64,
         MAX_CACHE_BYTES / MIB as u64,
@@ -332,10 +264,10 @@ fn run() -> Result<()> {
             cache_mode: CacheMode::WriteBack,
             ram_cache_bytes: RAM_CACHE_BYTES,
             max_cache_bytes: MAX_CACHE_BYTES,
-            compression: CompressionCodec::Zstd,
-            payload_mask: true,
+            compression: CompressionCodec::None,
+
             reserve_percent: 0,
-            destage_grace_secs: DESTAGE_GRACE_MS / 1000,
+
             allow_shared_device_for_test: true,
             ..Default::default()
         },
@@ -343,7 +275,7 @@ fn run() -> Result<()> {
 
     let open_options = || PoolOpenOptions {
         meta_dir_override: Some(meta.clone()),
-        destage_grace_ms: Some(DESTAGE_GRACE_MS),
+
         ..Default::default()
     };
     let pool = PoolEngine::open_with_options(&roots, open_options())?;
@@ -352,7 +284,11 @@ fn run() -> Result<()> {
     if !scenarios.is_empty() {
         println!(
             "BENCH_SIM_CONFIG scenarios={} sim_mib={}",
-            scenarios.iter().map(|s| s.name).collect::<Vec<_>>().join(","),
+            scenarios
+                .iter()
+                .map(|s| s.name)
+                .collect::<Vec<_>>()
+                .join(","),
             env_usize("WUP_BENCH_SIM_MIB", 512),
         );
     }
@@ -363,12 +299,8 @@ fn run() -> Result<()> {
     outcome?;
     closed?;
 
-    // Phase 5 (Round 1 T4): heterogeneous-USB simulation scenarios on fresh
-    // pools, one process per scenario so the T2 env hook applies at open.
-    // Runs before reopen verification so a simulation failure still leaves
-    // the baseline pool's integrity check to report on the next run.
     for scenario in &scenarios {
-        run_sim_scenario(scenario, members)?;
+        run_sim_scenario(scenario)?;
     }
 
     // Phase 4: reopen read-only and verify integrity from member data.
@@ -378,6 +310,7 @@ fn run() -> Result<()> {
     verified?;
     closed?;
 
+    drop(reopened);
     if cleanup {
         let _ = fs::remove_dir_all(&work);
     }
@@ -583,7 +516,9 @@ fn run_live_bench(dir: &Path) -> Result<()> {
     // measure the flush path instead of close-only writes. Default off keeps
     // the T14 baseline comparable.
     let live_sync = env::args_os().any(|a| a == "--live-sync")
-        || env::var("WUP_BENCH_LIVE_SYNC").map(|v| v == "1").unwrap_or(false);
+        || env::var("WUP_BENCH_LIVE_SYNC")
+            .map(|v| v == "1")
+            .unwrap_or(false);
 
     if !dir.is_dir() {
         return Err(format!("live dir does not exist: {}", dir.display()).into());
@@ -714,7 +649,10 @@ fn run_live_bench(dir: &Path) -> Result<()> {
     // ---- Phase 4: big sequential read (hash-verified) --------------------
     live_big_read(dir, big_mib, big_bytes, chunk_bytes, big_hash)?;
 
-    println!("BENCH_LIVE_DONE total_s={:.2}", started.elapsed().as_secs_f64());
+    println!(
+        "BENCH_LIVE_DONE total_s={:.2}",
+        started.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 
@@ -722,7 +660,9 @@ fn run_live_bench(dir: &Path) -> Result<()> {
 /// (count, elapsed_s, sorted per-call latencies_ms). Asserts the directory
 /// is empty afterwards — same guarantee as the offline delete phase.
 fn delete_files_timed(dir: &Path) -> Result<(usize, f64, Vec<f64>)> {
-    let mut paths: Vec<PathBuf> = fs::read_dir(dir)?.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect();
     paths.sort();
     let mut lat = Vec::with_capacity(paths.len());
     let t0 = Instant::now();
@@ -890,7 +830,9 @@ fn bench_all(
     let mut payload = vec![0u8; small_bytes];
     let mut seed = PAYLOAD_SEED;
     fill(&mut payload, &mut seed);
-    let names: Vec<String> = (0..small_count).map(|i| format!("small/f-{i:05}.bin")).collect();
+    let names: Vec<String> = (0..small_count)
+        .map(|i| format!("small/f-{i:05}.bin"))
+        .collect();
 
     let mut create_lat_ms: Vec<f64> = Vec::with_capacity(small_count);
     let t0 = Instant::now();
@@ -926,21 +868,18 @@ fn bench_all(
         let entry = pool.stat_path(&names[i])?;
         let mut buf = vec![0u8; small_bytes];
         let n = pool.read_at(entry.id, 0, &mut buf)?;
-        if n != small_bytes
-            || buf[..8] != (i as u64).to_le_bytes()
-            || buf[8..] != payload[8..]
-        {
+        if n != small_bytes || buf[..8] != (i as u64).to_le_bytes() || buf[8..] != payload[8..] {
             return Err(format!("small file {i} content mismatch before delete").into());
         }
     }
 
-    let metrics_before = pool.v5_publication_metrics()?;
+    let syncs_before = member_syncs(pool);
     let t0 = Instant::now();
     pool.drain_all()?;
     println!(
-        "BENCH_SMALL_DRAIN elapsed_s={:.3} commits_delta={}",
+        "BENCH_SMALL_DRAIN elapsed_s={:.3} member_syncs_delta={}",
         t0.elapsed().as_secs_f64(),
-        pool.v5_publication_metrics()?.commits - metrics_before.commits
+        member_syncs(pool).saturating_sub(syncs_before)
     );
 
     // ---- Phase 2: batch delete of committed files ------------------------
@@ -962,13 +901,13 @@ fn bench_all(
         delete_lat_ms.last().copied().unwrap_or(f64::NAN),
     );
 
-    let metrics_before = pool.v5_publication_metrics()?;
+    let syncs_before = member_syncs(pool);
     let t0 = Instant::now();
     pool.drain_all()?;
     println!(
-        "BENCH_DELETE_DRAIN elapsed_s={:.3} commits_delta={}",
+        "BENCH_DELETE_DRAIN elapsed_s={:.3} member_syncs_delta={}",
         t0.elapsed().as_secs_f64(),
-        pool.v5_publication_metrics()?.commits - metrics_before.commits
+        member_syncs(pool).saturating_sub(syncs_before)
     );
     if !pool.list_dir("small")?.is_empty() {
         return Err("small directory not empty after delete phase".into());
@@ -1011,19 +950,15 @@ fn bench_all(
     // background destage counters captured mid-write would otherwise make
     // the delta permanently short (previous infinite-loop bug).
     //
-    // Round 2 T6: progress is the destage_committed_bytes delta from
-    // drain_all start (populated since Round 2 T5; see
-    // measure_drain_windows). Bytes committed during drain_all are exactly
-    // what this phase measures; bytes committed earlier during the write
-    // phase are not double-counted.
-    let metrics_before = pool.v5_publication_metrics()?;
+    // Measure progress relative to the start of the explicit drain.
+    let syncs_before = member_syncs(pool);
     let (drain_s, drain_stats, drain_committed, physical_stats, physical_written) =
         measure_drain_windows(pool)?;
     println!(
-        "BENCH_BIG_WRITE_DRAIN bytes={big_bytes} committed_during_drain={drain_committed} elapsed_s={drain_s:.3} mib_s={:.1} {} commits_delta={} physical_written_during_drain={physical_written} physical_mib_s={:.1} {}",
+        "BENCH_BIG_WRITE_DRAIN bytes={big_bytes} committed_during_drain={drain_committed} elapsed_s={drain_s:.3} mib_s={:.1} {} member_syncs_delta={} physical_written_during_drain={physical_written} physical_mib_s={:.1} {}",
         drain_committed as f64 / MIB as f64 / drain_s.max(f64::MIN_POSITIVE),
         fmt_windows(&drain_stats),
-        pool.v5_publication_metrics()?.commits - metrics_before.commits,
+        member_syncs(pool).saturating_sub(syncs_before),
         physical_written as f64 / MIB as f64 / drain_s.max(f64::MIN_POSITIVE),
         fmt_windows(&physical_stats),
     );
@@ -1056,21 +991,16 @@ fn bench_all(
     Ok(())
 }
 
-/// Monotonic count of logical bytes whose publication completed (Round 2
-/// T5 accounting in `complete_publication`). This is the precise
-/// drain-progress signal -- see the `measure_drain_windows` note for why
-/// the Round 1 pending-stripe approximation was replaced.
+// The workload is append-only during this measurement. Extent bytes are
+// cluster-rounded; physical member I/O is sampled separately.
 fn committed_bytes(pool: &PoolEngine) -> u64 {
-    pool.stats().destage_committed_bytes
+    pool.stats().logical_usb_bytes
 }
 
-/// Sum of physical bytes written to all members (`disks[i].bytes_written`).
-/// Contract (Round 3 T8): `Publication::write` adds the slice length to the
-/// per-member counter per physical write (2 MiB slices), so this sum
-/// advances continuously while USB members stream, independently of
-/// epoch-boundary publication steps. Reason: comparing its 1-second
-/// window CV against the logical (epoch-stepped) CV separates physical
-/// streaming steadiness from epoch-boundary quantization.
+fn member_syncs(pool: &PoolEngine) -> u64 {
+    pool.stats().disks.iter().map(|disk| disk.sync_ops).sum()
+}
+
 fn physical_written_bytes(pool: &PoolEngine) -> u64 {
     pool.stats()
         .disks
@@ -1079,32 +1009,7 @@ fn physical_written_bytes(pool: &PoolEngine) -> u64 {
         .sum::<u64>()
 }
 
-/// Run `drain_all()` on a scoped thread while sampling committed progress
-/// relative to a baseline captured immediately before the drain starts.
-/// Returns (elapsed_s, 1-second logical window stats, logical bytes
-/// committed during drain, 1-second physical window stats, physical bytes
-/// written to members during drain).
-///
-/// Progress signal (Round 2 T6): the `destage_committed_bytes` delta from
-/// drain_all start. Round 2 T5 populates this counter at
-/// publication-completion with the exact logical byte count of each
-/// committed epoch (independent of compression ratio, parity width, and
-/// frame size), exposed through `V5Pool::stats()` and `PoolEngine::stats()`.
-/// Committed-during-drain is therefore measured exactly -- no stripe-size
-/// rounding of partially filled stripes (the Round 1 approximation rounded
-/// pending stripes at 256 KiB even for partial writes), and bytes already
-/// committed during the client-write phase are excluded by construction.
-/// The final sample after drain completion closes the last window. Loop
-/// exit is driven by the drain_done flag (the historical infinite-loop
-/// guard), with a pending==0 fast path kept for early termination.
-///
-/// Physical signal (Round 3 T8): from the same stats snapshots, also
-/// sample `sum(disks[i].bytes_written)` deltas (see
-/// `physical_written_bytes`). The physical signal includes log/index
-/// writes and any writes for bytes the logical counter already counted
-/// before drain start, so only its within-drain deltas and the 1-second
-/// window CV are interpreted -- never as an alternative efficiency
-/// numerator.
+/// Sample allocated logical bytes and physical writes during the drain.
 fn measure_drain_windows(pool: &PoolEngine) -> Result<(f64, WindowStats, u64, WindowStats, u64)> {
     let drain_done = Arc::new(AtomicBool::new(false));
     let (elapsed_s, samples, physical_samples) = std::thread::scope(|scope| {
@@ -1121,14 +1026,12 @@ fn measure_drain_windows(pool: &PoolEngine) -> Result<(f64, WindowStats, u64, Wi
         let mut physical_samples: Vec<(f64, u64)> = Vec::new();
         loop {
             let stats = pool.stats();
-            let committed = stats
-                .destage_committed_bytes
-                .saturating_sub(committed0);
+            let committed = stats.logical_usb_bytes.saturating_sub(committed0);
             let physical: u64 = stats.disks.iter().map(|d| d.bytes_written).sum();
             let elapsed = t0.elapsed().as_secs_f64();
             samples.push((elapsed, committed));
             physical_samples.push((elapsed, physical.saturating_sub(physical0)));
-            if drain_done.load(Ordering::SeqCst) || stats.pending_dirty_stripes == 0 {
+            if drain_done.load(Ordering::SeqCst) || stats.staged_bytes == 0 {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1154,112 +1057,49 @@ fn measure_drain_windows(pool: &PoolEngine) -> Result<(f64, WindowStats, u64, Wi
     Ok((elapsed_s, stats, committed, physical_stats, physical))
 }
 
-/// One heterogeneous-USB simulation scenario (Round 1 T4): fresh pool with
-/// the T2 env hook set before open (the hook is read at pool open; this
-/// example has no crate-internal handle to `V5Pool::set_member_rate_limits`,
-/// so the process re-execs itself with `WUP_BENCH_USB_SIM_ACTIVE` set and
-/// the scenario's limits in `WINUSBPOOL_TEST_MEMBER_WRITE_MBPS`). Writes a
-/// sequential file, drains with drain-start-relative windows, and reports
-/// aggregate efficiency vs the theoretical RAID5 ceiling plus the
-/// 1-second window CV. Read-only reopen byte-checks the file.
-fn run_sim_scenario(scenario: &SimScenario, members: usize) -> Result<()> {
-    let limits_env = scenario
-        .write_mb_s
-        .iter()
-        .map(|v| v.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    let sim_mib = env_usize("WUP_BENCH_SIM_MIB", 512);
-    let sim_bytes = sim_mib * MIB;
-    let theoretical = theoretical_raid5_bytes_per_sec(scenario.write_mb_s);
-    let theoretical_mib_s = theoretical as f64 / MIB as f64;
-
-    // Child mode: env hook already set by the parent's re-exec, open and run.
-    if env::var("WUP_BENCH_USB_SIM_ACTIVE").as_deref() == Ok(scenario.name) {
-        let dir = env::var("WUP_BENCH_SIM_DIR")
-            .map_err(|_| "WUP_BENCH_SIM_DIR missing in sim child")?;
-        let work = PathBuf::from(dir);
-        let roots: Vec<PathBuf> = (0..members).map(|i| work.join(format!("member-{i}"))).collect();
-        let child_options = PoolOpenOptions {
-            meta_dir_override: Some(work.join("local")),
-            destage_grace_ms: Some(DESTAGE_GRACE_MS),
+/// Write and reopen a local RAID5 pool with uniform or heterogeneous quotas.
+fn run_sim_scenario(scenario: &SimScenario) -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let work = scratch.path();
+    let sim_bytes = env_usize("WUP_BENCH_SIM_MIB", 512) * MIB;
+    let roots: Vec<_> = (0..scenario.quota_weights.len())
+        .map(|id| work.join(format!("member-{id}")))
+        .collect();
+    let quota_unit = (sim_bytes as u64).div_ceil(100).max(4 * MIB as u64);
+    PoolEngine::init(
+        &roots,
+        PoolInitOptions {
+            pool_name: "wup_speed_bench_sim".into(),
+            raid_mode: RaidMode::Raid5,
+            meta_dir: Some(work.join("local")),
+            ram_cache_bytes: RAM_CACHE_BYTES,
+            max_cache_bytes: MAX_CACHE_BYTES,
+            reserve_percent: 0,
+            allow_shared_device_for_test: true,
+            member_quotas_bytes: scenario
+                .quota_weights
+                .into_iter()
+                .enumerate()
+                .map(|(id, weight)| (id as u32, weight * quota_unit))
+                .collect(),
             ..Default::default()
-        };
-        PoolEngine::init(
-            &roots,
-            PoolInitOptions {
-                pool_name: "wup_speed_bench_sim".into(),
-                stripe_size: STRIPE,
-                raid_mode: RaidMode::Raid5,
-                meta_dir: Some(work.join("local")),
-                cache_mode: CacheMode::WriteBack,
-                ram_cache_bytes: RAM_CACHE_BYTES,
-                max_cache_bytes: MAX_CACHE_BYTES,
-                compression: CompressionCodec::Zstd,
-                payload_mask: true,
-                reserve_percent: 0,
-                destage_grace_secs: DESTAGE_GRACE_MS / 1000,
-                allow_shared_device_for_test: true,
-                ..Default::default()
-            },
-        )?;
-        let pool = PoolEngine::open_with_options(&roots, child_options.clone())?;
-        let sim_result = sim_write_once(&pool, scenario.name, sim_bytes, theoretical);
-        let closed = pool.shutdown();
-        drop(pool);
-        sim_result?;
-        closed?;
-        // Read-only reopen byte-check (streaming regeneration, no store).
-        let reopened =
-            PoolEngine::open_with_options(&roots, child_options.with_read_only(true))?;
-        let verified = verify_sim_file(&reopened, "sim.bin", sim_bytes, MIB);
-        let closed = reopened.shutdown();
-        verified?;
-        closed?;
-        println!("BENCH_SIM_DONE scenario={}", scenario.name);
-        return Ok(());
-    }
-
-    // Parent mode: re-exec this binary once per scenario.
-    let exe = env::current_exe()?;
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let work = env::temp_dir().join(format!(
-        "winusbpool-speed-bench-sim-{}-{stamp}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&work)?;
-    let status = std::process::Command::new(exe)
-        .env("WUP_BENCH_USB_SIM_ACTIVE", scenario.name)
-        .env("WINUSBPOOL_TEST_MEMBER_WRITE_MBPS", &limits_env)
-        .env("WUP_BENCH_SIM_DIR", work.to_string_lossy().as_ref())
-        .env("WUP_BENCH_SIM_MIB", sim_mib.to_string())
-        .env("WUP_BENCH_USB_SIM", "") // child must not recurse into scenarios
-        .status()?;
-    let _ = fs::remove_dir_all(&work);
-    if !status.success() {
-        return Err(format!(
-            "sim scenario {} child exited with {status}",
-            scenario.name
-        )
-        .into());
-    }
-    println!(
-        "BENCH_SIM_PARENT_DONE scenario={} theoretical_mib_s={theoretical_mib_s:.1} members={} limits_mb_s=[{}]",
-        scenario.name,
-        members,
-        limits_env
-    );
+        },
+    )?;
+    let pool = PoolEngine::open(&roots)?;
+    let measured = sim_write_once(&pool, scenario.name, sim_bytes);
+    let closed = pool.shutdown();
+    drop(pool);
+    measured?;
+    closed?;
+    let reopened =
+        PoolEngine::open_with_options(&roots, PoolOpenOptions::default().with_read_only(true))?;
+    verify_sim_file(&reopened, "sim.bin", sim_bytes, MIB)?;
+    reopened.shutdown()?;
+    println!("BENCH_SIM_DONE scenario={}", scenario.name);
     Ok(())
 }
 
-/// Sequential write + drain for one sim scenario; prints the efficiency/CV
-/// line. Returns after drain (file stays for the read-only verify pass).
-fn sim_write_once(
-    pool: &PoolEngine,
-    scenario: &str,
-    sim_bytes: usize,
-    theoretical_bytes_per_sec: u64,
-) -> Result<()> {
+fn sim_write_once(pool: &PoolEngine, scenario: &str, sim_bytes: usize) -> Result<()> {
     let chunk_bytes = MIB;
     let file = pool.create_file("sim.bin", 0)?;
     let mut block = vec![0u8; chunk_bytes];
@@ -1285,21 +1125,14 @@ fn sim_write_once(
         sim_bytes as f64 / MIB as f64 / write_s,
         fmt_windows(&write_stats),
     );
-    let metrics_before = pool.v5_publication_metrics()?;
+    let syncs_before = member_syncs(pool);
     let (drain_s, drain_stats, drain_committed, physical_stats, physical_written) =
         measure_drain_windows(pool)?;
-    let sustained = drain_committed as f64 / drain_s.max(f64::MIN_POSITIVE);
-    let efficiency_pct = if theoretical_bytes_per_sec > 0 {
-        sustained / theoretical_bytes_per_sec as f64 * 100.0
-    } else {
-        f64::NAN
-    };
     println!(
-        "BENCH_SIM_DRAIN scenario={scenario} bytes={sim_bytes} committed_during_drain={drain_committed} elapsed_s={drain_s:.3} mib_s={:.1} theoretical_mib_s={:.1} efficiency_pct={efficiency_pct:.1} {} commits_delta={} physical_written_during_drain={physical_written} physical_mib_s={:.1} {} write_hash={write_hash:016x}",
+        "BENCH_SIM_DRAIN scenario={scenario} bytes={sim_bytes} committed_during_drain={drain_committed} elapsed_s={drain_s:.3} mib_s={:.1} {} member_syncs_delta={} physical_written_during_drain={physical_written} physical_mib_s={:.1} {} write_hash={write_hash:016x}",
         drain_committed as f64 / MIB as f64 / drain_s.max(f64::MIN_POSITIVE),
-        theoretical_bytes_per_sec as f64 / MIB as f64,
         fmt_windows(&drain_stats),
-        pool.v5_publication_metrics()?.commits - metrics_before.commits,
+        member_syncs(pool).saturating_sub(syncs_before),
         physical_written as f64 / MIB as f64 / drain_s.max(f64::MIN_POSITIVE),
         fmt_windows(&physical_stats),
     );
@@ -1373,8 +1206,6 @@ fn verify_reopened(
         }
         offset += n as u64;
     }
-    println!(
-        "BENCH_VERIFY reopen=ok big_verified_bytes={big_bytes} small_deleted={small_count}"
-    );
+    println!("BENCH_VERIFY reopen=ok big_verified_bytes={big_bytes} small_deleted={small_count}");
     Ok(())
 }

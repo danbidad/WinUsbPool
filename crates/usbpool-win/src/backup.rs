@@ -67,6 +67,7 @@ pub struct ExistingDataReport {
     pub user_dir_count: u64,
     pub user_total_bytes: u64,
     pub sample_entries: Vec<String>,
+    /// Pool directory or a storage marker at the volume root.
     pub has_usbpool_dir: bool,
     #[serde(default)]
     pub has_pool_manifest: bool,
@@ -757,8 +758,12 @@ fn inspect_with_read_progress(
         None => String::new(),
     };
     let usbpool_dir = root.join(".usbpool");
-    let has_usbpool_dir = usbpool_dir.is_dir();
-    let has_pool_manifest = has_usbpool_dir && usbpool_dir.join("pool.json").is_file();
+    let direct_marker = root.join(usbpool_core::v6::SUPERBLOCK_FILE).try_exists()?;
+    let has_usbpool_dir = usbpool_dir.is_dir() || direct_marker;
+    let has_pool_manifest = usbpool_dir
+        .join(usbpool_core::v6::SUPERBLOCK_FILE)
+        .is_file()
+        || direct_marker;
     Ok(ExistingDataReport {
         root: root.to_owned(),
         user_file_count: counts.files,
@@ -773,7 +778,7 @@ fn inspect_with_read_progress(
 }
 
 /// Remove an incomplete `.usbpool` directory left behind by an interrupted pool creation.
-/// Refuses to remove a directory that contains `pool.json`.
+/// Refuses to remove a directory that contains `superblock.bin`.
 pub fn remove_orphan_usbpool_dir(volume_root: &Path) -> Result<()> {
     let usbpool_dir = volume_root.join(".usbpool");
     match fs::metadata(&usbpool_dir) {
@@ -782,9 +787,15 @@ pub fn remove_orphan_usbpool_dir(volume_root: &Path) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     }
-    if usbpool_dir.join("pool.json").exists() {
+    if usbpool_dir
+        .join(usbpool_core::v6::SUPERBLOCK_FILE)
+        .try_exists()?
+        || volume_root
+            .join(usbpool_core::v6::SUPERBLOCK_FILE)
+            .try_exists()?
+    {
         return Err(WinError::ProtectedVolume(format!(
-            "{} contains a pool manifest (pool.json)",
+            "{} contains a pool superblock marker",
             usbpool_dir.display()
         )));
     }

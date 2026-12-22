@@ -18,20 +18,10 @@ pub struct PoolFaultInfo {
 impl PoolFaultInfo {
     pub(crate) fn from_error(error: &PoolError) -> Self {
         let (member_id, reason) = match error {
-            PoolError::NotCommitted(source) => return Self::from_error(source),
-            PoolError::OutcomeUnknown { tx_id, source } => {
-                let fault = Self::from_error(source);
-                (
-                    fault.member_id,
-                    format!(
-                        "USB completion outcome is unknown for transaction {tx_id}: {}",
-                        fault.reason
-                    ),
-                )
-            }
-            PoolError::MemberIo { member_id, source, .. } => {
-                (Some(*member_id), source.to_string())
-            }
+            PoolError::CorruptData { member_id, .. } => (*member_id, error.to_string()),
+            PoolError::MemberIo {
+                member_id, source, ..
+            } => (Some(*member_id), source.to_string()),
             _ => (None, error.to_string()),
         };
         Self { member_id, reason }
@@ -185,23 +175,8 @@ impl IoFlightSnapshot {
                     summary.completed_jobs += 1;
                     summary.io_total_ms += u128::from(event.io_ms);
                     match event.op {
-                        "read" | "pack_read" | "parity_read" => {
-                            summary.read_bytes += event.bytes as u128
-                        }
-                        "write"
-                        | "pack_write"
-                        | "parity_append"
-                        | "parity_append_batch"
-                        | "parity_compact"
-                        | "v5_data"
-                        | "v5_log"
-                        | "v5_parity" => {
-                            summary.write_bytes += event.bytes as u128;
-                        }
-                        "compact" => {
-                            summary.read_bytes += event.bytes as u128;
-                            summary.write_bytes += event.bytes as u128;
-                        }
+                        "read" => summary.read_bytes += event.bytes as u128,
+                        "write" => summary.write_bytes += event.bytes as u128,
                         _ => {}
                     }
                 }
@@ -293,33 +268,29 @@ pub(crate) struct IoFlightRecorder {
 
 // The ring stores an index into this sorted list and compact optional fields.
 // Public snapshots reconstruct the full field types.
-const TRACE_OPS: &[&str] = &[
-    "compact",
-    "delete",
-    "delete_batch",
-    "flush",
-    "flush_all",
-    "other",
-    "pack_delete",
-    "pack_read",
-    "pack_scan",
-    "pack_write",
-    "parity_append",
-    "parity_append_batch",
-    "parity_compact",
-    "parity_delete",
-    "parity_len",
-    "parity_read",
-    "read",
-    "truncate",
-    "v5_data",
-    "v5_log",
-    "v5_member_check",
-    "v5_parity",
-    "v5_read",
-    "v5_reclaim",
-    "write",
-];
+const TRACE_OPS: &[&str] = &["flush", "other", "read", "write"];
+const TRACE_PRIORITIES: &[&str] = &["bg", "fast", "meta", "rt", "straggler"];
+
+#[cfg(test)]
+#[test]
+fn trace_operations_are_sorted_for_binary_search() {
+    assert!(TRACE_OPS.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_preserves_trace_priorities() {
+    let recorder = IoFlightRecorder::with_capacity(6);
+    let priorities = ["rt", "fast", "meta", "straggler", "bg", "unknown"];
+    for priority in priorities {
+        let mut event = IoTraceEvent::new(0, None);
+        event.priority = priority;
+        recorder.record(event);
+    }
+    let snapshot = recorder.snapshot();
+    let labels: Vec<_> = snapshot.events.iter().map(|event| event.priority).collect();
+    assert_eq!(labels, ["rt", "fast", "meta", "straggler", "bg", "bg"]);
+}
 
 struct StoredIoTraceEvent {
     seq: u64,
@@ -341,7 +312,7 @@ struct StoredIoTraceEvent {
     hub_active_members_mask: u64,
     detail: Option<Box<str>>,
     op: u8,
-    realtime: bool,
+    priority: u8,
     has_file_id: bool,
     has_offset: bool,
 }
@@ -370,7 +341,7 @@ impl From<IoTraceEvent> for StoredIoTraceEvent {
             op: TRACE_OPS
                 .binary_search(&event.op)
                 .expect("known trace operation") as u8,
-            realtime: event.priority == "rt",
+            priority: TRACE_PRIORITIES.binary_search(&event.priority).unwrap_or(0) as u8,
             has_file_id: event.file_id.is_some(),
             has_offset: event.offset.is_some(),
         }
@@ -398,7 +369,7 @@ impl StoredIoTraceEvent {
             active_members_mask: self.active_members_mask,
             hub_active_members_mask: self.hub_active_members_mask,
             detail: self.detail.as_deref().map(str::to_owned),
-            priority: if self.realtime { "rt" } else { "bg" },
+            priority: TRACE_PRIORITIES[usize::from(self.priority)],
             op: TRACE_OPS[usize::from(self.op)],
         }
     }
@@ -409,6 +380,7 @@ struct IoFlightState {
     in_flight: BTreeMap<usize, InFlightIo>,
     frozen: Option<IoFaultCapture>,
     member_labels: BTreeMap<u32, String>,
+    disks: BTreeMap<u32, crate::DiskStatsSnapshot>,
 }
 
 struct IoFaultCapture {
@@ -434,12 +406,28 @@ impl IoFlightRecorder {
                 in_flight: BTreeMap::new(),
                 frozen: None,
                 member_labels: BTreeMap::new(),
+                disks: BTreeMap::new(),
             }),
         }
     }
 
     pub(crate) fn record(&self, event: IoTraceEvent) {
         let mut state = self.state.lock().unwrap();
+        if event.phase == IoTracePhase::Done {
+            let disk = state.disks.entry(event.member_id as u32).or_default();
+            match event.op {
+                "read" => {
+                    disk.read_ops += 1;
+                    disk.bytes_read += event.bytes as u64;
+                }
+                "write" => {
+                    disk.write_ops += 1;
+                    disk.bytes_written += event.bytes as u64;
+                }
+                "flush" => disk.sync_ops += 1,
+                _ => {}
+            }
+        }
         self.record_locked(&mut state, event, Instant::now(), unix_ms());
     }
 
@@ -503,38 +491,27 @@ impl IoFlightRecorder {
         }
     }
 
-    pub(crate) fn capture_wait_failure(&self, reason: &str, phase: IoTracePhase) {
-        let mut state = self.state.lock().unwrap();
-        if state.frozen.is_some() {
-            return;
-        }
-        let now = Instant::now();
-        let utc = unix_ms();
-        let capture = IoFaultCapture {
-            captured_unix_ms: utc,
-            fault_reason: reason.to_owned(),
-            in_flight: state
-                .in_flight
-                .values()
-                .map(|io| io.snapshot(now))
-                .collect(),
-        };
-        let events: Vec<_> = state
-            .in_flight
+    pub(crate) fn disk_stats(
+        &self,
+        ids: impl Iterator<Item = u32>,
+    ) -> Vec<crate::DiskStatsSnapshot> {
+        let state = self.state.lock().unwrap();
+        ids.map(|member_id| crate::DiskStatsSnapshot {
+            member_id,
+            ..state.disks.get(&member_id).cloned().unwrap_or_default()
+        })
+        .collect()
+    }
+
+    pub(crate) fn member_io_bytes(&self) -> (u64, u64) {
+        self.state
+            .lock()
+            .unwrap()
+            .disks
             .values()
-            .map(|io| {
-                let mut event = io.event.clone();
-                event.phase = phase;
-                event.io_ms = milliseconds(now.saturating_duration_since(io.started_at));
-                event.detail = Some(reason.to_owned());
-                event
+            .fold((0, 0), |(read, written), disk| {
+                (read + disk.bytes_read, written + disk.bytes_written)
             })
-            .collect();
-        for event in events {
-            self.record_locked(&mut state, event, now, utc);
-        }
-        state.frozen = Some(capture);
-        state.in_flight.clear();
     }
 
     pub(crate) fn set_member_labels(&self, labels: BTreeMap<u32, String>) {

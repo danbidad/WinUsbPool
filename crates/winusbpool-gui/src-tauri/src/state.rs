@@ -12,7 +12,10 @@ use std::{
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
-use usbpool_core::{MemberSpace, PoolEngine, PoolStatsSnapshot, VolumeSpace};
+use usbpool_core::v6::pool::{diagnostic_snapshot, diagnostics};
+use usbpool_core::{
+    CacheMode, MemberSpace, PoolEngine, PoolIoCounters, PoolStatsSnapshot, VolumeSpace,
+};
 use usbpool_fs::MountedPool;
 use usbpool_win::hotplug::{HotplugEvent, HotplugWatcher};
 
@@ -51,9 +54,9 @@ pub struct ActiveMount {
     pub host: MountedPool,
     pub engine: Arc<PoolEngine>,
     pub mount_point: String,
+    pub cache_mode: CacheMode,
     pub member_labels: Arc<BTreeMap<u32, String>>,
-    pub previous: PoolStatsSnapshot,
-    pub sampled_at: Instant,
+    pub throughput_sample: (Instant, PoolIoCounters),
     pub fault_reported: bool,
     pub core_fault_dumped: bool,
 }
@@ -61,23 +64,95 @@ pub struct ActiveMount {
 pub fn request_io_flight_dump(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
-        let mounts: Vec<_> = state.mounts.lock_recover().iter()
-            .map(|(id, active)| (id.clone(), Arc::clone(&active.engine)))
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
+        let mounts: Vec<_> = state
+            .mounts
+            .lock_recover()
+            .iter()
+            .map(|(id, active)| {
+                (
+                    id.clone(),
+                    Arc::clone(&active.engine),
+                    active.host.timing_snapshot(),
+                )
+            })
             .collect();
         if mounts.is_empty() {
-            crate::diagnostics::log("io_flight_dump", format_args!("manual dump skipped: no mounted pools"));
-            log(&app, Level::Info, t("마운트된 풀이 없어 I/O 상세 로그를 덤프하지 않았어요.", "No mounted pools to dump I/O flight logs."));
+            crate::diagnostics::log(
+                "io_flight_dump",
+                format_args!("manual dump skipped: no mounted pools"),
+            );
+            log(
+                &app,
+                Level::Info,
+                t(
+                    "마운트된 풀이 없어 I/O 상세 로그를 덤프하지 않았어요.",
+                    "No mounted pools to dump I/O flight logs.",
+                ),
+            );
             return;
         }
-        for (pool_id, engine) in mounts {
-            let name = state.pool(&pool_id).map_or_else(|_| pool_id.clone(), |p| p.name);
-            let snapshot = engine.io_flight_snapshot().format_text();
+        for (pool_id, engine, fs_timings) in mounts {
+            let name = state
+                .pool(&pool_id)
+                .map_or_else(|_| pool_id.clone(), |p| p.name);
+            let flight = engine.io_flight_snapshot();
+            let mut snapshot = flight.format_text();
+            if diagnostics::enabled() {
+                let metadata = engine.metadata();
+                let (mut core, error) =
+                    match diagnostic_snapshot(&metadata.pool_id, &metadata.meta_dir) {
+                        Ok(Some(core)) => (Some(core), None),
+                        Ok(None) => (None, Some("pool diagnostics unavailable".into())),
+                        Err(error) => (None, Some(error.to_string())),
+                    };
+                let mut operations = core
+                    .as_mut()
+                    .map_or_else(Vec::new, |core| std::mem::take(&mut core.operations));
+                let core = core.as_ref();
+                operations.extend(fs_timings);
+                let diagnostics = serde_json::json!({
+                    "capture_unix_ms": diagnostics::capture_unix_ms(),
+                    "pool_id": metadata.pool_id,
+                    "cache_mode": core.map_or(metadata.cache_mode, |core| core.cache_mode),
+                    "file_written_bytes": engine.io_counters().file_written_bytes,
+                    "staged_bytes": core.map(|core| core.staged_bytes),
+                    "dirty_write_intent_rows": core.map(|core| core.dirty_write_intent_rows),
+                    "unflushed_rows": core.map(|core| core.unflushed_rows),
+                    "inflight_rows": core.map(|core| core.inflight_rows),
+                    "flushing_files": core.map(|core| core.flushing_files),
+                    "draining_files": core.map(|core| core.draining_files),
+                    "redo_in_flight": core.map(|core| core.redo_in_flight),
+                    "pending": core.map(|core| core.pending),
+                    "operations": operations,
+                    "error": error,
+                });
+                snapshot.push_str(concat!(
+                    "\n# Cumulative I/O diagnostics. Subtract bucket counts for interval percentiles.\n",
+                    "# Inclusive timings may contain USB waits and SQLite commits. ",
+                    "Drain lock wait precedes the drain body. File gate waits can overlap ",
+                    "USB waits and commits on the drain thread.\n",
+                ));
+                snapshot.push_str(&diagnostics.to_string());
+                snapshot.push('\n');
+            }
             if let Some(path) = dump_io_flight_log(&app, &name, &snapshot) {
-                crate::diagnostics::log("io_flight_dump", format_args!("pool={pool_id} path={}", path.display()));
-                log(&app, Level::Info, format!("{name} · I/O 상세 로그 수동 저장: {}", path.display()));
+                crate::diagnostics::log(
+                    "io_flight_dump",
+                    format_args!("pool={pool_id} path={}", path.display()),
+                );
+                log(
+                    &app,
+                    Level::Info,
+                    format!("{name} · I/O 상세 로그 수동 저장: {}", path.display()),
+                );
             } else {
-                crate::diagnostics::log("io_flight_dump", format_args!("pool={pool_id} failed to write io-flight log"));
+                crate::diagnostics::log(
+                    "io_flight_dump",
+                    format_args!("pool={pool_id} failed to write io-flight log"),
+                );
             }
         }
     });
@@ -93,6 +168,9 @@ pub struct AppState {
     active_operation: Mutex<Option<String>>,
     pub exiting: AtomicBool,
     pub exit_ready: AtomicBool,
+    pub started_in_tray: AtomicBool,
+    pub suppress_auto_show: AtomicBool,
+    no_auto_mount: bool,
     pub watcher: Mutex<Option<HotplugWatcher>>,
     pub autoplay: AutoPlaySuppressor,
     pub logs: Mutex<VecDeque<LogEntry>>,
@@ -147,11 +225,15 @@ impl Drop for MountingGuard<'_> {
 }
 
 impl AppState {
-    pub fn load() -> Result<Self> {
+    pub fn load(start_in_tray: bool, no_auto_mount: bool) -> Result<Self> {
         let config_path = fallible(GuiConfig::path())?;
         let mut config = fallible(GuiConfig::load(&config_path))?;
         config.launch_on_startup = fallible(usbpool_win::startup::read_startup())?.is_some();
-        Ok(Self::new(config, config_path))
+        let mut state = Self::new(config, config_path);
+        state.started_in_tray = AtomicBool::new(start_in_tray);
+        state.suppress_auto_show = AtomicBool::new(start_in_tray);
+        state.no_auto_mount = no_auto_mount;
+        Ok(state)
     }
 
     pub(crate) fn new(config: GuiConfig, config_path: PathBuf) -> Self {
@@ -165,6 +247,9 @@ impl AppState {
             active_operation: Mutex::default(),
             exiting: AtomicBool::default(),
             exit_ready: AtomicBool::default(),
+            started_in_tray: AtomicBool::default(),
+            suppress_auto_show: AtomicBool::default(),
+            no_auto_mount: false,
             watcher: Mutex::default(),
             autoplay: AutoPlaySuppressor::new(),
             logs: Mutex::default(),
@@ -182,8 +267,11 @@ impl AppState {
         let mut slot = self.benchmark_run.lock_recover();
         self.ensure_not_exiting()?;
         if slot.is_some() {
-            return Err(t("벤치마크가 이미 실행 중이에요.", "A benchmark is already running.")
-                .into_owned());
+            return Err(t(
+                "벤치마크가 이미 실행 중이에요.",
+                "A benchmark is already running.",
+            )
+            .into_owned());
         }
         let cancel = Arc::new(AtomicBool::new(false));
         *slot = Some(Arc::clone(&cancel));
@@ -497,6 +585,11 @@ pub struct SpaceSnapshot {
     pub physical_total_bytes: u64,
     pub physical_free_bytes: u64,
     pub reserved_bytes: u64,
+    pub theoretical_free_bytes: u64,
+    pub reserved_write_bytes: u64,
+    pub conservative_writable_bytes: u64,
+    pub small_writable_bytes: u64,
+    pub large_writable_bytes: u64,
     pub members: Vec<MemberSnapshot>,
 }
 
@@ -508,6 +601,11 @@ impl From<VolumeSpace> for SpaceSnapshot {
             physical_total_bytes: space.physical_usable_total_bytes,
             physical_free_bytes: space.physical_usable_free_bytes,
             reserved_bytes: space.reserved_total_bytes,
+            theoretical_free_bytes: space.theoretical_free_bytes,
+            reserved_write_bytes: space.reserved_write_bytes,
+            conservative_writable_bytes: space.conservative_writable_bytes,
+            small_writable_bytes: space.small_writable_bytes,
+            large_writable_bytes: space.large_writable_bytes,
             members: space
                 .members
                 .into_iter()
@@ -520,55 +618,61 @@ impl From<VolumeSpace> for SpaceSnapshot {
 #[derive(Clone, Serialize)]
 struct Telemetry {
     pool_id: String,
-    read_mbps: f64,
-    write_mbps: f64,
-    destage_mbps: f64,
-    pub ram_cache_cap_bytes: u64,
-    pub ram_dirty_bytes: u64,
-    pub ram_clean_bytes: u64,
-    pub ram_tail_bytes: u64,
-    pub ram_clean_hits: u64,
-    pub stage_cache_cap_bytes: u64,
-    pending_stage_bytes: u64,
-    pub pending_tail_bytes: u64,
-    pub pending_drain_bytes: u64,
-    pub clean_cache_hits: u64,
-    pending_dirty_stripes: u64,
-    hot_tier_bytes: u64,
-    hot_files_count: u64,
-    compression_saved_bytes: u64,
-    compressed_original_bytes: u64,
+    #[serde(flatten)]
+    stats: PoolStatsSnapshot,
     faulted: bool,
     space: Option<SpaceSnapshot>,
 }
 
-fn telemetry_rates(
-    previous: &PoolStatsSnapshot,
-    current: &PoolStatsSnapshot,
-    elapsed_secs: f64,
-) -> (f64, f64, f64) {
-    let elapsed = elapsed_secs.max(0.001);
-    let rate = |delta| delta as f64 / elapsed / 1_000_000.0;
-    let usb_write = current
-        .disks
-        .iter()
-        .zip(&previous.disks)
-        .fold(0_u64, |write, (new, old)| {
-            write.saturating_add(new.bytes_written.saturating_sub(old.bytes_written))
-        });
-    (
-        rate(
-            current
-                .client_bytes_read
-                .saturating_sub(previous.client_bytes_read),
-        ),
-        rate(
-            current
-                .client_bytes_written
-                .saturating_sub(previous.client_bytes_written),
-        ),
-        rate(usb_write),
-    )
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+struct Throughput {
+    file_read_mbps: f64,
+    file_write_mbps: f64,
+    usb_read_mbps: f64,
+    usb_write_mbps: f64,
+}
+
+fn throughput_rates(
+    previous: PoolIoCounters,
+    current: PoolIoCounters,
+    elapsed: Duration,
+) -> Throughput {
+    let mbps = |old: u64, new: u64| {
+        new.saturating_sub(old) as f64 / elapsed.as_secs_f64().max(0.001) / 1_000_000.0
+    };
+    Throughput {
+        file_read_mbps: mbps(previous.file_read_bytes, current.file_read_bytes),
+        file_write_mbps: mbps(previous.file_written_bytes, current.file_written_bytes),
+        usb_read_mbps: mbps(previous.usb_read_bytes, current.usb_read_bytes),
+        usb_write_mbps: mbps(previous.usb_written_bytes, current.usb_written_bytes),
+    }
+}
+
+fn sample_throughput(app: &AppHandle) {
+    #[derive(Clone, Serialize)]
+    struct Event {
+        pool_id: String,
+        #[serde(flatten)]
+        rates: Throughput,
+    }
+
+    let state = app.state::<AppState>();
+    let events: Vec<_> = state
+        .mounts
+        .lock_recover()
+        .iter_mut()
+        .map(|(id, active)| {
+            let current = (Instant::now(), active.engine.io_counters());
+            let (at, previous) = std::mem::replace(&mut active.throughput_sample, current);
+            Event {
+                pool_id: id.clone(),
+                rates: throughput_rates(previous, current.1, current.0.duration_since(at)),
+            }
+        })
+        .collect();
+    for event in events {
+        let _ = app.emit("pool://throughput", event);
+    }
 }
 
 fn sample_space(
@@ -593,7 +697,6 @@ fn sample(app: &AppHandle) {
         .map(|(id, mount)| (id.clone(), Arc::clone(&mount.engine)))
         .collect();
     for (pool_id, engine) in engines {
-        let now = Instant::now();
         let stats = engine.stats_snapshot(std::time::Duration::from_secs(10));
         let (space, faulted, space_error) = sample_space(
             || engine.is_faulted(),
@@ -606,31 +709,9 @@ fn sample(app: &AppHandle) {
         else {
             continue;
         };
-        let previous = &active.previous;
-        let elapsed = now.duration_since(active.sampled_at).as_secs_f64();
-        let (read_mbps, write_mbps, destage_mbps) = telemetry_rates(previous, &stats, elapsed);
         let data = Telemetry {
             pool_id: pool_id.clone(),
-            read_mbps,
-            write_mbps,
-            destage_mbps,
-            ram_cache_cap_bytes: stats.ram_cache_cap_bytes,
-            ram_dirty_bytes: stats.ram_dirty_bytes,
-            ram_clean_bytes: stats.ram_clean_bytes,
-            ram_tail_bytes: stats.ram_tail_bytes,
-            ram_clean_hits: stats.ram_clean_hits,
-            stage_cache_cap_bytes: stats.stage_cache_cap_bytes,
-            pending_stage_bytes: stats.pending_stage_bytes,
-            pending_tail_bytes: stats.pending_tail_bytes,
-            pending_drain_bytes: stats.pending_drain_bytes,
-            clean_cache_hits: stats.clean_cache_hits,
-            pending_dirty_stripes: stats.pending_dirty_stripes,
-            hot_tier_bytes: stats.hot_tier_bytes,
-            hot_files_count: stats.hot_files_count,
-            compression_saved_bytes: stats
-                .compressed_original_bytes
-                .saturating_sub(stats.compressed_physical_bytes),
-            compressed_original_bytes: stats.compressed_original_bytes,
+            stats,
             faulted,
             space,
         };
@@ -642,11 +723,11 @@ fn sample(app: &AppHandle) {
         if core_faulted && dump_flight {
             active.core_fault_dumped = true;
         }
-        active.previous = stats;
-        active.sampled_at = now;
         drop(mounts);
         if member_labels.is_some() || dump_flight {
-            let name = state.pool(&pool_id).map_or_else(|_| pool_id.clone(), |pool| pool.name);
+            let name = state
+                .pool(&pool_id)
+                .map_or_else(|_| pool_id.clone(), |pool| pool.name);
             if let Some(member_labels) = member_labels {
                 let fault = core_faulted.then(|| engine.last_fault()).flatten();
                 let cause = commands::pool_fault_message(
@@ -657,12 +738,19 @@ fn sample(app: &AppHandle) {
                 );
                 let message = format!("{name} · {cause}");
                 log(app, Level::Error, &message);
-                let _ = app.emit("pool://fault", serde_json::json!({ "pool_id": pool_id, "message": message }));
+                let _ = app.emit(
+                    "pool://fault",
+                    serde_json::json!({ "pool_id": pool_id, "message": message }),
+                );
             }
             if dump_flight {
                 let snapshot = engine.io_flight_snapshot().format_text();
                 if let Some(path) = dump_io_flight_log(app, &name, &snapshot) {
-                    log(app, Level::Info, format!("{name} · I/O 상세 로그 저장: {}", path.display()));
+                    log(
+                        app,
+                        Level::Info,
+                        format!("{name} · I/O 상세 로그 저장: {}", path.display()),
+                    );
                 }
             }
         }
@@ -670,8 +758,13 @@ fn sample(app: &AppHandle) {
     }
 }
 
+fn should_auto_mount_on_hotplug(no_auto_mount: bool, event: HotplugEvent) -> bool {
+    !no_auto_mount && matches!(event, HotplugEvent::Arrival | HotplugEvent::Changed)
+}
+
 pub fn start_hotplug_watcher(app: &AppHandle) -> Result<()> {
     let hotplug = app.clone();
+    let no_auto_mount = app.state::<AppState>().no_auto_mount;
     let watcher = fallible(HotplugWatcher::start(move |event| {
         let message = match event {
             HotplugEvent::Arrival => t("USB 장치가 연결됐어요.", "USB device connected."),
@@ -686,7 +779,7 @@ pub fn start_hotplug_watcher(app: &AppHandle) -> Result<()> {
         };
         log(&hotplug, Level::Info, message);
         let _ = hotplug.emit("usb://devices-changed", format!("{event:?}"));
-        if matches!(event, HotplugEvent::Arrival | HotplugEvent::Changed) {
+        if should_auto_mount_on_hotplug(no_auto_mount, event) {
             let hotplug = hotplug.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 commands::try_auto_mount_registered(&hotplug);
@@ -699,6 +792,19 @@ pub fn start_hotplug_watcher(app: &AppHandle) -> Result<()> {
 
 pub fn start_monitoring(app: &AppHandle) -> Result<()> {
     start_hotplug_watcher(app)?;
+    // Capacity and fault checks can wait on storage. Keep graph sampling independent.
+    let throughput = app.clone();
+    fallible(
+        thread::Builder::new()
+            .name("winusbpool-throughput".into())
+            .spawn(move || {
+                let state = throughput.state::<AppState>();
+                while !state.exit_ready.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_secs(1));
+                    sample_throughput(&throughput);
+                }
+            }),
+    )?;
     let telemetry = app.clone();
     fallible(
         thread::Builder::new()
@@ -726,6 +832,18 @@ pub fn start_monitoring(app: &AppHandle) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_auto_mount_disables_hotplug_mounts_on_arrival_and_change() {
+        for event in [HotplugEvent::Arrival, HotplugEvent::Changed] {
+            assert!(should_auto_mount_on_hotplug(false, event));
+            assert!(!should_auto_mount_on_hotplug(true, event));
+        }
+        for event in [HotplugEvent::Removed, HotplugEvent::SystemShutdown] {
+            assert!(!should_auto_mount_on_hotplug(false, event));
+            assert!(!should_auto_mount_on_hotplug(true, event));
+        }
+    }
 
     #[test]
     fn member_root_attributes_times_out_without_starting_duplicate_lookup() {
@@ -776,13 +894,11 @@ mod tests {
             mount_mode: crate::config::MountMode::Disk,
             auto_mount: false,
             raid_mode: None,
+            reserve_percent: None,
             cache_mode: usbpool_core::CacheMode::WriteBack,
             ram_cache_mb: crate::config::default_ram_cache_mb(),
             cache_mb: crate::config::default_cache_mb(),
-            compression: usbpool_core::CompressionCodec::Zstd,
-            usb_speed_limit_percent: crate::config::default_usb_speed_limit_percent(),
-            auto_tier_enabled: false,
-            batch_file_deletes: false,
+            compression: usbpool_core::CompressionCodec::None,
         };
         let mut config = GuiConfig::default();
         config.pools.push(pool.clone());
@@ -851,55 +967,27 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_rates_separate_client_io_from_internal_destage_io() {
-        let previous = PoolStatsSnapshot {
-            disks: vec![
-                usbpool_core::DiskStatsSnapshot {
-                    bytes_read: 1_000_000,
-                    bytes_written: 2_000_000,
-                    ..Default::default()
-                },
-                usbpool_core::DiskStatsSnapshot {
-                    bytes_read: 500_000,
-                    bytes_written: 1_000_000,
-                    ..Default::default()
-                },
-            ],
-            stage_bytes_read: 10_000_000,
-            stage_bytes_written: 10_000_000,
-            tail_bytes_read: 1_000_000,
-            tail_bytes_written: 1_000_000,
-            client_bytes_read: 5_000_000,
-            client_bytes_written: 20_000_000,
-            ..Default::default()
+    fn throughput_rates_show_cached_file_io_separately_from_usb_io() {
+        let previous = PoolIoCounters {
+            file_read_bytes: 1_000_000,
+            file_written_bytes: 2_000_000,
+            usb_read_bytes: 1_000_000,
+            usb_written_bytes: 4_000_000,
         };
-        let current = PoolStatsSnapshot {
-            disks: vec![
-                usbpool_core::DiskStatsSnapshot {
-                    bytes_read: 4_000_000,
-                    bytes_written: 12_000_000,
-                    ..Default::default()
-                },
-                usbpool_core::DiskStatsSnapshot {
-                    bytes_read: 2_500_000,
-                    bytes_written: 6_000_000,
-                    ..Default::default()
-                },
-            ],
-            // Internal stage destaging reads and writes must not show up as client reads
-            // or double-count client writes.
-            stage_bytes_read: 25_000_000,
-            stage_bytes_written: 30_000_000,
-            tail_bytes_read: 2_000_000,
-            tail_bytes_written: 3_000_000,
-            client_bytes_read: 5_000_000,
-            client_bytes_written: 40_000_000,
-            ..Default::default()
+        let current = PoolIoCounters {
+            file_read_bytes: 6_000_000,
+            file_written_bytes: 14_000_000,
+            usb_read_bytes: 1_000_000,
+            usb_written_bytes: 7_000_000,
         };
-
-        let (read_mbps, write_mbps, destage_mbps) = telemetry_rates(&previous, &current, 2.0);
-        assert_eq!(read_mbps, 0.0);
-        assert_eq!(write_mbps, 10.0);
-        assert_eq!(destage_mbps, 7.5);
+        assert_eq!(
+            throughput_rates(previous, current, Duration::from_secs(2)),
+            Throughput {
+                file_read_mbps: 2.5,
+                file_write_mbps: 6.0,
+                usb_read_mbps: 0.0,
+                usb_write_mbps: 1.5,
+            }
+        );
     }
 }

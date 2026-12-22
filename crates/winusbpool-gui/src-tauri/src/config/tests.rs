@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fs, path::Path};
 
-use usbpool_core::{CacheMode, CompressionCodec};
+use usbpool_core::{CacheMode, CompressionCodec, FORMAT_VERSION_V6};
 
 use super::*;
 
@@ -18,13 +18,13 @@ fn config_with_saved_paths(root: &Path, label: &str) -> GuiConfig {
         mount_mode: MountMode::Disk,
         auto_mount: true,
         raid_mode: None,
+        reserve_percent: None,
         cache_mode: CacheMode::WriteBack,
         ram_cache_mb: default_ram_cache_mb(),
         cache_mb: default_cache_mb(),
-        compression: CompressionCodec::Zstd,
-        usb_speed_limit_percent: 24,
-        auto_tier_enabled: true,
-        batch_file_deletes: false,
+        // v6.1 contract: the only codec is `none`, and the USB speed limit /
+        // auto-tier / batch-delete settings are gone from RegisteredPool.
+        compression: CompressionCodec::None,
     });
     let volume = config.record("volume-guid", Some('R'), "Archive");
     volume.managed_mount_path = Some(root.join(format!("{label}-managed-mount")));
@@ -145,6 +145,11 @@ fn legacy_pool_defaults_to_disk_and_network_mode_round_trips() {
     let path = temp.path().join("gui-config.json");
     let config = config_with_saved_paths(temp.path(), "legacy");
     let mut legacy = serde_json::to_value(config).unwrap();
+    assert!(legacy["pools"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("reserve_percent")
+        .is_some());
     assert_eq!(legacy["pools"][0]["mount_mode"], "disk");
     assert!(legacy["pools"][0]
         .as_object_mut()
@@ -155,6 +160,7 @@ fn legacy_pool_defaults_to_disk_and_network_mode_round_trips() {
 
     let mut restored = GuiConfig::load(&path).unwrap();
     assert_eq!(restored.pools[0].mount_mode, MountMode::Disk);
+    assert_eq!(restored.pools[0].reserve_percent, None);
     restored.pools[0].mount_mode = MountMode::Network;
     restored.save(&path).unwrap();
     let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -207,20 +213,53 @@ fn legacy_registered_pool_without_raid_mode_loads_with_unknown_mode() {
 }
 
 #[test]
-fn legacy_destage_limit_config_defaults_usb_speed_limit_to_one_hundred_percent() {
-    // Legacy gui-config.json pools may contain destage_limit_mbps without the newer USB
-    // speed field; loading one must apply the unrestricted 100% default for compatibility.
+fn legacy_pool_fields_are_ignored_and_compression_defaults_to_none() {
+    // v6.1 contract: legacy gui-config.json pools may still carry the removed
+    // fields (destage_limit_mbps, usb_speed_limit_percent, auto_tier_enabled,
+    // batch_file_deletes) and the removed codecs; loading must ignore them
+    // and default compression to `none` (the only v6.1 codec).
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("gui-config.json");
     let mut legacy = serde_json::to_value(config_with_saved_paths(temp.path(), "legacy")).unwrap();
     let pool = legacy["pools"][0].as_object_mut().unwrap();
-    assert!(pool.remove("usb_speed_limit_percent").is_some());
+    pool.remove("compression");
     pool.insert("destage_limit_mbps".into(), serde_json::json!(480));
+    pool.insert("usb_speed_limit_percent".into(), serde_json::json!(24));
+    pool.insert("auto_tier_enabled".into(), serde_json::json!(true));
+    pool.insert("batch_file_deletes".into(), serde_json::json!(false));
     fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
 
     let restored = GuiConfig::load(&path).unwrap();
+    assert_eq!(restored.pools[0].compression, CompressionCodec::None);
 
-    assert_eq!(restored.pools[0].usb_speed_limit_percent, 100);
+    for codec in ["lz4", "zstd"] {
+        legacy["pools"][0]["compression"] = serde_json::json!(codec);
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(
+            GuiConfig::load(&path).unwrap().pools[0].compression,
+            CompressionCodec::None,
+            "removed codec {codec} must load as none"
+        );
+    }
+
+    // Resaving drops the legacy fields entirely.
+    let saved = serde_json::to_value(GuiConfig::load(&path).unwrap()).unwrap();
+    for removed in [
+        "destage_limit_mbps",
+        "usb_speed_limit_percent",
+        "auto_tier_enabled",
+        "batch_file_deletes",
+    ] {
+        assert!(
+            saved["pools"][0].get(removed).is_none(),
+            "legacy field {removed} must not round-trip"
+        );
+    }
+    assert_eq!(saved["pools"][0]["compression"], "none");
+    assert_eq!(
+        FORMAT_VERSION_V6, 6,
+        "v6.1 format marker used by GUI registration"
+    );
 }
 
 #[test]

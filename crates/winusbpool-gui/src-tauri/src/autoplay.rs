@@ -171,8 +171,9 @@ impl AutoPlaySuppressor {
             cancel_msg,
             state: Arc::clone(&self.state),
         }));
-        let installed =
-            unsafe { SetWindowSubclass(hwnd, Some(window_subclass_proc), SUBCLASS_ID, ctx as usize) };
+        let installed = unsafe {
+            SetWindowSubclass(hwnd, Some(window_subclass_proc), SUBCLASS_ID, ctx as usize)
+        };
         if !installed.as_bool() {
             unsafe { drop(Box::from_raw(ctx)) };
             return Err("SetWindowSubclass failed for QueryCancelAutoPlay".into());
@@ -225,7 +226,14 @@ impl Drop for AutoPlayGuard {
     fn drop(&mut self) {
         self.state.end_hold(self.grace);
         if let Some(hwnd_raw) = self.worker_hwnd {
-            let _ = unsafe { PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_APP_SYNC, WPARAM(0), LPARAM(0)) };
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_APP_SYNC,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
         }
     }
 }
@@ -605,7 +613,10 @@ mod tests {
         assert!(suppressor.is_suppressed());
 
         drop(g2);
-        assert!(suppressor.is_suppressed(), "grace period should remain active");
+        assert!(
+            suppressor.is_suppressed(),
+            "grace period should remain active"
+        );
 
         thread::sleep(Duration::from_millis(120));
         assert!(!suppressor.is_suppressed(), "grace period should expire");
@@ -644,8 +655,7 @@ mod tests {
     fn rot_worker_registers_and_revokes_iquery_cancel_autoplay() {
         let _com = ComStaGuard::init().unwrap();
         let clsid = test_clsid();
-        let suppressor =
-            AutoPlaySuppressor::with_clsid_and_grace(clsid, Duration::from_millis(60));
+        let suppressor = AutoPlaySuppressor::with_clsid_and_grace(clsid, Duration::from_millis(60));
         let moniker = unsafe { CreateClassMoniker(&clsid) }.unwrap();
         let rot = unsafe { GetRunningObjectTable(0) }.unwrap();
 

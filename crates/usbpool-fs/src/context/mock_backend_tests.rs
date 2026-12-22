@@ -1,7 +1,7 @@
 use super::*;
 use std::time::Duration;
 use usbpool_core::{
-    CacheMode, CompressionCodec, PoolManifest, RaidMode, Result as CoreResult, ShutdownOptions,
+    CacheMode, CompressionCodec, PoolMetadata, RaidMode, Result as CoreResult, ShutdownOptions,
     ShutdownReport, VolumeSpace,
 };
 use windows_sys::Win32::Foundation::STATUS_MEDIA_WRITE_PROTECTED;
@@ -45,7 +45,7 @@ impl MockState {
 }
 
 struct MockFsBackend {
-    manifest: PoolManifest,
+    metadata: PoolMetadata,
     read_only: bool,
     state: Mutex<MockState>,
 }
@@ -57,30 +57,25 @@ impl MockFsBackend {
             data: Vec::new(),
         };
         Self {
-            manifest: PoolManifest {
-                format_version: 5,
+            metadata: PoolMetadata {
+                format_version: 6,
                 pool_id: "mock".into(),
                 pool_name: "Mock pool".into(),
                 member_id: 0,
-                stripe_size: 4096,
+                stripe_size: 262_144,
+                cluster_size: usbpool_core::v6::CLUSTER_SIZE,
+                slab_stripes: 128,
+                pool_gen: 0,
+                member_gen: 0,
+                member_quota_bytes: None,
                 raid_mode: RaidMode::Raid0,
-                created_at_unix_ms: 0,
                 meta_dir: Default::default(),
                 cache_mode: CacheMode::WriteThrough,
                 ram_cache_bytes: 0,
                 max_cache_bytes: 0,
                 compression: CompressionCodec::None,
-                compression_level: 0,
-                destage_grace_secs: 0,
                 reserve_percent: 0,
-                destage_limit_mbps: 0,
-                usb_speed_limit_percent: 100,
-                destage_cooldown_ms: 0,
-                auto_tier: Default::default(),
-                payload_mask_key: None,
-                commit_schema: 0,
                 member_ids: Vec::new(),
-                genesis_sha256: String::new(),
             },
             read_only,
             state: Mutex::new(MockState {
@@ -118,8 +113,8 @@ impl MockFsBackend {
 }
 
 impl FsBackend for MockFsBackend {
-    fn manifest(&self) -> &PoolManifest {
-        &self.manifest
+    fn metadata(&self) -> &PoolMetadata {
+        &self.metadata
     }
 
     fn is_read_only(&self) -> bool {
@@ -228,10 +223,6 @@ impl FsBackend for MockFsBackend {
 
     fn note_file_opened(&self, _file_id: u64) {}
     fn note_file_closed(&self, _file_id: u64) {}
-
-    fn is_writeback_cached(&self) -> bool {
-        unimplemented!("is_writeback_cached is outside this mock's callback coverage")
-    }
 
     fn list_dir_by_id(&self, _dir_id: u64) -> CoreResult<Vec<FileEntry>> {
         unimplemented!("list_dir_by_id is outside this mock's callback coverage")

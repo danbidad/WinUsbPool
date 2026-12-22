@@ -1,5 +1,6 @@
 use std::{
     cell::OnceCell,
+    collections::HashMap,
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Write},
@@ -7,7 +8,8 @@ use std::{
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
     ptr::null_mut,
-    sync::atomic::AtomicBool,
+    sync::{atomic::AtomicBool, mpsc, Condvar, Mutex},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -22,7 +24,8 @@ use windows_sys::Win32::{
         FILE_SHARE_READ, FILE_SHARE_WRITE,
     },
     System::Threading::{
-        GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, TerminateProcess, WaitForSingleObject,
+        GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, TerminateProcess,
+        WaitForSingleObject,
     },
     UI::{
         Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW},
@@ -34,13 +37,17 @@ use crate::{
     backup::{clear_user_data, inspect_data_for_fingerprint, UserDataCounts},
     chkdsk::{repair_volume_chkdsk_with_inventory, ChkdskReport},
     mount_ops::{
-        format_volume_exfat_with_inventory_progress, merge_disk_to_single_exfat_with_inventory_progress,
-        mount_volume_to_folder_with_inventory, restore_volume_drive_letter_with_inventory,
-        validate_exfat_format, validate_format_exfat_with_inventory,
-        validate_merge_disk_with_inventory, MountSwitchResult,
+        format_pool_member_ntfs_with_inventory_progress,
+        format_volume_ntfs_with_inventory_progress,
+        merge_disk_to_single_ntfs_with_inventory_progress, mount_volume_to_folder_with_inventory,
+        restore_volume_drive_letter_with_inventory, validate_format_ntfs_with_inventory,
+        validate_format_pool_member_ntfs_with_inventory, validate_merge_disk_with_inventory,
+        validate_ntfs_format, MountSwitchResult,
     },
     protection::{apply_protection, inspect_protection, ProtectionApplyReport, ProtectionStatus},
-    volumes::{ensure_storage_paths_outside, volume_for_change_with_inventory, ProtectionInventory},
+    volumes::{
+        ensure_storage_paths_outside, volume_for_change_with_inventory, ProtectionInventory,
+    },
     win::{ok, wide, with_powershell_deadline, Handle, QuietVolumes},
     Result, WinError,
 };
@@ -57,7 +64,7 @@ pub enum AdminOp {
         preferred_letter: Option<char>,
         managed_mount_root: PathBuf,
     },
-    FormatExfat {
+    FormatNtfs {
         volume_guid: String,
         label: String,
         cluster_bytes: u32,
@@ -68,17 +75,30 @@ pub enum AdminOp {
         #[serde(default)]
         storage_paths: Vec<PathBuf>,
     },
+    FormatPoolMemberNtfs {
+        volume_guid: String,
+        expected_pool_id: String,
+        expected_member_id: u32,
+        label: String,
+        cluster_bytes: u32,
+        #[serde(default)]
+        storage_paths: Vec<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        concurrency_group: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        concurrency_limit: Option<usize>,
+    },
     FormatReviewed {
         target: ReviewedVolume,
         label: String,
         cluster_bytes: u32,
     },
-    MergeDiskExfat {
+    MergeDiskNtfs {
         target: ReviewedDisk,
         label: String,
         cluster_bytes: u32,
     },
-    ClearExfat {
+    ClearVolume {
         target: ReviewedVolume,
     },
     ApplyProtection {
@@ -97,9 +117,10 @@ impl AdminOp {
         matches!(
             self,
             Self::FormatReviewed { .. }
-                | Self::FormatExfat { .. }
-                | Self::MergeDiskExfat { .. }
-                | Self::ClearExfat { .. }
+                | Self::FormatNtfs { .. }
+                | Self::FormatPoolMemberNtfs { .. }
+                | Self::MergeDiskNtfs { .. }
+                | Self::ClearVolume { .. }
         )
     }
 
@@ -111,17 +132,17 @@ impl AdminOp {
                 label,
                 cluster_bytes,
             } => {
-                validate_exfat_format(label, *cluster_bytes)?;
+                validate_ntfs_format(label, *cluster_bytes)?;
                 target.validate_format(inventory).map(drop)
             }
-            Self::FormatExfat {
+            Self::FormatNtfs {
                 volume_guid,
                 label,
                 cluster_bytes,
                 expected_data,
                 expected_fingerprint,
                 storage_paths,
-            } => validate_format_exfat_with_inventory(
+            } => validate_format_ntfs_with_inventory(
                 volume_guid,
                 label,
                 *cluster_bytes,
@@ -131,13 +152,31 @@ impl AdminOp {
                 inventory,
             )
             .map(drop),
-            Self::MergeDiskExfat {
+            Self::FormatPoolMemberNtfs {
+                volume_guid,
+                expected_pool_id,
+                expected_member_id,
+                label,
+                cluster_bytes,
+                storage_paths,
+                ..
+            } => validate_format_pool_member_ntfs_with_inventory(
+                volume_guid,
+                expected_pool_id,
+                *expected_member_id,
+                label,
+                *cluster_bytes,
+                storage_paths,
+                inventory,
+            )
+            .map(drop),
+            Self::MergeDiskNtfs {
                 target,
                 label,
                 cluster_bytes,
             } => validate_merge_disk_with_inventory(target, label, *cluster_bytes, inventory)
                 .map(drop),
-            Self::ClearExfat { target } => {
+            Self::ClearVolume { target } => {
                 target.validate_target(true, inventory)?;
                 target.validate_fingerprint().map(drop)
             }
@@ -177,9 +216,9 @@ impl ReviewedVolume {
             return Err(WinError::VolumeNotFound(self.volume_guid.clone()));
         }
         volume.ensure_formattable()?;
-        if clear && !volume.filesystem.eq_ignore_ascii_case("exfat") {
+        if clear && !volume.filesystem.eq_ignore_ascii_case("NTFS") {
             return Err(WinError::InvalidInput(
-                "Data deletion requires an exFAT volume".into(),
+                "Data deletion requires an NTFS volume".into(),
             ));
         }
         ensure_storage_paths_outside(&[volume], &self.storage_paths)
@@ -231,9 +270,9 @@ pub struct AdminBatchResponse {
 pub enum AdminOpResult {
     MountToFolder(MountSwitchResult),
     RestoreDriveLetter(char),
-    FormatExfat,
-    MergeDiskExfat,
-    ClearExfat,
+    FormatNtfs,
+    MergeDiskNtfs,
+    ClearVolume,
     ApplyProtection(ProtectionApplyReport),
     InspectProtection(ProtectionStatus),
     RepairVolumeChkdsk(ChkdskReport),
@@ -275,136 +314,424 @@ fn execute_admin_batch_with_progress(
 #[cfg(test)]
 fn execute_admin_batch_with_inventory(
     request: &AdminBatchRequest,
-    read_inventory: impl Fn() -> ProtectionInventory,
+    read_inventory: impl Fn() -> ProtectionInventory + Send,
 ) -> AdminBatchResponse {
     execute_admin_batch_with_inventory_progress(request, read_inventory, &mut |_| {})
 }
 
 fn execute_admin_batch_with_inventory_progress(
     request: &AdminBatchRequest,
-    read_inventory: impl Fn() -> ProtectionInventory,
+    read_inventory: impl Fn() -> ProtectionInventory + Send,
     on_progress: &mut dyn FnMut(&str),
 ) -> AdminBatchResponse {
+    execute_admin_batch(request, read_inventory, on_progress, None)
+}
+
+fn execute_admin_batch(
+    request: &AdminBatchRequest,
+    read_inventory: impl Fn() -> ProtectionInventory + Send,
+    on_progress: &mut dyn FnMut(&str),
+    deadline: Option<Instant>,
+) -> AdminBatchResponse {
+    let read_inventory = Mutex::new(read_inventory);
+    let read_inventory = || read_inventory.lock().unwrap()();
     let inventory = OnceCell::new();
     let inventory = || inventory.get_or_init(&read_inventory);
     let mut destructive = request.operations.iter().filter(|op| op.is_destructive());
     // A single destructive operation validates during execution and reports its own error.
-    let mut stopped = if destructive.clone().count() > 1 {
+    let stopped = if destructive.clone().count() > 1 {
         destructive
             .find_map(|op| op.preflight(inventory()).err())
             .map(|error| format!("Volume checks failed before any changes: {error}"))
     } else {
         None
     };
-    let results = request
-        .operations
-        .iter()
-        .map(|op| {
-            if let Some(error) = &stopped {
-                return AdminOpResult::Skipped(error.clone());
+    execute_preflighted_admin_batch(
+        request,
+        inventory,
+        &read_inventory,
+        on_progress,
+        stopped,
+        |pair, inventory, progress| {
+            let mut run = || {
+                let formatted = format_pool_member(pair[0], inventory, progress)?;
+                let mounted = mount_admin_volume(
+                    pair[1],
+                    Some(&formatted),
+                    || inventory,
+                    &read_inventory,
+                    progress,
+                );
+                Ok((formatted, mounted))
+            };
+            match deadline {
+                Some(deadline) => with_powershell_deadline(deadline, run),
+                None => run(),
             }
-            let result = match op {
-                AdminOp::MountToFolder {
+        },
+    )
+}
+
+fn execute_preflighted_admin_batch<'a>(
+    request: &AdminBatchRequest,
+    inventory: impl Fn() -> &'a ProtectionInventory,
+    read_inventory: &impl Fn() -> ProtectionInventory,
+    on_progress: &mut dyn FnMut(&str),
+    mut stopped: Option<String>,
+    run_pair: impl Fn(PoolFormatPair<'_>, &ProtectionInventory, &mut dyn FnMut(&str)) -> PoolFormatOutcome
+        + Sync,
+) -> AdminBatchResponse {
+    let mut formatted_guids = HashMap::<String, (u32, String)>::new();
+    let mut results = Vec::with_capacity(request.operations.len());
+    while let Some(op) = request.operations.get(results.len()) {
+        if let Some(error) = &stopped {
+            results.push(AdminOpResult::Skipped(error.clone()));
+            continue;
+        }
+        let pairs = pool_format_pairs(&request.operations[results.len()..]);
+        if pairs.len() >= 2 {
+            let inventory = inventory();
+            append_pool_format_results(
+                &pairs,
+                run_pool_format_pairs(&pairs, on_progress, |pair, progress| {
+                    run_pair(pair, inventory, progress)
+                }),
+                &mut results,
+                &mut formatted_guids,
+                &mut stopped,
+            );
+            continue;
+        }
+        let result = match op {
+            AdminOp::MountToFolder { volume_guid, .. } => mount_admin_volume(
+                op,
+                formatted_guids.get(volume_guid),
+                &inventory,
+                read_inventory,
+                on_progress,
+            ),
+            AdminOp::RestoreDriveLetter {
+                volume_guid,
+                preferred_letter,
+                managed_mount_root,
+            } => restore_volume_drive_letter_with_inventory(
+                volume_guid,
+                *preferred_letter,
+                managed_mount_root,
+                inventory(),
+            )
+            .map(AdminOpResult::RestoreDriveLetter),
+            AdminOp::FormatNtfs {
+                volume_guid,
+                label,
+                cluster_bytes,
+                expected_data,
+                expected_fingerprint,
+                storage_paths,
+            } => {
+                on_progress("verify_target");
+                format_volume_ntfs_with_inventory_progress(
                     volume_guid,
-                    folder,
-                } => mount_volume_to_folder_with_inventory(volume_guid, folder, inventory())
-                    .map(AdminOpResult::MountToFolder),
-                AdminOp::RestoreDriveLetter {
-                    volume_guid,
-                    preferred_letter,
-                    managed_mount_root,
-                } => restore_volume_drive_letter_with_inventory(
-                    volume_guid,
-                    *preferred_letter,
-                    managed_mount_root,
-                    inventory(),
-                )
-                .map(AdminOpResult::RestoreDriveLetter),
-                AdminOp::FormatExfat {
-                    volume_guid,
-                    label,
-                    cluster_bytes,
-                    expected_data,
-                    expected_fingerprint,
-                    storage_paths,
-                } => {
-                    on_progress("verify_target");
-                    format_volume_exfat_with_inventory_progress(
-                        volume_guid,
-                        label,
-                        *cluster_bytes,
-                        storage_paths,
-                        *expected_data,
-                        expected_fingerprint.as_deref(),
-                        inventory(),
-                        on_progress,
-                    )
-                    .map(|()| AdminOpResult::FormatExfat)
-                }
-                AdminOp::FormatReviewed {
-                    target,
-                    label,
-                    cluster_bytes,
-                } => {
-                    on_progress("verify_target");
-                    target
-                        .validate_format(inventory())
-                        .and_then(|counts| {
-                            format_volume_exfat_with_inventory_progress(
-                                &target.volume_guid,
-                                label,
-                                *cluster_bytes,
-                                &target.storage_paths,
-                                Some(counts),
-                                Some(&target.fingerprint),
-                                inventory(),
-                                on_progress,
-                            )
-                        })
-                        .map(|()| AdminOpResult::FormatExfat)
-                }
-                AdminOp::MergeDiskExfat {
-                    target,
-                    label,
-                    cluster_bytes,
-                } => merge_disk_to_single_exfat_with_inventory_progress(
-                    target,
                     label,
                     *cluster_bytes,
+                    storage_paths,
+                    *expected_data,
+                    expected_fingerprint.as_deref(),
                     inventory(),
                     on_progress,
                 )
-                .map(|()| AdminOpResult::MergeDiskExfat),
-                AdminOp::ClearExfat { target } => {
-                    on_progress("verify_target");
-                    target
-                        .validate_target(true, inventory())
-                        .and_then(|()| {
-                            on_progress("clear_volume");
-                            clear_user_data(Path::new(&target.volume_guid), &target.fingerprint)
-                        })
-                        .map(|()| AdminOpResult::ClearExfat)
-                }
-                AdminOp::ApplyProtection { backend_paths } => {
-                    apply_protection(backend_paths).map(AdminOpResult::ApplyProtection)
-                }
-                AdminOp::InspectProtection { backend_paths } => {
-                    inspect_protection(backend_paths).map(AdminOpResult::InspectProtection)
-                }
-                AdminOp::RepairVolumeChkdsk { volume_guid } => {
-                    repair_volume_chkdsk_with_inventory(volume_guid, inventory(), on_progress)
-                        .map(AdminOpResult::RepairVolumeChkdsk)
-                }
-            };
-            if let Err(error) = &result {
-                if op.is_destructive() || matches!(op, AdminOp::MountToFolder { .. }) {
-                    stopped = Some(format!("Skipped after a previous step failed: {error}"));
-                }
+                .map(|()| AdminOpResult::FormatNtfs)
             }
-            result.unwrap_or_else(|error| AdminOpResult::Error(error.to_string()))
+            AdminOp::FormatPoolMemberNtfs { volume_guid, .. } => {
+                format_pool_member(op, inventory(), on_progress).map(|formatted| {
+                    formatted_guids.insert(volume_guid.clone(), formatted);
+                    AdminOpResult::FormatNtfs
+                })
+            }
+            AdminOp::FormatReviewed {
+                target,
+                label,
+                cluster_bytes,
+            } => {
+                on_progress("verify_target");
+                target
+                    .validate_format(inventory())
+                    .and_then(|counts| {
+                        format_volume_ntfs_with_inventory_progress(
+                            &target.volume_guid,
+                            label,
+                            *cluster_bytes,
+                            &target.storage_paths,
+                            Some(counts),
+                            Some(&target.fingerprint),
+                            inventory(),
+                            on_progress,
+                        )
+                    })
+                    .map(|()| AdminOpResult::FormatNtfs)
+            }
+            AdminOp::MergeDiskNtfs {
+                target,
+                label,
+                cluster_bytes,
+            } => merge_disk_to_single_ntfs_with_inventory_progress(
+                target,
+                label,
+                *cluster_bytes,
+                inventory(),
+                on_progress,
+            )
+            .map(|()| AdminOpResult::MergeDiskNtfs),
+            AdminOp::ClearVolume { target } => {
+                on_progress("verify_target");
+                target
+                    .validate_target(true, inventory())
+                    .and_then(|()| {
+                        on_progress("clear_volume");
+                        clear_user_data(Path::new(&target.volume_guid), &target.fingerprint)
+                    })
+                    .map(|()| AdminOpResult::ClearVolume)
+            }
+            AdminOp::ApplyProtection { backend_paths } => {
+                on_progress("pool_format_protect");
+                apply_protection(backend_paths).map(AdminOpResult::ApplyProtection)
+            }
+            AdminOp::InspectProtection { backend_paths } => {
+                inspect_protection(backend_paths).map(AdminOpResult::InspectProtection)
+            }
+            AdminOp::RepairVolumeChkdsk { volume_guid } => {
+                repair_volume_chkdsk_with_inventory(volume_guid, inventory(), on_progress)
+                    .map(AdminOpResult::RepairVolumeChkdsk)
+            }
+        };
+        if let Err(error) = &result {
+            if op.is_destructive() || matches!(op, AdminOp::MountToFolder { .. }) {
+                stopped = Some(format!("Skipped after a previous step failed: {error}"));
+            }
+        }
+        results.push(result.unwrap_or_else(|error| AdminOpResult::Error(error.to_string())));
+    }
+    AdminBatchResponse { results }
+}
+
+fn mount_admin_volume<'a>(
+    op: &AdminOp,
+    formatted: Option<&(u32, String)>,
+    inventory: impl FnOnce() -> &'a ProtectionInventory,
+    read_inventory: &impl Fn() -> ProtectionInventory,
+    on_progress: &mut dyn FnMut(&str),
+) -> Result<AdminOpResult> {
+    let AdminOp::MountToFolder {
+        volume_guid,
+        folder,
+    } = op
+    else {
+        unreachable!("expected a folder mount");
+    };
+    if let Some((member_id, _)) = formatted {
+        on_progress(&format!("pool_format_mount:{member_id}"));
+    }
+    let switched = formatted
+        .map(|(_, guid)| guid)
+        .filter(|guid| !guid.eq_ignore_ascii_case(volume_guid));
+    let mount = match switched {
+        Some(guid) => {
+            // The identity change invalidates the original protection inventory.
+            mount_volume_to_folder_with_inventory(guid, folder, &read_inventory())
+        }
+        None => mount_volume_to_folder_with_inventory(volume_guid, folder, inventory()),
+    }?;
+    if let Some((member_id, _)) = formatted {
+        on_progress(&format!("pool_format_member_done:{member_id}"));
+    }
+    Ok(AdminOpResult::MountToFolder(mount))
+}
+
+fn format_pool_member(
+    op: &AdminOp,
+    inventory: &ProtectionInventory,
+    on_progress: &mut dyn FnMut(&str),
+) -> Result<(u32, String)> {
+    let AdminOp::FormatPoolMemberNtfs {
+        volume_guid,
+        expected_pool_id,
+        expected_member_id,
+        label,
+        cluster_bytes,
+        storage_paths,
+        ..
+    } = op
+    else {
+        unreachable!("expected a pool member format");
+    };
+    with_pool_member_format_progress(*expected_member_id, on_progress, |on_progress| {
+        format_pool_member_ntfs_with_inventory_progress(
+            volume_guid,
+            expected_pool_id,
+            *expected_member_id,
+            label,
+            *cluster_bytes,
+            storage_paths,
+            inventory,
+            on_progress,
+        )
+    })
+    .map(|guid| (*expected_member_id, guid))
+}
+
+type PoolFormatPair<'a> = [&'a AdminOp; 2];
+type PoolFormatOutcome = Result<((u32, String), Result<AdminOpResult>)>;
+
+fn pool_format_pairs(operations: &[AdminOp]) -> Vec<PoolFormatPair<'_>> {
+    operations
+        .chunks_exact(2)
+        .map_while(|ops| match (&ops[0], &ops[1]) {
+            (
+                format @ AdminOp::FormatPoolMemberNtfs { volume_guid, .. },
+                mount @ AdminOp::MountToFolder {
+                    volume_guid: mount_guid,
+                    ..
+                },
+            ) if volume_guid.eq_ignore_ascii_case(mount_guid) => Some([format, mount]),
+            _ => None,
+        })
+        .collect()
+}
+
+struct GroupLimiter {
+    available: Mutex<usize>,
+    ready: Condvar,
+}
+
+impl GroupLimiter {
+    fn acquire(&self) -> GroupPermit<'_> {
+        let available = self.available.lock().unwrap();
+        let mut available = self
+            .ready
+            .wait_while(available, |count| *count == 0)
+            .unwrap();
+        *available -= 1;
+        GroupPermit(self)
+    }
+}
+
+struct GroupPermit<'a>(&'a GroupLimiter);
+
+impl Drop for GroupPermit<'_> {
+    fn drop(&mut self) {
+        *self.0.available.lock().unwrap() += 1;
+        self.0.ready.notify_one();
+    }
+}
+
+fn run_pool_format_pairs(
+    pairs: &[PoolFormatPair<'_>],
+    on_progress: &mut dyn FnMut(&str),
+    run: impl Fn(PoolFormatPair<'_>, &mut dyn FnMut(&str)) -> PoolFormatOutcome + Sync,
+) -> Vec<PoolFormatOutcome> {
+    let group = |pair: PoolFormatPair<'_>| match pair[0] {
+        AdminOp::FormatPoolMemberNtfs {
+            concurrency_group,
+            concurrency_limit,
+            ..
+        } => (
+            concurrency_group.as_deref().map(str::to_ascii_uppercase),
+            *concurrency_limit,
+        ),
+        _ => unreachable!("expected a pool member format"),
+    };
+    let mut limits = HashMap::<_, usize>::new();
+    for (group, limit) in pairs.iter().copied().map(group) {
+        if let (Some(group), Some(limit @ 1..)) = (group, limit) {
+            limits
+                .entry(group)
+                .and_modify(|value| *value = (*value).min(limit))
+                .or_insert(limit);
+        }
+    }
+    let limiters: HashMap<_, _> = limits
+        .into_iter()
+        .map(|(group, limit)| {
+            (
+                group,
+                GroupLimiter {
+                    available: Mutex::new(limit),
+                    ready: Condvar::new(),
+                },
+            )
         })
         .collect();
-    AdminBatchResponse { results }
+    let (send, receive) = mpsc::channel();
+    let run = &run;
+    thread::scope(|scope| {
+        let workers: Vec<_> = pairs
+            .iter()
+            .copied()
+            .map(|pair| {
+                let send = send.clone();
+                let limiter = group(pair).0.and_then(|group| limiters.get(&group));
+                scope.spawn(move || {
+                    let _permit = limiter.map(GroupLimiter::acquire);
+                    run(pair, &mut |step| send.send(step.to_owned()).unwrap())
+                })
+            })
+            .collect();
+        drop(send);
+        // Keep the caller's mutable callback on its own thread and deliver complete events.
+        for step in receive {
+            on_progress(&step);
+        }
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect()
+    })
+}
+
+fn append_pool_format_results(
+    pairs: &[PoolFormatPair<'_>],
+    outcomes: Vec<PoolFormatOutcome>,
+    results: &mut Vec<AdminOpResult>,
+    formatted_guids: &mut HashMap<String, (u32, String)>,
+    stopped: &mut Option<String>,
+) {
+    let skip_reason = |error: &WinError| format!("Skipped after a previous step failed: {error}");
+    for ([op, _], outcome) in pairs.iter().zip(outcomes) {
+        let AdminOp::FormatPoolMemberNtfs { volume_guid, .. } = op else {
+            unreachable!("expected a pool member format");
+        };
+        match outcome {
+            Ok((formatted, mount)) => {
+                formatted_guids.insert(volume_guid.clone(), formatted);
+                results.push(AdminOpResult::FormatNtfs);
+                results.push(mount.unwrap_or_else(|error| {
+                    stopped.get_or_insert_with(|| skip_reason(&error));
+                    AdminOpResult::Error(error.to_string())
+                }));
+            }
+            Err(error) => {
+                let reason = skip_reason(&error);
+                stopped.get_or_insert_with(|| reason.clone());
+                results.push(AdminOpResult::Error(error.to_string()));
+                results.push(AdminOpResult::Skipped(reason));
+            }
+        }
+    }
+}
+
+fn with_pool_member_format_progress<T>(
+    member_id: u32,
+    on_progress: &mut dyn FnMut(&str),
+    format_member: impl FnOnce(&mut dyn FnMut(&str)) -> T,
+) -> T {
+    on_progress(&format!("pool_format_verify:{member_id}"));
+    format_member(&mut |step| {
+        if step == "format_ntfs" {
+            on_progress(&format!("pool_format_ntfs:{member_id}"));
+        } else {
+            on_progress(step);
+        }
+    })
 }
 
 const REQUEST: &str = "request.json";
@@ -426,7 +753,9 @@ fn chkdsk_request_timeout_scales_and_is_capped() {
     let path = tempfile::tempdir().unwrap();
     let request_path = path.path().join("request.json");
     for (repairs, minutes) in [(0, 16), (1, 16), (3, 48), (8, 128), (9, 128)] {
-        let mut operations = vec![AdminOp::InspectProtection { backend_paths: Vec::new() }];
+        let mut operations = vec![AdminOp::InspectProtection {
+            backend_paths: Vec::new(),
+        }];
         operations.extend((0..repairs).map(|_| AdminOp::RepairVolumeChkdsk {
             volume_guid: String::new(),
         }));
@@ -650,16 +979,21 @@ pub fn execute_admin_helper_with_progress(
     let request: AdminBatchRequest = serde_json::from_reader(request)?;
     let deadline = started + request.timeout() - Duration::from_secs(2);
     let response_data = with_powershell_deadline(deadline, || {
-        execute_admin_batch_with_progress(&request, &mut |step| {
-            if let Some(file) = &mut progress {
-                if writeln!(file, "{step}")
-                    .and_then(|()| file.flush())
-                    .is_err()
-                {
-                    progress = None;
+        execute_admin_batch(
+            &request,
+            ProtectionInventory::read,
+            &mut |step| {
+                if let Some(file) = &mut progress {
+                    if writeln!(file, "{step}")
+                        .and_then(|()| file.flush())
+                        .is_err()
+                    {
+                        progress = None;
+                    }
                 }
-            }
-        })
+            },
+            Some(deadline),
+        )
     });
     serde_json::to_writer(&mut response, &response_data)?;
     response.sync_all()?;
@@ -751,3 +1085,24 @@ fn verify_exchange_file(file: &File, directory: bool) -> Result<BY_HANDLE_FILE_I
 #[cfg(test)]
 #[path = "../tests/phase3b/admin_safety.rs"]
 mod admin_safety_tests;
+
+#[cfg(test)]
+#[test]
+fn pool_member_format_is_destructive_and_round_trips() {
+    let value = serde_json::json!({
+        "op": "format_pool_member_ntfs",
+        "volume_guid": "volume",
+        "expected_pool_id": "pool",
+        "expected_member_id": 2,
+        "label": "WUP3",
+        "cluster_bytes": 16384
+    });
+    let op: AdminOp = serde_json::from_value(value.clone()).unwrap();
+    assert!(op.is_destructive());
+    let mut encoded = serde_json::to_value(op).unwrap();
+    assert_eq!(
+        encoded.as_object_mut().unwrap().remove("storage_paths"),
+        Some(serde_json::json!([]))
+    );
+    assert_eq!(encoded, value);
+}

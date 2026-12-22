@@ -11,7 +11,7 @@ use usbpool_core::{
 #[derive(Clone, Copy, Debug)]
 pub struct DrainOptions {
     pub drain: bool,
-    pub drain_hot: bool,
+    pub backup_snapshot: bool,
     pub poll_interval: Duration,
 }
 
@@ -28,7 +28,6 @@ pub fn drain_and_shutdown(
     should_fast_shutdown: impl FnMut() -> bool,
     on_event: impl FnMut(DrainEvent),
 ) -> Result<ShutdownReport> {
-    // The v5 engine drains both hot and staged writes through drain_cache.
     drain_with(pool, options, should_fast_shutdown, on_event, || {
         pool.drain_cache()
     })
@@ -41,7 +40,12 @@ fn drain_with(
     mut on_event: impl FnMut(DrainEvent),
     drain: impl FnOnce() -> Result<()> + Send,
 ) -> Result<ShutdownReport> {
-    let fast_shutdown = || pool.shutdown_with_options(ShutdownOptions { drain: false });
+    let fast_shutdown = || {
+        pool.shutdown_with_options(ShutdownOptions {
+            drain: false,
+            backup_snapshot: false,
+        })
+    };
     if !options.drain || pool.is_read_only() || should_fast_shutdown() {
         on_event(DrainEvent::FastFallback(pool.stats()));
         return fast_shutdown();
@@ -68,17 +72,14 @@ fn drain_with(
 
             let close = fast.then(|| {
                 on_event(DrainEvent::FastFallback(pool.stats()));
-                // Closing the queue can release a drain worker waiting for publication.
+                // Shut down before joining the active drain worker.
                 fast_shutdown()
             });
             let drained = worker.join().unwrap_or_else(|_| {
                 Err(PoolError::InvalidPoolState("drain worker panicked".into()))
             });
             if let Some(close) = close {
-                if waiting
-                    && !matches!(&drained, Err(PoolError::InvalidPoolState(message))
-                        if message == "pool has been shut down")
-                {
+                if waiting && !matches!(&drained, Err(PoolError::NotWritable)) {
                     drained?;
                 }
                 return close;
@@ -87,6 +88,7 @@ fn drain_with(
             on_event(DrainEvent::Finishing(pool.stats()));
             let close = pool.shutdown_with_options(ShutdownOptions {
                 drain: drained.is_ok(),
+                backup_snapshot: options.backup_snapshot,
             });
             drained?;
             return close;
@@ -107,7 +109,7 @@ mod tests {
             &roots,
             PoolInitOptions {
                 meta_dir: Some(temp.path().join("meta")),
-                stripe_size: 64 * 1024,
+                stripe_size: 262_144,
                 cache_mode: CacheMode::WriteBack,
                 reserve_percent: 0,
                 ..PoolInitOptions::default()
@@ -119,25 +121,37 @@ mod tests {
 
     const OPTIONS: DrainOptions = DrainOptions {
         drain: true,
-        drain_hot: true,
+        backup_snapshot: true,
         poll_interval: Duration::from_millis(5),
     };
 
     #[test]
     fn drains_and_finishes() {
-        let (_temp, roots) = pool_fixture();
-        let pool = PoolEngine::open(&roots).unwrap();
-        let file = pool.create_file("data.bin", 0).unwrap();
-        pool.write_at(file.id, 0, &[0x55; 8192]).unwrap();
-        let mut events = Vec::new();
-        let report =
-            drain_and_shutdown(&pool, OPTIONS, || false, |event| events.push(event)).unwrap();
-        assert_eq!(report.v5_pending_stripes, Some(0));
-        assert!(pool.is_read_only());
-        assert!(matches!(events.last(), Some(DrainEvent::Finishing(_))));
-        assert!(events
-            .iter()
-            .all(|event| !matches!(event, DrainEvent::FastFallback(_))));
+        for backup_snapshot in [false, true] {
+            let (_temp, roots) = pool_fixture();
+            let pool = PoolEngine::open(&roots).unwrap();
+            let file = pool.create_file("data.bin", 0).unwrap();
+            pool.write_at(file.id, 0, &[0x55; 8192]).unwrap();
+            let mut events = Vec::new();
+            let report = drain_and_shutdown(
+                &pool,
+                DrainOptions {
+                    backup_snapshot,
+                    ..OPTIONS
+                },
+                || false,
+                |event| events.push(event),
+            )
+            .unwrap();
+            assert_eq!(report.pending_stage_bytes, 0);
+            assert_eq!(report.snapshot_backed_up, backup_snapshot);
+            assert!(report.local_synced);
+            assert!(pool.is_read_only());
+            assert!(matches!(events.last(), Some(DrainEvent::Finishing(_))));
+            assert!(events
+                .iter()
+                .all(|event| !matches!(event, DrainEvent::FastFallback(_))));
+        }
     }
 
     #[test]
@@ -196,9 +210,7 @@ mod tests {
                     assert!(Instant::now() < deadline, "pool must close before joining");
                     thread::sleep(Duration::from_millis(1));
                 }
-                Err(PoolError::InvalidPoolState(
-                    "pool has been shut down".into(),
-                ))
+                pool.drain_cache()
             },
         )
         .unwrap();

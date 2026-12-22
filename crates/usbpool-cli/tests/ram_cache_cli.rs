@@ -1,5 +1,11 @@
 #![cfg(windows)]
 
+//! RAM L1 / local L2 cache CLI contract for v6.1: defaults persist through
+//! `init`/`info`, `--cache-mb 0` is the RAM-only form (reported as
+//! `0.00 B` because v6.1 has no auto-tier line), zero RAM is rejected, and
+//! `bench` accepts the same options. Supersedes the previous v5 suite per
+//! plan T4.2 (which also dropped the mask/tier assertions).
+
 use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
@@ -55,13 +61,16 @@ impl Drop for TestDir {
 fn init_args(fixture: &TestDir) -> Vec<String> {
     vec![
         "init".into(),
+        "--format-version".into(),
+        "6".into(),
         "--mode".into(),
         "raid0".into(),
         "--disks".into(),
         fixture.member().display().to_string(),
         "--meta".into(),
         fixture.meta().display().to_string(),
-        "--no-mask".into(),
+        "--compression".into(),
+        "none".into(),
     ]
 }
 
@@ -71,11 +80,16 @@ fn stdout(output: &Output) -> String {
 
 #[test]
 fn init_defaults_to_512_mib_ram_l1_and_info_reports_both_cache_tiers() {
-    // The CLI's omitted RAM setting must persist the 512 MiB contract, and info must expose both configured tiers.
+    // Contract: the CLI's omitted RAM setting persists the 512 MiB default
+    // and the 4 GiB local L2 default; both init and info report them.
     let fixture = TestDir::new();
     let init = fixture.run(init_args(&fixture));
     assert!(init.status.success(), "{init:?}");
     let init_stdout = stdout(&init);
+    assert!(
+        init_stdout.contains("Format version: 6"),
+        "init must report format version 6: {init_stdout}"
+    );
     assert!(
         init_stdout.contains("RAM L1 cache limit: 512.00 MiB"),
         "{init_stdout}"
@@ -105,8 +119,10 @@ fn init_defaults_to_512_mib_ram_l1_and_info_reports_both_cache_tiers() {
 }
 
 #[test]
-fn zero_local_cache_is_ram_only_and_auto_tiering_is_disabled() {
-    // A zero L2 setting is supported for RAM-only pools and disables automatic tiering in the saved manifest.
+fn zero_local_cache_is_ram_only() {
+    // Contract: `--cache-mb 0` disables local spillover (RAM-only) and the
+    // persisted L2 line is exactly `0.00 B` in both init and info output.
+    // v6.1 has no auto-tier setting, so no tier line may appear.
     let fixture = TestDir::new();
     let mut args = init_args(&fixture);
     args.extend([
@@ -123,12 +139,8 @@ fn zero_local_cache_is_ram_only_and_auto_tiering_is_disabled() {
         "{init_stdout}"
     );
     assert!(
-        init_stdout.contains("Local disk L2 cache limit: 0 MiB (RAM-only)"),
-        "{init_stdout}"
-    );
-    assert!(
-        init_stdout.contains("Auto tiering: disabled"),
-        "{init_stdout}"
+        init_stdout.contains("Local disk L2 cache limit: 0.00 B"),
+        "RAM-only init must report a zero L2 limit: {init_stdout}"
     );
 
     let info = fixture.run([
@@ -141,18 +153,15 @@ fn zero_local_cache_is_ram_only_and_auto_tiering_is_disabled() {
     assert!(info.status.success(), "{info:?}");
     let info_stdout = stdout(&info);
     assert!(
-        info_stdout.contains("Local disk L2 cache limit: 0 MiB (RAM-only)"),
-        "{info_stdout}"
-    );
-    assert!(
-        info_stdout.contains("Auto tiering: disabled"),
-        "{info_stdout}"
+        info_stdout.contains("Local disk L2 cache limit: 0.00 B"),
+        "info must report the RAM-only L2 limit: {info_stdout}"
     );
 }
 
 #[test]
 fn zero_ram_cache_is_rejected_while_mount_and_bench_expose_ram_option() {
-    // RAM capacity must stay positive; the same RAM L1 option must remain discoverable on mount and bench.
+    // Contract: RAM capacity must stay positive (init fails); the same RAM
+    // L1 option remains discoverable on mount and bench help.
     let fixture = TestDir::new();
     let mut args = init_args(&fixture);
     args.extend(["--ram-cache-mb".into(), "0".into()]);
@@ -176,7 +185,8 @@ fn zero_ram_cache_is_rejected_while_mount_and_bench_expose_ram_option() {
         );
     }
 
-    // A nonexistent temporary member makes mount stop before attaching any drive; reaching the open error proves both sizes parsed.
+    // A nonexistent temporary member makes mount stop before attaching any
+    // drive; reaching the open error proves both sizes parsed.
     let mount = fixture.run([
         "mount",
         "--disks",
@@ -199,8 +209,10 @@ fn zero_ram_cache_is_rejected_while_mount_and_bench_expose_ram_option() {
 }
 
 #[test]
-fn benchmark_reports_ram_only_tier_capacity_from_cli_options() {
-    // The pool benchmark exercises RAM-only initialization and reports the active L1 and disabled L2 capacities.
+fn benchmark_runs_ram_only_and_reports_both_phases() {
+    // Contract: `bench` exercises the same RAM-only options and reports the
+    // write-through and write-back phases; with `--cache-mb 0` the
+    // write-back phase is labelled RAM-only.
     let fixture = TestDir::new();
     fs::create_dir(fixture.member()).unwrap();
     fs::create_dir(fixture.meta()).unwrap();
@@ -209,11 +221,11 @@ fn benchmark_reports_ram_only_tier_capacity_from_cli_options() {
         "--disks",
         fixture.member().to_str().unwrap(),
         "--meta",
-        fixture.meta().to_str().unwrap(),
+        fixture.meta().display().to_string().as_str(),
         "--size-mb",
         "1",
         "--stripe-kb",
-        "4",
+        "256",
         "--block-kb",
         "64",
         "--ram-cache-mb",
@@ -225,10 +237,15 @@ fn benchmark_reports_ram_only_tier_capacity_from_cli_options() {
     ]);
     assert!(output.status.success(), "{output:?}");
     let output = stdout(&output);
-    assert!(output.contains("RAM L1 cache: 8.00 MiB limit"), "{output}");
     assert!(
-        output.contains("Local disk L2 cache: disabled (RAM-only)"),
-        "{output}"
+        output.contains("Phase 2: RAID 0 write-through (1 MiB), compression: none"),
+        "bench must report the write-through phase: {output}"
     );
-    assert!(output.contains("Pending USB drain:"), "{output}");
+    assert!(
+        output.contains("Phase 3: RAID 0 write-back (RAM-only, 1 MiB), compression: none"),
+        "RAM-only bench must label the write-back phase RAM-only: {output}"
+    );
+    assert!(output.contains("Single-drive average:"), "{output}");
+    assert!(output.contains("Write-through:"), "{output}");
+    assert!(output.contains("Write-back:"), "{output}");
 }

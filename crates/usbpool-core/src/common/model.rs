@@ -1,4 +1,4 @@
-use crate::{PoolError, RaidMode, Result, StoredCodec};
+use crate::{PoolError, RaidMode, Result};
 use std::{
     fs,
     path::Path,
@@ -9,22 +9,6 @@ use std::{
 pub enum NodeKind {
     File,
     Directory,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-#[repr(u8)]
-pub enum FileTier {
-    #[default]
-    Normal = 0,
-    HotAuto = 1,
-    HotRule = 2,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct StripeExtent {
-    pub write_gen: u64,
-    pub stored_len: usize,
-    pub codec: StoredCodec,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -38,10 +22,6 @@ pub struct FileEntry {
     pub modified_ns: i64,
     pub accessed_ns: i64,
     pub attributes: u32,
-    pub tier: FileTier,
-    pub(crate) last_write_ns: i64,
-    pub(crate) random_writes: u32,
-    pub(crate) incompressible: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,12 +30,6 @@ pub enum MemberState {
     Active = 0,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MemberRecord {
-    pub member_id: u32,
-    pub state: MemberState,
-    pub added_at_unix_ms: i64,
-}
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InspectedMetaDir {
     pub pool_id: String,
@@ -64,15 +38,56 @@ pub struct InspectedMetaDir {
     pub expected_member_ids: Vec<u32>,
 }
 
-/// Read the pool identity from the local v5 index.
-/// Pool name, RAID mode and membership are stored on the members.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PoolMetadata {
+    pub format_version: u32,
+    pub pool_id: String,
+    pub pool_name: String,
+    pub raid_mode: RaidMode,
+    pub cluster_size: usize,
+    pub stripe_size: usize,
+    pub slab_stripes: usize,
+    pub member_id: u32,
+    pub member_ids: Vec<u32>,
+    pub pool_gen: u64,
+    pub member_gen: u64,
+    pub meta_dir: std::path::PathBuf,
+    pub cache_mode: crate::CacheMode,
+    pub ram_cache_bytes: u64,
+    pub max_cache_bytes: u64,
+    pub reserve_percent: u8,
+    pub compression: crate::CompressionCodec,
+    pub member_quota_bytes: Option<u64>,
+}
+
+/// Read the identity and membership from the local metadata database.
 pub fn inspect_meta_dir(root: &Path) -> Result<InspectedMetaDir> {
-    let pool_id = crate::v5::local_pool_id(root)?.ok_or(PoolError::NotFound)?;
+    let path = root.join(crate::v6::meta_db::META_DB_FILE);
+    if !path.try_exists()? {
+        return Err(PoolError::NotFound);
+    }
+    let db = crate::v6::meta_db::open_read_only(&path)?;
+    let (pool_id, pool_name, mode) = db.query_row(
+        "SELECT pool_id,pool_name,raid_mode FROM pool_state WHERE id=1",
+        [],
+        |r| Ok((r.get::<_, [u8; 16]>(0)?, r.get(1)?, r.get::<_, u8>(2)?)),
+    )?;
+    let raid_mode = match mode {
+        0 => RaidMode::Raid0,
+        5 => RaidMode::Raid5,
+        _ => {
+            return Err(PoolError::InvalidPoolState(
+                "invalid RAID mode in metadata".into(),
+            ))
+        }
+    };
+    let mut stmt = db.prepare("SELECT member_id FROM members ORDER BY member_id")?;
+    let ids = stmt.query_map([], |r| r.get(0))?;
     Ok(InspectedMetaDir {
-        pool_id,
-        pool_name: String::new(),
-        raid_mode: None,
-        expected_member_ids: Vec::new(),
+        pool_id: uuid::Uuid::from_bytes(pool_id).to_string(),
+        pool_name,
+        raid_mode: Some(raid_mode),
+        expected_member_ids: ids.collect::<rusqlite::Result<_>>()?,
     })
 }
 

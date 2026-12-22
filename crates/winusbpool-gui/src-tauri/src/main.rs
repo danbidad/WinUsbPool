@@ -1,10 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autoplay;
+mod benchmark;
 #[cfg(test)]
 #[path = "../build_date.rs"]
 mod build_date;
-mod autoplay;
-mod benchmark;
 mod clock;
 mod commands;
 mod config;
@@ -39,27 +39,130 @@ enum ExternalAction {
     SafeExit,
 }
 
-fn parse_external_action<S: AsRef<OsStr>>(args: &[S]) -> Option<ExternalAction> {
-    args.iter().find_map(|arg| match arg.as_ref().to_str() {
-        Some("--dump-io-flight" | "--dump-flight") => Some(ExternalAction::DumpIoFlight),
-        Some("--safe-exit" | "--graceful-exit") => Some(ExternalAction::SafeExit),
-        _ => None,
-    })
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LaunchOptions {
+    start_in_tray: bool,
+    no_auto_mount: bool,
+    external_action: Option<ExternalAction>,
+}
+
+impl LaunchOptions {
+    fn parse<S: AsRef<OsStr>>(args: &[S]) -> Self {
+        let mut options = Self::default();
+        for arg in args {
+            match arg.as_ref().to_str() {
+                Some("--tray" | "--minimized" | "--background" | "--hidden") => {
+                    options.start_in_tray = true;
+                }
+                Some("--no-auto-mount") => options.no_auto_mount = true,
+                Some("--dump-io-flight" | "--dump-flight") if options.external_action.is_none() => {
+                    options.external_action = Some(ExternalAction::DumpIoFlight);
+                }
+                Some("--safe-exit" | "--graceful-exit") if options.external_action.is_none() => {
+                    options.external_action = Some(ExternalAction::SafeExit);
+                }
+                _ => {}
+            }
+        }
+        options
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RelaunchAction {
+    External(ExternalAction),
+    KeepWindowState,
+    ShowWindow,
+}
+
+fn relaunch_action(args: &[String]) -> RelaunchAction {
+    // The plugin forwards argv including the executable name.
+    let args = args.get(1..).unwrap_or_default();
+    match LaunchOptions::parse(args).external_action {
+        Some(action) => RelaunchAction::External(action),
+        None if args.is_empty() => RelaunchAction::ShowWindow,
+        None => RelaunchAction::KeepWindowState,
+    }
 }
 
 #[cfg(test)]
-mod external_action_tests {
+mod launch_options_tests {
     use super::*;
 
     #[test]
     fn parses_external_actions() {
         for flag in ["--dump-io-flight", "--dump-flight"] {
-            assert_eq!(parse_external_action(&["winusbpool.exe", flag]), Some(ExternalAction::DumpIoFlight));
+            assert_eq!(
+                LaunchOptions::parse(&[flag]).external_action,
+                Some(ExternalAction::DumpIoFlight)
+            );
+            assert_eq!(
+                relaunch(&[flag]),
+                RelaunchAction::External(ExternalAction::DumpIoFlight)
+            );
         }
         for flag in ["--safe-exit", "--graceful-exit"] {
-            assert_eq!(parse_external_action(&[flag]), Some(ExternalAction::SafeExit));
+            assert_eq!(
+                LaunchOptions::parse(&[flag]).external_action,
+                Some(ExternalAction::SafeExit)
+            );
+            assert_eq!(
+                relaunch(&[flag]),
+                RelaunchAction::External(ExternalAction::SafeExit)
+            );
         }
-        assert_eq!(parse_external_action(&["winusbpool.exe", "--minimized", "other"]), None);
+    }
+
+    #[test]
+    fn tray_aliases_start_hidden_and_do_not_raise_the_existing_window() {
+        for flag in ["--tray", "--minimized", "--background", "--hidden"] {
+            assert_eq!(
+                LaunchOptions::parse(&[flag, "--no-auto-mount"]),
+                LaunchOptions {
+                    start_in_tray: true,
+                    no_auto_mount: true,
+                    external_action: None,
+                }
+            );
+            assert_eq!(relaunch(&[flag]), RelaunchAction::KeepWindowState);
+        }
+    }
+
+    #[test]
+    fn only_argument_free_relaunch_shows_the_existing_window() {
+        assert_eq!(LaunchOptions::parse::<&str>(&[]), LaunchOptions::default());
+        assert!(LaunchOptions::parse(&["--no-auto-mount"]).no_auto_mount);
+        assert_eq!(relaunch(&[]), RelaunchAction::ShowWindow);
+        assert_eq!(
+            relaunch(&["--no-auto-mount"]),
+            RelaunchAction::KeepWindowState
+        );
+        assert_eq!(relaunch(&["--unknown"]), RelaunchAction::KeepWindowState);
+    }
+
+    #[test]
+    fn external_control_takes_precedence_over_launch_flags_and_keeps_the_first_action() {
+        let args = ["--tray", "--safe-exit", "--no-auto-mount", "--dump-flight"];
+        assert_eq!(
+            LaunchOptions::parse(&args),
+            LaunchOptions {
+                start_in_tray: true,
+                no_auto_mount: true,
+                external_action: Some(ExternalAction::SafeExit),
+            }
+        );
+        assert_eq!(
+            relaunch(&args),
+            RelaunchAction::External(ExternalAction::SafeExit)
+        );
+    }
+
+    fn relaunch(args: &[&str]) -> RelaunchAction {
+        let argv: Vec<_> = std::iter::once("winusbpool.exe")
+            .chain(args.iter().copied())
+            .map(str::to_owned)
+            .collect();
+        relaunch_action(&argv)
     }
 }
 
@@ -96,7 +199,9 @@ fn main() -> std::process::ExitCode {
                 }
             });
             let result = fallible(usbpool_win::admin::execute_admin_helper_with_progress(
-                &request, &response, progress.as_deref(),
+                &request,
+                &response,
+                progress.as_deref(),
             ));
             drop(finished);
             let _ = watchdog.join();
@@ -111,28 +216,53 @@ fn main() -> std::process::ExitCode {
     }
 
     diagnostics::install_panic_hook();
-    let minimized = args.iter().any(|arg| arg == "--minimized");
-    let external_action = parse_external_action(&args);
+    let options = LaunchOptions::parse(&args);
+    let mut context = tauri::generate_context!();
+    if options.start_in_tray || options.external_action.is_some() {
+        if let Some(window) = context
+            .config_mut()
+            .app
+            .windows
+            .iter_mut()
+            .find(|window| window.label == "main")
+        {
+            // WebView2 can request focus at creation even when the window starts hidden.
+            window.focus = false;
+        }
+    }
     let result = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            match parse_external_action(&args) {
-                Some(ExternalAction::DumpIoFlight) => state::request_io_flight_dump(app),
-                Some(ExternalAction::SafeExit) => {
-                    diagnostics::log("external_control", format_args!("safe-exit requested"));
-                    tray::request_exit(app);
+        .plugin(tauri_plugin_single_instance::init(
+            |app, args, _cwd| match relaunch_action(&args) {
+                RelaunchAction::External(ExternalAction::DumpIoFlight) => {
+                    state::request_io_flight_dump(app);
                 }
-                None if !args.iter().any(|arg| arg == "--minimized") => tray::show_window(app),
-                None => {}
-            }
-        }))
+                RelaunchAction::External(ExternalAction::SafeExit) => {
+                    diagnostics::log("external_control", format_args!("safe-exit requested"));
+                    tray::request_exit_silent(app);
+                }
+                RelaunchAction::KeepWindowState => {
+                    diagnostics::log(
+                        "external_control",
+                        format_args!(
+                            "relaunch ignored without activating the window: args={args:?}"
+                        ),
+                    );
+                }
+                RelaunchAction::ShowWindow => tray::show_window(app),
+            },
+        ))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
-            if let Some(action) = external_action {
-                diagnostics::log("external_control", format_args!("ignored {:?}: no running instance", action));
+            if let Some(action) = options.external_action {
+                diagnostics::log(
+                    "external_control",
+                    format_args!("ignored {:?}: no running instance", action),
+                );
                 app.handle().exit(0);
                 return Ok(());
             }
-            let state = state::AppState::load().map_err(std::io::Error::other)?;
+            let state = state::AppState::load(options.start_in_tray, options.no_auto_mount)
+                .map_err(std::io::Error::other)?;
             set_language(resolved_language(&state.config().language));
             app.manage(state);
             app.manage(updater::UpdaterState::default());
@@ -157,13 +287,15 @@ fn main() -> std::process::ExitCode {
             if let Err(error) = state::start_monitoring(app.handle()) {
                 tray::notify_error(app.handle(), error);
             }
-            if !minimized {
+            if !options.start_in_tray {
                 tray::show_window(app.handle());
             }
-            let app = app.handle().clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                commands::try_auto_mount_registered(&app);
-            });
+            if !options.no_auto_mount {
+                let app = app.handle().clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    commands::try_auto_mount_registered(&app);
+                });
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -221,12 +353,13 @@ fn main() -> std::process::ExitCode {
             commands::volumes::reset_volume_assignment,
             commands::volumes::inspect_volume_data,
             commands::volumes::cleanup_orphan_usbpool_dir,
+            commands::volumes::delete_volume_usbpool_dir,
             commands::volumes::inspect_disk_data,
             commands::volume_ops::switch_volume_to_folder,
             commands::volume_ops::restore_volume_to_letter,
             commands::volume_ops::format_volume_with_backup,
-            commands::volume_ops::merge_disk_to_single_exfat,
-            commands::volume_ops::clear_exfat_data,
+            commands::volume_ops::merge_disk_to_single_ntfs,
+            commands::volume_ops::clear_volume_data,
             commands::pools::scan_pools,
             commands::pools::delete_unregistered_pool_storage,
             commands::pools::register_scanned_pool,
@@ -238,11 +371,10 @@ fn main() -> std::process::ExitCode {
             commands::mount::unmount_all_pools,
             commands::maintenance::get_pool_detail,
             commands::pools::rebuild_pool_metadata,
-            commands::maintenance::add_pool_member,
-            commands::maintenance::remove_pool_member,
-            commands::maintenance::rebalance_pool,
-            commands::maintenance::v5_maintenance_participants,
-            commands::maintenance::resume_pool_maintenance,
+            commands::maintenance::compact_pool_slabs,
+            commands::maintenance::resync_pool_members,
+            commands::maintenance::replace_pool_member,
+            commands::maintenance::backup_pool_metadata,
             commands::verify::verify_pool,
             commands::config::cancel_job,
             commands::protection::inspect_protection,
@@ -253,7 +385,7 @@ fn main() -> std::process::ExitCode {
             commands::config::close_choice,
             commands::config::exit_app,
         ])
-        .build(tauri::generate_context!());
+        .build(context);
     match result {
         Ok(app) => {
             app.run(|app, event| {

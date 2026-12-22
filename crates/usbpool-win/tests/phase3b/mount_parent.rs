@@ -44,7 +44,9 @@ fn drive_letter_switch_rolls_back_the_old_letter_when_replacement_fails() {
         |path| {
             calls.borrow_mut().push(("set", path.to_path_buf()));
             if path == Path::new(r"E:\") {
-                Err(WinError::CommandFailed("preferred letter is unavailable".into()))
+                Err(WinError::CommandFailed(
+                    "preferred letter is unavailable".into(),
+                ))
             } else {
                 Ok(())
             }
@@ -160,7 +162,10 @@ fn folder_mount_releases_only_an_absent_stale_guid() {
     assert!(!already_mounted);
     assert_eq!(
         calls.into_inner(),
-        vec![("lookup", CURRENT.to_owned()), ("delete", CURRENT.to_owned())]
+        vec![
+            ("lookup", CURRENT.to_owned()),
+            ("delete", CURRENT.to_owned())
+        ]
     );
 }
 
@@ -260,7 +265,9 @@ fn previous_folder_cleanup_preserves_target_variants_and_orders_other_mount_remo
         &mount_folders,
         &target,
         |path| {
-            calls.borrow_mut().push(("delete_mount", path.to_path_buf()));
+            calls
+                .borrow_mut()
+                .push(("delete_mount", path.to_path_buf()));
             Ok(())
         },
         |path| {
@@ -300,7 +307,9 @@ fn previous_folder_cleanup_ignores_missing_or_nonempty_directories_and_continues
             &[old_a.clone(), old_b.clone()],
             &target,
             |path| {
-                calls.borrow_mut().push(("delete_mount", path.to_path_buf()));
+                calls
+                    .borrow_mut()
+                    .push(("delete_mount", path.to_path_buf()));
                 Ok(())
             },
             |path| {
@@ -400,10 +409,7 @@ fn volume_name_enumeration_finds_the_system_volume_without_mount_changes() {
     // User-requested read-only Windows check: enumerate the system drive's current GUID in both
     // canonical and normalized form, and report a fresh unregistered GUID as absent.
     let system_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
-    let system_root = PathBuf::from(format!(
-        "{}\\",
-        system_drive.trim_end_matches(['\\', '/'])
-    ));
+    let system_root = PathBuf::from(format!("{}\\", system_drive.trim_end_matches(['\\', '/'])));
     let current = mount_point_volume_guid(&system_root).unwrap();
 
     assert!(volume_guid_exists(&current).unwrap());

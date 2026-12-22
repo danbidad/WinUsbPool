@@ -79,8 +79,8 @@ pub fn check_winfsp() -> Result<()> {
 impl MountedPool {
     pub fn mount(pool: Arc<PoolEngine>, opts: MountOptions) -> Result<Self> {
         check_winfsp()?;
-        let manifest = FsBackend::manifest(pool.as_ref());
-        let serial = manifest
+        let metadata = FsBackend::metadata(pool.as_ref());
+        let serial = metadata
             .pool_id
             .bytes()
             .fold(0x811c_9dc5_u32, |hash, byte| {
@@ -91,9 +91,7 @@ impl MountedPool {
             .sector_size(SECTOR_SIZE)
             .sectors_per_allocation_unit((ALLOCATION_UNIT / u64::from(SECTOR_SIZE)) as u16)
             .volume_serial_number(serial.max(1))
-            .volume_creation_time(to_filetime(
-                manifest.created_at_unix_ms.saturating_mul(1_000_000),
-            ))
+            .volume_creation_time(to_filetime(0))
             .file_info_timeout(1000)
             .volume_info_timeout(1000)
             .security_timeout(1000)
@@ -111,8 +109,8 @@ impl MountedPool {
             .max_component_length(255)
             .filesystem_name("USBPOOL");
         if opts.network_mode {
-            let label = opts.volume_label.as_deref().unwrap_or(&manifest.pool_name);
-            let prefix = network_volume_prefix(label, &manifest.pool_id);
+            let label = opts.volume_label.as_deref().unwrap_or(&metadata.pool_name);
+            let prefix = network_volume_prefix(label, &metadata.pool_id);
             volume.prefix(&prefix);
         }
         volume.read_only_volume(FsBackend::is_read_only(pool.as_ref()));
@@ -140,13 +138,22 @@ impl MountedPool {
         })
     }
 
+    pub fn timing_snapshot(&self) -> Vec<usbpool_core::v6::pool::diagnostics::TimingRow> {
+        self.timing
+            .as_ref()
+            .map_or_else(Vec::new, |timing| timing.snapshot())
+    }
+
     pub fn unmount(self) -> Result<()> {
         self.unmount_with_mode(true)
     }
 
     pub fn unmount_with_mode(self, drain: bool) -> Result<()> {
-        self.unmount_with_options(ShutdownOptions { drain })
-            .map(|_| ())
+        self.unmount_with_options(ShutdownOptions {
+            drain,
+            backup_snapshot: false,
+        })
+        .map(|_| ())
     }
 
     pub fn unmount_with_options(self, options: ShutdownOptions) -> Result<ShutdownReport> {

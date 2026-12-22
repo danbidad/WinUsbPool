@@ -14,44 +14,61 @@ use std::{
 };
 use tauri::{AppHandle, Manager};
 use usbpool_win::{
-    admin::run_admin_batch, admin::run_admin_batch_with_progress, admin::AdminBatchRequest,
-    admin::AdminOp, admin::AdminOpResult, admin::ReviewedDisk, admin::ReviewedDiskVolume,
-    admin::ReviewedVolume, backup::backup_reviewed_volume_data,
-    backup::inspect_data_for_fingerprint_with_progress,
+    admin::run_admin_batch_with_progress, admin::AdminBatchRequest, admin::AdminOp,
+    admin::AdminOpResult, admin::ReviewedDisk, admin::ReviewedDiskVolume, admin::ReviewedVolume,
+    backup::backup_reviewed_volume_data, backup::inspect_data_for_fingerprint_with_progress,
     backup::inspect_quick_reviewed_disk_volume_with_progress,
     backup::inspect_reviewed_disk_volume_with_progress, backup::ExistingDataReport,
-    backup::InspectProgress, mount_ops::validate_exfat_format, volumes, volumes::VolumeInfo,
+    backup::InspectProgress, mount_ops::validate_ntfs_format, volumes, volumes::VolumeInfo,
 };
 use uuid::Uuid;
 
 fn needs_autoplay_suppression(op: &AdminOp) -> bool {
     matches!(
         op,
-        AdminOp::MergeDiskExfat { .. }
-            | AdminOp::FormatExfat { .. }
+        AdminOp::MergeDiskNtfs { .. }
+            | AdminOp::FormatNtfs { .. }
             | AdminOp::FormatReviewed { .. }
+            | AdminOp::FormatPoolMemberNtfs { .. }
             | AdminOp::RestoreDriveLetter { .. }
             | AdminOp::MountToFolder { .. }
     )
 }
 
 pub(super) fn admin(state: &AppState, operations: Vec<AdminOp>) -> Result<Vec<AdminOpResult>> {
-    let _autoplay = operations
-        .iter()
-        .any(needs_autoplay_suppression)
-        .then(|| state.suppress_autoplay());
     let count = operations.len();
-    let response = fallible(run_admin_batch(
-        &fallible(std::env::current_exe())?,
-        &AdminBatchRequest { operations },
-    ))?;
-    if response.results.len() != count {
+    let results = admin_with_partial_results(state, operations)?;
+    if results.len() != count {
         return Err(t(
             "관리자 헬퍼의 응답 수가 올바르지 않아요.",
             "Unexpected number of responses from the admin helper.",
         )
         .into_owned());
     }
+    Ok(results)
+}
+
+pub(super) fn admin_with_partial_results(
+    state: &AppState,
+    operations: Vec<AdminOp>,
+) -> Result<Vec<AdminOpResult>> {
+    admin_with_partial_results_and_progress(state, operations, &mut |_| {})
+}
+
+pub(super) fn admin_with_partial_results_and_progress(
+    state: &AppState,
+    operations: Vec<AdminOp>,
+    on_progress: &mut dyn FnMut(&str),
+) -> Result<Vec<AdminOpResult>> {
+    let _autoplay = operations
+        .iter()
+        .any(needs_autoplay_suppression)
+        .then(|| state.suppress_autoplay());
+    let response = fallible(run_admin_batch_with_progress(
+        &fallible(std::env::current_exe())?,
+        &AdminBatchRequest { operations },
+        on_progress,
+    ))?;
     Ok(response.results)
 }
 
@@ -442,6 +459,7 @@ pub struct FormatVolume {
     #[serde(flatten)]
     member: MemberInput,
     label: String,
+    #[serde(default = "default_cluster_bytes")]
     cluster_bytes: u32,
     job_id: String,
 }
@@ -458,6 +476,7 @@ pub struct MergeDiskRequest {
     job_id: String,
     disk_number: u32,
     label: String,
+    #[serde(default = "default_cluster_bytes")]
     cluster_bytes: u32,
     backup: bool,
     allow_data_loss: bool,
@@ -536,7 +555,7 @@ fn report_admin_step(app: &AppHandle, job: &Job<'_>, step: &str) {
         "init_disk" => t("디스크 초기화", "Initializing disk"),
         "new_partition" => t("새 파티션 생성", "Creating partition"),
         "wait_volume" => t("새 볼륨 인식 대기", "Waiting for new volume"),
-        "format_exfat" => t("exFAT 포맷", "Formatting as exFAT"),
+        "format_ntfs" => t("NTFS 포맷", "Formatting as NTFS"),
         "clear_volume" => t("볼륨 데이터 삭제", "Clearing volume data"),
         "progress_unavailable" => {
             log(
@@ -555,19 +574,19 @@ fn report_admin_step(app: &AppHandle, job: &Job<'_>, step: &str) {
 }
 
 #[tauri::command]
-pub async fn merge_disk_to_single_exfat(app: AppHandle, req: MergeDiskRequest) -> Result<()> {
+pub async fn merge_disk_to_single_ntfs(app: AppHandle, req: MergeDiskRequest) -> Result<()> {
     require_unexpired()?;
     background_logged(
         app.clone(),
-        "merge_disk_to_single_exfat",
+        "merge_disk_to_single_ntfs",
         [
             t(
                 "디스크 병합 포맷을 시작했어요.",
                 "Disk merge and format started.",
             ),
             t(
-                "디스크를 단일 exFAT 볼륨으로 포맷했어요.",
-                "Disk formatted as a single exFAT volume.",
+                "디스크를 단일 NTFS 볼륨으로 포맷했어요.",
+                "Disk formatted as a single NTFS volume.",
             ),
             t("디스크 병합 포맷 실패", "Disk merge and format failed"),
         ],
@@ -575,7 +594,7 @@ pub async fn merge_disk_to_single_exfat(app: AppHandle, req: MergeDiskRequest) -
             let state = app.state::<AppState>();
             let _guard = state.begin_operation()?;
             let job = state.job(req.job_id)?;
-            fallible(validate_exfat_format(&req.label, req.cluster_bytes))?;
+            fallible(validate_ntfs_format(&req.label, req.cluster_bytes))?;
             let cfg = state.config();
             let paths = storage_paths(&cfg);
             job.progress_step(
@@ -665,7 +684,7 @@ pub async fn merge_disk_to_single_exfat(app: AppHandle, req: MergeDiskRequest) -
             job.check()?;
             let result = admin_one_with_progress(
                 &state,
-                AdminOp::MergeDiskExfat {
+                AdminOp::MergeDiskNtfs {
                     target: ReviewedDisk {
                         disk_number: req.disk_number,
                         disk_path,
@@ -677,7 +696,7 @@ pub async fn merge_disk_to_single_exfat(app: AppHandle, req: MergeDiskRequest) -
                 },
                 &mut |step| report_admin_step(&app, &job, step),
             )?;
-            if !matches!(result, AdminOpResult::MergeDiskExfat) {
+            if !matches!(result, AdminOpResult::MergeDiskNtfs) {
                 return Err(t(
                     "디스크 포맷 응답을 확인할 수 없어요.",
                     "Unexpected disk format response.",
@@ -822,7 +841,7 @@ pub async fn format_volume_with_backup(app: AppHandle, req: FormatVolume) -> Res
 }
 
 #[tauri::command]
-pub async fn clear_exfat_data(app: AppHandle, job_id: String, req: MemberInput) -> Result<()> {
+pub async fn clear_volume_data(app: AppHandle, job_id: String, req: MemberInput) -> Result<()> {
     require_unexpired()?;
     change_volume_data(app, job_id, req, None).await
 }
@@ -861,20 +880,14 @@ async fn change_volume_data(
             &paths,
         ))?;
         if let Some((label, cluster_bytes)) = &format {
-            fallible(validate_exfat_format(label, *cluster_bytes))?;
-        } else if !v.filesystem.eq_ignore_ascii_case("exfat") {
-            return Err(t("exFAT 볼륨을 선택해 주세요.", "Select an exFAT volume.").into_owned());
+            fallible(validate_ntfs_format(label, *cluster_bytes))?;
         }
         let fingerprint = prepare_format(&app, &job, &v, &cfg.backup_root, &member)?;
         let target = reviewed_volume(&v, fingerprint, &paths);
         let op = if let Some((label, cluster_bytes)) = format {
-            AdminOp::FormatReviewed {
-                target,
-                label,
-                cluster_bytes,
-            }
+            format_reviewed_ntfs(target, label, cluster_bytes)
         } else {
-            AdminOp::ClearExfat { target }
+            AdminOp::ClearVolume { target }
         };
         job.check()?;
         job.progress(
@@ -889,7 +902,7 @@ async fn change_volume_data(
         );
         match admin_one_with_progress(&state, op, &mut |step| report_admin_step(&app, &job, step))?
         {
-            AdminOpResult::FormatExfat | AdminOpResult::ClearExfat => Ok(()),
+            AdminOpResult::FormatNtfs | AdminOpResult::ClearVolume => Ok(()),
             _ => Err(t(
                 "포맷 응답을 확인할 수 없어요.",
                 "Unexpected format response.",
@@ -900,7 +913,20 @@ async fn change_volume_data(
     .await
 }
 
-const CLUSTER_BYTES: u32 = 131_072;
+fn format_reviewed_ntfs(target: ReviewedVolume, label: String, cluster_bytes: u32) -> AdminOp {
+    AdminOp::FormatNtfs {
+        volume_guid: target.volume_guid,
+        label,
+        cluster_bytes,
+        expected_data: None,
+        expected_fingerprint: Some(target.fingerprint),
+        storage_paths: target.storage_paths,
+    }
+}
+
+pub(super) fn default_cluster_bytes() -> u32 {
+    usbpool_win::mount_ops::DEFAULT_NTFS_CLUSTER_BYTES
+}
 
 pub(super) struct NewMember {
     pub(super) member_id: Option<u32>,
@@ -910,14 +936,18 @@ pub(super) struct NewMember {
     pub(super) target: ReviewedVolume,
 }
 
-pub(super) fn member_batch(members: &[NewMember], backend_paths: Vec<PathBuf>) -> Vec<AdminOp> {
+pub(super) fn member_batch(
+    members: &[NewMember],
+    backend_paths: Vec<PathBuf>,
+    cluster_bytes: u32,
+) -> Vec<AdminOp> {
     let mut ops = Vec::with_capacity(members.len() * 2 + 1);
     for m in members {
-        ops.push(AdminOp::FormatReviewed {
-            target: m.target.clone(),
-            label: m.label.clone(),
-            cluster_bytes: CLUSTER_BYTES,
-        });
+        ops.push(format_reviewed_ntfs(
+            m.target.clone(),
+            m.label.clone(),
+            cluster_bytes,
+        ));
         ops.push(AdminOp::MountToFolder {
             volume_guid: m.volume.volume_guid.clone(),
             folder: m.folder.clone(),
@@ -933,6 +963,7 @@ pub(super) fn execute_members(
     job: &Job<'_>,
     members: &[NewMember],
     protection: Vec<PathBuf>,
+    cluster_bytes: u32,
 ) -> Result<Option<String>> {
     job.check()?;
     state.update_config(|cfg| {
@@ -952,19 +983,24 @@ pub(super) fn execute_members(
         0,
         false,
     );
-    let results = admin(state, member_batch(members, protection))?;
+    let results = admin(state, member_batch(members, protection, cluster_bytes))?;
     let (member_results, _) = results.as_chunks::<2>();
     let mut formatted = 0;
     let mut mounted = 0;
     for (member, pair) in members.iter().zip(member_results) {
-        let label = &member.volume.label;
-        let guid = &member.volume.volume_guid;
+        let device = describe_member(
+            member.member_id,
+            Some(&member.volume),
+            &member.label,
+            Some(&member.folder),
+            Some(&member.volume.volume_guid),
+        );
         for (step, result) in [
-            (t("exFAT 포맷", "exFAT format"), &pair[0]),
+            (t("NTFS 포맷", "NTFS format"), &pair[0]),
             (t("폴더 마운트", "Folder mount"), &pair[1]),
         ] {
             let (level, outcome) = match result {
-                AdminOpResult::FormatExfat => {
+                AdminOpResult::FormatNtfs => {
                     formatted += 1;
                     (Level::Info, t("완료", "Completed"))
                 }
@@ -975,7 +1011,7 @@ pub(super) fn execute_members(
                 AdminOpResult::Skipped(_) => (Level::Warn, t("실행되지 않음", "Skipped")),
                 _ => (Level::Error, t("실패", "Failed")),
             };
-            log(app, level, format!("{step} · {label} ({guid}) · {outcome}"));
+            log(app, level, format!("{step} · {device} · {outcome}"));
         }
     }
     let protection_warning = match results.last() {
@@ -1032,7 +1068,7 @@ pub(super) fn execute_members(
         );
         if !matches!(
             pair,
-            [AdminOpResult::FormatExfat, AdminOpResult::MountToFolder(_)]
+            [AdminOpResult::FormatNtfs, AdminOpResult::MountToFolder(_)]
         ) {
             let errors = pair
                 .iter()

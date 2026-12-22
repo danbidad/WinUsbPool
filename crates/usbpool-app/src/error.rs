@@ -56,10 +56,24 @@ pub fn format_pool_fault(
             member_id: Some(id),
             reason,
         }) => {
-            let label = member_label(*id, members, &fallback_label);
-            format!("{label} · {reason}")
+            let number = fallback_label(*id);
+            match members.get(id).filter(|label| !label.trim().is_empty()) {
+                Some(label) if label.starts_with(&number) => format!("{label} · {reason}"),
+                Some(label) => format!("{label} ({number}) · {reason}"),
+                None => format!("{number} · {reason}"),
+            }
         }
-        Some(fault) => fault.reason.clone(),
+        Some(fault) => match fallback_error.filter(|error| !error.member_ids().is_empty()) {
+            Some(error) => {
+                let formatted = format_pool_error(error, members, fallback_label);
+                if error.to_string().contains(&fault.reason) || fault.reason == "pool faulted" {
+                    formatted
+                } else {
+                    format!("{formatted} / {}", fault.reason)
+                }
+            }
+            None => fault.reason.clone(),
+        },
         None => fallback_error.map_or_else(
             || fallback_text.to_owned(),
             |error| format_pool_error(error, members, fallback_label),
@@ -89,7 +103,7 @@ fn describe_error(
             && (!message.contains(&fault.reason)
                 || fault.member_id.is_some_and(|id| !ids.contains(&id)))
     });
-    if fault.is_some_and(|fault| fault.reason == message) {
+    if ids.is_empty() && fault.is_some_and(|fault| fault.reason == message) {
         return format_pool_fault(fault, Some(error), &message, members, fallback_label);
     }
     let formatted = format_pool_error(error, members, &fallback_label);
@@ -158,7 +172,7 @@ mod tests {
     }
 
     #[test]
-    fn uses_structured_ids_for_direct_and_nested_errors() {
+    fn uses_structured_ids_for_member_errors() {
         let labels = BTreeMap::from([(7, "Archive (#7)".into())]);
         let cases = [
             (io_error(), "Archive (#7)"),
@@ -176,13 +190,16 @@ mod tests {
                 "Archive (#7)",
             ),
             (
-                PoolError::NotCommitted(Box::new(io_error())),
-                "Archive (#7)",
+                PoolError::MemberFailures {
+                    member_ids: vec![7, 2, 7],
+                    detail: "USB sync failed".into(),
+                },
+                "USB member #2, Archive (#7)",
             ),
             (
-                PoolError::OutcomeUnknown {
-                    tx_id: "00000000-0000-0000-0000-000000000000".parse().unwrap(),
-                    source: Box::new(PoolError::NotCommitted(Box::new(io_error()))),
+                PoolError::CorruptData {
+                    member_id: Some(7),
+                    detail: "CRC mismatch in slab row 18".into(),
                 },
                 "Archive (#7)",
             ),
@@ -210,7 +227,7 @@ mod tests {
         let error = io_error();
         assert_eq!(
             format_pool_fault(Some(&fault), Some(&error), "fallback", &labels, fallback),
-            "Archive (#7) · member 2 failed"
+            "Archive (#7) (USB member #7) · member 2 failed"
         );
         fault.member_id = None;
         assert_eq!(
@@ -224,6 +241,28 @@ mod tests {
         assert_eq!(
             format_pool_fault(None, None, "fallback", &labels, fallback),
             "fallback"
+        );
+    }
+
+    #[test]
+    fn corruption_keeps_device_identity_and_details_in_faults() {
+        let labels = BTreeMap::from([(7, "Archive".into())]);
+        let error = PoolError::CorruptData {
+            member_id: Some(7),
+            detail: "CRC mismatch in slab row 18".into(),
+        };
+        let mut fault = PoolFaultInfo {
+            member_id: Some(7),
+            reason: "CRC mismatch in slab row 18".into(),
+        };
+        assert_eq!(
+            format_pool_fault(Some(&fault), None, "", &labels, fallback),
+            "Archive (USB member #7) · CRC mismatch in slab row 18"
+        );
+        fault.member_id = None;
+        assert_eq!(
+            format_pool_fault(Some(&fault), Some(&error), "", &labels, fallback),
+            format!("Archive · {error}")
         );
     }
 

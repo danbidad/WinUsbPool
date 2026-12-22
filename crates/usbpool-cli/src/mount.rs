@@ -8,9 +8,7 @@ use usbpool_app::drain::{self, DrainEvent, DrainOptions};
 use usbpool_core::{PoolEngine, PoolOpenOptions};
 use usbpool_fs::{MountOptions, MountedPool};
 
-use crate::{human_size, print_stats, Result};
-
-pub(crate) use usbpool_app::open::open_pool;
+use crate::{engine_error, human_size, open_engine, print_shutdown, print_stats, Result};
 
 pub(crate) fn drive_letter(value: &str) -> std::result::Result<String, String> {
     match value.as_bytes() {
@@ -28,7 +26,7 @@ pub(crate) fn run(
     read_only: bool,
     interval_secs: u64,
     fast_unmount: bool,
-    drain_hot_on_unmount: bool,
+    backup_on_unmount: bool,
 ) -> Result<()> {
     let (stop, wait) = mpsc::channel();
     let fast_shutdown = Arc::new(AtomicBool::new(false));
@@ -44,14 +42,14 @@ pub(crate) fn run(
     })?;
 
     let drive = mount_options.mount_point.clone();
-    let pool = Arc::new(open_pool(disks, open_options, false, read_only)?);
+    let pool = Arc::new(open_engine(disks, open_options, false, read_only)?);
     let mounted = MountedPool::mount(Arc::clone(&pool), mount_options)
         .map_err(|error| io::Error::other(format!("mount {drive}: {error:?}")))?;
     let started = Instant::now();
     let initial = pool.stats();
     println!(
         "Mounted {} at {drive}\\. Press Ctrl+C to unmount.",
-        pool.manifest().pool_name
+        pool.metadata().pool_name
     );
 
     if interval_secs == 0 {
@@ -70,11 +68,8 @@ pub(crate) fn run(
     }
 
     let pool = mounted.detach_host();
-    if fast_unmount || pool.is_read_only() {
-        pool.shutdown_with_mode(false)?;
-    } else {
-        drain_and_shutdown(&pool, &fast_shutdown, drain_hot_on_unmount)?;
-    }
+    let report = drain_and_shutdown(&pool, &fast_shutdown, !fast_unmount, backup_on_unmount)?;
+    print_shutdown(&report);
     println!("Total I/O");
     print_stats(&pool, &pool.stats(), Some((&initial, started.elapsed())));
     println!("Unmounted {drive}");
@@ -84,47 +79,36 @@ pub(crate) fn run(
 fn drain_and_shutdown(
     pool: &PoolEngine,
     fast_shutdown: &AtomicBool,
-    drain_hot: bool,
-) -> Result<()> {
-    let stats = pool.stats();
-    let files = if drain_hot {
-        "Normal and Hot"
-    } else {
-        "Normal"
-    };
-    println!(
-        "Draining {files} files to USB ({} pending drain). Press Ctrl+C again for fast unmount.",
-        human_size(stats.pending_drain_bytes)
-    );
+    drain: bool,
+    backup_on_unmount: bool,
+) -> Result<usbpool_core::ShutdownReport> {
+    if drain && !pool.is_read_only() {
+        println!(
+            "Draining staged writes to USB ({} pending). Press Ctrl+C again for fast unmount.",
+            human_size(pool.stats().staged_bytes)
+        );
+    }
     let mut last_progress = Instant::now();
     drain::drain_and_shutdown(
         pool,
         DrainOptions {
-            drain: true,
-            drain_hot,
+            drain,
+            backup_snapshot: backup_on_unmount,
             poll_interval: Duration::from_millis(50),
         },
         || fast_shutdown.load(Ordering::Relaxed),
         |event| match event {
-            DrainEvent::FastFallback(_) => {
+            DrainEvent::FastFallback(_) if drain && fast_shutdown.load(Ordering::Relaxed) => {
                 println!("Fast unmount requested. Persisting pending writes before shutdown.");
             }
             DrainEvent::Draining(current) if last_progress.elapsed() >= Duration::from_secs(1) => {
                 last_progress = Instant::now();
-                println!(
-                    "Pending USB drain: {} ({} pending dirty stripes, {} pending tails), destaged since unmount: {}, Hot tier: {} files ({})",
-                    human_size(current.pending_drain_bytes),
-                    current.pending_dirty_stripes,
-                    human_size(current.pending_tail_bytes),
-                    human_size(current.destaged_bytes.saturating_sub(stats.destaged_bytes)),
-                    current.hot_files_count,
-                    human_size(current.hot_tier_bytes)
-                );
+                println!("Pending USB drain: {}", human_size(current.staged_bytes));
             }
             _ => {}
         },
-    )?;
-    Ok(())
+    )
+    .map_err(|error| engine_error(pool, &error).into())
 }
 
 #[cfg(test)]
@@ -133,23 +117,23 @@ mod tests {
     use std::path::Path;
 
     use usbpool_app::{open::apply_hub_topology_with_inspector, settings::HubSettings};
-    use usbpool_core::{
-        CacheMode, CompressionCodec, MemberTarget, PoolEngine, PoolInitOptions, PoolOpenOptions,
-    };
+    use usbpool_core::{CacheMode, CompressionCodec, PoolEngine, PoolInitOptions, PoolOpenOptions};
     use usbpool_win::volumes::MemberUsbTopology;
 
     #[test]
     fn plan2_stage4_hub_wiring_applies_groups_to_opened_members() {
-        const STRIPE: usize = 64 * 1024;
+        const STRIPE: usize = usbpool_core::DEFAULT_STRIPE_SIZE;
         let temp = tempfile::tempdir().unwrap();
         let meta = temp.path().join("meta");
-        let mut roots: Vec<_> = (0..4)
+        let mut roots: Vec<_> = (0..3)
             .map(|id| temp.path().join(format!("member-{id}")))
             .collect();
         PoolEngine::init(
             &roots,
             PoolInitOptions {
                 meta_dir: Some(meta.clone()),
+                raid_mode: usbpool_core::RaidMode::Raid5,
+                allow_shared_device_for_test: true,
                 stripe_size: STRIPE,
                 cache_mode: CacheMode::WriteThrough,
                 compression: CompressionCodec::None,
@@ -158,14 +142,32 @@ mod tests {
             },
         )
         .unwrap();
-        PoolEngine::remove_member(&meta, &roots, MemberTarget::Id(1), |_| {}).unwrap();
-        roots.remove(1);
         roots.rotate_right(1);
         let resolved: Vec<_> = roots
             .iter()
             .map(|root| root.canonicalize().unwrap())
             .collect();
-        let engine = PoolEngine::open(&roots).unwrap();
+        let engine = PoolEngine::open_with_options(
+            &roots,
+            PoolOpenOptions {
+                device_identity_overrides: roots
+                    .iter()
+                    .enumerate()
+                    .map(|(id, root)| {
+                        (
+                            root.clone(),
+                            usbpool_core::MemberDeviceIdentity {
+                                volume_id: Some(format!("test-volume-{id}")),
+                                physical_disk_id: Some(id as u32),
+                                transport: usbpool_core::device_id::StorageTransport::NonUsb,
+                            },
+                        )
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         apply_hub_topology_with_inspector(&engine, &HubSettings::default(), |members| {
             assert_eq!(
                 members,
@@ -179,12 +181,18 @@ mod tests {
                 member_hub_groups: BTreeMap::from([(0, 1), (1, 1), (2, 2)]),
                 ..MemberUsbTopology::default()
             }
-        });
+        })
+        .unwrap();
         let id = engine.create_file("placement.bin", 0).unwrap().id;
         engine.write_at(id, 0, &vec![0x57; 2 * STRIPE]).unwrap();
+        engine.drain_cache().unwrap();
         let has_data = |root: &Path| {
-            std::fs::read_dir(root.join("data/packs")).is_ok_and(|mut packs| {
-                packs.any(|entry| entry.unwrap().metadata().unwrap().len() > 0)
+            std::fs::read_dir(root.join("data")).is_ok_and(|entries| {
+                entries.filter_map(std::result::Result::ok).any(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    name.starts_with("s-") && name.ends_with(".bin")
+                })
             })
         };
         assert!(roots.iter().any(|root| has_data(root)));
@@ -206,6 +214,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(engine.missing_members(), [1]);
+        assert!(!engine.is_read_only());
         apply_hub_topology_with_inspector(&engine, &HubSettings::default(), |members| {
             assert_eq!(
                 members,
@@ -215,7 +224,8 @@ mod tests {
                 member_hub_groups: BTreeMap::from([(0, 1), (2, 2)]),
                 ..MemberUsbTopology::default()
             }
-        });
+        })
+        .unwrap();
         engine.shutdown_with_mode(false).unwrap();
     }
 }

@@ -30,10 +30,6 @@ pub fn default_cache_mb() -> u64 {
     usbpool_core::DEFAULT_MAX_CACHE_BYTES / MIB
 }
 
-pub fn default_usb_speed_limit_percent() -> u8 {
-    usbpool_core::DEFAULT_USB_SPEED_LIMIT_PERCENT
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MountMode {
@@ -53,17 +49,31 @@ pub struct RegisteredPool {
     pub auto_mount: bool,
     #[serde(default)]
     pub raid_mode: Option<RaidMode>,
+    #[serde(default)]
+    pub reserve_percent: Option<u8>,
     pub cache_mode: CacheMode,
     #[serde(default = "default_ram_cache_mb")]
     pub ram_cache_mb: u64,
     #[serde(default = "default_cache_mb")]
     pub cache_mb: u64,
+    #[serde(default, deserialize_with = "deserialize_registered_compression")]
     pub compression: CompressionCodec,
-    #[serde(default = "default_usb_speed_limit_percent")]
-    pub usb_speed_limit_percent: u8,
-    pub auto_tier_enabled: bool,
-    #[serde(default)]
-    pub batch_file_deletes: bool,
+}
+
+fn deserialize_registered_compression<'de, D>(
+    deserializer: D,
+) -> std::result::Result<CompressionCodec, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum SavedCompression {
+        #[serde(alias = "lz4", alias = "zstd")]
+        None,
+    }
+
+    SavedCompression::deserialize(deserializer).map(|SavedCompression::None| CompressionCodec::None)
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -84,6 +94,10 @@ pub struct AppConfig {
     pub theme: String,
     pub language: String,
     pub close_action: String,
+    #[serde(default)]
+    pub backup_metadata_on_unmount: bool,
+    #[serde(default)]
+    pub auto_backup_metadata_while_mounted: bool,
     #[serde(default, skip_serializing)]
     minimize_to_tray: Option<bool>,
     pub launch_on_startup: bool,
@@ -126,6 +140,8 @@ impl Default for AppConfig {
             theme: "system".into(),
             language: "auto".into(),
             close_action: "ask".into(),
+            backup_metadata_on_unmount: false,
+            auto_backup_metadata_while_mounted: false,
             minimize_to_tray: None,
             launch_on_startup: false,
             pools: Vec::new(),
@@ -338,13 +354,11 @@ mod tests {
             mount_mode: MountMode::Disk,
             auto_mount: true,
             raid_mode: None,
+            reserve_percent: None,
             cache_mode: CacheMode::WriteBack,
             ram_cache_mb: default_ram_cache_mb(),
             cache_mb: default_cache_mb(),
-            compression: CompressionCodec::Zstd,
-            usb_speed_limit_percent: 24,
-            auto_tier_enabled: true,
-            batch_file_deletes: false,
+            compression: CompressionCodec::None,
         });
         let volume = config.record("volume-guid", Some('R'), "Archive");
         volume.managed_mount_path = Some(root.join(format!("{label}-managed-mount")));
@@ -529,21 +543,30 @@ mod tests {
     }
 
     #[test]
-    fn legacy_destage_limit_config_defaults_usb_speed_limit_to_one_hundred_percent() {
-        // Legacy gui-config.json pools may contain destage_limit_mbps without the newer USB
-        // speed field; loading one must apply the unrestricted 100% default for compatibility.
+    fn registered_pool_loads_legacy_fields_and_defaults_compression() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("gui-config.json");
         let mut legacy =
             serde_json::to_value(config_with_saved_paths(temp.path(), "legacy")).unwrap();
         let pool = legacy["pools"][0].as_object_mut().unwrap();
-        assert!(pool.remove("usb_speed_limit_percent").is_some());
+        assert!(pool.remove("compression").is_some());
+        pool.insert("usb_speed_limit_percent".into(), serde_json::json!(24));
+        pool.insert("auto_tier_enabled".into(), serde_json::json!(true));
+        pool.insert("batch_file_deletes".into(), serde_json::json!(false));
         pool.insert("destage_limit_mbps".into(), serde_json::json!(480));
         fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
 
         let restored = AppConfig::load(&path).unwrap();
 
-        assert_eq!(restored.pools[0].usb_speed_limit_percent, 100);
+        assert_eq!(restored.pools[0].compression, CompressionCodec::None);
+        for codec in ["lz4", "zstd"] {
+            legacy["pools"][0]["compression"] = serde_json::json!(codec);
+            fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            assert_eq!(
+                AppConfig::load(&path).unwrap().pools[0].compression,
+                CompressionCodec::None
+            );
+        }
     }
 
     #[test]
@@ -612,6 +635,26 @@ mod tests {
                 .managed_mount_path,
             Some(temp.path().join("current-managed-mount"))
         );
+    }
+
+    #[test]
+    fn metadata_backup_preferences_load_legacy_config_and_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("gui-config.json");
+        fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+
+        let mut config = AppConfig::load(&path).unwrap();
+        assert_eq!(config.theme, "dark");
+        assert!(!config.backup_metadata_on_unmount);
+        assert!(!config.auto_backup_metadata_while_mounted);
+        for (on_unmount, while_mounted) in [(true, false), (false, true)] {
+            config.backup_metadata_on_unmount = on_unmount;
+            config.auto_backup_metadata_while_mounted = while_mounted;
+            config.save(&path).unwrap();
+            let restored = AppConfig::load(&path).unwrap();
+            assert_eq!(restored.backup_metadata_on_unmount, on_unmount);
+            assert_eq!(restored.auto_backup_metadata_while_mounted, while_mounted);
+        }
     }
 
     #[test]

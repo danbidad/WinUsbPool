@@ -4,7 +4,6 @@ version = "0.6.0"
 edition = "2021"
 
 [dependencies]
-lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
 zstd = "0.13"
 lru = "0.16"
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -15,7 +14,7 @@ thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Diagnostics_Debug"] }
+windows-sys = { version = "0.61", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Diagnostics_Debug"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

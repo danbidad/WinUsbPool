@@ -31,6 +31,8 @@
   --bad-bg: #f9e3e6;
   --read: #007b8e;
   --write: #684da0;
+  --usb-read: #487640;
+  --usb-write: #9d4c25;
   --transfer: #9a5d00;
   --font: 'IBM Plex Sans KR', 'Segoe UI', 'Malgun Gothic', sans-serif;
   --mono: 'IBM Plex Mono', 'Cascadia Mono', Consolas, monospace;
@@ -58,6 +60,8 @@
   --bad-bg: #3b2323;
   --read: #5fb3c4;
   --write: #b185db;
+  --usb-read: #8ab781;
+  --usb-write: #db9c72;
   --transfer: #d69a52;
 }
 
@@ -276,12 +280,7 @@ h3 { font-size: 13.5px; line-height: 1.45; font-weight: 650; }
 .summary.kpi-6 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
 .summary.kpi-6 > div.is-wide { grid-column: 1 / -1; border-left: 0; border-top: 1px solid var(--line); }
 .summary.kpi-6 > div.is-wide dd { font-size: 13px; }
-.summary.throughput-summary { grid-template-columns: repeat(6, minmax(0, 1fr)); border-top: 1px solid var(--line); }
-@container workspace (width >= 620px) {
-  .throughput-summary > div:nth-child(-n + 2) { grid-column: span 3; }
-  .throughput-summary > div:nth-child(n + 3) { grid-column: span 2; border-top: 1px solid var(--line); }
-  .throughput-summary > div:nth-child(3) { border-left: 0; }
-}
+.summary.throughput-summary { grid-template-columns: repeat(3, minmax(0, 1fr)); border-top: 1px solid var(--line); }
 
 /* Storage protection: one line until attention is needed */
 .protection-banner { margin-bottom: 17px; padding: 8px 12px; background: var(--surface); border: 1px solid var(--line); border-radius: 7px; }
@@ -429,6 +428,11 @@ h3 { font-size: 13.5px; line-height: 1.45; font-weight: 650; }
 #drainRegion:not(:empty) ~ .summary, .pool-banner ~ .summary { margin-top: 12px; border-top: 1px solid var(--line); }
 .job-progress { display: grid; gap: 8px; }
 .job-progress progress { width: 100%; accent-color: var(--accent); }
+.job-phase { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.spinner {
+  flex: 0 0 auto; width: 14px; height: 14px; border-radius: 50%;
+  border: 2px solid var(--line); border-top-color: var(--accent);
+}
 
 /* Throughput instrument */
 .chart-panel .panel-head { padding-bottom: 10px; }
@@ -655,6 +659,8 @@ dialog::backdrop { background: #07111688; }
 .dialog-head { border-bottom: 1px solid var(--line); }
 .dialog-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; border-top: 1px solid var(--line); }
 .dialog-body .notice { margin-top: 12px; margin-bottom: 0; }
+.dialog-body > .notice:first-child { margin-top: 0; }
+.dialog-body > .notice + p.small { margin-top: 8px; }
 .dialog-body > .split { margin-top: 10px; }
 .update-metadata { display: grid; gap: 6px; margin: 0; }
 .update-metadata > div { display: flex; justify-content: space-between; gap: 12px; }
@@ -666,12 +672,13 @@ dialog::backdrop { background: #07111688; }
   max-height: 160px; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap;
   margin-top: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--inset);
 }
-.confirm-dialog :is(.dialog-head, .dialog-body, .dialog-actions) { padding: 10px 14px; }
-.confirm-dialog .notice.danger-banner { margin: 0 0 8px; color: var(--bad); background: var(--bad-bg); border-color: var(--bad); font-weight: 650; }
+.confirm-dialog :is(.dialog-head, .dialog-body, .dialog-actions) { padding: 14px 18px; }
+.confirm-dialog .dialog-body { display: grid; gap: 12px; }
+.confirm-dialog .dialog-body > :is(.notice, .field, .choices, .choice, .advanced, .split) { margin-block: 0; }
+.dialog-body .notice.danger-banner { color: var(--bad); background: var(--bad-bg); border-color: var(--bad); font-weight: 650; }
 .confirm-dialog .dialog-body .backup-path { margin-block: 0; padding-block: 6px; }
-.confirm-dialog .dialog-body > .choice { margin-top: 6px; padding-block: 8px; }
+.confirm-dialog .dialog-body > .choice { padding-block: 8px; }
 .confirm-dialog .split .field { margin-bottom: 0; }
-.confirm-dialog .advanced { margin-block: 8px; }
 .confirm-dialog .button.danger { border-color: var(--bad); background: var(--bad-bg); color: var(--bad); }
 .confirm-dialog .button.danger:hover:not(:disabled) { background: var(--bad); color: var(--surface); }
 .job-steps {
@@ -731,15 +738,17 @@ dialog::backdrop { background: #07111688; }
   .volume-row button { white-space: normal; }
 }
 @container workspace (width < 620px) {
-  .summary.kpi-6, .summary.throughput-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .summary.kpi-6 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .summary.throughput-summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .summary.throughput-summary > div { border-top: 0; }
+  .summary.throughput-summary > div:first-child { border-left: 0; }
+  .summary.throughput-summary > div + div { border-left: 1px solid var(--line); }
   .summary > div { padding: 10px 13px; }
   .summary > div:nth-child(odd) { border-left: 0; }
   .summary > div:nth-child(even) { border-left: 1px solid var(--line); }
   .summary > div:nth-child(n + 3) { border-top: 1px solid var(--line); }
   .summary.kpi-6 > div:nth-child(even) { border-left: 1px solid var(--line); }
   .summary.kpi-6 > div.is-wide { grid-column: 1 / -1; border-left: 0; border-top: 1px solid var(--line); }
-  .summary.throughput-summary > div:nth-child(-n + 4) { grid-column: auto; }
-  .summary.throughput-summary > div:nth-child(5) { grid-column: 1 / -1; }
   .settings-grid, .builder { grid-template-columns: minmax(0, 1fr); }
 }
 @container workspace (width < 365px) {
@@ -799,5 +808,7 @@ dialog::backdrop { background: #07111688; }
 @media (prefers-reduced-motion: no-preference) {
   .button, .pool-card, .nav button, .choice { transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease; }
   .toast { animation: toast-in 160ms ease-out; }
+  .spinner { animation: spin 0.75s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
   @keyframes toast-in { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: none; } }
 }

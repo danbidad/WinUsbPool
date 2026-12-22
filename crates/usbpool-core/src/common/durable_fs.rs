@@ -64,6 +64,8 @@ pub(crate) fn rename_durable(from: &Path, to: &Path, _replace: bool) -> io::Resu
 #[cfg(windows)]
 pub(crate) fn rename_durable(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
+    use std::{thread, time::Duration};
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
@@ -75,12 +77,26 @@ pub(crate) fn rename_durable(from: &Path, to: &Path, replace: bool) -> io::Resul
         } else {
             0
         };
-    // Both paths stay in the same directory and their buffers are NUL-terminated.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } == 0 {
-        return Err(io::Error::last_os_error());
+    let mut delays_ms = [10, 25, 50, 100, 150, 200].into_iter();
+    loop {
+        // Both path buffers are NUL-terminated and remain valid for the call.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } != 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if !matches!(
+            err.raw_os_error().map(|code| code as u32),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+        ) {
+            return Err(err);
+        }
+        let Some(delay_ms) = delays_ms.next() else {
+            return Err(err);
+        };
+        thread::sleep(Duration::from_millis(delay_ms));
     }
-    Ok(())
 }
+
 pub(crate) fn reserved(total: u64, percent: u8) -> u64 {
     (u128::from(total) * u128::from(percent) / 100) as u64
 }
@@ -189,12 +205,6 @@ pub(crate) fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
     result
 }
 
-pub(crate) fn resolve_meta_dir(path: &Path, roots: &[PathBuf]) -> Result<PathBuf> {
-    let path = canonicalize(path)?;
-    check_meta_dir_overlap(&path, roots)?;
-    Ok(path)
-}
-
 pub(crate) fn absolute_directory_path(path: &Path) -> std::io::Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
     let mut normalized = PathBuf::new();
@@ -252,15 +262,6 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     }
     #[cfg(not(windows))]
     false
-}
-
-pub(crate) fn resolve_roots(roots: &[PathBuf], create: bool) -> Result<Vec<PathBuf>> {
-    collect_member_paths(roots, |_, root| {
-        if create {
-            fs::create_dir_all(root).map_err(|error| member_path_io(root, error))?;
-        }
-        canonicalize(root).map_err(|error| member_path_io(root, error))
-    })
 }
 
 pub(crate) fn member_path_io(path: &Path, source: std::io::Error) -> PoolError {
@@ -373,7 +374,61 @@ pub(crate) fn protect_directory(path: &Path) {
 #[cfg(not(windows))]
 pub(crate) fn protect_directory(_: &Path) {}
 
-pub(crate) fn prepare_root(root: &Path) -> io::Result<()> {
-    protect_directory(root);
-    fs::create_dir_all(root.join("data"))
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn rename_durable_retries_until_child_file_is_unlocked() {
+        let temp = tempfile::tempdir().unwrap();
+        let from = temp.path().join("from");
+        let to = temp.path().join("to");
+        fs::create_dir(&from).unwrap();
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(from.join("child"))
+            .unwrap();
+        let err = fs::rename(&from, &to).unwrap_err();
+        assert!(matches!(err.raw_os_error(), Some(5 | 32)), "{err}");
+
+        let unlock = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            drop(file);
+        });
+        let result = rename_durable(&from, &to, false);
+        unlock.join().unwrap();
+
+        result.unwrap();
+        assert!(!from.exists());
+        assert!(to.join("child").is_file());
+    }
+
+    #[test]
+    fn rename_durable_returns_lock_error_after_retry_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let from = temp.path().join("from");
+        let to = temp.path().join("to");
+        fs::create_dir(&from).unwrap();
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(from.join("child"))
+            .unwrap();
+
+        let start = Instant::now();
+        let err = rename_durable(&from, &to, false).unwrap_err();
+        assert!(start.elapsed() >= Duration::from_millis(535));
+        assert!(matches!(err.raw_os_error(), Some(5 | 32)), "{err}");
+        drop(file);
+        assert!(from.join("child").is_file());
+        assert!(!to.exists());
+    }
 }

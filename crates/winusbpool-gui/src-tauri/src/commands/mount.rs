@@ -26,19 +26,20 @@ use usbpool_win::{volumes, volumes::VolumeInfo};
 
 pub(super) struct MountTimings {
     resolve_ms: u128,
-    usb3_ms: u128,
+    inventory_ms: u128,
     open_ms: u128,
     winfsp_ms: u128,
 }
 
+#[cfg(test)]
 pub(super) fn open_with_roots(
     p: &RegisteredPool,
     member_roots: &[PathBuf],
     config: &GuiConfig,
 ) -> Result<PoolEngine> {
     let inventory = volumes::list_volumes(true).unwrap_or_default();
-    open_with_roots_timed(p, member_roots, config, &inventory)
-        .map(|(engine, _, _)| engine)
+    open_registered_engine(p, member_roots, config, &inventory, false, false)
+        .map(|(engine, _)| engine)
         .map_err(|error| match error {
             AppError::Pool(error) => {
                 let labels = pool_member_labels(p, config, &inventory, &[]);
@@ -48,24 +49,27 @@ pub(super) fn open_with_roots(
         })
 }
 
-fn open_with_roots_timed(
+pub(super) fn open_registered_engine(
     p: &RegisteredPool,
     member_roots: &[PathBuf],
     config: &GuiConfig,
     inventory: &[VolumeInfo],
-) -> usbpool_app::Result<(PoolEngine, u128, u128)> {
-    let options = open_options_for_registered_pool(p, Vec::new()).map_err(|_| {
+    degraded: bool,
+    read_only: bool,
+) -> usbpool_app::Result<(PoolEngine, u128)> {
+    let mut options = open_options_for_registered_pool(p).map_err(|_| {
         AppError::Message(t("캐시 용량이 너무 커요.", "The cache size is too large.").into_owned())
     })?;
+    options.auto_backup_snapshot = config.auto_backup_metadata_while_mounted;
     let (engine, timings) = open_pool_with_volumes(
         member_roots,
         options,
-        false,
-        false,
+        degraded,
+        read_only,
         &config.hub_settings(),
         inventory,
     )?;
-    Ok((engine, timings.usb3_ms, timings.open_ms))
+    Ok((engine, timings.open_ms))
 }
 
 pub(super) fn start_mount_timed(
@@ -87,43 +91,44 @@ pub(super) fn start_mount_timed(
         let inventory_started = Instant::now();
         let inventory = volumes::list_volumes(true).unwrap_or_default();
         let inventory_ms = inventory_started.elapsed().as_millis();
-        let (engine, usb3_ms, open_ms) =
-            open_with_roots_timed(&pool, &resolved_roots, config, &inventory).map_err(|error| {
-                let AppError::Pool(error) = error else {
-                    return error.to_string();
-                };
-                // The resolver and the creation wizard supply roots in member ID order.
-                let roots = usbpool_core::inspect_meta_dir(&pool.meta_dir)
-                    .ok()
-                    .filter(|meta| {
-                        meta.pool_id == pool.pool_id
-                            && meta.expected_member_ids.len() == resolved_roots.len()
-                    })
-                    .map(|meta| {
-                        meta.expected_member_ids
-                            .into_iter()
-                            .zip(resolved_roots.iter().cloned())
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                labels = Arc::new(pool_member_labels(&pool, config, &inventory, &roots));
-                if !error.member_ids().is_empty() {
-                    return format_pool_error(&error, &labels);
-                }
-                let error = error.to_string();
-                let error_path = error.trim_start_matches(r"\\?\").to_lowercase();
-                let member = roots.iter().find_map(|(id, root)| {
-                    let key = normalize_protection_key(root);
-                    error_path
-                        .strip_prefix(&key)
-                        .filter(|rest| rest.starts_with(['\\', '/', ':']))
-                        .and_then(|_| labels.get(id))
-                });
-                match member {
-                    Some(label) => format!("{label} · {error}"),
-                    None => error,
-                }
-            })?;
+        let (engine, open_ms) =
+            open_registered_engine(&pool, &resolved_roots, config, &inventory, false, false)
+                .map_err(|error| {
+                    let AppError::Pool(error) = error else {
+                        return error.to_string();
+                    };
+                    // The resolver and the creation wizard supply roots in member ID order.
+                    let roots = usbpool_core::inspect_meta_dir(&pool.meta_dir)
+                        .ok()
+                        .filter(|meta| {
+                            meta.pool_id == pool.pool_id
+                                && meta.expected_member_ids.len() == resolved_roots.len()
+                        })
+                        .map(|meta| {
+                            meta.expected_member_ids
+                                .into_iter()
+                                .zip(resolved_roots.iter().cloned())
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    labels = Arc::new(pool_member_labels(&pool, config, &inventory, &roots));
+                    if !error.member_ids().is_empty() {
+                        return format_pool_error(&error, &labels);
+                    }
+                    let error = error.to_string();
+                    let error_path = error.trim_start_matches(r"\\?\").to_lowercase();
+                    let member = roots.iter().find_map(|(id, root)| {
+                        let key = normalize_protection_key(root);
+                        error_path
+                            .strip_prefix(&key)
+                            .filter(|rest| rest.starts_with(['\\', '/', ':']))
+                            .and_then(|_| labels.get(id))
+                    });
+                    match member {
+                        Some(label) => format!("{label} · {error}"),
+                        None => error,
+                    }
+                })?;
         labels = Arc::new(pool_member_labels(
             &pool,
             config,
@@ -133,7 +138,7 @@ pub(super) fn start_mount_timed(
         engine.set_io_flight_member_labels((*labels).clone());
         let engine = Arc::new(engine);
         pending_engine = Some(Arc::clone(&engine));
-        let previous = engine.stats();
+        let throughput_sample = (Instant::now(), engine.io_counters());
         let winfsp_started = Instant::now();
         let host = mount(
             Arc::clone(&engine),
@@ -148,17 +153,17 @@ pub(super) fn start_mount_timed(
         Ok((
             ActiveMount {
                 host,
-                previous,
+                throughput_sample,
                 engine,
                 mount_point: pool.mount_point,
+                cache_mode: pool.cache_mode,
                 member_labels: Arc::clone(&labels),
-                sampled_at: Instant::now(),
                 fault_reported: false,
                 core_fault_dumped: false,
             },
             MountTimings {
                 resolve_ms,
-                usb3_ms: inventory_ms + usb3_ms,
+                inventory_ms,
                 open_ms,
                 winfsp_ms,
             },
@@ -238,9 +243,9 @@ pub(super) fn mount_locked_with_notify(
             diagnostics::log(
                 "mount",
                 format_args!(
-                    "pool={id} point={point} success (resolve={}ms usb3={}ms open={}ms winfsp={}ms total={}ms)",
+                    "pool={id} point={point} success (resolve={}ms inventory={}ms open={}ms winfsp={}ms total={}ms)",
                     timings.resolve_ms,
-                    timings.usb3_ms,
+                    timings.inventory_ms,
                     timings.open_ms,
                     timings.winfsp_ms,
                     started.elapsed().as_millis(),
@@ -491,7 +496,7 @@ pub(super) fn drain_mount(app: &AppHandle, state: &AppState, id: &str, fast: boo
     state.draining.lock_recover().insert(id.to_owned());
     changed(app);
     let engine = mount.host.detach_host();
-    let mut total = engine.stats().pending_drain_bytes;
+    let mut total = engine.stats().staged_bytes;
     let mut last_phase = String::new();
     let mut emit = |remaining, done, phase: &str, cancellable| {
         total = total.max(remaining);
@@ -513,35 +518,31 @@ pub(super) fn drain_mount(app: &AppHandle, state: &AppState, id: &str, fast: boo
     };
     if !effective_fast && !engine.is_read_only() && !should_fast_shutdown() {
         emit(
-            engine.stats().pending_drain_bytes,
+            engine.stats().staged_bytes,
             false,
             &draining_to_usb,
             interactive,
         );
     }
+    let backup_snapshot = state.config().backup_metadata_on_unmount;
     let result = drain_and_shutdown(
         &engine,
         DrainOptions {
             drain: !effective_fast,
-            drain_hot: false,
+            backup_snapshot,
             poll_interval: Duration::from_millis(500),
         },
         should_fast_shutdown,
         |event| match event {
             DrainEvent::Draining(stats) => {
-                emit(
-                    stats.pending_drain_bytes,
-                    false,
-                    &draining_to_usb,
-                    interactive,
-                );
+                emit(stats.staged_bytes, false, &draining_to_usb, interactive);
             }
             DrainEvent::FastFallback(stats) => {
-                emit(stats.pending_drain_bytes, false, &saving_locally, false);
+                emit(stats.staged_bytes, false, &saving_locally, false);
             }
             DrainEvent::Finishing(stats) if interactive => {
                 emit(
-                    stats.pending_drain_bytes,
+                    stats.staged_bytes,
                     false,
                     &t("마무리 중", "Finishing up"),
                     false,
@@ -550,22 +551,37 @@ pub(super) fn drain_mount(app: &AppHandle, state: &AppState, id: &str, fast: boo
             DrainEvent::Finishing(_) => {}
         },
     );
-    if let Some(pending) = result
-        .as_ref()
-        .ok()
-        .and_then(|report| report.v5_pending_stripes)
-        .filter(|&pending| pending > 0)
-    {
-        let message = if is_ko() {
-            format!("v5 조각 {pending}개가 로컬 저장소에 남아 있어요.")
-        } else {
-            format!("{pending} v5 stripes remain in local WriteBack storage.")
-        };
-        log(app, Level::Info, &message);
+    if let Ok(report) = &result {
+        log(
+            app,
+            Level::Info,
+            format!(
+                "{} · {} · {}",
+                t(
+                    &format!(
+                        "로컬에 남은 스테이징 데이터 {}바이트",
+                        report.pending_stage_bytes
+                    ),
+                    &format!("{} staged bytes remain locally", report.pending_stage_bytes)
+                ),
+                if report.local_synced {
+                    t("로컬 동기화 완료", "Local storage synced")
+                } else {
+                    t("로컬 동기화 기록 없음", "Local sync unreported")
+                },
+                if report.snapshot_backed_up {
+                    t("메타데이터 백업 완료", "Metadata snapshot saved")
+                } else if !backup_snapshot {
+                    t("메타데이터 백업 꺼짐", "Metadata snapshot disabled")
+                } else {
+                    t("메타데이터 백업 건너뜀", "Metadata snapshot skipped")
+                },
+            ),
+        );
     }
     state.draining.lock_recover().remove(id);
     emit(
-        engine.stats().pending_drain_bytes,
+        engine.stats().staged_bytes,
         true,
         &t("종료", "Finished"),
         false,

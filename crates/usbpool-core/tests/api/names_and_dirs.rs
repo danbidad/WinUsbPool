@@ -1,15 +1,10 @@
-// Contract: UTF-16 name limit migrated from tests/plan2_stage4_long_names.rs
-// (only the create/rename limit case survives; the legacy SQLite-name and
-// v4 rebuild cases were dropped with the v4 engine in S1-1).
 use std::path::{Path, PathBuf};
 
 use usbpool_core::MAX_NAME_UTF16_UNITS;
 use usbpool_core::{CacheMode, PoolEngine, PoolError, PoolInitOptions, PoolOpenOptions};
 
-const STRIPE: usize = 4096;
-
 struct Fixture {
-    temp: tempfile::TempDir,
+    _temp: tempfile::TempDir,
     roots: [PathBuf; 1],
     meta: PathBuf,
 }
@@ -23,16 +18,18 @@ impl Fixture {
             &roots,
             PoolInitOptions {
                 meta_dir: Some(meta.clone()),
-                stripe_size: STRIPE,
                 reserve_percent: 0,
-                payload_mask: false,
                 cache_mode: CacheMode::WriteThrough,
                 max_cache_bytes: 0,
                 ..Default::default()
             },
         )
         .unwrap();
-        Self { temp, roots, meta }
+        Self {
+            _temp: temp,
+            roots,
+            meta,
+        }
     }
 
     fn open(&self, meta: &Path) -> PoolEngine {
@@ -88,12 +85,6 @@ fn create_and_rename_enforce_the_utf16_component_limit() {
                 ));
                 pool.delete_path(source).unwrap();
             }
-            // S1-5 migration: v5 `target()` validates only the leaf component
-            // with valid_name() (UTF-16 limit included); parent components go
-            // through valid_name_for_load() (no length cap) and then lookup,
-            // so creating "{over-long}/child" fails with NotFound (parent
-            // does not exist), not InvalidPath. The over-long leaf itself is
-            // still rejected above.
             assert!(matches!(
                 pool.create_file(&format!("{name}/child"), 0),
                 Err(PoolError::NotFound)

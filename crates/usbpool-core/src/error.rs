@@ -44,6 +44,11 @@ pub enum PoolError {
     MissingMembers { member_ids: Vec<u32> },
     #[error("multiple roots for member ID {member_id}")]
     DuplicateMember { member_id: u32, paths: Vec<PathBuf> },
+    #[error("members {member_ids:?} failed: {detail}")]
+    MemberFailures {
+        member_ids: Vec<u32>,
+        detail: String,
+    },
     #[error("out of space: {0}")]
     OutOfSpace(String),
     #[error("entry not found")]
@@ -62,21 +67,12 @@ pub enum PoolError {
     UnsupportedRaidMode(RaidMode),
     #[error("unsupported format: {0}")]
     UnsupportedFormat(String),
-    #[error("format v5 completion log is invalid: {0}")]
-    InvalidCommit(String),
-    #[error("format v5 completion logs fork at sequence {0}")]
-    ForkDetected(u64),
-    #[error("local format v5 state is stale or forked")]
-    StaleOrForked,
-    #[error("format v5 batch is too large")]
-    BatchTooLarge,
-    #[error("format v5 batch did not commit: {0}")]
-    NotCommitted(#[source] Box<PoolError>),
-    #[error("USB completion outcome is unknown for transaction {tx_id}: {source}")]
-    OutcomeUnknown {
-        tx_id: uuid::Uuid,
-        #[source]
-        source: Box<PoolError>,
+    #[error("metadata generation {local_gen} conflicts with USB generation {usb_gen}")]
+    FencingMismatch { local_gen: u64, usb_gen: u64 },
+    #[error("corrupt data (member {member_id:?}): {detail}")]
+    CorruptData {
+        member_id: Option<u32>,
+        detail: String,
     },
     #[error("entry is busy")]
     Busy,
@@ -97,11 +93,11 @@ pub fn is_device_disconnect(error: &std::io::Error) -> bool {
 impl PoolError {
     pub fn member_ids(&self) -> Vec<u32> {
         match self {
-            Self::NotCommitted(source) | Self::OutcomeUnknown { source, .. } => source.member_ids(),
+            Self::CorruptData { member_id, .. } => member_id.iter().copied().collect(),
             Self::MemberIo { member_id, .. } | Self::DuplicateMember { member_id, .. } => {
                 vec![*member_id]
             }
-            Self::MissingMembers { member_ids } => {
+            Self::MissingMembers { member_ids } | Self::MemberFailures { member_ids, .. } => {
                 let mut ids = member_ids.clone();
                 ids.sort_unstable();
                 ids.dedup();
@@ -113,7 +109,6 @@ impl PoolError {
 
     pub fn io_error(&self) -> Option<&std::io::Error> {
         match self {
-            Self::NotCommitted(source) | Self::OutcomeUnknown { source, .. } => source.io_error(),
             Self::Io(source) | Self::MemberIo { source, .. } => Some(source),
             _ => None,
         }
@@ -124,10 +119,12 @@ impl PoolError {
 mod tests {
     use super::*;
     use crate::common::flight::member_io_with_context;
-    use std::io::{Error, ErrorKind};
+    #[cfg(windows)]
+    use std::io::Error;
+    use std::io::ErrorKind;
 
     #[test]
-    fn member_ids_survive_nested_commit_errors() {
+    fn member_ids_are_preserved() {
         let cases = [
             (
                 PoolError::MissingMembers {
@@ -146,20 +143,18 @@ mod tests {
                 member_io_with_context(3, MemberOp::Read, ErrorKind::PermissionDenied.into()),
                 vec![3],
             ),
+            (
+                PoolError::CorruptData {
+                    member_id: Some(6),
+                    detail: "CRC".into(),
+                },
+                vec![6],
+            ),
             (PoolError::Io(ErrorKind::NotFound.into()), vec![]),
             (PoolError::NotFound, vec![]),
         ];
         for (error, ids) in cases {
-            let kind = error.io_error().map(Error::kind);
             assert_eq!(error.member_ids(), ids);
-            let error = PoolError::NotCommitted(Box::new(error));
-            assert_eq!(error.member_ids(), ids);
-            let error = PoolError::OutcomeUnknown {
-                tx_id: uuid::Uuid::nil(),
-                source: Box::new(error),
-            };
-            assert_eq!(error.member_ids(), ids);
-            assert_eq!(error.io_error().map(Error::kind), kind);
         }
     }
 

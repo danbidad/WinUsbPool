@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -12,6 +13,7 @@ use tauri::{
 use crate::{
     commands,
     config::RegisteredPool,
+    diagnostics,
     i18n::{current_language, t, t_for},
     log::{log, Level},
     state::{AppState, RecoverLock},
@@ -20,7 +22,17 @@ use crate::{
 
 const TRAY: &str = "winusbpool";
 
+fn running_in_tray_tooltip() -> Cow<'static, str> {
+    t(
+        "WinUsbPool · 트레이에서 실행 중 (아이콘을 클릭하면 열려요)",
+        "WinUsbPool · Running in the tray (click the icon to open)",
+    )
+}
+
 pub fn show_window(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        enable_auto_show(&state.suppress_auto_show);
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -31,15 +43,16 @@ pub fn show_window(app: &AppHandle) {
     }
 }
 
+fn enable_auto_show(suppress_auto_show: &AtomicBool) {
+    suppress_auto_show.store(false, Ordering::Release);
+}
+
 pub fn hide_window(app: &AppHandle) -> Result<()> {
     if let Some(window) = app.get_webview_window("main") {
         crate::fallible(window.hide())?;
     }
     if let Some(tray) = app.tray_by_id(TRAY) {
-        let _ = tray.set_tooltip(Some(t(
-            "WinUsbPool · 트레이에서 실행 중 (아이콘을 클릭하면 열려요)",
-            "WinUsbPool · Running in the tray (click the icon to open)",
-        )));
+        let _ = tray.set_tooltip(Some(running_in_tray_tooltip()));
     }
     log(
         app,
@@ -50,12 +63,16 @@ pub fn hide_window(app: &AppHandle) -> Result<()> {
 }
 
 pub fn notify_error(app: &AppHandle, error: String) {
-    log(app, Level::Error, error.clone());
+    record_tray_error(app, &error);
+    let _ = app.emit("app://error", error);
+}
+
+fn record_tray_error(app: &AppHandle, error: &str) {
+    log(app, Level::Error, error);
     if let Some(tray) = app.tray_by_id(TRAY) {
         let tooltip: String = format!("WinUsbPool · {error}").chars().take(120).collect();
         let _ = tray.set_tooltip(Some(tooltip));
     }
-    let _ = app.emit("app://error", error);
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -117,11 +134,8 @@ fn tray_menu_entries(
         if is_mounted {
             mounted_count += 1;
             let point = &pool.mount_point;
-            let open_label = label(
-                "탐색기에서 {point} 열기",
-                "Open {point} in File Explorer",
-            )
-            .replace("{point}", point);
+            let open_label = label("탐색기에서 {point} 열기", "Open {point} in File Explorer")
+                .replace("{point}", point);
             entries.push(TrayMenuEntry::item(
                 format!("open:{}", pool.pool_id),
                 open_label,
@@ -179,11 +193,19 @@ pub fn refresh_tray_menu(app: &AppHandle) -> tauri::Result<()> {
 }
 
 pub fn install(app: &AppHandle) -> tauri::Result<()> {
+    let started_in_tray = app
+        .state::<AppState>()
+        .started_in_tray
+        .load(Ordering::Acquire);
     TrayIconBuilder::with_id(TRAY)
         .icon(tauri::image::Image::from_bytes(include_bytes!(
             "../icons/32x32.png"
         ))?)
-        .tooltip("WinUsbPool")
+        .tooltip(if started_in_tray {
+            running_in_tray_tooltip()
+        } else {
+            Cow::Borrowed("WinUsbPool")
+        })
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
             if matches!(
@@ -245,6 +267,14 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
             }
         })
         .build(app)?;
+    if started_in_tray {
+        let message = t(
+            "WinUsbPool이 트레이에서 숨김 상태로 시작했어요.",
+            "WinUsbPool started hidden in the tray.",
+        );
+        diagnostics::log("startup", format_args!("{message}"));
+        log(app, Level::Info, message);
+    }
     refresh_tray_menu(app)
 }
 
@@ -261,7 +291,21 @@ fn quit_after_unmount(exiting: &AtomicBool, mounts_remain: bool, errors: &[Strin
 }
 
 pub fn request_exit(app: &AppHandle) {
-    let state = app.state::<AppState>();
+    request_exit_with_options(app, true);
+}
+
+pub fn request_exit_silent(app: &AppHandle) {
+    request_exit_with_options(app, false);
+}
+
+fn show_on_exit_error(show_on_error: bool, suppress_auto_show: &AtomicBool) -> bool {
+    show_on_error && !suppress_auto_show.load(Ordering::Acquire)
+}
+
+pub fn request_exit_with_options(app: &AppHandle, show_on_error: bool) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
     if state.exiting.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -272,7 +316,9 @@ pub fn request_exit(app: &AppHandle) {
     );
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let state = app.state::<AppState>();
+        let Some(state) = app.try_state::<AppState>() else {
+            return;
+        };
         let (errors, can_quit) = {
             let _guard = state.operation.lock_recover();
             let errors = commands::unmount_all_locked(&state, |id| {
@@ -283,8 +329,22 @@ pub fn request_exit(app: &AppHandle) {
             (errors, can_quit)
         };
         if !can_quit {
-            show_window(&app);
-            notify_error(&app, errors.join(" / "));
+            let error = if errors.is_empty() {
+                t(
+                    "마운트된 풀이 남아 있어 종료할 수 없어요.",
+                    "Cannot quit while pools remain mounted.",
+                )
+                .into_owned()
+            } else {
+                errors.join(" / ")
+            };
+            diagnostics::log("shutdown", format_args!("{error}"));
+            if show_on_exit_error(show_on_error, &state.suppress_auto_show) {
+                show_window(&app);
+                notify_error(&app, error);
+            } else {
+                record_tray_error(&app, &error);
+            }
             return;
         }
         let watcher = state.watcher.lock_recover().take();
@@ -343,7 +403,9 @@ pub fn finish_fast_shutdown(app: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::{quit_after_unmount, tray_menu_entries, TrayMenuEntry};
+    use super::{
+        enable_auto_show, quit_after_unmount, show_on_exit_error, tray_menu_entries, TrayMenuEntry,
+    };
     use crate::config::{default_cache_mb, default_ram_cache_mb, MountMode, RegisteredPool};
     use std::{
         collections::BTreeSet,
@@ -351,6 +413,25 @@ mod tests {
     };
     use usbpool_core::{CacheMode, CompressionCodec};
     use TrayMenuEntry::Separator;
+
+    #[test]
+    fn only_an_interactive_quit_without_suppression_can_show_an_exit_error() {
+        let suppress_auto_show = AtomicBool::new(true);
+        assert!(!show_on_exit_error(false, &suppress_auto_show));
+        assert!(!show_on_exit_error(true, &suppress_auto_show));
+        suppress_auto_show.store(false, Ordering::Release);
+        assert!(!show_on_exit_error(false, &suppress_auto_show));
+        assert!(show_on_exit_error(true, &suppress_auto_show));
+    }
+
+    #[test]
+    fn opening_window_after_tray_launch_restores_interactive_exit_errors() {
+        let suppress_auto_show = AtomicBool::new(true);
+        assert!(!show_on_exit_error(true, &suppress_auto_show));
+        enable_auto_show(&suppress_auto_show);
+        assert!(show_on_exit_error(true, &suppress_auto_show));
+        assert!(!show_on_exit_error(false, &suppress_auto_show));
+    }
 
     #[test]
     fn quit_remains_requested_after_all_mounts_are_detached() {
@@ -369,7 +450,11 @@ mod tests {
     #[test]
     fn quit_can_be_retried_after_a_failed_unmount_detaches_the_last_mount() {
         let exiting = AtomicBool::new(true);
-        assert!(!quit_after_unmount(&exiting, false, &["USB shutdown timed out".into()]));
+        assert!(!quit_after_unmount(
+            &exiting,
+            false,
+            &["USB shutdown timed out".into()]
+        ));
         assert!(!exiting.load(Ordering::Acquire));
         exiting.store(true, Ordering::Release);
         assert!(quit_after_unmount(&exiting, false, &[]));
@@ -384,13 +469,11 @@ mod tests {
             mount_mode: MountMode::Disk,
             auto_mount: false,
             raid_mode: None,
+            reserve_percent: None,
             cache_mode: CacheMode::WriteBack,
             ram_cache_mb: default_ram_cache_mb(),
             cache_mb: default_cache_mb(),
-            compression: CompressionCodec::Zstd,
-            usb_speed_limit_percent: crate::config::default_usb_speed_limit_percent(),
-            auto_tier_enabled: false,
-            batch_file_deletes: false,
+            compression: CompressionCodec::None,
         }
     }
 

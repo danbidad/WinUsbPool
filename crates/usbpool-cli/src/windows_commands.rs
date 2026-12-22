@@ -1,5 +1,4 @@
 use std::{
-    fs::{self, File},
     io::{self, IsTerminal, Write},
     path::{Component, Path, PathBuf},
     sync::{
@@ -9,18 +8,14 @@ use std::{
 };
 
 use clap::{Args, Subcommand};
-use usbpool_core::{MemberTarget, PoolManifest};
 use usbpool_win::{
     admin::{run_admin_batch, AdminBatchRequest, AdminOp, AdminOpResult},
     backup::{
         backup_volume_data, inspect_existing_data, inspect_reviewed_data, BackupVerificationLevel,
     },
-    mount_ops::{validate_exfat_format, verify_volume_before_format},
+    mount_ops::{validate_ntfs_format, verify_volume_before_format, DEFAULT_NTFS_CLUSTER_BYTES},
     protection::{default_meta_root, inspect_protection},
-    volumes::{
-        default_backup_root, default_mount_root, list_volumes, mount_point_volume_guid,
-        resolve_volume,
-    },
+    volumes::{default_backup_root, default_mount_root, list_volumes, resolve_volume},
     WinError,
 };
 
@@ -51,12 +46,12 @@ pub(crate) enum VolumeCommand {
         #[arg(long, value_name = "DIR")]
         mount_root: Option<PathBuf>,
     },
-    /// Back up user data and format a removable or USB volume as exFAT.
+    /// Back up user data and format a removable or USB volume as NTFS.
     Format {
         target: String,
         #[arg(long)]
         label: String,
-        #[arg(long, default_value_t = 131_072)]
+        #[arg(long, default_value_t = DEFAULT_NTFS_CLUSTER_BYTES)]
         cluster: u32,
         #[arg(long, value_name = "DIR", conflicts_with = "no_backup")]
         backup_dir: Option<PathBuf>,
@@ -177,7 +172,7 @@ fn format(
 ) -> Result<()> {
     let info = resolve_volume(target)?;
     info.ensure_formattable()?;
-    validate_exfat_format(label, cluster)?;
+    validate_ntfs_format(label, cluster)?;
     if !yes && !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
         return Err(WinError::InvalidInput(
             "format requires --yes when input or error output is not a terminal".into(),
@@ -190,7 +185,7 @@ fn format(
     let expected_counts = data.user_data_counts();
     if !yes {
         eprintln!(
-            "Format {} ({}, {}) as exFAT? This erases the volume. {} user files, {} folders. {}",
+            "Format {} ({}, {}) as NTFS? This erases the volume. {} user files, {} folders. {}",
             info.label,
             info.access_paths
                 .first()
@@ -254,7 +249,7 @@ fn format(
         return Err(WinError::Cancelled.into());
     }
     if !matches!(
-        run_admin(AdminOp::FormatExfat {
+        run_admin(AdminOp::FormatNtfs {
             volume_guid: info.volume_guid,
             label: label.into(),
             cluster_bytes: cluster,
@@ -262,11 +257,11 @@ fn format(
             expected_fingerprint: Some(approved_fingerprint),
             storage_paths: vec![default_meta_root(), default_mount_root(), backup_dir],
         })?,
-        AdminOpResult::FormatExfat
+        AdminOpResult::FormatNtfs
     ) {
         return Err(unexpected_response());
     }
-    println!("Formatted {target} as exFAT.");
+    println!("Formatted {target} as NTFS.");
     Ok(())
 }
 
@@ -299,66 +294,6 @@ pub(crate) fn protect(command: ProtectCommand) -> Result<()> {
     Ok(())
 }
 
-pub(crate) struct RemovedMemberVolume {
-    guid: String,
-    used_usbpool_dir: bool,
-}
-
-pub(crate) fn removed_member_volume(
-    target: &MemberTarget,
-    roots: &[PathBuf],
-) -> Option<RemovedMemberVolume> {
-    let root = match target {
-        MemberTarget::Path(path) => path,
-        MemberTarget::Id(id) => roots.iter().find(|root| {
-            File::open(root.join("pool.json"))
-                .ok()
-                .and_then(|file| serde_json::from_reader::<_, PoolManifest>(file).ok())
-                .is_some_and(|manifest| manifest.member_id == *id)
-        })?,
-    };
-    let used_usbpool_dir = root
-        .file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case(".usbpool"));
-    let volume_root = if used_usbpool_dir {
-        root.parent()?
-    } else {
-        root
-    };
-    Some(RemovedMemberVolume {
-        guid: mount_point_volume_guid(volume_root).ok()?,
-        used_usbpool_dir,
-    })
-}
-
-pub(crate) fn restore_removed_member(
-    volume: RemovedMemberVolume,
-    letter: Option<char>,
-) -> Result<()> {
-    let result = (|| {
-        resolve_volume(&volume.guid)?.ensure_mutable()?;
-        // Core deletes the retired member's data and manifest. Remove the container
-        // only if empty, preserving any unrelated files.
-        if volume.used_usbpool_dir {
-            match fs::remove_dir(Path::new(&volume.guid).join(".usbpool")) {
-                Ok(()) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
-                    ) => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        let root = std::path::absolute(default_mount_root())?;
-        restore_letter(volume.guid, letter, root)
-    })();
-    result.map_err(|error| -> Box<dyn std::error::Error> {
-        format!("member removal completed, but restoring normal volume access failed: {error}")
-            .into()
-    })
-}
-
 fn restore_letter(guid: String, letter: Option<char>, root: PathBuf) -> Result<()> {
     let AdminOpResult::RestoreDriveLetter(letter) = run_admin(AdminOp::RestoreDriveLetter {
         volume_guid: guid,
@@ -388,17 +323,4 @@ fn run_admin(op: AdminOp) -> Result<AdminOpResult> {
 
 fn unexpected_response() -> Box<dyn std::error::Error> {
     "admin helper returned an unexpected response".into()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ordinary_member_directory_does_not_trigger_volume_restoration() {
-        let temp = tempfile::tempdir().unwrap();
-        let member = temp.path().join(".usbpool");
-        fs::create_dir(&member).unwrap();
-        assert!(removed_member_volume(&MemberTarget::Path(member), &[]).is_none());
-    }
 }

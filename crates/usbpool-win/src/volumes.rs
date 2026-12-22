@@ -8,7 +8,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use usbpool_core::{config::APP_DATA_DIR, PoolManifest};
+use usbpool_core::{config::APP_DATA_DIR, v6::SUPERBLOCK_FILE, SuperblockV6};
 use uuid::Uuid;
 use windows_sys::{
     core::GUID,
@@ -122,6 +122,10 @@ pub struct VolumeInfo {
     #[serde(default)]
     pub disk_path: Option<String>,
     pub pool_membership: Option<VolumePoolMembership>,
+    #[serde(default)]
+    pub has_usbpool_dir: bool,
+    #[serde(default)]
+    pub has_pool_manifest: bool,
 }
 
 impl VolumeInfo {
@@ -208,7 +212,7 @@ pub fn list_volumes(include_empty_readers: bool) -> Result<Vec<VolumeInfo>> {
     let protection = ProtectionInventory::read();
     let mut volumes = enumerate_volumes(&protection)?;
     if !include_empty_readers {
-        volumes.retain(|info| info.has_media && info.total_bytes != 0);
+        volumes.retain(|info| info.has_media);
     }
     Ok(volumes)
 }
@@ -253,7 +257,7 @@ fn enumerate_volumes(protection: &ProtectionInventory) -> Result<Vec<VolumeInfo>
     }
     for (number, indices) in disk_volumes {
         let group: Vec<_> = indices.iter().map(|&index| &volumes[index]).collect();
-        if !has_multiple_partitions(&group) {
+        if !can_format_disk_volumes(&group) {
             continue;
         }
         let reason = protection.disk_merge_block_reason(number, &group);
@@ -318,6 +322,8 @@ fn enumerate_volumes(protection: &ProtectionInventory) -> Result<Vec<VolumeInfo>
             disk_only: true,
             disk_path: (!disk.path.is_empty()).then(|| disk.path.clone()),
             pool_membership: None,
+            has_usbpool_dir: false,
+            has_pool_manifest: false,
         };
         let reason = protection.disk_merge_block_reason(disk.number, &[&info]);
         info.can_merge_disk_format = reason.is_none();
@@ -329,6 +335,20 @@ fn enumerate_volumes(protection: &ProtectionInventory) -> Result<Vec<VolumeInfo>
 
 fn has_multiple_partitions(volumes: &[&VolumeInfo]) -> bool {
     volumes.len() >= 2 || volumes.iter().any(|v| v.disk_partition_count >= 2)
+}
+
+fn has_unknown_partition_volume(volumes: &[&VolumeInfo]) -> bool {
+    volumes.iter().any(|v| {
+        v.has_media
+            && !v.disk_only
+            && v.total_bytes == 0
+            && v.filesystem.is_empty()
+            && v.disk_total_bytes > 0
+    })
+}
+
+fn can_format_disk_volumes(volumes: &[&VolumeInfo]) -> bool {
+    has_multiple_partitions(volumes) || has_unknown_partition_volume(volumes)
 }
 
 pub fn ensure_disk_mergeable(
@@ -710,7 +730,10 @@ mod tests {
         let members = volumes
             .iter()
             .map(|volume| {
-                (volume.volume_guid.parse().unwrap(), PathBuf::from(&volume.access_paths[0]))
+                (
+                    volume.volume_guid.parse().unwrap(),
+                    PathBuf::from(&volume.access_paths[0]),
+                )
             })
             .collect::<Vec<_>>();
         let topology = MemberUsbTopology::from_volumes(&members, &volumes, |_| None);
@@ -749,7 +772,11 @@ mod tests {
             volume(6, BusKind::Nvme, None, false),
         ];
         let members: Vec<_> = (1..)
-            .zip(volumes.iter().map(|volume| PathBuf::from(&volume.access_paths[0])))
+            .zip(
+                volumes
+                    .iter()
+                    .map(|volume| PathBuf::from(&volume.access_paths[0])),
+            )
             .collect();
         let overrides = BTreeMap::from([
             ("1".into(), "ignored hub".into()),
@@ -760,7 +787,9 @@ mod tests {
             ("6".into(), "hub-a".into()),
         ]);
         let topology =
-            MemberUsbTopology::from_volumes_with_overrides(&members, &volumes, &overrides, |_| None);
+            MemberUsbTopology::from_volumes_with_overrides(&members, &volumes, &overrides, |_| {
+                None
+            });
         assert_eq!(
             topology.member_external_hubs,
             BTreeMap::from([
@@ -811,10 +840,18 @@ mod tests {
             .collect();
         let mut overrides = BTreeMap::from([("2".into(), "hub-a".into())]);
         let topology =
-            MemberUsbTopology::from_volumes_with_overrides(&members, &volumes, &overrides, |_| None);
+            MemberUsbTopology::from_volumes_with_overrides(&members, &volumes, &overrides, |_| {
+                None
+            });
 
-        assert_eq!(topology.member_hub_groups[&1], topology.member_hub_groups[&2]);
-        assert_ne!(topology.member_hub_groups[&1], topology.member_hub_groups[&3]);
+        assert_eq!(
+            topology.member_hub_groups[&1],
+            topology.member_hub_groups[&2]
+        );
+        assert_ne!(
+            topology.member_hub_groups[&1],
+            topology.member_hub_groups[&3]
+        );
         let max = UNPOWERED_HUB_MAX_CONCURRENT_WRITES;
         assert_eq!(
             topology.unpowered_hub_write_limits(&BTreeMap::new(), max),
@@ -823,7 +860,9 @@ mod tests {
 
         overrides.insert("1".into(), "hub-b".into());
         let topology =
-            MemberUsbTopology::from_volumes_with_overrides(&members, &volumes, &overrides, |_| None);
+            MemberUsbTopology::from_volumes_with_overrides(&members, &volumes, &overrides, |_| {
+                None
+            });
         assert_eq!(topology.member_external_hubs[&1], "HUB-B");
         assert_eq!(topology.member_external_hubs[&2], "HUB-A");
     }
@@ -839,7 +878,9 @@ mod tests {
         let members = [(1, PathBuf::from(&volumes[0].access_paths[0]))];
         let overrides = BTreeMap::from([("1".into(), "manual".into())]);
         let topology =
-            MemberUsbTopology::from_volumes_with_overrides(&members, &volumes, &overrides, |_| None);
+            MemberUsbTopology::from_volumes_with_overrides(&members, &volumes, &overrides, |_| {
+                None
+            });
         assert_eq!(topology.member_external_hubs[&1], "AUTOMATIC");
     }
 }
@@ -1228,16 +1269,6 @@ fn inspect_volume(
         )
     };
     let (total_bytes, free_bytes) = disk_space(Path::new(&guid)).unwrap_or_default();
-    let has_media = volume_information != 0 || total_bytes != 0;
-    let drive_type = match unsafe { GetDriveTypeW(path.as_ptr()) } {
-        DRIVE_FIXED => DriveKind::Fixed,
-        DRIVE_REMOVABLE => DriveKind::Removable,
-        DRIVE_NO_ROOT_DIR => DriveKind::NoRoot,
-        DRIVE_REMOTE => DriveKind::Remote,
-        DRIVE_CDROM => DriveKind::CdRom,
-        DRIVE_RAMDISK => DriveKind::RamDisk,
-        _ => DriveKind::Unknown,
-    };
     let storage = storage_details(&guid);
     let disk_number = physical_disk_number(storage.number.as_ref());
     let disk = disk_number
@@ -1247,6 +1278,16 @@ fn inspect_volume(
                 .or_insert_with(|| DiskDetails::read(number))
         })
         .unwrap_or_default();
+    let has_media = volume_information != 0 || total_bytes != 0 || disk.total_bytes > 0;
+    let drive_type = match unsafe { GetDriveTypeW(path.as_ptr()) } {
+        DRIVE_FIXED => DriveKind::Fixed,
+        DRIVE_REMOVABLE => DriveKind::Removable,
+        DRIVE_NO_ROOT_DIR => DriveKind::NoRoot,
+        DRIVE_REMOTE => DriveKind::Remote,
+        DRIVE_CDROM => DriveKind::CdRom,
+        DRIVE_RAMDISK => DriveKind::RamDisk,
+        _ => DriveKind::Unknown,
+    };
     let topology = if storage.bus == BusKind::Usb {
         disk_number
             .and_then(|number| usb_topology.inspect(number))
@@ -1254,10 +1295,17 @@ fn inspect_volume(
     } else {
         Default::default()
     };
-    let pool_membership = if has_media {
-        membership(Path::new(&guid))
+    let (pool_membership, has_usbpool_dir, has_pool_manifest) = if has_media {
+        let root = Path::new(&guid);
+        let usbpool_dir = root.join(".usbpool");
+        let direct_marker = root.join(SUPERBLOCK_FILE).try_exists().unwrap_or(false);
+        (
+            membership(root),
+            usbpool_dir.is_dir() || direct_marker,
+            usbpool_dir.join(SUPERBLOCK_FILE).is_file() || direct_marker,
+        )
     } else {
-        None
+        (None, false, false)
     };
     let mut info = VolumeInfo {
         volume_guid: guid,
@@ -1292,6 +1340,8 @@ fn inspect_volume(
         disk_only: false,
         disk_path: None,
         pool_membership,
+        has_usbpool_dir,
+        has_pool_manifest,
     };
     info.protection_reason = protection
         .reason(&info, storage.partition)
@@ -1301,17 +1351,12 @@ fn inspect_volume(
 }
 
 fn membership(root: &Path) -> Option<VolumePoolMembership> {
-    let manifest: PoolManifest = [
-        root.join(".usbpool").join("pool.json"),
-        root.join("pool.json"),
-    ]
-    .iter()
-    .find_map(|path| serde_json::from_reader(fs::File::open(path).ok()?).ok())?;
+    let block = SuperblockV6::read_member_root(root).ok()?;
     Some(VolumePoolMembership {
-        pool_id: manifest.pool_id,
-        pool_name: manifest.pool_name,
-        member_id: manifest.member_id,
-        meta_dir: manifest.meta_dir,
+        pool_id: block.pool_id_string(),
+        meta_dir: block.meta_dir().unwrap_or_default(),
+        pool_name: block.pool_name,
+        member_id: block.member_id,
     })
 }
 
@@ -1691,7 +1736,7 @@ pub fn default_backup_root() -> PathBuf {
     app_root().join("backups")
 }
 
-fn containing_volume_root(path: &Path) -> Result<OsString> {
+pub(crate) fn containing_volume_root(path: &Path) -> Result<OsString> {
     let path = std::path::absolute(path)?;
     let mut buf = vec![0u16; 32768];
     ok(unsafe { GetVolumePathNameW(wide(path).as_ptr(), buf.as_mut_ptr(), buf.len() as u32) })?;

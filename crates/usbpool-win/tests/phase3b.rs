@@ -39,6 +39,8 @@ fn volume(volume_guid: &str, disk_number: Option<u32>, usb_hub_id: Option<&str>)
         disk_only: false,
         disk_path: None,
         pool_membership: None,
+        has_usbpool_dir: false,
+        has_pool_manifest: false,
         usb_hub_id: usb_hub_id.map(str::to_owned),
         usb_hub_name: None,
         usb_hub_is_external: false,
@@ -141,16 +143,16 @@ fn legacy_volume_json_defaults_new_fields() {
 fn legacy_format_admin_op_defaults_review_fields() {
     // Older helper requests omit the new review fields; the wire contract keeps them optional.
     let operation: AdminOp = serde_json::from_value(serde_json::json!({
-        "op": "format_exfat",
+        "op": "format_ntfs",
         "volume_guid": "volume-a",
         "label": "USB",
-        "cluster_bytes": 131072
+        "cluster_bytes": 16384
     }))
     .unwrap();
 
     assert!(matches!(
         operation,
-        AdminOp::FormatExfat {
+        AdminOp::FormatNtfs {
             expected_data: None,
             expected_fingerprint: None,
             storage_paths,
@@ -160,10 +162,10 @@ fn legacy_format_admin_op_defaults_review_fields() {
 }
 
 #[test]
-fn merge_disk_exfat_admin_op_round_trips_reviewed_volumes() {
+fn merge_disk_ntfs_admin_op_round_trips_reviewed_volumes() {
     // The elevated helper must preserve the exact reviewed disk and per-volume data snapshot.
     let request = AdminBatchRequest {
-        operations: vec![AdminOp::MergeDiskExfat {
+        operations: vec![AdminOp::MergeDiskNtfs {
             target: ReviewedDisk {
                 disk_number: 12,
                 disk_path: None,
@@ -180,12 +182,12 @@ fn merge_disk_exfat_admin_op_round_trips_reviewed_volumes() {
                 storage_paths: vec![std::path::PathBuf::from(r"C:\UsbPool\backups")],
             },
             label: "USB".into(),
-            cluster_bytes: 131072,
+            cluster_bytes: 16384,
         }],
     };
 
     let encoded = serde_json::to_value(&request).unwrap();
-    assert_eq!(encoded["operations"][0]["op"], "merge_disk_exfat");
+    assert_eq!(encoded["operations"][0]["op"], "merge_disk_ntfs");
     let decoded: AdminBatchRequest = serde_json::from_value(encoded.clone()).unwrap();
     assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
 }

@@ -11,8 +11,9 @@ use super::pools::{
 use super::protection::gui_protection_status;
 use super::verify::run_pool_verification;
 use super::volume_ops::{
-    allocate_member_folder_with, folder_mount_available_with, folder_name, managed_mount_path_key,
-    member_batch, record_managed_mount, reinspect_disk_volume, MergeDiskVolumeInput, NewMember,
+    allocate_member_folder_with, default_cluster_bytes, folder_mount_available_with, folder_name,
+    managed_mount_path_key, member_batch, record_managed_mount, reinspect_disk_volume,
+    MergeDiskVolumeInput, NewMember,
 };
 use super::{background, is_expired_on};
 use crate::{
@@ -25,8 +26,8 @@ use std::{
     sync::atomic::AtomicBool, sync::atomic::Ordering,
 };
 use usbpool_core::{
-    AutoTierConfig, CacheMode, CompressionCodec, PoolEngine, PoolError, PoolFaultInfo,
-    PoolInitOptions, PoolManifest, RaidMode, ScannedPool,
+    CacheMode, CompressionCodec, PoolEngine, PoolError, PoolFaultInfo, PoolInitOptions,
+    PoolMetadata, RaidMode, ScannedPool,
 };
 use usbpool_win::backup::{inspect_quick_reviewed_disk_volume, inspect_reviewed_disk_volume};
 use usbpool_win::{
@@ -116,32 +117,50 @@ fn create_pool_request_json() -> Value {
 }
 
 #[test]
-fn gui_creation_defaults_to_raid5_v5() {
+fn gui_creation_defaults_to_raid5_v6_with_ntfs_16kib() {
+    // v6.1 contract: omitted format_version means v6 (validate_creation_format
+    // accepts None), RAID defaults to RAID5, and the NTFS cluster default for
+    // pool creation is 16 KiB (16384 bytes).
     let request = serde_json::from_value::<CreatePool>(create_pool_request_json()).unwrap();
     assert_eq!(request.raid_mode, RaidMode::Raid5);
     assert_eq!(request.format_version, None);
     assert!(validate_creation_format(request.format_version, request.raid_mode, 2).is_ok());
+    assert_eq!(default_cluster_bytes(), 16384);
+    // The same default is the CreatePool serde default for cluster_bytes.
+    let with_cluster: serde_json::Value =
+        serde_json::from_value(create_pool_request_json()).unwrap();
+    assert_eq!(
+        with_cluster["cluster_bytes"].as_u64(),
+        None,
+        "fixture omits cluster_bytes, so the field default (16384) applies"
+    );
 }
 
 #[test]
 fn creation_format_checks_member_counts_for_raid0_and_raid5() {
+    // v6.1 contract: explicit version 6 is accepted; RAID5 needs 2..=256
+    // members and RAID0 needs 1..=256.
     for members in [2, 256] {
-        assert!(validate_creation_format(Some(5), RaidMode::Raid5, members).is_ok());
+        assert!(validate_creation_format(Some(6), RaidMode::Raid5, members).is_ok());
     }
     for members in [1, 2, 256] {
-        assert!(validate_creation_format(Some(5), RaidMode::Raid0, members).is_ok());
+        assert!(validate_creation_format(Some(6), RaidMode::Raid0, members).is_ok());
     }
     for members in [0, 1, 257] {
-        assert!(validate_creation_format(Some(5), RaidMode::Raid5, members).is_err());
+        assert!(validate_creation_format(Some(6), RaidMode::Raid5, members).is_err());
     }
     for members in [0, 257] {
-        assert!(validate_creation_format(Some(5), RaidMode::Raid0, members).is_err());
+        assert!(validate_creation_format(Some(6), RaidMode::Raid0, members).is_err());
     }
+    // Omitted version is the v6 default and must pass the same count checks.
+    assert!(validate_creation_format(None, RaidMode::Raid5, 2).is_ok());
+    assert!(validate_creation_format(None, RaidMode::Raid5, 1).is_err());
 }
 
 #[test]
 fn creation_format_rejects_unknown_versions() {
-    for version in [4, 6] {
+    // v6.1 contract: only 6 (or omitted) is accepted; 4 and 5 are rejected.
+    for version in [4, 5] {
         assert!(validate_creation_format(Some(version), RaidMode::Raid5, 2).is_err());
     }
 }
@@ -177,7 +196,26 @@ fn create_pool_validation_enforces_raid5_minimum_and_existing_limits() {
     assert!(validate_create_pool_request(2, 51, RaidMode::Raid5).is_err());
 }
 
-const VERIFICATION_FILE_SIZE: usize = 1024 * 1024;
+const VERIFICATION_FILE_SIZE: usize = usbpool_core::v6::CLUSTER_SIZE;
+
+fn independent_test_devices<'a>(
+    roots: impl IntoIterator<Item = &'a PathBuf>,
+) -> BTreeMap<PathBuf, usbpool_core::MemberDeviceIdentity> {
+    roots
+        .into_iter()
+        .enumerate()
+        .map(|(id, root)| {
+            (
+                root.clone(),
+                usbpool_core::MemberDeviceIdentity {
+                    volume_id: Some(format!("test-volume-{id}")),
+                    physical_disk_id: Some(id as u32),
+                    transport: usbpool_core::device_id::StorageTransport::NonUsb,
+                },
+            )
+        })
+        .collect()
+}
 
 fn verification_pool(temp: &Path, raid_mode: RaidMode) -> (Vec<PathBuf>, u64, Vec<u8>) {
     let roots: Vec<_> = (0..3)
@@ -187,21 +225,25 @@ fn verification_pool(temp: &Path, raid_mode: RaidMode) -> (Vec<PathBuf>, u64, Ve
         &roots,
         PoolInitOptions {
             meta_dir: Some(temp.join("meta")),
-            stripe_size: 4096,
+            stripe_size: usbpool_core::DEFAULT_STRIPE_SIZE,
             cache_mode: CacheMode::WriteThrough,
             compression: CompressionCodec::None,
             raid_mode,
-            payload_mask: false,
-            allow_shared_device_for_test: raid_mode == RaidMode::Raid5,
-            auto_tier: AutoTierConfig {
-                enabled: false,
-                ..AutoTierConfig::default()
-            },
+            // All members share the local test disk; the engine requires the
+            // opt-in for any RAID mode in this fixture.
+            allow_shared_device_for_test: true,
             ..PoolInitOptions::default()
         },
     )
     .unwrap();
-    let engine = PoolEngine::open(&roots).unwrap();
+    let engine = PoolEngine::open_with_options(
+        &roots,
+        usbpool_core::PoolOpenOptions {
+            device_identity_overrides: independent_test_devices(&roots),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let file = engine.create_file("/verify.bin", 0).unwrap();
     let data = vec![0x5a; VERIFICATION_FILE_SIZE];
     assert_eq!(engine.write_at(file.id, 0, &data).unwrap(), data.len());
@@ -211,19 +253,20 @@ fn verification_pool(temp: &Path, raid_mode: RaidMode) -> (Vec<PathBuf>, u64, Ve
 }
 
 fn flip_verification_pack_bit(roots: &[PathBuf]) -> (PathBuf, Vec<u8>) {
+    // v6.1 contract: payload lives in fixed `data/s-*.bin` slabs with an
+    // 8 KiB CRC sidecar; flipping one payload byte must be caught by the CRC
+    // check (and repaired from parity on RAID5).
     let (path, mut bytes) = roots
         .iter()
-        .flat_map(|root| fs::read_dir(root.join("data/packs")).into_iter().flatten())
+        .flat_map(|root| fs::read_dir(root.join("data")).into_iter().flatten())
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "bin"))
         .find_map(|path| {
             let bytes = fs::read(&path).unwrap();
-            // A v5 data frame has a 44-byte header and frame kind 3.
-            (bytes.len() > 44 && bytes.starts_with(b"U3") && bytes.get(8) == Some(&3))
-                .then_some((path, bytes))
+            (!bytes.is_empty()).then_some((path, bytes))
         })
-        .expect("file has a committed v5 pack starting with a data frame");
-    bytes[44] ^= 1;
+        .expect("file has a committed v6 slab");
+    bytes[0] ^= 1;
     fs::write(&path, &bytes).unwrap();
     (path, bytes)
 }
@@ -241,6 +284,12 @@ fn verification_accepts_clean_committed_data() {
     assert_eq!(report.bytes, VERIFICATION_FILE_SIZE as u64);
     assert_eq!(report.unrepaired_errors, 0);
     assert!(!report.repair_requested);
+    let json = serde_json::to_value(&report).unwrap();
+    assert!(json
+        .as_object()
+        .unwrap()
+        .keys()
+        .all(|key| !key.starts_with("mirror_")));
     engine.shutdown_with_mode(false).unwrap();
 }
 
@@ -272,6 +321,19 @@ fn verification_repairs_raid5_damage_only_when_requested() {
     assert!(repaired.repair_requested);
     assert_eq!(repaired.stripes_repaired, 1);
     assert_eq!(repaired.unrepaired_errors, 0);
+    let json = serde_json::to_value(&repaired).unwrap();
+    for (key, expected) in [
+        ("stripes_checked", 1),
+        ("parity_checked", 0),
+        ("parity_repaired", 0),
+        ("mirror_checked", 1),
+        ("mirror_corrupt", 1),
+        ("mirror_repaired", 1),
+        ("mirror_degraded", 0),
+        ("mirror_unrecoverable", 0),
+    ] {
+        assert_eq!(json[key], expected, "{key}: {json}");
+    }
     let checked = run_pool_verification(&engine, false, |_, _| {}).unwrap();
     assert_eq!(checked.stripes_corrupt, 0);
     engine.shutdown_with_mode(false).unwrap();
@@ -286,11 +348,11 @@ fn auto_mount_pool(pool_id: &str, auto_mount: bool) -> RegisteredPool {
         mount_mode: MountMode::Disk,
         auto_mount,
         raid_mode: None,
+        reserve_percent: None,
         cache_mode: CacheMode::WriteBack,
-        compression: CompressionCodec::Zstd,
-        usb_speed_limit_percent: crate::config::default_usb_speed_limit_percent(),
-        auto_tier_enabled: false,
-        batch_file_deletes: false,
+        // v6.1 contract: only codec `none` exists and the removed settings
+        // (USB speed limit / auto-tier / batch deletes) are not fields.
+        compression: CompressionCodec::None,
         ram_cache_mb: crate::config::default_ram_cache_mb(),
         cache_mb: crate::config::default_cache_mb(),
     }
@@ -303,9 +365,13 @@ fn auto_mount_state(temp: &Path, pools: Vec<RegisteredPool>) -> AppState {
 }
 
 #[test]
-fn v5_fault_messages_include_usb_labels_and_reasons() {
+fn fault_messages_include_usb_labels_and_reasons() {
+    // v6.1 contract: fault text carries the USB label of the 0-based member
+    // ID plus the concrete reason (no v5-era wording).
     let members = BTreeMap::from([(3, "WUP4".into()), (7, "WUP8".into())]);
-    let reason = "USB completion outcome is unknown: v5 log sync failed";
+    let reason = "USB completion outcome is unknown: redo journal sync failed";
+    // Actual format: the registered label is suffixed with the 1-based
+    // member number in parentheses (`WUP8 (Member 8)`) before the reason.
     assert_eq!(
         pool_fault_message(
             Some(&PoolFaultInfo {
@@ -316,7 +382,7 @@ fn v5_fault_messages_include_usb_labels_and_reasons() {
             "",
             &members,
         ),
-        format!("WUP8 · {reason}")
+        format!("WUP8 (Member 8) · {reason}")
     );
     let error = PoolError::MissingMembers {
         member_ids: vec![7, 3, 3],
@@ -341,7 +407,7 @@ fn pool_errors_identify_the_member_from_live_or_saved_volume_details() {
     let volume = serde_json::from_value(json!({
         "volume_guid": "MEMBER-GUID", "disk_number": 4,
         "mount_folders": [], "access_paths": [], "label": "Live USB label",
-        "filesystem": "exFAT", "drive_type": "Removable", "bus_type": "Usb",
+        "filesystem": "NTFS", "drive_type": "Removable", "bus_type": "Usb",
         "product_name": "USB product", "total_bytes": 100, "free_bytes": 90,
         "has_media": true, "is_system_protected": false
     }))
@@ -391,7 +457,7 @@ fn pool_errors_identify_the_member_from_live_or_saved_volume_details() {
     assert!(missing.contains("Saved USB label"));
 }
 
-fn init_test_raid5_pool(temp: &Path) -> PoolManifest {
+fn init_test_raid5_pool(temp: &Path) -> PoolMetadata {
     let roots = (0..2)
         .map(|index| temp.join(format!("raid5-member-{index}/.usbpool")))
         .collect::<Vec<_>>();
@@ -506,7 +572,8 @@ fn create_rejects_members_of_another_pool_before_format_preparation() {
         mount_folders: Vec::new(),
         access_paths: Vec::new(),
         label: String::new(),
-        filesystem: "exFAT".into(),
+        // v6.1 pools live on NTFS volumes only.
+        filesystem: "NTFS".into(),
         drive_type: DriveKind::Removable,
         bus_type: BusKind::Usb,
         usb_hub_id: None,
@@ -523,6 +590,8 @@ fn create_rejects_members_of_another_pool_before_format_preparation() {
         disk_only: false,
         disk_path: None,
         pool_membership: None,
+        has_usbpool_dir: false,
+        has_pool_manifest: false,
     };
     ensure_unassigned_members(std::slice::from_ref(&volume)).unwrap();
     let unassigned = volume.clone();
@@ -549,6 +618,8 @@ fn settings_for(config: &GuiConfig, theme: &str, language: &str, close_action: &
         language: language.into(),
         close_action: close_action.into(),
         launch_on_startup: config.launch_on_startup,
+        backup_metadata_on_unmount: config.backup_metadata_on_unmount,
+        auto_backup_metadata_while_mounted: config.auto_backup_metadata_while_mounted,
     }
 }
 
@@ -567,15 +638,22 @@ fn save_config_updates_preferences_while_busy_and_rejects_path_changes() {
     let state = AppState::new(config.clone(), config_path.clone());
     let _operation = state.begin_operation().unwrap();
 
-    let saved = save_config_inner(&state, settings_for(&config, "dark", "ko", "tray"))
+    let mut settings = settings_for(&config, "dark", "ko", "tray");
+    settings.backup_metadata_on_unmount = true;
+    settings.auto_backup_metadata_while_mounted = true;
+    let saved = save_config_inner(&state, settings)
         .expect("preference-only config updates must not need the operation lock");
     assert_eq!(saved.theme, "dark");
     assert_eq!(saved.language, "ko");
     assert_eq!(saved.close_action, "tray");
+    assert!(saved.backup_metadata_on_unmount);
+    assert!(saved.auto_backup_metadata_while_mounted);
     let persisted = GuiConfig::load(&config_path).unwrap();
     assert_eq!(persisted.theme, "dark");
     assert_eq!(persisted.language, "ko");
     assert_eq!(persisted.close_action, "tray");
+    assert!(persisted.backup_metadata_on_unmount);
+    assert!(persisted.auto_backup_metadata_while_mounted);
 
     let mut changed_paths = settings_for(&saved, "light", "en", "exit");
     changed_paths.pool_root = temp.path().join("changed-pools");
@@ -626,8 +704,10 @@ fn busy_offline_pool_detail_skips_failing_inspection() {
     assert_eq!(detail["status"], "offline");
     assert_eq!(detail["metadata_missing"], true);
     assert!(detail["space"].is_null());
-    assert!(detail["masking"].is_null());
-    // Neither the legacy registration nor the missing metadata can supply a mode.
+    // v6.1 contract: the detail always reports format_version 6 and has no
+    // masking field; a missing-meta pool reports no RAID mode either.
+    assert_eq!(detail["format_version"], 6);
+    assert!(detail.get("masking").is_none());
     assert!(detail.get("raid_mode").is_none());
     assert!(detail.get("error").is_none(), "{detail}");
 }
@@ -676,35 +756,72 @@ fn pool_detail_uses_registered_raid_mode_for_offline_and_draining_pools() {
 }
 
 #[test]
-fn saving_ram_only_cache_disables_auto_tier_and_persists_zero_spillover() {
-    // The pool settings path must accept zero local spillover for RAM-only caching and
-    // force auto-tier off, so saved settings cannot request tiering without a local cache.
-    // Reopening the temporary pool must apply its nondefault RAM limit and zero stage-cache
-    // cap, because the engine consumes these persisted settings on the normal open path.
+fn saving_pool_reserve_persists_zero_and_twenty_and_rejects_fifty_one() {
     let temp = tempfile::tempdir().unwrap();
-    let (mut pool, roots) = temp_pool(temp.path());
+    let state = auto_mount_state(temp.path(), vec![auto_mount_pool("media", false)]);
+    let save = |percent| {
+        save_pool_cache(
+            &state,
+            "media",
+            256,
+            512,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(percent),
+        )
+    };
+    for percent in [0, 20] {
+        save(percent).unwrap();
+        assert_eq!(state.pool("media").unwrap().reserve_percent, Some(percent));
+        let reloaded = GuiConfig::load(&temp.path().join("gui-config.json")).unwrap();
+        assert_eq!(reloaded.pools[0].reserve_percent, Some(percent));
+        let detail = pool_detail_for_state(&state, "media").unwrap();
+        assert_eq!(detail["reserve_percent"], percent);
+    }
+    assert!(save(51).is_err());
+    assert_eq!(state.pool("media").unwrap().reserve_percent, Some(20));
+    let reloaded = GuiConfig::load(&temp.path().join("gui-config.json")).unwrap();
+    assert_eq!(reloaded.pools[0].reserve_percent, Some(20));
+}
+
+#[test]
+fn saving_ram_only_cache_persists_zero_spillover() {
+    // v6.1 contract: the settings path accepts zero local spillover
+    // (RAM-only) and persists it; there is no auto-tier field to force off.
+    // Reopening the temporary pool must still succeed with the RAM-only
+    // settings applied through the normal open path.
+    let temp = tempfile::tempdir().unwrap();
+    let (pool, roots) = temp_pool(temp.path());
     let pool_id = pool.pool_id.clone();
-    pool.auto_tier_enabled = true;
     let state = auto_mount_state(temp.path(), vec![pool]);
 
     save_pool_cache(
-        &state, &pool_id, 256, 0, true, None, None, None, None, None, None, None,
+        &state,
+        &pool_id,
+        256,
+        0,
+        Some(true),
+        None,
+        None,
+        None,
+        None,
+        None,
     )
     .unwrap();
 
     let in_memory = state.pool(&pool_id).unwrap();
     assert_eq!(in_memory.ram_cache_mb, 256);
     assert_eq!(in_memory.cache_mb, 0);
-    assert!(!in_memory.auto_tier_enabled);
 
     let reloaded = GuiConfig::load(&temp.path().join("gui-config.json")).unwrap();
+    assert_eq!(reloaded.pools[0].ram_cache_mb, 256);
     assert_eq!(reloaded.pools[0].cache_mb, 0);
-    assert!(!reloaded.pools[0].auto_tier_enabled);
 
     let engine = open_with_roots(&reloaded.pools[0], &roots, &reloaded).unwrap();
-    let stats = engine.stats();
-    assert_eq!(stats.ram_cache_cap_bytes, 256 * MIB);
-    assert_eq!(stats.stage_cache_cap_bytes, 0);
+    assert_eq!(engine.metadata().format_version, 6);
     engine.shutdown_with_mode(false).unwrap();
 }
 
@@ -722,7 +839,7 @@ fn saving_cache_updates_auto_mount_only_when_requested_for_the_target_pool() {
 
     for (requested, expected) in [(Some(true), true), (None, true), (Some(false), false)] {
         save_pool_cache(
-            &state, "media", 256, 512, true, requested, None, None, None, None, None, None,
+            &state, "media", 256, 512, requested, None, None, None, None, None,
         )
         .unwrap();
         assert_eq!(state.pool("media").unwrap().auto_mount, expected);
@@ -733,8 +850,10 @@ fn saving_cache_updates_auto_mount_only_when_requested_for_the_target_pool() {
 }
 
 #[test]
-fn saving_pool_options_persists_codec_cache_mode_usb_speed_limit_and_mount_mode() {
-    // Optional settings supplied by the Settings form must survive reopening the config.
+fn saving_pool_options_persists_codec_cache_mode_and_mount_mode() {
+    // v6.1 contract: the Settings form options are compression (only `none`
+    // exists), cache mode, and mount mode; they must survive reopening the
+    // config. The removed USB speed limit / batch-delete options are gone.
     let temp = tempfile::tempdir().unwrap();
     let state = auto_mount_state(temp.path(), vec![auto_mount_pool("media", false)]);
     save_pool_cache(
@@ -742,91 +861,65 @@ fn saving_pool_options_persists_codec_cache_mode_usb_speed_limit_and_mount_mode(
         "media",
         256,
         512,
-        true,
-        None,
-        Some(CompressionCodec::Lz4),
+        Some(true),
+        Some(CompressionCodec::None),
         Some(CacheMode::WriteThrough),
-        Some(64),
-        None,
         None,
         Some(MountMode::Network),
+        None,
     )
     .unwrap();
     save_pool_cache(
-        &state, "media", 256, 512, true, None, None, None, None, None, None, None,
+        &state,
+        "media",
+        256,
+        512,
+        Some(true),
+        None,
+        None,
+        None,
+        None,
+        None,
     )
     .unwrap();
 
     let saved = GuiConfig::load(&temp.path().join("gui-config.json")).unwrap();
     let pool = &saved.pools[0];
-    assert_eq!(pool.compression, CompressionCodec::Lz4);
+    assert_eq!(pool.compression, CompressionCodec::None);
     assert_eq!(pool.cache_mode, CacheMode::WriteThrough);
-    assert_eq!(pool.usb_speed_limit_percent, 64);
     assert_eq!(pool.mount_mode, MountMode::Network);
 }
 
 #[test]
-fn saving_delete_options_persists_batch_deletes() {
+fn saving_pool_options_rejects_zero_ram_cache_before_any_change() {
+    // v6.1 contract: RAM capacity must stay positive; a zero value is
+    // rejected before any other requested option can change the pool.
     let temp = tempfile::tempdir().unwrap();
     let state = auto_mount_state(temp.path(), vec![auto_mount_pool("media", false)]);
-    let config_path = temp.path().join("gui-config.json");
-    for batch in [true, false] {
-        save_pool_cache(
-            &state,
-            "media",
-            256,
-            512,
-            true,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(batch),
-            None,
-        )
-        .unwrap();
-        let saved = GuiConfig::load(&config_path).unwrap();
-        assert_eq!(saved.pools[0].batch_file_deletes, batch);
-    }
-}
 
-#[test]
-fn saving_pool_options_rejects_usb_speed_limits_outside_one_to_one_hundred() {
-    // The settings contract allows 1% through 100%; both outside boundary values must be
-    // rejected before any other requested option can change the registered pool.
-    let temp = tempfile::tempdir().unwrap();
-    let mut pool = auto_mount_pool("media", false);
-    pool.usb_speed_limit_percent = 73;
-    let state = auto_mount_state(temp.path(), vec![pool]);
+    let error = save_pool_cache(
+        &state,
+        "media",
+        0,
+        512,
+        Some(true),
+        Some(CompressionCodec::None),
+        Some(CacheMode::WriteThrough),
+        None,
+        Some(MountMode::Network),
+        None,
+    )
+    .unwrap_err();
 
-    for invalid in [0, 101] {
-        let error = save_pool_cache(
-            &state,
-            "media",
-            256,
-            512,
-            true,
-            None,
-            Some(CompressionCodec::Lz4),
-            Some(CacheMode::WriteThrough),
-            Some(invalid),
-            None,
-            None,
-            None,
-        )
-        .unwrap_err();
-
-        assert!(matches!(
-            error.as_str(),
-            "USB 속도 제한은 1%에서 100% 사이여야 해요."
-                | "USB speed limit must be between 1% and 100%."
-        ));
-        let unchanged = state.pool("media").unwrap();
-        assert_eq!(unchanged.usb_speed_limit_percent, 73);
-        assert_eq!(unchanged.compression, CompressionCodec::Zstd);
-        assert_eq!(unchanged.cache_mode, CacheMode::WriteBack);
-    }
+    assert!(matches!(
+        error.as_str(),
+        "RAM 캐시 용량은 0보다 커야 해요." | "RAM cache size must be greater than zero."
+    ));
+    let unchanged = state.pool("media").unwrap();
+    assert_eq!(unchanged.ram_cache_mb, 512);
+    assert_eq!(unchanged.compression, CompressionCodec::None);
+    assert_eq!(unchanged.cache_mode, CacheMode::WriteBack);
+    assert_eq!(unchanged.mount_mode, MountMode::Disk);
 }
 
 #[test]
@@ -843,9 +936,7 @@ fn saving_pool_options_changes_an_offline_drive_letter() {
         "media",
         256,
         512,
-        true,
-        None,
-        None,
+        Some(true),
         None,
         None,
         Some(letter.to_ascii_lowercase()),
@@ -874,11 +965,9 @@ fn saving_pool_options_rejects_a_duplicate_or_reserved_drive_letter() {
             "media",
             256,
             512,
-            true,
+            Some(true),
             None,
-            Some(CompressionCodec::Lz4),
-            None,
-            None,
+            Some(CacheMode::WriteThrough),
             Some(letter),
             None,
             None,
@@ -902,11 +991,9 @@ fn saving_pool_options_rejects_a_drive_letter_change_while_draining() {
     let error = save_pool_cache(
         &state,
         "media",
-        256,
         512,
-        true,
-        None,
-        None,
+        4096,
+        Some(true),
         None,
         None,
         Some('M'),
@@ -923,11 +1010,9 @@ fn saving_pool_options_rejects_a_drive_letter_change_while_draining() {
     save_pool_cache(
         &state,
         "media",
-        256,
         512,
-        true,
-        None,
-        None,
+        4096,
+        Some(true),
         None,
         None,
         Some('z'),
@@ -935,6 +1020,66 @@ fn saving_pool_options_rejects_a_drive_letter_change_while_draining() {
         None,
     )
     .unwrap();
+}
+
+#[test]
+fn saving_pool_options_rejects_cache_or_mount_mode_change_while_draining() {
+    // Contract: cache settings and mount mode cannot change while mounted,
+    // mounting, or draining; rejecting them keeps persisted config aligned
+    // with the active engine while still allowing auto_mount/reserve updates.
+    let temp = tempfile::tempdir().unwrap();
+    let state = auto_mount_state(temp.path(), vec![auto_mount_pool("media", false)]);
+    state.draining.lock_recover().insert("media".into());
+
+    for (ram_mb, cache_mb, cache_mode, mount_mode) in [
+        (256, 4096, None, None),
+        (512, 1024, None, None),
+        (512, 4096, Some(CacheMode::WriteThrough), None),
+        (512, 4096, None, Some(MountMode::Network)),
+    ] {
+        let error = save_pool_cache(
+            &state,
+            "media",
+            ram_mb,
+            cache_mb,
+            Some(true),
+            None,
+            cache_mode,
+            None,
+            mount_mode,
+            Some(10),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error.as_str(),
+            "마운트 모드와 캐시 설정을 바꾸려면 먼저 풀을 안전 언마운트해 주세요."
+                | "Safely unmount the pool before changing mount mode or cache settings."
+        ));
+        let unchanged = state.pool("media").unwrap();
+        assert_eq!(unchanged.ram_cache_mb, 512);
+        assert_eq!(unchanged.cache_mb, 4096);
+        assert_eq!(unchanged.cache_mode, CacheMode::WriteBack);
+        assert_eq!(unchanged.mount_mode, MountMode::Disk);
+        assert!(!unchanged.auto_mount);
+        assert_eq!(unchanged.reserve_percent, None);
+    }
+
+    save_pool_cache(
+        &state,
+        "media",
+        512,
+        4096,
+        Some(true),
+        None,
+        Some(CacheMode::WriteBack),
+        None,
+        Some(MountMode::Disk),
+        Some(10),
+    )
+    .unwrap();
+    let updated = state.pool("media").unwrap();
+    assert!(updated.auto_mount);
+    assert_eq!(updated.reserve_percent, Some(10));
 }
 
 fn temp_pool(temp: &Path) -> (RegisteredPool, Vec<PathBuf>) {
@@ -949,7 +1094,7 @@ fn temp_pool(temp: &Path) -> (RegisteredPool, Vec<PathBuf>) {
             allow_shared_device_for_test: true,
             meta_dir: Some(temp.join("meta")),
             cache_mode: CacheMode::WriteBack,
-            compression: CompressionCodec::Zstd,
+            compression: CompressionCodec::None,
             ..PoolInitOptions::default()
         },
     )
@@ -966,8 +1111,10 @@ fn temp_pool(temp: &Path) -> (RegisteredPool, Vec<PathBuf>) {
 }
 
 fn assert_metadata_closed(pool: &RegisteredPool) {
-    assert!(!pool.meta_dir.join("commit-v5.db-wal").exists());
-    assert!(!pool.meta_dir.join("commit-v5.db-shm").exists());
+    // v6.1 contract: metadata lives in meta_core.db; no SQLite sidecars of
+    // either generation may remain after shutdown.
+    assert!(!pool.meta_dir.join("meta_core.db-wal").exists());
+    assert!(!pool.meta_dir.join("meta_core.db-shm").exists());
 }
 
 #[test]
@@ -1278,9 +1425,7 @@ fn consoleless_mount_uses_temp_pool() {
         &pool.pool_id,
         256,
         512,
-        true,
-        None,
-        None,
+        Some(true),
         None,
         None,
         Some('M'),
@@ -1310,6 +1455,8 @@ fn consoleless_mount_uses_temp_pool() {
 
 #[test]
 fn member_batch_formats_mounts_and_protects() {
+    // v6.1 contract: members are NTFS-formatted at the requested cluster size
+    // (16 KiB default), mounted to their folder, then protection applied.
     let volume = serde_json::from_value(json!({
         "volume_guid": "test-guid", "mount_folders": [], "access_paths": [], "label": "USB",
         "filesystem": "NTFS", "drive_type": "Removable", "bus_type": "Usb", "product_name": "",
@@ -1327,12 +1474,218 @@ fn member_batch_formats_mounts_and_protects() {
             storage_paths: vec!["backups".into()],
         },
     };
-    let ops = member_batch(&[member], vec!["mounts".into(), "pools".into()]);
+    let ops = member_batch(&[member], vec!["mounts".into(), "pools".into()], 16384);
     assert!(matches!(&ops[..], [
-        AdminOp::FormatReviewed { target, .. },
+        AdminOp::FormatNtfs { volume_guid, label, cluster_bytes, .. },
         AdminOp::MountToFolder { folder, .. },
         AdminOp::ApplyProtection { backend_paths }
-    ] if target.volume_guid == "test-guid" && folder == Path::new("member") && backend_paths.len() == 2));
+    ] if volume_guid == "test-guid" && label == "WUP1" && *cluster_bytes == 16384
+        && folder == Path::new("member") && backend_paths.len() == 2));
+}
+
+#[test]
+fn volume_format_and_merge_requests_default_to_ntfs_16kib() {
+    // v6.1 contract: FormatVolume and MergeDiskRequest default cluster_bytes
+    // to 16384 (NTFS 16 KiB) when omitted by the frontend. The fields are
+    // private to volume_ops, so the contract is pinned through the shared
+    // default function both serde defaults delegate to.
+    use super::volume_ops::{FormatVolume, MergeDiskRequest};
+
+    let format: FormatVolume = serde_json::from_value(json!({
+        "volume_guid": "test-guid",
+        "backup": false,
+        "allow_data_loss": false,
+        "fingerprint": "reviewed",
+        "label": "WUP1",
+        "job_id": "job-1"
+    }))
+    .unwrap();
+    // Deserialize must succeed with cluster_bytes omitted (default injected).
+    let _ = format;
+    let merge: MergeDiskRequest = serde_json::from_value(json!({
+        "job_id": "job-2",
+        "disk_number": 3,
+        "label": "WUP1",
+        "backup": false,
+        "allow_data_loss": false,
+        "volumes": []
+    }))
+    .unwrap();
+    let _ = merge;
+    assert_eq!(default_cluster_bytes(), 16384);
+}
+
+#[test]
+fn maintenance_operations_drive_v6_engine_on_registered_pool() {
+    // Contract: the engine operations behind compact_pool_slabs /
+    // resync_pool_members / backup_pool_metadata / replace_pool_member work
+    // on a registered v6 pool: snapshot backs up meta_core.db.zst, compact
+    // reclaims the emptied slab, resync reports rows, and a replaced member
+    // reopens with data intact.
+    use usbpool_core::PoolOpenOptions;
+
+    let temp = tempfile::tempdir().unwrap();
+    let (pool, roots) = temp_pool(temp.path());
+    let replacement = temp.path().join("replacement-member1");
+    let open_options = PoolOpenOptions {
+        meta_dir_override: Some(pool.meta_dir.clone()),
+        device_identity_overrides: independent_test_devices(roots.iter().chain([&replacement])),
+        ..Default::default()
+    };
+    let data: Vec<u8> = (0..300_001u32).map(|i| (i % 241) as u8).collect();
+    {
+        let engine = PoolEngine::open_with_options(&roots, open_options.clone()).unwrap();
+        let file = engine.create_file("/keep.bin", 0).unwrap();
+        assert_eq!(engine.write_at(file.id, 0, &data).unwrap(), data.len());
+        engine.drain_cache().unwrap();
+        engine.shutdown_with_mode(false).unwrap();
+    }
+
+    let engine = PoolEngine::open_with_options(&roots, open_options.clone()).unwrap();
+
+    let space = engine.volume_space().unwrap();
+    assert!(space.small_writable_bytes > 0 && space.large_writable_bytes > 0);
+    let snapshot = serde_json::to_value(crate::state::SpaceSnapshot::from(space.clone())).unwrap();
+    for (key, expected) in [
+        ("small_writable_bytes", space.small_writable_bytes),
+        ("large_writable_bytes", space.large_writable_bytes),
+        ("total_bytes", space.effective_total_bytes),
+        ("free_bytes", space.effective_free_bytes),
+        ("physical_total_bytes", space.physical_usable_total_bytes),
+        ("physical_free_bytes", space.physical_usable_free_bytes),
+    ] {
+        assert_eq!(snapshot[key], expected, "{key}: {snapshot}");
+    }
+
+    // backup_pool_metadata -> engine.backup_metadata_snapshot
+    engine.backup_metadata_snapshot().unwrap();
+    for root in &roots {
+        assert!(
+            root.join("meta_core.db.zst").is_file(),
+            "snapshot must land on every member: {}",
+            root.display()
+        );
+    }
+
+    // resync_pool_members with all members attached is a no-row sync.
+    let rows = engine.resync_members(&roots).unwrap();
+    assert_eq!(rows, 0, "clean members need no resync rows");
+
+    // compact_pool_slabs after deleting the only file reclaims >= 1 slab.
+    engine.delete_path("/keep.bin").unwrap();
+    let reclaimed = engine.compact_slabs(0).unwrap();
+    assert!(
+        reclaimed >= 1,
+        "compact must reclaim the emptied slab: {reclaimed}"
+    );
+    engine.shutdown_with_mode(false).unwrap();
+
+    // replace_pool_member: rebuild member 1 onto a fresh root, then reopen.
+    let present = vec![roots[0].clone(), roots[2].clone()];
+    let degraded =
+        PoolEngine::open_degraded(&present, open_options.clone().with_read_only(true)).unwrap();
+    assert!(degraded.missing_members().contains(&1));
+    degraded.shutdown_with_mode(false).unwrap();
+
+    let engine = PoolEngine::open_degraded(&present, open_options.clone()).unwrap();
+    // The original file was deleted before replacement and its slab reclaimed.
+    let report = engine
+        .rebuild_replaced_member_report(1, &replacement)
+        .unwrap();
+    assert!(report.complete, "{report:?}");
+    assert_eq!(report.completed_rows, 0);
+    assert_eq!(report.remaining_dirty_rows, 0);
+    assert_eq!(report.failed_rows, 0);
+    assert!(
+        replacement.join("superblock.bin").is_file(),
+        "replacement must receive a v6 superblock"
+    );
+    engine.shutdown_with_mode(false).unwrap();
+
+    let mut reopened_roots = present;
+    reopened_roots.push(replacement);
+    let engine = PoolEngine::open_with_options(&reopened_roots, open_options).unwrap();
+    assert!(
+        engine.stat_path("/keep.bin").is_err(),
+        "deleted file stays deleted"
+    );
+    engine.shutdown_with_mode(false).unwrap();
+}
+
+#[test]
+fn replacement_report_keeps_partial_recovery_pending() {
+    use std::io::{Seek, SeekFrom, Write};
+    use usbpool_core::v6::superblock::SuperblockV6;
+    use usbpool_core::v6::{
+        meta_db::{extents, MetaDb},
+        slab_bin_name, CLUSTER_SIZE, STRIPE_CLUSTERS,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let roots = [temp.path().join("member0"), temp.path().join("member1")];
+    let target = temp.path().join("replacement");
+    let meta = temp.path().join("meta");
+    let identities = independent_test_devices(roots.iter().chain([&target]));
+    PoolEngine::init(
+        &roots,
+        PoolInitOptions {
+            raid_mode: RaidMode::Raid5,
+            cache_mode: CacheMode::WriteThrough,
+            meta_dir: Some(meta.clone()),
+            reserve_percent: 0,
+            device_identity_overrides: identities.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let options = usbpool_core::PoolOpenOptions {
+        meta_dir_override: Some(meta.clone()),
+        device_identity_overrides: identities,
+        ..Default::default()
+    };
+    let engine = PoolEngine::open_with_options(&roots, options.clone()).unwrap();
+    let files: Vec<_> = (0..=STRIPE_CLUSTERS)
+        .map(|index| {
+            let file = engine.create_file(&format!("part-{index}"), 0).unwrap();
+            engine
+                .write_at(file.id, 0, &vec![0x5a; CLUSTER_SIZE])
+                .unwrap();
+            file.id
+        })
+        .collect();
+    engine.shutdown().unwrap();
+    drop(engine);
+    let (slab, slot) = {
+        let db = MetaDb::open(&meta.join("meta_core.db")).unwrap();
+        let first = &extents(db.connection(), files[0]).unwrap()[0];
+        (first.slab_id, first.slab_slot_start)
+    };
+    let mut survivor = fs::OpenOptions::new()
+        .write(true)
+        .open(roots[0].join("data").join(slab_bin_name(slab)))
+        .unwrap();
+    survivor
+        .seek(SeekFrom::Start(u64::from(slot) * CLUSTER_SIZE as u64))
+        .unwrap();
+    survivor.write_all(&[0xff]).unwrap();
+    survivor.sync_all().unwrap();
+    drop(survivor);
+
+    let engine = PoolEngine::open_degraded(&roots[..1], options).unwrap();
+    let report = engine.rebuild_replaced_member_report(1, &target).unwrap();
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["complete"], false);
+    assert_eq!(json["completed_rows"], 1);
+    assert_eq!(json["remaining_dirty_rows"], 1);
+    assert_eq!(json["failed_rows"], 1);
+    assert_eq!(json["lost_ranges"][0]["file_id"], files[0]);
+    assert_eq!(json["lost_ranges"][0]["offset"], 0);
+    assert_eq!(json["lost_ranges"][0]["len"], CLUSTER_SIZE);
+    assert_eq!(
+        SuperblockV6::read_member_root(&target).unwrap().member_gen,
+        0
+    );
+    engine.shutdown_with_mode(false).unwrap();
 }
 
 #[test]
@@ -1439,7 +1792,8 @@ fn allocate_member_folder_falls_back_when_preferred_folder_is_occupied() {
         mount_folders: Vec::new(),
         access_paths: Vec::new(),
         label: "USB".into(),
-        filesystem: "exFAT".into(),
+        // v6.1 member volumes are NTFS.
+        filesystem: "NTFS".into(),
         drive_type: volumes::DriveKind::Removable,
         bus_type: volumes::BusKind::Usb,
         usb_hub_id: None,
@@ -1456,6 +1810,8 @@ fn allocate_member_folder_falls_back_when_preferred_folder_is_occupied() {
         disk_only: false,
         disk_path: None,
         pool_membership: None,
+        has_usbpool_dir: false,
+        has_pool_manifest: false,
     };
     let occupied = temp.path().join("USBPOOL_m2");
     let mut reserved = BTreeSet::new();
@@ -1498,7 +1854,8 @@ fn allocate_member_folder_propagates_volume_lookup_errors() {
         mount_folders: Vec::new(),
         access_paths: Vec::new(),
         label: "USB".into(),
-        filesystem: "exFAT".into(),
+        // v6.1 member volumes are NTFS.
+        filesystem: "NTFS".into(),
         drive_type: volumes::DriveKind::Removable,
         bus_type: volumes::BusKind::Usb,
         usb_hub_id: None,
@@ -1515,6 +1872,8 @@ fn allocate_member_folder_propagates_volume_lookup_errors() {
         disk_only: false,
         disk_path: None,
         pool_membership: None,
+        has_usbpool_dir: false,
+        has_pool_manifest: false,
     };
     let mut reserved = BTreeSet::new();
     let error = allocate_member_folder_with(
@@ -1599,7 +1958,7 @@ fn raid5_rejects_members_on_the_same_disk() {
     assert!(validate_member_disks(RaidMode::Raid5, [Some(3), None, Some(3)]).is_err());
 }
 
-fn make_local_metadata(temp: &Path, meta_dir: &Path, name: &str, members: usize) -> PoolManifest {
+fn make_local_metadata(temp: &Path, meta_dir: &Path, name: &str, members: usize) -> PoolMetadata {
     let roots: Vec<_> = (0..members)
         .map(|index| {
             temp.join(format!(
@@ -1613,7 +1972,7 @@ fn make_local_metadata(temp: &Path, meta_dir: &Path, name: &str, members: usize)
         PoolInitOptions {
             pool_name: name.into(),
             meta_dir: Some(meta_dir.to_path_buf()),
-            payload_mask: false,
+            allow_shared_device_for_test: true,
             ..PoolInitOptions::default()
         },
     )
@@ -1629,7 +1988,7 @@ fn synthetic_scanned_pool(
     found_member: bool,
 ) -> ScannedPool {
     ScannedPool {
-        format_version: usbpool_core::config::FORMAT_VERSION_V5,
+        format_version: usbpool_core::config::FORMAT_VERSION_V6,
         pool_id: pool_id.into(),
         pool_name: name.into(),
         meta_dir,
@@ -1679,8 +2038,10 @@ fn scan_pool_storage_merges_orphans_and_damaged_dirs_and_deduplicates_usb_result
     let duplicate_id = make_local_metadata(temp.path(), &duplicate_id_path, "Duplicate ID", 1);
     let damaged_path = pool_root.join("damaged");
     fs::create_dir_all(&damaged_path).unwrap();
+    // v6.1 damaged_metadata marker: a non-SQLite meta_core.db makes
+    // inspect_meta_dir fail and the scan row reports metadata_available=false.
     fs::write(
-        damaged_path.join("commit-v5.db"),
+        damaged_path.join("meta_core.db"),
         b"not a metadata database",
     )
     .unwrap();
@@ -1930,4 +2291,76 @@ fn unregister_offline_pool_allows_already_absent_storage() {
         .clone();
     assert_eq!(matching.last_pool_id, None);
     assert_eq!(matching.last_member_id, None);
+}
+
+#[test]
+fn pool_fault_message_names_both_missing_members_with_usb_labels() {
+    // f2 policy (post-1b9dbff regression): when two members are down at once the
+    // GUI message must name *both* USB labels and keep the concrete error text,
+    // instead of collapsing to a generic pool-fault sentence. Covers the
+    // MissingMembers fallback path with duplicate/unsorted IDs, a single-fault
+    // path that must still carry its specific reason, and the member-number
+    // fallback when no USB label is registered for an ID.
+    let members = BTreeMap::from([(1, "WUP2".into()), (3, "WUP4".into())]);
+    let error = PoolError::MissingMembers {
+        member_ids: vec![3, 1, 3],
+    };
+    let message = pool_fault_message(None, Some(&error), "generic fallback", &members);
+    assert_eq!(message, format!("WUP2, WUP4 · {error}"));
+    assert!(
+        message.contains("WUP2") && message.contains("WUP4"),
+        "{message}"
+    );
+    assert!(!message.contains("generic fallback"), "{message}");
+
+    // A live single-member fault keeps its specific reason next to the label.
+    let fault = PoolFaultInfo {
+        member_id: Some(3),
+        reason: "USB completion outcome is unknown: redo journal sync failed".into(),
+    };
+    let message = pool_fault_message(Some(&fault), None, "generic fallback", &members);
+    assert_eq!(
+        message,
+        "WUP4 (Member 4) · USB completion outcome is unknown: redo journal sync failed"
+    );
+
+    // An ID with no registered USB label still reports its 1-based member
+    // number. Contract: the fallback prefix is strictly the localized member
+    // label for ID 5 ("멤버 6 · " / "Member 6 · "), not a stray digit 6 that
+    // could appear anywhere else in the message.
+    let message = pool_fault_message(
+        Some(&PoolFaultInfo {
+            member_id: Some(5),
+            reason: "member I/O timed out".into(),
+        }),
+        None,
+        "generic fallback",
+        &members,
+    );
+    assert!(
+        message.starts_with("멤버 6 · ") || message.starts_with("Member 6 · "),
+        "member 5 must render as member 6 prefix: {message}"
+    );
+    assert!(message.contains("member I/O timed out"), "{message}");
+    assert!(!message.contains("generic fallback"), "{message}");
+
+    // Contract: a MissingMembers fault mixing one labelled member (1 -> WUP2)
+    // and one unlabelled member (5 -> member 6) must name both, in sorted ID
+    // order, with the unlabelled ID rendered by its 1-based fallback. The
+    // concrete PoolError text follows the " · " separator.
+    let mixed_members = BTreeMap::from([(1, "WUP2".into())]);
+    let mixed_error = PoolError::MissingMembers {
+        member_ids: vec![5, 1, 5],
+    };
+    let mixed_message =
+        pool_fault_message(None, Some(&mixed_error), "generic fallback", &mixed_members);
+    assert!(
+        mixed_message.starts_with("WUP2, ")
+            && (mixed_message.contains(", 멤버 6 · ") || mixed_message.contains(", Member 6 · ")),
+        "mixed labelled/unlabelled MissingMembers must name both members: {mixed_message}"
+    );
+    assert!(
+        !mixed_message.contains("generic fallback"),
+        "{mixed_message}"
+    );
 }

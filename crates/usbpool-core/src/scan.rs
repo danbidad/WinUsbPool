@@ -1,16 +1,16 @@
-//! Discover pool manifests and reconcile them with registered SSD membership.
+//! Discover pool superblocks and reconcile them with registered SSD membership.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::common::durable_fs::default_meta_dir;
 use crate::common::durable_fs::{
     absolute_directory_path, canonicalize, disk_space, prospective_canonical_path,
 };
-use crate::common::manifest::validate_manifest_set;
-use crate::common::manifest::{read_manifest, MANIFEST_NAME};
+use crate::v6::SUPERBLOCK_FILE;
 use crate::{PoolError, Result};
+use crate::{SuperblockV6, FORMAT_VERSION_V6};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScannedMember {
@@ -118,9 +118,7 @@ fn scan_candidates_with_diagnostics(
     }
     for dir in extra_dirs {
         let source = ScanCandidateSource::ExplicitDir;
-        let direct = scan.scan_at(dir, source, None, &query_disk_space);
-        let nested = scan.scan_at(&dir.join(".usbpool"), source, None, &query_disk_space);
-        if !direct && !nested {
+        if !scan.scan_at(dir, source, None, &query_disk_space) {
             scan.diagnostics.push(ScanDiagnostic {
                 path: dir.clone(),
                 source,
@@ -128,7 +126,7 @@ fn scan_candidates_with_diagnostics(
                 kind: ScanFailureKind::MissingManifest,
                 pool_id: None,
                 member_id: None,
-                detail: format!("{MANIFEST_NAME} was not found in this directory or .usbpool"),
+                detail: format!("{SUPERBLOCK_FILE} was not found in this directory or .usbpool"),
             });
         }
     }
@@ -137,7 +135,7 @@ fn scan_candidates_with_diagnostics(
 
 struct DiscoveredPool {
     pool: ScannedPool,
-    manifest: crate::PoolManifest,
+    block: SuperblockV6,
     incompatible: bool,
     member_roots: BTreeMap<u32, PathBuf>,
 }
@@ -150,7 +148,7 @@ struct PoolScan {
 }
 
 impl PoolScan {
-    /// Returns false only if the candidate manifest was not found.
+    /// Returns false only if the candidate superblock was not found.
     fn scan_at(
         &mut self,
         path: &Path,
@@ -183,31 +181,35 @@ impl PoolScan {
             member_id: None,
             detail,
         };
-        let file = match File::open(path.join(MANIFEST_NAME)) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        let (block, member_root) = match SuperblockV6::read_member_location(path) {
+            Ok(found) => found,
+            Err(PoolError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(false)
+            }
             Err(error) => {
-                return Err(failure(
-                    ScanFailureStage::ManifestOpen,
-                    ScanFailureKind::IoError,
-                    error.to_string(),
-                ));
+                let (stage, kind) = superblock_failure(&error);
+                return Err(failure(stage, kind, error.to_string()));
             }
         };
-        let manifest = read_manifest(file).map_err(|error| {
-            let (stage, kind) = manifest_failure(&error);
-            failure(stage, kind, error.to_string())
-        })?;
+        let pool_id = block.pool_id_string();
         let member_failure = |stage, kind, detail| ScanDiagnostic {
-            pool_id: Some(manifest.pool_id.clone()),
-            member_id: Some(manifest.member_id),
+            pool_id: Some(pool_id.clone()),
+            member_id: Some(block.member_id),
             ..failure(stage, kind, detail)
         };
-        validate_manifest_set(std::slice::from_ref(&manifest), true).map_err(|error| {
-            let (stage, kind) = manifest_failure(&error);
-            member_failure(stage, kind, error.to_string())
-        })?;
-        let root = canonicalize(path).map_err(|error| {
+        let minimum = if block.raid_mode == crate::RaidMode::Raid5 {
+            2
+        } else {
+            1
+        };
+        if !(minimum..=256).contains(&block.member_count) || block.member_id >= block.member_count {
+            return Err(member_failure(
+                ScanFailureStage::ManifestValidate,
+                ScanFailureKind::InvalidManifest,
+                "invalid superblock member ID or count".into(),
+            ));
+        }
+        let root = canonicalize(&member_root).map_err(|error| {
             member_failure(
                 ScanFailureStage::Canonicalize,
                 ScanFailureKind::CanonicalizeFailed,
@@ -226,32 +228,32 @@ impl PoolScan {
         })?;
         let discovered = self
             .pools
-            .entry(manifest.pool_id.clone())
+            .entry(pool_id.clone())
             .or_insert_with(|| DiscoveredPool {
                 pool: ScannedPool {
-                    format_version: manifest.format_version,
-                    pool_id: manifest.pool_id.clone(),
-                    pool_name: manifest.pool_name.clone(),
-                    meta_dir: manifest.meta_dir.clone(),
+                    format_version: FORMAT_VERSION_V6,
+                    pool_id: pool_id.clone(),
+                    pool_name: block.pool_name.clone(),
+                    meta_dir: block
+                        .meta_dir()
+                        .unwrap_or_else(|| default_meta_dir(&pool_id)),
                     found_members: Vec::new(),
                     expected_member_ids: None,
                     missing_member_ids: Vec::new(),
                 },
-                manifest: manifest.clone(),
+                block: block.clone(),
                 incompatible: false,
                 member_roots: BTreeMap::new(),
             });
-        let mut expected = discovered.manifest.clone();
-        expected.member_id = manifest.member_id;
-        if manifest != expected {
+        if !block.same_membership(&discovered.block) {
             discovered.incompatible = true;
             self.diagnostics.push(member_failure(
                 ScanFailureStage::ManifestValidate,
                 ScanFailureKind::InvalidManifest,
-                "inconsistent pool manifests".into(),
+                "inconsistent pool superblocks".into(),
             ));
         }
-        if let Some(first_root) = discovered.member_roots.get(&manifest.member_id) {
+        if let Some(first_root) = discovered.member_roots.get(&block.member_id) {
             self.diagnostics.push(member_failure(
                 ScanFailureStage::DuplicateMemberId,
                 ScanFailureKind::DuplicateMemberId,
@@ -260,11 +262,11 @@ impl PoolScan {
         } else {
             discovered
                 .member_roots
-                .insert(manifest.member_id, root.clone());
+                .insert(block.member_id, root.clone());
         }
         // Keep both roots so resolution still detects ambiguous member IDs.
         discovered.pool.found_members.push(ScannedMember {
-            member_id: manifest.member_id,
+            member_id: block.member_id,
             root,
             volume_name,
             total_bytes,
@@ -281,13 +283,13 @@ impl PoolScan {
             }
             let DiscoveredPool {
                 mut pool,
-                manifest,
+                block,
                 member_roots,
                 ..
             } = discovered;
             pool.found_members
                 .sort_by(|a, b| (a.member_id, &a.root).cmp(&(b.member_id, &b.root)));
-            let ids = manifest.member_ids;
+            let ids = block.member_ids();
             pool.missing_member_ids = ids
                 .iter()
                 .copied()
@@ -306,7 +308,7 @@ impl PoolScan {
     }
 }
 
-fn manifest_failure(error: &PoolError) -> (ScanFailureStage, ScanFailureKind) {
+fn superblock_failure(error: &PoolError) -> (ScanFailureStage, ScanFailureKind) {
     use ScanFailureKind::{CorruptJson, InvalidManifest, IoError, UnsupportedVersion};
     use ScanFailureStage::{ManifestOpen, ManifestParse, ManifestValidate};
 
@@ -327,7 +329,11 @@ pub fn resolve_pool_members(
     if !explicit_disks.is_empty() {
         return Ok(explicit_disks.to_vec());
     }
-    let id = crate::v5::local_pool_id(meta_dir)?;
+    let id = match crate::inspect_meta_dir(meta_dir) {
+        Ok(meta) => Some(meta.pool_id),
+        Err(PoolError::NotFound) => None,
+        Err(error) => return Err(error),
+    };
     let expected_path = prospective_canonical_path(&absolute_directory_path(meta_dir)?)?;
     if let Some(pool) = scan_pools(extra_scan_dirs)?.into_iter().find(|pool| {
         id.as_ref().map_or_else(
@@ -421,7 +427,6 @@ fn volume_candidates() -> Vec<(PathBuf, Option<String>)> {
             let root = if first.is_empty() { guid } else { first };
             let root_path = PathBuf::from(OsString::from_wide(root));
             let vol_name = Some(String::from_utf16_lossy(guid));
-            candidates.push((root_path.join(".usbpool"), vol_name.clone()));
             candidates.push((root_path, vol_name));
         }
         // The search handle and buffer remain valid until the end of this loop.
@@ -470,17 +475,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn system_volumes_skip_absent_manifests_but_report_io_errors() {
+    fn system_volumes_skip_absent_superblocks_but_report_io_errors() {
         let temp = tempfile::tempdir().unwrap();
         let empty = temp.path().join("empty");
         let unreadable = temp.path().join("unreadable");
         std::fs::create_dir(&empty).unwrap();
-        std::fs::create_dir_all(unreadable.join(MANIFEST_NAME)).unwrap();
+        std::fs::create_dir_all(unreadable.join(SUPERBLOCK_FILE)).unwrap();
 
         let report = scan_candidates_with_diagnostics(
             vec![(empty, None), (unreadable.clone(), None)],
             &[],
-            |_| panic!("space queried without a valid manifest"),
+            |_| panic!("space queried without a valid superblock"),
         );
         let [diagnostic] = report.diagnostics.as_slice() else {
             panic!(

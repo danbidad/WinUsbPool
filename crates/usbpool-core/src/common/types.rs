@@ -1,20 +1,25 @@
 use crate::PoolOpenOptions;
-use std::{io, path::PathBuf};
+use std::io;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ShutdownOptions {
     pub drain: bool,
+    pub backup_snapshot: bool,
 }
 
 impl Default for ShutdownOptions {
     fn default() -> Self {
-        Self { drain: true }
+        Self {
+            drain: true,
+            backup_snapshot: false,
+        }
     }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ShutdownReport {
-    pub v5_pending_stripes: Option<u64>,
+    pub pending_stage_bytes: u64,
+    pub snapshot_backed_up: bool,
     pub local_synced: bool,
 }
 
@@ -42,8 +47,6 @@ impl From<PoolOpenOptions> for PoolOpenAccess {
 
 #[derive(Debug, Default, Clone, Eq, PartialEq, serde::Serialize)]
 pub struct ScrubReport {
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub v5: Option<crate::v5::VerificationReport>,
     pub stripes_checked: u64,
     pub stripes_corrupt: u64,
     pub stripes_repaired: u64,
@@ -51,8 +54,38 @@ pub struct ScrubReport {
     pub parity_corrupt: u64,
     pub parity_repaired: u64,
     pub parity_degraded: u64,
+    pub mirror_checked: u64,
+    pub mirror_corrupt: u64,
+    pub mirror_repaired: u64,
+    pub mirror_degraded: u64,
+    pub mirror_unrecoverable: u64,
     pub errors: Vec<String>,
     pub cancelled: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
+pub struct ResyncReport {
+    pub completed_rows: u64,
+    pub remaining_dirty_rows: u64,
+    pub failed_rows: u64,
+    pub lost_ranges: Vec<LostRange>,
+    pub faults: Vec<String>,
+    pub complete: bool,
+}
+
+impl ResyncReport {
+    pub(crate) fn completed_count(self) -> crate::Result<u64> {
+        if self.complete {
+            return Ok(self.completed_rows);
+        }
+        Err(crate::PoolError::PoolFaulted(format!(
+            "recovery incomplete ({} completed, {} dirty, {} failed): {}",
+            self.completed_rows,
+            self.remaining_dirty_rows,
+            self.failed_rows,
+            self.faults.join(" / ")
+        )))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
@@ -90,8 +123,6 @@ pub struct FileRecoveryReport {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
 pub struct RebuildReport {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub v5: Option<crate::v5::VerificationReport>,
     pub dry_run: bool,
     pub estimated_meta_bytes: u64,
     pub recovered_files: u64,
@@ -111,53 +142,6 @@ pub struct RebuildOptions {
     pub force: bool,
     pub dry_run: bool,
 }
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct TransferProgress {
-    pub moved_stripes: u64,
-    pub total_stripes: u64,
-    pub moved_bytes: u64,
-    pub total_bytes: u64,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum MemberTarget {
-    Id(u32),
-    Path(PathBuf),
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct RemoveSummary {
-    pub removed_member_id: u32,
-    pub moved_stripes: u64,
-    pub moved_bytes: u64,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct RebalanceSummary {
-    pub moved_stripes: u64,
-    pub moved_bytes: u64,
-    pub compacted_shards: u64,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct TransferReport {
-    pub moved_stripes: u64,
-    pub moved_bytes: u64,
-    pub removed_member_id: Option<u32>,
-    pub compacted_shards: u64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct MaintenancePreflightReport {
-    pub movable: bool,
-    pub required_bytes: u64,
-    pub available_bytes: u64,
-    pub extra_space_needed_bytes: u64,
-    pub blocking_parity_groups: usize,
-    pub missing_independent_members: usize,
-    pub reasons: Vec<String>,
-}
-
 impl RebuildReport {
     /// Serialize this report to a JSON writer.
     pub fn write_json(&self, writer: impl io::Write) -> serde_json::Result<()> {
@@ -174,4 +158,13 @@ impl Default for ScrubOptions {
     fn default() -> Self {
         Self { repair: true }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemberStatus {
+    pub member_id: u32,
+    pub connected: bool,
+    pub stale: bool,
+    pub member_gen: Option<u64>,
+    pub pool_gen: u64,
 }

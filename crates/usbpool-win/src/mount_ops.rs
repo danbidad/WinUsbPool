@@ -8,20 +8,18 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Storage::FileSystem::{
-    DeleteVolumeMountPointW, SetVolumeMountPointW, FILE_ATTRIBUTE_REPARSE_POINT,
+    DeleteVolumeMountPointW, GetDiskFreeSpaceW, SetVolumeMountPointW, FILE_ATTRIBUTE_REPARSE_POINT,
 };
 
 use crate::{
     admin::{is_elevated, ReviewedDisk, ReviewedDiskVolume},
-    backup::{
-        inspect_data_for_fingerprint, inspect_quick_reviewed_disk_volume,
-        UserDataCounts,
-    },
+    backup::{inspect_data_for_fingerprint, inspect_quick_reviewed_disk_volume, UserDataCounts},
     volumes::{
         available_drive_letters, canonical_guid, containing_volume_guid, drive_letter,
-        ensure_disk_mergeable_with_inventory, ensure_storage_paths_outside, mount_point_volume_guid,
-        verify_disk_volume_guids, verify_ntfs_mount_root, volume_for_change_with_inventory,
-        volume_guid_exists, ProtectionInventory, VolumeInfo,
+        ensure_disk_mergeable_with_inventory, ensure_storage_paths_outside,
+        mount_point_volume_guid, verify_disk_volume_guids, verify_ntfs_mount_root,
+        volume_for_change_with_inventory, volume_guid_exists, BusKind, DriveKind,
+        ProtectionInventory, VolumeInfo,
     },
     win::{
         attributes, clear_ntfs_compression, existing_ancestor, ok, path_with_slash,
@@ -333,26 +331,28 @@ fn delete_verified(path: &Path, guid: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn validate_exfat_format(label: &str, cluster_bytes: u32) -> Result<()> {
-    if label.encode_utf16().count() > 11
+pub const DEFAULT_NTFS_CLUSTER_BYTES: u32 = 16_384;
+
+pub fn validate_ntfs_format(label: &str, cluster_bytes: u32) -> Result<()> {
+    if label.encode_utf16().count() > 32
         || label
             .chars()
             .any(|ch| ch.is_control() || r#"<>:"/\|?*"#.contains(ch))
     {
         return Err(WinError::InvalidInput(
-            "exFAT label must have at most 11 UTF-16 units and no forbidden characters".into(),
+            "NTFS label must have at most 32 UTF-16 units and no forbidden characters".into(),
         ));
     }
-    if !cluster_bytes.is_power_of_two() || !(512..=32 * 1024 * 1024).contains(&cluster_bytes) {
+    if !cluster_bytes.is_power_of_two() || !(4096..=65536).contains(&cluster_bytes) {
         return Err(WinError::InvalidInput(
-            "exFAT cluster size must be a power of two between 512 bytes and 32 MiB".into(),
+            "NTFS cluster size must be a power of two between 4096 and 65536 bytes".into(),
         ));
     }
     Ok(())
 }
 
-pub fn format_volume_exfat(volume_guid: &str, label: &str, cluster_bytes: u32) -> Result<()> {
-    format_volume_exfat_checked(volume_guid, label, cluster_bytes, &[], None, None)
+pub fn format_volume_ntfs(volume_guid: &str, label: &str, cluster_bytes: u32) -> Result<()> {
+    format_volume_ntfs_checked(volume_guid, label, cluster_bytes, &[], None, None)
 }
 
 pub fn verify_volume_before_format(
@@ -396,7 +396,7 @@ fn ensure_no_pool_directory(root: &Path) -> Result<()> {
     }
 }
 
-pub(crate) fn format_volume_exfat_checked(
+pub(crate) fn format_volume_ntfs_checked(
     volume_guid: &str,
     label: &str,
     cluster_bytes: u32,
@@ -405,7 +405,7 @@ pub(crate) fn format_volume_exfat_checked(
     expected_fingerprint: Option<&str>,
 ) -> Result<()> {
     let _quiet = QuietVolumes::new()?;
-    format_volume_exfat_with_inventory(
+    format_volume_ntfs_with_inventory(
         volume_guid,
         label,
         cluster_bytes,
@@ -416,7 +416,7 @@ pub(crate) fn format_volume_exfat_checked(
     )
 }
 
-pub(crate) fn format_volume_exfat_with_inventory(
+pub(crate) fn format_volume_ntfs_with_inventory(
     volume_guid: &str,
     label: &str,
     cluster_bytes: u32,
@@ -425,7 +425,7 @@ pub(crate) fn format_volume_exfat_with_inventory(
     expected_fingerprint: Option<&str>,
     protection: &ProtectionInventory,
 ) -> Result<()> {
-    format_volume_exfat_with_inventory_progress(
+    format_volume_ntfs_with_inventory_progress(
         volume_guid,
         label,
         cluster_bytes,
@@ -437,7 +437,7 @@ pub(crate) fn format_volume_exfat_with_inventory(
     )
 }
 
-pub(crate) fn format_volume_exfat_with_inventory_progress(
+pub(crate) fn format_volume_ntfs_with_inventory_progress(
     volume_guid: &str,
     label: &str,
     cluster_bytes: u32,
@@ -449,7 +449,7 @@ pub(crate) fn format_volume_exfat_with_inventory_progress(
 ) -> Result<()> {
     let _quiet = QuietVolumes::new()?;
     let _ = crate::autoplay::ensure_cancel_autoplay_clsid_registered();
-    let volume = validate_format_exfat_with_inventory(
+    let volume = validate_format_ntfs_with_inventory(
         volume_guid,
         label,
         cluster_bytes,
@@ -458,15 +458,123 @@ pub(crate) fn format_volume_exfat_with_inventory_progress(
         expected_fingerprint,
         protection,
     )?;
+    format_validated_ntfs(&volume, label, cluster_bytes, on_progress).map(drop)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_pool_member_ntfs_with_inventory_progress(
+    volume_guid: &str,
+    expected_pool_id: &str,
+    expected_member_id: u32,
+    label: &str,
+    cluster_bytes: u32,
+    storage_paths: &[PathBuf],
+    protection: &ProtectionInventory,
+    on_progress: &mut dyn FnMut(&str),
+) -> Result<String> {
+    let _quiet = QuietVolumes::new()?;
+    let _ = crate::autoplay::ensure_cancel_autoplay_clsid_registered();
+    let volume = validate_format_pool_member_ntfs_with_inventory(
+        volume_guid,
+        expected_pool_id,
+        expected_member_id,
+        label,
+        cluster_bytes,
+        storage_paths,
+        protection,
+    )?;
+    format_validated_ntfs(&volume, label, cluster_bytes, on_progress)
+}
+
+pub(crate) fn validate_format_pool_member_ntfs_with_inventory(
+    volume_guid: &str,
+    expected_pool_id: &str,
+    expected_member_id: u32,
+    label: &str,
+    cluster_bytes: u32,
+    storage_paths: &[PathBuf],
+    protection: &ProtectionInventory,
+) -> Result<VolumeInfo> {
+    if expected_pool_id.trim().is_empty() {
+        return Err(WinError::InvalidInput("expected a pool ID".into()));
+    }
+    let volume = volume_for_change_with_inventory(volume_guid, protection)?;
+    validate_pool_member_target(
+        &volume,
+        expected_pool_id,
+        expected_member_id,
+        label,
+        cluster_bytes,
+        storage_paths,
+    )?;
+    Ok(volume)
+}
+
+fn validate_pool_member_target(
+    volume: &VolumeInfo,
+    expected_pool_id: &str,
+    expected_member_id: u32,
+    label: &str,
+    cluster_bytes: u32,
+    storage_paths: &[PathBuf],
+) -> Result<()> {
+    volume.ensure_mutable()?;
+    if volume.drive_type != DriveKind::Removable && volume.bus_type != BusKind::Usb {
+        return Err(WinError::ProtectedVolume(volume.volume_guid.clone()));
+    }
+    ensure_storage_paths_outside(std::slice::from_ref(volume), storage_paths)?;
+    validate_ntfs_format(label, cluster_bytes)?;
+    if !volume.pool_membership.as_ref().is_some_and(|member| {
+        member.pool_id == expected_pool_id && member.member_id == expected_member_id
+    }) {
+        return Err(WinError::ProtectedVolume(format!(
+            "{} is not member {} of pool {}",
+            volume.volume_guid, expected_member_id, expected_pool_id
+        )));
+    }
+    Ok(())
+}
+
+pub fn volume_cluster_bytes(volume_root: &Path) -> Option<u32> {
+    let _quiet = QuietVolumes::new().ok()?;
+    let mut sectors = 0u32;
+    let mut bytes_per_sector = 0u32;
+    let mut free_clusters = 0u32;
+    let mut total_clusters = 0u32;
+    let root = wide(path_with_slash(volume_root));
+    let result = unsafe {
+        GetDiskFreeSpaceW(
+            root.as_ptr(),
+            &mut sectors,
+            &mut bytes_per_sector,
+            &mut free_clusters,
+            &mut total_clusters,
+        )
+    };
+    if result == 0 {
+        return None;
+    }
+    sectors
+        .checked_mul(bytes_per_sector)
+        .filter(|&bytes| validate_ntfs_format("", bytes).is_ok())
+}
+
+fn format_validated_ntfs(
+    volume: &VolumeInfo,
+    label: &str,
+    cluster_bytes: u32,
+    on_progress: &mut dyn FnMut(&str),
+) -> Result<String> {
     let script = r"
         $cluster = [uint32]$env:USBPOOL_CLUSTER
         $matches = @(Get-Volume | Where-Object { $_.UniqueId -eq $env:USBPOOL_VOL_GUID })
         if ($matches.Count -ne 1) { throw 'Volume GUID must match exactly one volume' }
         $label = [string]$env:USBPOOL_VOL_LABEL
-        $matches[0] | Format-Volume -FileSystem exFAT -AllocationUnitSize $cluster -NewFileSystemLabel $label -Confirm:$false -Force | Out-Null
+        $formatted = $matches[0] | Format-Volume -FileSystem NTFS -AllocationUnitSize $cluster -NewFileSystemLabel $label -Confirm:$false -Force
+        $formatted.Path
     ";
-    on_progress("format_exfat");
-    powershell_with_timeout(
+    on_progress("format_ntfs");
+    let new_guid = powershell_with_timeout(
         script,
         &[
             ("USBPOOL_VOL_GUID", OsStr::new(&volume.volume_guid)),
@@ -475,13 +583,22 @@ pub(crate) fn format_volume_exfat_with_inventory_progress(
         ],
         Duration::from_secs(900),
     )?;
-    // exFAT does not persist FILE_ATTRIBUTE_NOT_CONTENT_INDEXED; folder mount roots and
-    // Windows Search CSM rules enforce indexing exclusion for exFAT volumes.
-    let _ = set_not_indexed(Path::new(&volume.volume_guid));
-    Ok(())
+    configure_formatted_ntfs(&new_guid)?;
+    Ok(new_guid)
 }
 
-pub(crate) fn validate_format_exfat_with_inventory(
+fn configure_formatted_ntfs(volume_guid: &str) -> Result<()> {
+    let guid = canonical_guid(volume_guid).ok_or_else(|| {
+        WinError::CommandFailed("the formatted volume did not return a volume GUID".into())
+    })?;
+    let root = Path::new(&guid);
+    let indexing = set_not_indexed(root);
+    // The newly formatted volume only needs its root's compression inheritance cleared.
+    let compression = crate::win::clear_ntfs_compression_entry(root);
+    indexing.and(compression)
+}
+
+pub(crate) fn validate_format_ntfs_with_inventory(
     volume_guid: &str,
     label: &str,
     cluster_bytes: u32,
@@ -493,7 +610,7 @@ pub(crate) fn validate_format_exfat_with_inventory(
     let volume = volume_for_change_with_inventory(volume_guid, protection)?;
     volume.ensure_formattable()?;
     ensure_storage_paths_outside(std::slice::from_ref(&volume), storage_paths)?;
-    validate_exfat_format(label, cluster_bytes)?;
+    validate_ntfs_format(label, cluster_bytes)?;
     verify_volume_before_format(
         Path::new(&volume.volume_guid),
         expected_data,
@@ -524,13 +641,13 @@ fn verify_disk_volume_before_format(root: &Path, reviewed: &ReviewedDiskVolume) 
 }
 
 #[allow(dead_code)] // Standalone counterpart to the batch helper.
-pub(crate) fn merge_disk_to_single_exfat_checked(
+pub(crate) fn merge_disk_to_single_ntfs_checked(
     target: &ReviewedDisk,
     label: &str,
     cluster_bytes: u32,
 ) -> Result<()> {
     let _quiet = QuietVolumes::new()?;
-    merge_disk_to_single_exfat_with_inventory(
+    merge_disk_to_single_ntfs_with_inventory(
         target,
         label,
         cluster_bytes,
@@ -538,13 +655,13 @@ pub(crate) fn merge_disk_to_single_exfat_checked(
     )
 }
 
-pub(crate) fn merge_disk_to_single_exfat_with_inventory(
+pub(crate) fn merge_disk_to_single_ntfs_with_inventory(
     target: &ReviewedDisk,
     label: &str,
     cluster_bytes: u32,
     protection: &ProtectionInventory,
 ) -> Result<()> {
-    merge_disk_to_single_exfat_with_inventory_progress(
+    merge_disk_to_single_ntfs_with_inventory_progress(
         target,
         label,
         cluster_bytes,
@@ -553,7 +670,7 @@ pub(crate) fn merge_disk_to_single_exfat_with_inventory(
     )
 }
 
-pub(crate) fn merge_disk_to_single_exfat_with_inventory_progress(
+pub(crate) fn merge_disk_to_single_ntfs_with_inventory_progress(
     target: &ReviewedDisk,
     label: &str,
     cluster_bytes: u32,
@@ -576,7 +693,7 @@ pub(crate) fn merge_disk_to_single_exfat_with_inventory_progress(
         .or_else(|| volumes.iter().find_map(|v| v.disk_path.as_deref()))
         .unwrap_or("");
     let new_guid = powershell_streaming_with_timeout(
-        MERGE_DISK_EXFAT_SCRIPT,
+        MERGE_DISK_NTFS_SCRIPT,
         &[
             (
                 "USBPOOL_DISK_NUMBER",
@@ -590,12 +707,7 @@ pub(crate) fn merge_disk_to_single_exfat_with_inventory_progress(
         Duration::from_secs(900),
         on_progress,
     )?;
-    let new_guid = canonical_guid(&new_guid).ok_or_else(|| {
-        WinError::CommandFailed("the formatted volume did not return a volume GUID".into())
-    })?;
-    // As with single-volume formatting, exFAT may not retain the indexing attribute.
-    let _ = set_not_indexed(Path::new(&new_guid));
-    Ok(())
+    configure_formatted_ntfs(&new_guid)
 }
 
 pub(crate) fn validate_merge_disk_with_inventory(
@@ -604,14 +716,17 @@ pub(crate) fn validate_merge_disk_with_inventory(
     cluster_bytes: u32,
     protection: &ProtectionInventory,
 ) -> Result<Vec<VolumeInfo>> {
-    validate_exfat_format(label, cluster_bytes)?;
+    validate_ntfs_format(label, cluster_bytes)?;
     if !is_elevated() {
         return Err(WinError::CommandFailed(
             "merging a disk requires administrator privileges".into(),
         ));
     }
-    let volumes =
-        ensure_disk_mergeable_with_inventory(target.disk_number, &target.storage_paths, protection)?;
+    let volumes = ensure_disk_mergeable_with_inventory(
+        target.disk_number,
+        &target.storage_paths,
+        protection,
+    )?;
     if let Some(expected_path) = target.disk_path.as_deref().filter(|p| !p.is_empty()) {
         if let Some(actual_path) = volumes.iter().find_map(|v| v.disk_path.as_deref()) {
             if !actual_path.eq_ignore_ascii_case(expected_path) {
@@ -638,7 +753,7 @@ pub(crate) fn validate_merge_disk_with_inventory(
     Ok(volumes)
 }
 
-const MERGE_DISK_EXFAT_SCRIPT: &str = r#"
+const MERGE_DISK_NTFS_SCRIPT: &str = r#"
     $WarningPreference = 'SilentlyContinue'
     $diskNum = [uint32]$env:USBPOOL_DISK_NUMBER
     Write-Output "STEP:verify_disk"
@@ -712,11 +827,64 @@ const MERGE_DISK_EXFAT_SCRIPT: &str = r#"
     if ($volume.Count -ne 1) { throw 'Could not find exactly one volume for the new partition' }
     $cluster = [uint32]$env:USBPOOL_CLUSTER
     $label = [string]$env:USBPOOL_VOL_LABEL
-    Write-Output "STEP:format_exfat"
-    $formatted = $volume[0] | Format-Volume -FileSystem exFAT -AllocationUnitSize $cluster -NewFileSystemLabel $label -Confirm:$false -Force
+    Write-Output "STEP:format_ntfs"
+    $formatted = $volume[0] | Format-Volume -FileSystem NTFS -AllocationUnitSize $cluster -NewFileSystemLabel $label -Confirm:$false -Force
     $formatted.Path
 "#;
 
 #[cfg(test)]
 #[path = "../tests/phase3b/mount_parent.rs"]
 mod mount_parent_tests;
+
+#[cfg(test)]
+mod pool_format_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pool_member_check_uses_membership_without_opening_volume_files() {
+        let mut volume: VolumeInfo = serde_json::from_value(json!({
+            "volume_guid": "nonexistent-volume", "mount_folders": [], "access_paths": [],
+            "label": "WUP1", "filesystem": "NTFS", "drive_type": "Fixed", "bus_type": "Usb",
+            "product_name": "", "total_bytes": 0, "free_bytes": 0,
+            "has_media": true, "is_system_protected": false,
+            "pool_membership": { "pool_id": "pool", "pool_name": "test", "member_id": 3, "meta_dir": "" }
+        })).unwrap();
+        let validate = |v: &VolumeInfo, pool: &str, member| {
+            validate_pool_member_target(v, pool, member, "WUP1", 4096, &[])
+        };
+        assert!(validate(&volume, "pool", 3).is_ok());
+        assert!(matches!(
+            validate(&volume, "other", 3),
+            Err(WinError::ProtectedVolume(_))
+        ));
+        assert!(matches!(
+            validate(&volume, "pool", 2),
+            Err(WinError::ProtectedVolume(_))
+        ));
+        volume.is_system_protected = true;
+        assert!(matches!(
+            validate(&volume, "pool", 3),
+            Err(WinError::ProtectedVolume(_))
+        ));
+        volume.is_system_protected = false;
+        volume.bus_type = BusKind::Nvme;
+        assert!(matches!(
+            validate(&volume, "pool", 3),
+            Err(WinError::ProtectedVolume(_))
+        ));
+        volume.drive_type = DriveKind::Removable;
+        assert!(validate(&volume, "pool", 3).is_ok());
+        volume.pool_membership = None;
+        assert!(matches!(
+            validate(&volume, "pool", 3),
+            Err(WinError::ProtectedVolume(_))
+        ));
+    }
+
+    #[test]
+    fn volume_cluster_bytes_returns_none_for_missing_path() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(volume_cluster_bytes(&temp.path().join("missing")), None);
+    }
+}

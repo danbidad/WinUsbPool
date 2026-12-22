@@ -1,177 +1,157 @@
-use std::path::{Path, PathBuf};
-
+use usbpool_core::device_id::StorageTransport;
 use usbpool_core::{
     MemberDeviceIdentity, PoolEngine, PoolError, PoolInitOptions, PoolOpenOptions, RaidMode,
 };
 
-// Contract (plan-02 §1.B.1): in v5 `pack_replication` is gone and
-// `validate_device_fault_domains` only enforces independent fault domains
-// for RaidMode::Raid5 (required_physical_devices == 2). Raid0 pools are
-// therefore not "protected": shared-volume capacity accounting and topology
-// diagnostics are verified separately below, not rejection.
-const PROTECTED_MODES: [RaidMode; 1] = [RaidMode::Raid5];
-
-fn roots(base: &Path) -> [PathBuf; 2] {
-    [base.join("member0"), base.join("member1")]
-}
-
-fn options(base: &Path, raid_mode: RaidMode) -> PoolInitOptions {
-    PoolInitOptions {
-        meta_dir: Some(base.join("metadata")),
-        stripe_size: 4096,
-        reserve_percent: 0,
-        raid_mode,
-        ..Default::default()
-    }
-}
-
-fn identity(volume: &str, disk: u32) -> MemberDeviceIdentity {
-    MemberDeviceIdentity {
-        volume_id: Some(volume.into()),
-        physical_disk_id: Some(disk),
-    }
-}
-
-#[cfg(windows)]
 #[test]
-fn raid0_counts_two_local_folders_as_one_volume() {
-    let temp = tempfile::tempdir().unwrap();
-    let roots = roots(temp.path());
-    PoolEngine::init(&roots, options(temp.path(), RaidMode::Raid0)).unwrap();
-    let pool = PoolEngine::open(&roots).unwrap();
-    let space = pool.volume_space().unwrap();
-    assert_eq!(space.members[0].total_bytes, space.members[1].total_bytes);
-    assert_eq!(space.effective_total_bytes, space.members[0].total_bytes);
-    assert_eq!(space.effective_free_bytes, space.members[0].free_bytes);
-    assert_eq!(space.physical_usable_total_bytes, space.members[0].total_bytes);
-    assert_eq!(space.physical_usable_free_bytes, space.members[0].free_bytes);
-    assert_eq!(pool.device_topology_report().shared_volume_groups, [vec![0, 1]]);
-    pool.shutdown().unwrap();
-
-    let info = PoolEngine::inspect(&roots).unwrap();
-    assert_eq!(info.effective_total_bytes, space.effective_total_bytes);
-    assert_eq!(info.device_topology.shared_volume_groups, [vec![0, 1]]);
-}
-
-#[test]
-fn protected_pools_reject_shared_or_unidentified_devices() {
-    for mode in PROTECTED_MODES {
-        for (second_identity, reason) in [
-            (identity("volume-a", 1), "shared volume groups: [[0, 1]]"),
-            (identity("volume-b", 1), "shared physical disk groups: [[0, 1]]"),
-            (MemberDeviceIdentity::default(), "unidentifiable members: [1]"),
+fn raid5_requires_independent_devices_at_creation_and_reports_existing_members() {
+    for (volume, disk, usb, independent) in [
+        (Some("A"), Some(2), Some("usb-b"), false),
+        (Some("b"), Some(1), Some("usb-b"), false),
+        (Some("b"), Some(2), Some("USB-A"), false),
+        (Some("b"), Some(2), None, false),
+        (Some("b"), Some(2), Some("usb-b"), true),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let roots = [temp.path().join("member-0"), temp.path().join("member-1")];
+        let identities = [
             (
-                MemberDeviceIdentity {
-                    volume_id: None,
-                    physical_disk_id: Some(2),
-                },
-                "unidentifiable members: [1]",
+                roots[0].clone(),
+                identity(Some("a"), Some(1), Some("usb-a")),
             ),
-        ] {
-            let temp = tempfile::tempdir().unwrap();
-            let roots = roots(temp.path());
-            let mut opts = options(temp.path(), mode);
-            opts.device_identity_overrides = [
-                (roots[0].clone(), identity("volume-a", 1)),
-                (roots[1].clone(), second_identity),
-            ]
-            .into();
-            let error = PoolEngine::init(&roots, opts).unwrap_err();
-            assert!(
-                matches!(error, PoolError::InvalidConfig(ref message)
-                    if message.contains(reason) && message.contains("--allow-shared-device-for-test")),
-                "{error}"
-            );
+            (roots[1].clone(), identity(volume, disk, usb)),
+        ]
+        .into();
+        let opts = PoolInitOptions {
+            meta_dir: Some(temp.path().join("meta")),
+            raid_mode: RaidMode::Raid5,
+            device_identity_overrides: identities,
+            ..Default::default()
+        };
+        if !independent {
+            assert!(matches!(
+                PoolEngine::init(&roots, opts.clone()),
+                Err(PoolError::InvalidConfig(_))
+            ));
             assert!(roots.iter().all(|root| !root.exists()));
-            assert!(!temp.path().join("metadata").exists());
         }
-    }
-}
-
-#[test]
-fn protected_pools_accept_and_count_two_independent_devices() {
-    for mode in PROTECTED_MODES {
-        let temp = tempfile::tempdir().unwrap();
-        let roots = roots(temp.path());
-        let mut opts = options(temp.path(), mode);
-        opts.device_identity_overrides = [
-            (roots[0].clone(), identity("volume-a", 1)),
-            (roots[1].clone(), identity("volume-b", 2)),
-        ]
-        .into();
         let open_opts = PoolOpenOptions {
             device_identity_overrides: opts.device_identity_overrides.clone(),
             ..Default::default()
         };
-        PoolEngine::init(&roots, opts).unwrap();
-        let pool = PoolEngine::open_with_options(&roots, open_opts).unwrap();
-        let report = pool.device_topology_report();
-        assert!(report.protection_fault_domain_satisfied);
-        assert_eq!(report.independent_physical_devices, 2);
-        assert!(report.shared_volume_groups.is_empty());
-        assert!(report.shared_physical_disk_groups.is_empty());
-
-        let space = pool.volume_space().unwrap();
-        let total: u64 = space.members.iter().map(|member| member.total_bytes).sum();
-        let free: u64 = space.members.iter().map(|member| member.free_bytes).sum();
-        assert_eq!(space.physical_usable_total_bytes, total);
-        assert_eq!(space.physical_usable_free_bytes, free);
-        // Contract: PROTECTED_MODES is Raid5-only (plan-02 §1.B.1), so the
-        // effective capacity is the RAID5 logical capacity, bounded by the
-        // smallest member. Raid0 effective-total accounting is covered by
-        // raid0_counts_two_local_folders_as_one_volume above.
-        assert!(space.effective_total_bytes > 0);
-        assert!(space.effective_total_bytes <= space.members[0].total_bytes);
-        pool.shutdown().unwrap();
-    }
-}
-
-#[test]
-fn test_bypass_preserves_shared_device_diagnostics() {
-    for mode in PROTECTED_MODES {
-        let temp = tempfile::tempdir().unwrap();
-        let roots = roots(temp.path());
-        let mut opts = options(temp.path(), mode);
-        opts.allow_shared_device_for_test = true;
-        opts.device_identity_overrides = [
-            (roots[0].clone(), identity("volume-a", 1)),
-            (roots[1].clone(), identity("volume-a", 1)),
-        ]
-        .into();
-        let open_opts = PoolOpenOptions {
-            device_identity_overrides: opts.device_identity_overrides.clone(),
-            ..Default::default()
-        };
-        PoolEngine::init(&roots, opts).unwrap();
-        let pool = PoolEngine::open_with_options(&roots, open_opts).unwrap();
-        let report = pool.device_topology_report();
-        assert!(!report.protection_fault_domain_satisfied);
-        assert_eq!(report.independent_physical_devices, 1);
-        assert_eq!(report.shared_volume_groups, [vec![0, 1]]);
-        assert_eq!(report.shared_physical_disk_groups, [vec![0, 1]]);
-        let space = pool.volume_space().unwrap();
-        assert_eq!(space.physical_usable_total_bytes, space.members[0].total_bytes);
-        pool.shutdown().unwrap();
-    }
-}
-
-#[test]
-fn protected_add_requires_its_own_test_bypass() {
-    let temp = tempfile::tempdir().unwrap();
-    let roots = roots(temp.path());
-    let mut opts = options(temp.path(), RaidMode::Raid5);
-    opts.allow_shared_device_for_test = true;
-    let manifest = PoolEngine::init(&roots, opts).unwrap();
-    let new_root = temp.path().join("member2");
-
-    let error = PoolEngine::add_member(&manifest.meta_dir, &roots, &new_root, false).unwrap_err();
-    assert!(
-        matches!(error, PoolError::InvalidConfig(ref message)
-            if message.contains("--allow-shared-device-for-test")),
-        "{error}"
-    );
-    assert!(!new_root.exists());
-    let id = PoolEngine::add_member_with_options(&manifest.meta_dir, &roots, &new_root, false, true)
+        PoolEngine::init(
+            &roots,
+            PoolInitOptions {
+                allow_shared_device_for_test: !independent,
+                ..opts
+            },
+        )
         .unwrap();
-    assert_eq!(id, 2);
+        let pool = PoolEngine::open_with_options(&roots, open_opts).unwrap();
+        let topology = pool.device_topology_report();
+        assert_eq!(topology.protection_fault_domain_satisfied, independent);
+        if volume == Some("A") {
+            assert_eq!(topology.shared_volume_groups, [vec![0, 1]]);
+        }
+        if disk == Some(1) {
+            assert_eq!(topology.shared_physical_disk_groups, [vec![0, 1]]);
+        }
+        if usb == Some("USB-A") {
+            assert_eq!(topology.shared_usb_device_groups, [vec![0, 1]]);
+            assert_eq!(topology.independent_physical_devices, 1);
+        }
+        if usb.is_none() {
+            assert_eq!(topology.unidentifiable_members, [1]);
+        }
+        let first = &topology.members[0].identity;
+        let second = &topology.members[1].identity;
+        assert_eq!(first.is_independent_of(second), independent);
+        assert_eq!(first.shares_usb_hub(second), usb.is_some());
+        pool.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn resync_and_replacement_use_open_session_identities() {
+    let temp = tempfile::tempdir().unwrap();
+    let roots = [temp.path().join("member-0"), temp.path().join("member-1")];
+    let shared = temp.path().join("shared-lun");
+    let unknown = temp.path().join("unknown");
+    let independent = temp.path().join("independent");
+    let first = identity(Some("a"), Some(1), Some("usb-a"));
+    let second = identity(Some("b"), Some(2), Some("usb-b"));
+    PoolEngine::init(
+        &roots,
+        PoolInitOptions {
+            meta_dir: Some(temp.path().join("meta")),
+            raid_mode: RaidMode::Raid5,
+            device_identity_overrides: [
+                (roots[0].clone(), first.clone()),
+                (roots[1].clone(), second.clone()),
+            ]
+            .into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let pool = PoolEngine::open_degraded(
+        &roots[1..],
+        PoolOpenOptions {
+            device_identity_overrides: [
+                (roots[1].clone(), second.clone()),
+                (roots[0].clone(), identity(Some("a"), Some(1), None)),
+            ]
+            .into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(pool.device_topology_report().members[0].member_idx, 1);
+    pool.resync_members(&roots).unwrap();
+    assert_eq!(pool.device_topology_report().unidentifiable_members, [0]);
+    pool.shutdown().unwrap();
+    drop(pool);
+
+    let pool = PoolEngine::open_degraded(
+        &roots[..1],
+        PoolOpenOptions {
+            device_identity_overrides: [
+                (roots[0].clone(), first),
+                (shared.clone(), identity(Some("c"), Some(3), Some("usb-a"))),
+                (unknown.clone(), identity(Some("d"), Some(4), None)),
+                (
+                    independent.clone(),
+                    identity(Some("e"), Some(5), Some("usb-e")),
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for rejected in [&shared, &unknown] {
+        assert!(matches!(
+            pool.rebuild_replaced_member(1, rejected),
+            Err(PoolError::InvalidConfig(_))
+        ));
+        assert!(!rejected.exists());
+    }
+    pool.rebuild_replaced_member(1, &independent).unwrap();
+    assert!(
+        pool.device_topology_report()
+            .protection_fault_domain_satisfied
+    );
+    pool.shutdown().unwrap();
+}
+
+fn identity(volume: Option<&str>, disk: Option<u32>, usb: Option<&str>) -> MemberDeviceIdentity {
+    MemberDeviceIdentity {
+        volume_id: volume.map(str::to_owned),
+        physical_disk_id: disk,
+        transport: usb.map_or(StorageTransport::Unknown, |id| StorageTransport::Usb {
+            device_id: id.into(),
+            hub_id: "hub".into(),
+        }),
+    }
 }

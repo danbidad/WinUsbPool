@@ -36,6 +36,10 @@ pub struct Settings {
     pub(super) language: String,
     pub(super) close_action: String,
     pub(super) launch_on_startup: bool,
+    #[serde(default)]
+    pub(super) backup_metadata_on_unmount: bool,
+    #[serde(default)]
+    pub(super) auto_backup_metadata_while_mounted: bool,
 }
 
 fn directory(path: &Path) -> Result<PathBuf> {
@@ -72,6 +76,19 @@ pub async fn save_config(app: AppHandle, settings: Settings) -> Result<GuiConfig
         let state = app.state::<AppState>();
         let previous_language = state.config().language;
         let saved = save_config_inner(&state, settings)?;
+        let engines: Vec<_> = state
+            .mounts
+            .lock_recover()
+            .values()
+            .map(|mount| Arc::clone(&mount.engine))
+            .collect();
+        for engine in engines {
+            if let Err(error) =
+                engine.set_auto_backup_snapshot(saved.auto_backup_metadata_while_mounted)
+            {
+                log(&app, Level::Warn, error.to_string());
+            }
+        }
         let language = resolved_language(&saved.language);
         let language_changed =
             saved.language != previous_language || current_language() != language;
@@ -251,7 +268,11 @@ fn update_hub_config(
     };
     let config = state.update_config_if_changed(update)?;
     for engine in engines {
-        usbpool_app::open::apply_hub_topology(&engine, &config.hub_settings(), &inventory);
+        fallible(usbpool_app::open::apply_hub_topology(
+            &engine,
+            &config.hub_settings(),
+            &inventory,
+        ))?;
     }
     Ok(config)
 }
@@ -281,6 +302,8 @@ pub(super) fn save_config_inner(state: &AppState, settings: Settings) -> Result<
             config.theme = settings.theme;
             config.language = settings.language;
             config.close_action = settings.close_action;
+            config.backup_metadata_on_unmount = settings.backup_metadata_on_unmount;
+            config.auto_backup_metadata_while_mounted = settings.auto_backup_metadata_while_mounted;
         });
     }
 
@@ -307,6 +330,8 @@ pub(super) fn save_config_inner(state: &AppState, settings: Settings) -> Result<
         config.theme = settings.theme;
         config.language = settings.language;
         config.close_action = settings.close_action;
+        config.backup_metadata_on_unmount = settings.backup_metadata_on_unmount;
+        config.auto_backup_metadata_while_mounted = settings.auto_backup_metadata_while_mounted;
         config.launch_on_startup = settings.launch_on_startup;
     });
     if startup_changed && saved.is_err() {

@@ -1,3 +1,13 @@
+#![cfg(windows)]
+
+//! Rebuild exit-code contract for v6.1: `--dry-run` leaves the local
+//! metadata and member state byte-identical and reports a complete
+//! recovery; a rebuild that cannot recover data exits 1 unless
+//! `--allow-partial` is given (then 0), and reports the lost ranges by file.
+//! Supersedes the previous v5 suite per plan T4.2: media damage is injected
+//! into v6 slab files (`data/s-*.bin`) and removed members are simply
+//! omitted from `--disks`.
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
@@ -9,7 +19,7 @@ use usbpool_core::{
     CacheMode, CompressionCodec, PoolEngine, PoolInitOptions, PoolOpenOptions, RaidMode,
 };
 
-const STRIPE_SIZE: usize = 4096;
+const STRIPE_SIZE: usize = 256 * 1024;
 
 struct TestDir(PathBuf);
 
@@ -79,7 +89,11 @@ fn create_pool(fixture: &TestDir) -> (Vec<PathBuf>, PathBuf) {
     let id = pool.create_file("payload.bin", 0).unwrap().id;
     let payload = vec![0x51; STRIPE_SIZE];
     assert_eq!(pool.write_at(id, 0, &payload).unwrap(), payload.len());
-    pool.shutdown().unwrap();
+    pool.shutdown_with_options(usbpool_core::ShutdownOptions {
+        drain: true,
+        backup_snapshot: true,
+    })
+    .unwrap();
     (members, meta)
 }
 
@@ -110,14 +124,26 @@ fn stdout(output: &Output) -> String {
 }
 
 #[test]
-fn rebuild_dry_run_leaves_v5_metadata_and_members_unchanged() {
+fn rebuild_dry_run_leaves_v6_metadata_and_members_unchanged() {
+    // Contract: --dry-run writes nothing (every durable file keeps its exact
+    // bytes) and reports full recovery; a real rebuild into a fresh meta dir
+    // then reads back the identical payload.
     let fixture = TestDir::new();
     let (members, meta) = create_pool(&fixture);
     let before = durable_files(&fixture.0);
     let preview = fixture.run_rebuild(&members, &meta, &["--dry-run"]);
     assert!(preview.status.success(), "{preview:?}");
     assert!(stdout(&preview).contains("Dry run: true"));
-    assert!(stdout(&preview).contains("v5 recovery: Complete"));
+    assert!(
+        stdout(&preview).contains("Lost bytes: 0"),
+        "{}",
+        stdout(&preview)
+    );
+    assert!(
+        stdout(&preview).contains("Recovered files: 1"),
+        "{}",
+        stdout(&preview)
+    );
     let after = durable_files(&fixture.0);
     assert_eq!(
         before.keys().collect::<Vec<_>>(),
@@ -149,28 +175,85 @@ fn rebuild_dry_run_leaves_v5_metadata_and_members_unchanged() {
 }
 
 #[test]
-fn rebuild_requires_opt_in_for_v5_data_loss_and_reports_lost_ranges() {
+fn rebuild_without_usb_snapshot_fails_with_exit_1() {
+    // Contract (v6.1 restore_snapshot): rebuild needs a USB metadata
+    // snapshot (meta_core.db.zst with meta_snapshot_gen > 0). When the only
+    // member's snapshot is destroyed, rebuild fails with exit 1 and names
+    // the missing snapshot; slab damage alone is not rebuild's concern.
+    // (`--allow-partial` only converts a *partial recovery report* into
+    // success; it cannot turn this hard failure into success.)
     let fixture = TestDir::new();
     let (members, _) = create_pool(&fixture);
-    for entry in fs::read_dir(members[0].join("data/packs")).unwrap() {
-        fs::remove_file(entry.unwrap().path()).unwrap();
-    }
+    let snapshot = members[0].join("meta_core.db.zst");
+    assert!(snapshot.is_file(), "shutdown must publish a USB snapshot");
+    fs::remove_file(&snapshot).unwrap();
 
-    for (flags, code) in [(&[][..], 1), (&["--allow-partial"][..], 0)] {
-        let target = fixture.0.join(format!("rebuilt-{code}"));
+    for flags in [&[][..], &["--allow-partial"][..]] {
+        let target = fixture.0.join("rebuilt-nosnap");
         let output = fixture.run_rebuild(&members, &target, flags);
-        assert_eq!(output.status.code(), Some(code), "{output:?}");
-        let text = stdout(&output);
-        assert!(text.contains("v5 recovery: Incomplete"), "{text}");
-        assert!(text.contains("Partial files: 1"), "{text}");
-        assert!(
-            text.contains(&format!("Lost bytes: {STRIPE_SIZE}")),
-            "{text}"
+        assert_eq!(output.status.code(), Some(1), "flags={flags:?}: {output:?}");
+        let text = format!(
+            "{}{}",
+            stdout(&output),
+            String::from_utf8_lossy(&output.stderr)
         );
-        assert!(text.contains("payload.bin"), "{text}");
+        // Actual failure shape: the member I/O error names the member by its
+        // 1-based label + ID, the missing snapshot path, and the OS error.
         assert!(
-            text.contains(&format!("0..{STRIPE_SIZE} missing")),
-            "{text}"
+            text.contains("Member 1 (ID 0") && text.contains("meta_core.db.zst"),
+            "flags={flags:?} must name the member and the missing snapshot: {text}"
+        );
+        assert!(
+            text.contains("os error 2"),
+            "flags={flags:?} must carry the underlying OS error: {text}"
         );
     }
+}
+
+#[test]
+fn rebuild_succeeds_when_only_payload_slab_is_missing() {
+    // Contract: deleting only the *payload* slab leaves the snapshot intact,
+    // so the metadata rebuild succeeds (exit 0, Lost bytes: 0) — payload
+    // integrity is scrub's domain, not rebuild's. This pins that split so a
+    // future change cannot silently conflate the two.
+    let fixture = TestDir::new();
+    let (members, _) = create_pool(&fixture);
+    let data_dir = members[0].join("data");
+    let mut removed = 0;
+    for entry in fs::read_dir(&data_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "bin") {
+            fs::remove_file(path).unwrap();
+            removed += 1;
+        }
+    }
+    assert!(
+        removed >= 1,
+        "fixture must have created a v6 slab to delete"
+    );
+
+    let target = fixture.0.join("rebuilt-noslab");
+    let output = fixture.run_rebuild(&members, &target, &[]);
+    assert!(output.status.success(), "{output:?}");
+    let text = stdout(&output);
+    assert!(text.contains("Recovered files: 1"), "{text}");
+    assert!(text.contains("Lost bytes: 0"), "{text}");
+    assert!(text.contains("Partial files: 0"), "{text}");
+}
+
+#[test]
+fn rebuild_json_reports_recovery_without_v5_shape() {
+    // Contract: --json emits the v6.1 RebuildReport shape (lost_bytes,
+    // partial_files, recovered_files) with no legacy v5 wrapper key.
+    let fixture = TestDir::new();
+    let (members, _) = create_pool(&fixture);
+    let rebuilt = fixture.0.join("rebuilt-json");
+    let output = fixture.run_rebuild(&members, &rebuilt, &["--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let text = stdout(&output);
+    let report: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+    assert_eq!(report["lost_bytes"], 0, "{text}");
+    assert_eq!(report["partial_files"], 0, "{text}");
+    assert_eq!(report["recovered_files"], 1, "{text}");
+    assert!(report.get("v5").is_none(), "legacy wrapper.removed: {text}");
 }

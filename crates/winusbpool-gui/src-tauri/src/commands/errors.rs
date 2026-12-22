@@ -59,7 +59,7 @@ pub(super) fn pool_member_labels(
             .as_ref()
             .filter(|m| m.pool_id == pool.pool_id)
         {
-            // Duplicate manifests do not establish which connected device belongs to this ID.
+            // Duplicate superblocks do not establish which connected device belongs to this ID.
             live.entry(member.member_id)
                 .and_modify(|entry| *entry = None)
                 .or_insert(Some(volume));

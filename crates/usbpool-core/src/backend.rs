@@ -2,15 +2,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::{
-    FileEntry, FileTier, NodeKind, PoolEngine, PoolManifest, Result, ShutdownOptions,
-    ShutdownReport, SpaceReservationGuard, VolumeSpace,
+    FileEntry, NodeKind, PoolEngine, PoolMetadata, Result, ShutdownOptions, ShutdownReport,
+    SpaceReservationGuard, VolumeSpace,
 };
 
 /// Storage operations used by the filesystem adapter.
 pub trait FsBackend: Send + Sync {
-    fn manifest(&self) -> &PoolManifest;
+    fn metadata(&self) -> &PoolMetadata;
     fn is_read_only(&self) -> bool;
-    fn is_writeback_cached(&self) -> bool;
     fn stat_path(&self, path: &str) -> Result<FileEntry>;
     fn stat_path_opened(&self, path: &str) -> Result<FileEntry>;
     fn stat_security_path(&self, path: &str) -> Result<(NodeKind, u32)>;
@@ -21,6 +20,7 @@ pub trait FsBackend: Send + Sync {
     fn create_file_opened(&self, path: &str, attrs: u32) -> Result<FileEntry>;
     fn create_dir(&self, path: &str, attrs: u32) -> Result<FileEntry>;
     fn read_at(&self, file_id: u64, offset: u64, buf: &mut [u8]) -> Result<usize>;
+    /// A successful write has secured space for newly accepted clusters.
     fn write_at_info(
         &self,
         file_id: u64,
@@ -47,6 +47,7 @@ pub trait FsBackend: Send + Sync {
     fn flush_file(&self, file_id: u64) -> Result<()>;
     fn flush_all(&self) -> Result<()>;
     fn volume_space_snapshot(&self, refresh: Duration) -> Result<VolumeSpace>;
+    /// Reserve an extension at the file EOF, or an anonymous claim without a file.
     fn try_reserve_space(
         &self,
         file: Option<u64>,
@@ -61,16 +62,12 @@ pub trait FsBackend: Send + Sync {
 }
 
 impl FsBackend for PoolEngine {
-    fn manifest(&self) -> &PoolManifest {
-        PoolEngine::manifest(self)
+    fn metadata(&self) -> &PoolMetadata {
+        PoolEngine::metadata(self)
     }
 
     fn is_read_only(&self) -> bool {
         PoolEngine::is_read_only(self)
-    }
-
-    fn is_writeback_cached(&self) -> bool {
-        PoolEngine::is_writeback_cached(self)
     }
 
     fn stat_path(&self, path: &str) -> Result<FileEntry> {
@@ -209,10 +206,6 @@ impl FileEntry {
             modified_ns: 0,
             accessed_ns: 0,
             attributes,
-            tier: FileTier::Normal,
-            last_write_ns: 0,
-            random_writes: 0,
-            incompressible: false,
         }
     }
 }

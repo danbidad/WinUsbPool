@@ -35,6 +35,8 @@ fn volume(guid: &str) -> VolumeInfo {
         disk_only: false,
         disk_path: None,
         pool_membership: None,
+        has_usbpool_dir: false,
+        has_pool_manifest: false,
     }
 }
 
@@ -58,6 +60,37 @@ fn inventory_for(guid: &str) -> ProtectionInventory {
         protected_disk_numbers: HashSet::new(),
         disks: Vec::new(),
     }
+}
+
+#[test]
+fn ntfs_format_still_requires_an_unprotected_nonmember_usb_volume() {
+    let mut target = volume(DATA_GUID);
+    target.bus_type = BusKind::Usb;
+    assert!(target.ensure_formattable().is_ok());
+
+    let mut protected = target.clone();
+    protected.is_system_protected = true;
+    let mut fixed = target.clone();
+    fixed.drive_type = DriveKind::Fixed;
+    fixed.bus_type = BusKind::Sata;
+    let mut member = target;
+    member.pool_membership = Some(VolumePoolMembership {
+        pool_id: "pool-a".into(),
+        pool_name: "Pool A".into(),
+        member_id: 1,
+        meta_dir: PathBuf::from("metadata"),
+    });
+
+    for volume in [protected, fixed] {
+        assert!(matches!(
+            volume.ensure_formattable(),
+            Err(WinError::ProtectedVolume(_))
+        ));
+    }
+    assert!(matches!(
+        member.ensure_formattable(),
+        Err(WinError::InvalidInput(reason)) if reason.contains("remove this volume from its usbpool")
+    ));
 }
 
 #[test]

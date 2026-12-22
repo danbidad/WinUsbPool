@@ -1,7 +1,6 @@
 import { badge, button, effectiveDefenderExcluded, empty, field, header, html, ntfsCompressionBadge, panel, protectionCoverage, toggle } from '../components';
 import { languageOptions, t, themeOptions } from '../i18n';
-import { isExfat } from './catalog';
-import type { Config, PoolDetail, Protection, RegisteredPool, Volume } from '../types';
+import type { Config, PoolDetail, Protection } from '../types';
 
 function mark(value: boolean | null | undefined): string {
   return value == null ? badge(t('확인 불가', 'Unknown')) : value
@@ -17,23 +16,14 @@ function check(label: string, status: string): string {
   return `<div class="check"><span>${label}</span>${status}</div>`;
 }
 
-export function protectionView(protection: Protection | undefined, detail: PoolDetail | undefined, preview: boolean,
-  pool: RegisteredPool | undefined, volumes: Volume[] = []): string {
+export function protectionView(protection: Protection | undefined, detail: PoolDetail | undefined, preview: boolean): string {
   const paths = protection?.backend_paths ?? [];
   const searchInactive = protection?.search_enabled === false;
   const defenderInactive = protection?.defender_realtime_enabled === false;
   const products = protection?.antivirus_products.filter(p => !p.is_defender);
   const members = detail?.space?.members ?? [];
-  const poolVolumes = pool ? volumes.filter(v => v.pool_membership?.pool_id === pool.pool_id) : [];
-  const checkableMembers = members.filter(m => {
-    const volume = poolVolumes.find(v => v.pool_membership?.member_id === m.member_id);
-    return !volume || !isExfat(volume);
-  });
-  const showMemberAttributes = members.length
-    ? checkableMembers.length > 0
-    : !(poolVolumes.length > 0 && poolVolumes.every(isExfat));
-  const attributes = checkableMembers.length
-    ? checkableMembers.every(m => m.hidden === true && m.not_content_indexed === true)
+  const attributes = members.length
+    ? members.every(m => m.hidden === true && m.not_content_indexed === true)
     : null;
   const diagnostics = [
     protection?.antivirus_error,
@@ -47,7 +37,6 @@ export function protectionView(protection: Protection | undefined, detail: PoolD
     </div>
     <div class="split">
       ${panel(t('안티바이러스 및 보호', 'Antivirus and protection'), `
-        ${check('ChaCha8', mark(detail?.masking))}
         ${check(t('Defender 경로 제외', 'Defender path exclusions'), defenderInactive
           ? badge(t('실시간 꺼짐', 'Off')) : exclusionMark(protectionCoverage(protection, 'defender_excluded')))}
         ${check(t('서드파티 AV', 'Third-party antivirus'), protection?.third_party_antivirus_active == null
@@ -59,7 +48,7 @@ export function protectionView(protection: Protection | undefined, detail: PoolD
           ? badge(t('서비스 꺼짐', 'Off')) : exclusionMark(protectionCoverage(protection, 'search_excluded')))}
         ${check(t('백엔드 파일 속성', 'Storage file attributes'), mark(protectionCoverage(protection, 'not_content_indexed')))}
         ${check(t('NTFS 압축 해제', 'NTFS compression disabled'), ntfsCompressionBadge(protectionCoverage(protection, 'ntfs_uncompressed')))}
-        ${showMemberAttributes ? check(t('멤버 저장소 속성', 'Member storage attributes'), mark(attributes)) : ''}
+        ${members.length ? check(t('멤버 저장소 속성', 'Member storage attributes'), mark(attributes)) : ''}
       `)}
     </div>
     ${panel(t('제외 경로', 'Exclusion paths'), paths.length ? `<div class="stack">${paths.map(p => `<div class="exclusion">
@@ -89,6 +78,10 @@ export function settingsView(cfg: Config, preview: boolean): string {
         ${panel(t('시작 및 창 동작', 'Startup and window behavior'), `
           ${toggle(t('Windows 시작 시 트레이에서 실행', 'Start in the tray with Windows'), 'launch_on_startup', cfg.launch_on_startup)}
           ${field(t('창 닫기 동작', 'When closing the window'), `<select name="close_action">${closeOptions}</select>`)}`)}
+        ${panel(t('메타데이터 백업', 'Metadata backup'), `
+          ${toggle(t('안전 언마운트 시 USB에 메타 DB 백업', 'Back up metadata DB to USB on safe unmount'), 'backup_metadata_on_unmount', cfg.backup_metadata_on_unmount)}
+          ${toggle(t('마운트 중 유휴 시 USB에 메타 DB 자동 백업', 'Auto-back up metadata DB to USB while idle'), 'auto_backup_metadata_while_mounted', cfg.auto_backup_metadata_while_mounted)}
+          <p class="small muted field-hint">${t('자동 백업은 변경 사항이 있고 마지막 백업 후 15분이 지났을 때 유휴 상태에서 실행됩니다.', 'Runs when idle if changes exist and 15 minutes have passed since the last backup.')}</p>`)}
         ${panel(t('표시', 'Display'), `
           ${field(t('테마', 'Theme'), `<select name="theme" id="settingsTheme">${themeOptions(cfg.theme)}</select>`)}
           ${field(t('표시 언어', 'Display language'), `<select name="language" id="settingsLanguage">${languageOptions(cfg.language)}</select>`)}`)}

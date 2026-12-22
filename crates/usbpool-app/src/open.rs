@@ -2,8 +2,7 @@ use std::{path::PathBuf, time::Instant};
 
 use usbpool_core::{PoolEngine, PoolOpenOptions, UNPOWERED_HUB_MAX_CONCURRENT_WRITES};
 use usbpool_win::volumes::{
-    inspect_member_usb_topology_with_overrides, list_volumes, usb3_member_roots_with_volumes,
-    MemberUsbTopology, VolumeInfo,
+    inspect_member_usb_topology_with_overrides, list_volumes, MemberUsbTopology, VolumeInfo,
 };
 
 use crate::{
@@ -13,7 +12,6 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OpenPoolTimings {
-    pub usb3_ms: u128,
     pub open_ms: u128,
 }
 
@@ -22,23 +20,16 @@ pub fn cache_mb_to_bytes(mb: u64) -> Result<u64> {
         .ok_or_else(|| AppError::Message("The cache size is too large.".into()))
 }
 
-pub fn open_options_for_registered_pool(
-    pool: &RegisteredPool,
-    usb3_member_roots: Vec<PathBuf>,
-) -> Result<PoolOpenOptions> {
+pub fn open_options_for_registered_pool(pool: &RegisteredPool) -> Result<PoolOpenOptions> {
     Ok(PoolOpenOptions {
         meta_dir_override: Some(pool.meta_dir.clone()),
         compression_override: Some(pool.compression),
         cache_mode_override: Some(pool.cache_mode),
-        batch_file_deletes: pool.batch_file_deletes,
+        reserve_percent_override: pool.reserve_percent,
         ram_cache_bytes_override: (pool.ram_cache_mb > 0)
             .then(|| cache_mb_to_bytes(pool.ram_cache_mb))
             .transpose()?,
         max_cache_bytes_override: Some(cache_mb_to_bytes(pool.cache_mb)?),
-        auto_tier_enabled_override: Some(pool.auto_tier_enabled),
-        usb_speed_limit_percent_override: Some(pool.usb_speed_limit_percent),
-        destage_limit_mbps_override: Some(0),
-        usb3_member_roots: usb3_member_roots.into_iter().collect(),
         ..PoolOpenOptions::default()
     })
 }
@@ -47,39 +38,49 @@ pub fn apply_hub_topology_with_inspector(
     engine: &PoolEngine,
     hub_settings: &HubSettings,
     inspect: impl FnOnce(&[(u32, PathBuf)]) -> MemberUsbTopology,
-) {
+) -> usbpool_core::Result<()> {
     let topology = inspect(&engine.member_roots_with_ids());
     let (member_hubs, hub_limits) = topology.unpowered_hub_write_limits_with_overrides(
         &hub_settings.hub_external_power,
         &hub_settings.hub_write_limits,
         UNPOWERED_HUB_MAX_CONCURRENT_WRITES,
     );
-    engine.set_member_hub_groups(topology.member_hub_groups);
-    engine.set_hub_write_limits(member_hubs, hub_limits);
+    engine.set_member_hub_groups(
+        member_hubs
+            .into_iter()
+            .map(|(member, hub)| (member, format!("hub-{hub}")))
+            .collect(),
+    )?;
+    engine.set_hub_write_limits(
+        hub_limits
+            .into_iter()
+            .map(|(hub, limit)| (format!("hub-{hub}"), limit))
+            .collect(),
+    )
 }
 
-pub fn apply_hub_topology(engine: &PoolEngine, hub_settings: &HubSettings, volumes: &[VolumeInfo]) {
+pub fn apply_hub_topology(
+    engine: &PoolEngine,
+    hub_settings: &HubSettings,
+    volumes: &[VolumeInfo],
+) -> usbpool_core::Result<()> {
     apply_hub_topology_with_inspector(engine, hub_settings, |members| {
         inspect_member_usb_topology_with_overrides(
             members,
             volumes,
             &hub_settings.volume_hub_overrides,
         )
-    });
+    })
 }
 
 pub fn open_pool_with_volumes(
     disks: &[PathBuf],
-    mut options: PoolOpenOptions,
+    options: PoolOpenOptions,
     degraded: bool,
     read_only: bool,
     hub_settings: &HubSettings,
     volumes: &[VolumeInfo],
 ) -> usbpool_core::Result<(PoolEngine, OpenPoolTimings)> {
-    let started = Instant::now();
-    options.usb3_member_roots = usb3_member_roots_with_volumes(disks, volumes);
-    let usb3_ms = started.elapsed().as_millis();
-
     let started = Instant::now();
     let access = options.with_read_only(read_only);
     let engine = if degraded {
@@ -87,9 +88,9 @@ pub fn open_pool_with_volumes(
     } else {
         PoolEngine::open_with_options(disks, access)?
     };
-    apply_hub_topology(&engine, hub_settings, volumes);
+    apply_hub_topology(&engine, hub_settings, volumes)?;
     let open_ms = started.elapsed().as_millis();
-    Ok((engine, OpenPoolTimings { usb3_ms, open_ms }))
+    Ok((engine, OpenPoolTimings { open_ms }))
 }
 
 pub fn open_pool(
@@ -112,7 +113,7 @@ mod tests {
 
     #[test]
     fn applies_injected_topology_and_hub_write_limits_to_opened_members() {
-        const STRIPE: usize = 64 * 1024;
+        const STRIPE: usize = 262_144;
         let temp = tempfile::tempdir().unwrap();
         let roots = [temp.path().join("member-0"), temp.path().join("member-1")];
         PoolEngine::init(
@@ -153,7 +154,8 @@ mod tests {
                 (BTreeMap::from([(0, 1), (1, 1)]), BTreeMap::from([(1, 3)]))
             );
             topology
-        });
+        })
+        .unwrap();
         let file = engine.create_file("placement.bin", 0).unwrap();
         let data = vec![0x57; 2 * STRIPE];
         engine.write_at(file.id, 0, &data).unwrap();

@@ -189,7 +189,12 @@ pub fn inspect_protection(backend_paths: &[PathBuf]) -> Result<ProtectionStatus>
             defender_excluded: defender
                 .as_ref()
                 .filter(|_| defender_exclusions_readable)
-                .map(|report| report.exclusions.iter().any(|item| path_covered(item, &path))),
+                .map(|report| {
+                    report
+                        .exclusions
+                        .iter()
+                        .any(|item| path_covered(item, &path))
+                }),
             search_excluded,
             ntfs_compressed: is_ntfs_compressed(&path).ok(),
             path,
@@ -426,7 +431,10 @@ mod compression_serde_tests {
             compression_error: Some("could not clear compression".into()),
         };
         let report_json = serde_json::to_value(&report).unwrap();
-        assert_eq!(report_json["compression_error"], "could not clear compression");
+        assert_eq!(
+            report_json["compression_error"],
+            "could not clear compression"
+        );
 
         let legacy_backend: BackendProtectionStatus = serde_json::from_value(serde_json::json!({
             "path": r"C:\usbpool\member",

@@ -4,13 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-use usbpool_core::v5::RecoveryStatus;
 use usbpool_core::{CacheMode, CompressionCodec, PoolEngine, PoolInitOptions, RaidMode};
 use usbpool_win::volumes::{
     member_hub_groups_from_volumes, BusKind, DriveKind, MemberUsbTopology, UsbLinkSpeed, VolumeInfo,
 };
 
-const STRIPE: usize = 64 * 1024;
+const STRIPE: usize = usbpool_core::DEFAULT_STRIPE_SIZE;
 const DIRECT_GUID: &str = r"\\?\Volume{00000000-0000-0000-0000-000000000005}\";
 
 fn volume(guid: &str, access: &Path, hub: Option<&str>) -> VolumeInfo {
@@ -43,6 +42,8 @@ fn volume(guid: &str, access: &Path, hub: Option<&str>) -> VolumeInfo {
         disk_only: false,
         disk_path: None,
         pool_membership: None,
+        has_usbpool_dir: false,
+        has_pool_manifest: false,
     }
 }
 
@@ -90,9 +91,9 @@ fn matches_sparse_ids_by_guid_and_deepest_mount_point_with_safe_fallbacks() {
 }
 
 #[test]
-fn v5_pool_placement_and_scrub_with_discovered_usb_hubs() {
+fn v6_pool_placement_and_scrub_with_discovered_usb_hubs() {
     let temp = tempfile::tempdir().unwrap();
-    let roots: Vec<_> = (0..3)
+    let roots: Vec<_> = (0..4)
         .map(|id| temp.path().join(format!("member-{id}")))
         .collect();
     PoolEngine::init(
@@ -109,15 +110,16 @@ fn v5_pool_placement_and_scrub_with_discovered_usb_hubs() {
         },
     )
     .unwrap();
-    let members: Vec<_> = (0..3).zip(roots.iter().cloned()).collect();
+    let members: Vec<_> = (0..4).zip(roots.iter().cloned()).collect();
     let volumes = [
         volume("volume-0", &roots[0], Some("shared")),
         volume("volume-1", &roots[1], Some("shared")),
         volume("volume-2", &roots[2], Some("other")),
+        volume("volume-3", &roots[3], Some("shared")),
     ];
     let topology = MemberUsbTopology::from_volumes(&members, &volumes, |_| None);
     let pool = PoolEngine::open(&roots).unwrap();
-    assert_eq!(pool.member_ids().collect::<Vec<_>>(), [0, 1, 2]);
+    assert_eq!(pool.member_ids().collect::<Vec<_>>(), [0, 1, 2, 3]);
     let (member_hubs, hub_limits) = topology.unpowered_hub_write_limits_with_overrides(
         &BTreeMap::new(),
         &BTreeMap::from([("SHARED".into(), 1)]),
@@ -127,26 +129,40 @@ fn v5_pool_placement_and_scrub_with_discovered_usb_hubs() {
     assert_ne!(member_hubs[&0], member_hubs[&2]);
     assert_eq!(hub_limits[&member_hubs[&0]], 1);
     assert_eq!(hub_limits[&member_hubs[&2]], 2);
-    pool.set_member_hub_groups(topology.member_hub_groups);
-    pool.set_hub_write_limits(member_hubs, hub_limits);
+    pool.set_hub_write_limits(
+        topology
+            .member_external_hubs
+            .iter()
+            .map(|(member, name)| (name.clone(), hub_limits[&member_hubs[member]]))
+            .collect(),
+    )
+    .unwrap();
+    pool.set_member_hub_groups(topology.member_external_hubs)
+        .unwrap();
 
     let id = pool.create_file("placement.bin", 0).unwrap().id;
     let data = vec![0xa9; 2 * STRIPE];
     assert_eq!(pool.write_at(id, 0, &data).unwrap(), data.len());
-    let has_pack = |member: usize| match fs::read_dir(roots[member].join("data/packs")) {
-        Ok(mut entries) => entries.any(|entry| entry.unwrap().file_type().unwrap().is_file()),
+    pool.flush_file(id).unwrap();
+    let has_slab = |member: usize| match fs::read_dir(roots[member].join("data")) {
+        Ok(mut entries) => entries.any(|entry| {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            name.starts_with("s-") && name.ends_with(".bin")
+        }),
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => panic!("cannot inspect packs for member {member}: {error}"),
+        Err(error) => panic!("cannot inspect slabs for member {member}: {error}"),
     };
-    assert!(has_pack(2), "use the separate hub");
-    assert_ne!(
-        has_pack(0),
-        has_pack(1),
-        "use only one member of the shared hub"
+    assert!(has_slab(2), "use the separate hub");
+    assert_eq!(
+        [0, 1, 3]
+            .into_iter()
+            .filter(|&member| has_slab(member))
+            .count(),
+        2
     );
     let report = pool.scrub_with_repair(false).unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(report.stripes_corrupt, 0);
-    assert_eq!(report.v5.unwrap().status, RecoveryStatus::Complete);
+    assert!(report.stripes_checked > 0);
     pool.shutdown().unwrap();
 }

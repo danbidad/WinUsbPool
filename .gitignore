@@ -13,3 +13,4 @@ node_modules/
 /HANDOFF.md
 /MEMORY.md
 .memory/
+/tests/verification/results/

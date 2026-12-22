@@ -1,6 +1,5 @@
 use super::pools::{
-    contains_storage_path, is_reparse_point, normalized_storage_path, pending_maintenance_message,
-    real_directory,
+    contains_storage_path, is_reparse_point, normalized_storage_path, real_directory,
 };
 use super::volume_ops::storage_paths;
 use super::{background, background_logged, changed, require_unexpired};
@@ -15,7 +14,7 @@ use std::{
     sync::atomic::AtomicBool, sync::atomic::Ordering, time::Duration, time::Instant,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
-use usbpool_core::PoolManifest;
+use usbpool_core::{v6::SUPERBLOCK_FILE, SuperblockV6};
 use usbpool_win::{
     backup::inspect_quick_reviewed_data_with_progress,
     backup::inspect_quick_reviewed_disk_volume_with_progress, backup::ExistingDataReport,
@@ -191,7 +190,7 @@ pub async fn reset_volume_assignment(
         if config.pools.iter().any(|pool| pool.pool_id == pool_id) {
             return Err(t(
                 "등록된 풀에서는 멤버 대피로 할당을 해제해 주세요.",
-                "Evacuate the member to release it from a registered pool.",
+                "Unregister the pool before releasing a member.",
             )
             .into_owned());
         }
@@ -213,7 +212,7 @@ pub async fn reset_volume_assignment(
         let archive = if source == root.join(".usbpool") {
             root.join(archive_name)
         } else {
-            root.join(format!("{archive_name}.json"))
+            root.join(format!("{archive_name}.bin"))
         };
         fallible(fs::rename(&source, &archive))?;
         let guid = v.volume_guid.to_ascii_lowercase();
@@ -264,7 +263,7 @@ pub(super) fn reset_assignment_source(
         Err(error) => return Err(error.to_string()),
     }
     for directory in [&container, root] {
-        let marker = directory.join("pool.json");
+        let marker = directory.join(SUPERBLOCK_FILE);
         match fs::symlink_metadata(&marker) {
             Ok(meta) if !meta.is_file() || is_reparse_point(&meta) => {
                 return Err(volume_assignment_changed());
@@ -273,23 +272,20 @@ pub(super) fn reset_assignment_source(
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.to_string()),
         }
-        let file = fallible(fs::File::open(&marker))?;
-        let Ok(manifest) = serde_json::from_reader::<_, PoolManifest>(file) else {
-            continue;
-        };
-        if source.is_some() || manifest.pool_id != pool_id || manifest.member_id != member_id {
+        let block = fallible(SuperblockV6::decode(&fallible(fs::read(&marker))?))?;
+        if source.is_some() || block.pool_id_string() != pool_id || block.member_id != member_id {
             return Err(volume_assignment_changed());
         }
-        // Match the pool engine's sharing mode to reject a manifest in use by another process.
-        let file = fallible(
+        let mut file = fallible(
             fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .share_mode(FILE_SHARE_READ)
                 .open(&marker),
         )?;
-        let locked_manifest: PoolManifest = fallible(serde_json::from_reader(file))?;
-        if locked_manifest != manifest {
+        let mut bytes = Vec::new();
+        fallible(std::io::Read::read_to_end(&mut file, &mut bytes))?;
+        if fallible(SuperblockV6::decode(&bytes))? != block {
             return Err(volume_assignment_changed());
         }
         source = Some(if directory == root {
@@ -423,14 +419,17 @@ pub async fn cleanup_orphan_usbpool_dir(app: AppHandle, volume_guid: String) -> 
                 .into_owned());
             }
             let root = Path::new(&v.volume_guid);
-            let usbpool_path = normalized_storage_path(&root.join(".usbpool"));
-            if fallible(
-                usbpool_path
-                    .join(usbpool_core::v5::MAINTENANCE_MARKER)
-                    .try_exists(),
-            )? {
-                return Err(pending_maintenance_message());
+            // An older pool marker still protects its data from orphan cleanup.
+            if fallible(root.join(".usbpool").join("pool.json").try_exists())?
+                || fallible(root.join("pool.json").try_exists())?
+            {
+                return Err(t(
+                    "기존 풀 저장소가 있어 정리할 수 없어요.",
+                    "Existing pool storage prevents cleanup.",
+                )
+                .into_owned());
             }
+            let usbpool_path = normalized_storage_path(&root.join(".usbpool"));
             let app_paths: Vec<PathBuf> = storage_paths(&config)
                 .into_iter()
                 .map(|p| normalized_storage_path(&p))
@@ -448,6 +447,150 @@ pub async fn cleanup_orphan_usbpool_dir(app: AppHandle, volume_guid: String) -> 
             fallible(usbpool_win::backup::remove_orphan_usbpool_dir(root))?;
             changed(&app);
             Ok(())
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_volume_usbpool_dir(app: AppHandle, volume_guid: String) -> Result<()> {
+    require_unexpired()?;
+    background_logged(
+        app.clone(),
+        "delete_volume_usbpool_dir",
+        [
+            t(".usbpool 삭제를 시작했어요.", "Started deleting .usbpool."),
+            t(".usbpool을 삭제했어요.", "Deleted .usbpool."),
+            t(".usbpool 삭제 실패", "Failed to delete .usbpool"),
+        ],
+        move || {
+            let state = app.state::<AppState>();
+            let _guard = state.begin_operation()?;
+            let v = volume(&volume_guid)?;
+            if v.disk_only || v.is_system_protected || !usb(&v) {
+                return Err(t(
+                    "이 볼륨의 .usbpool은 삭제할 수 없어요.",
+                    "Cannot delete .usbpool on this volume.",
+                )
+                .into_owned());
+            }
+            let config = state.config();
+            let registered = |id: &str| config.pools.iter().any(|pool| pool.pool_id == id);
+            let registered_error = || {
+                t(
+                    "등록된 풀에 속한 볼륨의 .usbpool은 삭제할 수 없어요. 먼저 풀을 등록 해제해 주세요.",
+                    "Cannot delete .usbpool on a registered pool member. Unregister the pool first.",
+                )
+                .into_owned()
+            };
+            if v.pool_membership
+                .as_ref()
+                .is_some_and(|membership| registered(&membership.pool_id))
+            {
+                return Err(registered_error());
+            }
+
+            let root = Path::new(&v.volume_guid);
+            let container = root.join(".usbpool");
+            let direct_marker = root.join(SUPERBLOCK_FILE);
+            let has_container = match fs::symlink_metadata(&container) {
+                Ok(meta) if real_directory(&meta) => true,
+                Ok(_) => {
+                    return Err(t(
+                        ".usbpool이 실제 폴더가 아니어서 삭제할 수 없어요.",
+                        "Cannot delete .usbpool because it is not a real directory.",
+                    )
+                    .into_owned());
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error.to_string()),
+            };
+            let has_direct_marker = match fs::symlink_metadata(&direct_marker) {
+                Ok(meta) if meta.is_file() && !is_reparse_point(&meta) => true,
+                Ok(_) => {
+                    return Err(t(
+                        "볼륨 루트의 superblock.bin이 일반 파일이 아니어서 삭제할 수 없어요.",
+                        "Cannot delete superblock.bin at the volume root because it is not a regular file.",
+                    )
+                    .into_owned());
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error.to_string()),
+            };
+            if has_container {
+                let path = normalized_storage_path(&container);
+                if storage_paths(&config).iter().any(|configured| {
+                    let configured = normalized_storage_path(configured);
+                    contains_storage_path(&path, &configured)
+                }) {
+                    return Err(t(
+                        "앱 저장소 경로와 겹치는 .usbpool 폴더는 삭제할 수 없어요.",
+                        "Cannot delete a .usbpool folder that overlaps app storage paths.",
+                    )
+                    .into_owned());
+                }
+            }
+            let read_assignment = |marker: &Path| -> Result<Option<(String, u32)>> {
+                let bytes = match fs::read(marker) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return Err(error.to_string()),
+                };
+                let Ok(block) = SuperblockV6::decode(&bytes) else {
+                    return Ok(None);
+                };
+                let pool_id = block.pool_id_string();
+                if registered(&pool_id) {
+                    return Err(registered_error());
+                }
+                Ok(Some((pool_id, block.member_id)))
+            };
+            let nested = if has_container {
+                read_assignment(&container.join(SUPERBLOCK_FILE))?
+            } else {
+                None
+            };
+            let direct = if has_direct_marker {
+                read_assignment(&direct_marker)?
+            } else {
+                None
+            };
+
+            let mut deleted = Vec::new();
+            let deletion = (|| -> Result<()> {
+                if has_container {
+                    fallible(fs::remove_dir_all(&container))?;
+                    deleted.extend(nested);
+                }
+                if has_direct_marker {
+                    fallible(fs::remove_file(&direct_marker))?;
+                    deleted.extend(direct);
+                }
+                Ok(())
+            })();
+            let guid = v.volume_guid.to_ascii_lowercase();
+            let matches_deleted = |record: &crate::config::ManagedVolumeRecord| {
+                deleted.iter().any(|(id, member)| {
+                    record.last_pool_id.as_deref() == Some(id.as_str())
+                        && record.last_member_id == Some(*member)
+                })
+            };
+            let registry = if config.volume_record(&guid).is_some_and(matches_deleted) {
+                state
+                    .update_config(|cfg| {
+                        if let Some(record) = cfg.volume_registry.get_mut(&guid) {
+                            if matches_deleted(record) {
+                                record.last_pool_id = None;
+                                record.last_member_id = None;
+                            }
+                        }
+                    })
+                    .map(|_| ())
+            } else {
+                Ok(())
+            };
+            changed(&app);
+            deletion.and(registry)
         },
     )
     .await
@@ -565,7 +708,7 @@ pub async fn inspect_disk_data(
                 } else if !volume.disk_only {
                     let usbpool_dir = root.join(".usbpool");
                     let has_dir = usbpool_dir.is_dir();
-                    let has_manifest = has_dir && usbpool_dir.join("pool.json").is_file();
+                    let has_manifest = has_dir && usbpool_dir.join(SUPERBLOCK_FILE).is_file();
                     disk.has_usbpool_dir |= has_dir;
                     disk.has_pool_manifest |= has_manifest;
                     if has_dir && !has_manifest {

@@ -11,8 +11,11 @@ export type Settings = {
   language: Language;
   close_action: 'ask' | 'tray' | 'exit';
   launch_on_startup: boolean;
+  backup_metadata_on_unmount: boolean;
+  auto_backup_metadata_while_mounted: boolean;
 };
 export type RegisteredPool = {
+  reserve_percent?: number | null;
   pool_id: string;
   name: string;
   meta_dir: string;
@@ -21,12 +24,9 @@ export type RegisteredPool = {
   auto_mount: boolean;
   raid_mode?: RaidMode | null;
   cache_mode: 'write-back' | 'write-through';
-  batch_file_deletes?: boolean;
   ram_cache_mb: number;
   cache_mb: number;
-  compression: 'none' | 'lz4' | 'zstd';
-  usb_speed_limit_percent: number;
-  auto_tier_enabled: boolean;
+  compression: 'none';
 };
 export type Config = Settings & {
   pools: RegisteredPool[];
@@ -69,6 +69,8 @@ export type Volume = {
   disk_only?: boolean;
   disk_path?: string | null;
   pool_membership: { pool_id: string; pool_name: string; member_id: number } | null;
+  has_usbpool_dir?: boolean;
+  has_pool_manifest?: boolean;
 };
 export type BenchmarkGrade = 'excellent' | 'good' | 'caution' | 'poor';
 export type BenchmarkStage = 'prep' | 'seq_write' | 'stripe_sync' | 'seq_read' | 'rand_read' | 'done' | 'error' | 'cancelled';
@@ -161,15 +163,57 @@ export type Space = {
   physical_total_bytes: number;
   physical_free_bytes: number;
   reserved_bytes: number;
+  theoretical_free_bytes: number;
+  reserved_write_bytes: number;
+  conservative_writable_bytes: number;
+  small_writable_bytes: number;
+  large_writable_bytes: number;
   members: Member[];
 };
+export type ResyncReport = {
+  completed_rows: number;
+  remaining_dirty_rows: number;
+  failed_rows: number;
+  lost_ranges: { file_id: number; path: string; offset: number; len: number; kind: 'Missing' }[];
+  faults: string[];
+  complete: boolean;
+};
+
+export type PoolVerificationReport = {
+  files: number;
+  bytes: number;
+  stripes_checked: number;
+  stripes_corrupt: number;
+  stripes_repaired: number;
+  parity_checked: number;
+  parity_corrupt: number;
+  parity_repaired: number;
+  parity_degraded: number;
+  mirror_checked?: number;
+  mirror_corrupt?: number;
+  mirror_repaired?: number;
+  mirror_degraded?: number;
+  mirror_unrecoverable?: number;
+};
+export interface MemberStatus { member_id: number; connected: boolean; stale: boolean; member_gen: number | null; pool_gen: number; }
+
 export type PoolDetail = {
-  maintenance_pending?: boolean;
+  member_statuses?: MemberStatus[];
+  stale_member_ids?: number[];
+  offline_member_ids?: number[];
+  active_cache_mode?: RegisteredPool['cache_mode'];
+  format_version?: 6;
+  pool_gen?: number;
+  slabs_large?: number;
+  slabs_small?: number;
+  large_used_bytes?: number;
+  small_used_bytes?: number;
+  dirty_write_intent_rows?: number;
+  missing_member_ids?: number[];
   member_ids?: number[] | null;
   pool: RegisteredPool;
   raid_mode?: RaidMode | null;
   status?: 'mounted' | 'mounting' | 'offline' | 'draining';
-  masking: boolean | null;
   space: Space | null;
   error?: string;
   metadata_missing?: boolean;
@@ -181,26 +225,34 @@ export type PoolSnapshot = { detail?: PoolDetail; sample?: Telemetry; drain?: Dr
 export type LogEntry = { ts_ms: number; level: 'info' | 'warn' | 'error' | 'canceled'; message: string };
 export type Telemetry = {
   pool_id: string;
-  read_mbps: number;
-  write_mbps: number;
-  destage_mbps: number;
-  ram_cache_cap_bytes: number;
-  ram_dirty_bytes: number;
-  ram_clean_bytes: number;
-  ram_tail_bytes: number;
-  ram_clean_hits: number;
-  stage_cache_cap_bytes: number;
-  pending_stage_bytes: number;
-  pending_tail_bytes: number;
-  pending_drain_bytes: number;
-  clean_cache_hits: number;
-  pending_dirty_stripes: number;
-  hot_tier_bytes: number;
-  hot_files_count: number;
-  compression_saved_bytes: number;
-  compressed_original_bytes: number;
+  staged_bytes: number;
+  slabs_large: number;
+  slabs_small: number;
+  large_used_bytes: number;
+  small_used_bytes: number;
+  dirty_write_intent_rows: number;
+  compacted_slabs: number;
+  logical_usb_bytes: number;
+  physical_usb_bytes: number;
+  disks: {
+    member_id: number;
+    bytes_read: number;
+    bytes_written: number;
+    read_ops: number;
+    write_ops: number;
+    sync_ops: number;
+  }[];
+  stats_incomplete: boolean;
+  last_stats_error: string | null;
   faulted: boolean;
   space: Space | null;
+};
+export type Throughput = {
+  pool_id: string;
+  file_read_mbps: number;
+  file_write_mbps: number;
+  usb_read_mbps: number;
+  usb_write_mbps: number;
 };
 export type Drain = {
   pool_id: string;

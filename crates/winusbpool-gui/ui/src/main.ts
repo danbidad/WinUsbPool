@@ -1,17 +1,17 @@
 import './styles.css';
 import { call, desktop, on, windowAction } from './api';
 import { badge, element, errorText, html, poolStatus, protectionIssues, size, toast } from './components';
-import { activityMarkup, builder, chooseTargetPoolDialog, chooseVolume, closeChoice, confirm, formatDialog, formatPoolDialog, info, maintenanceDialog, mergeDiskDialog,
-  poolSettingsDialog, rebuildMetadataDialog, removeDialog, resumeMaintenanceDialog, reviewPool, scanDialog, showJob, showUpdateProgress,
+import { activityMarkup, builder, closeChoice, confirm, formatDialog, formatPoolDialog, info, maintenanceDialog, mergeDiskDialog,
+  poolSettingsDialog, rebuildMetadataDialog, replaceMemberDialog, reviewPool, scanDialog, showJob, showResultDialog, showUpdateProgress,
   switchDialog, unregisterDialog,
   updateBuilder, updateDialogInfo, updatesDialog } from './dialogs';
 import { languageOptions, setLocale, t, themeOptions } from './i18n';
-import { previewBenchmarks, previewConfig, previewDetails, previewHistory, previewProtection, previewVolumes,
+import { previewBenchmarks, previewConfig, previewDetails, previewHistory, previewProtection, previewTelemetry, previewVolumes,
   runPreviewBenchmark } from './preview';
 import { benchmarkable, hubWriteLimit, volumeName, volumesView } from './views/catalog';
-import { renderCreatePoolDashboard, renderDashboard, renderProtectionBanner, updateDashboard, type Dashboard } from './views/dashboard';
+import { renderCreatePoolDashboard, renderDashboard, renderProtectionBanner, updateDashboard, updateThroughput, type Dashboard } from './views/dashboard';
 import { protectionView, settingsView } from './views/preferences';
-import type { ChkdskBatchSummary, Config, Drain, Job, Language, LogEntry, PoolDetail, PoolSnapshot, Protection, RegisteredPool, Settings, Telemetry, Theme,
+import type { ChkdskBatchSummary, Config, Drain, Job, Language, LogEntry, PoolDetail, PoolSnapshot, Protection, RegisteredPool, Settings, Telemetry, Theme, Throughput,
   UpdateProgressEvent, View, Volume, VolumeBenchmarkProgress, VolumeBenchmarkResult, VolumeBenchmarkRun } from './types';
 
 const previewParams = new URLSearchParams(location.search);
@@ -25,7 +25,8 @@ const removeMembership = (volume: Volume) => ({ ...volume, pool_membership: null
 const browserVolumes = emptyPreview ? previewVolumes.map(removeMembership) : previewVolumes;
 const initial: Config = {
   pool_root: '', mount_root: '', backup_root: '', theme: 'system', language: 'auto', close_action: 'ask',
-  launch_on_startup: false, pools: [], volume_registry: {},
+  launch_on_startup: false, backup_metadata_on_unmount: false, auto_backup_metadata_while_mounted: false,
+  pools: [], volume_registry: {},
 };
 let config = desktop ? initial : { ...previewConfig, pools: emptyPreview ? [] : previewConfig.pools };
 let volumes: Volume[] = desktop ? [] : browserVolumes.filter(v => v.has_media);
@@ -36,7 +37,7 @@ if (!desktop) storeBenchmarks(previewBenchmarks);
 let letters = desktop ? [] : ['Z', 'Y', 'X', 'W'].filter(letter => !config.pools.some(p => p.mount_point === letter + ':'));
 let details = new Map<string, PoolDetail>();
 const telemetry = new Map<string, Telemetry>();
-const histories = new Map<string, Telemetry[]>();
+const histories = new Map<string, Throughput[]>();
 const drains = new Map<string, Drain>();
 let logs: LogEntry[] = [];
 let protection: Protection | undefined = desktop ? undefined : previewProtection;
@@ -49,7 +50,7 @@ let view: View = 'dashboard';
 let selected = config.pools[0]?.pool_id ?? '';
 let creatingPool = false;
 let showEmpty = false;
-let pausedHistories: Map<string, Telemetry[]> | undefined;
+let pausedHistories: Map<string, Throughput[]> | undefined;
 let settingsDirty = false;
 let configReady = !desktop;
 let detailRequest = 0;
@@ -58,9 +59,8 @@ const pathTimers = new Map<string, number>();
 const pathChecks = new Map<string, number>();
 let refreshTimer: number | undefined;
 const storageActions = new Set([
-  'mount', 'unmount', 'unmount-all', 'scan', 'folder', 'restore', 'format', 'merge-disk', 'add', 'add-to-pool',
-  'remove', 'reset-assignment', 'rebalance', 'verify', 'rebuild-metadata', 'format-pool', 'unregister', 'apply-protection',
-  'resume-maintenance',
+  'mount', 'unmount', 'unmount-all', 'scan', 'folder', 'restore', 'format', 'merge-disk',
+  'replace-member', 'reset-assignment', 'delete-usbpool', 'compact', 'resync', 'backup-meta', 'verify', 'rebuild-metadata', 'format-pool', 'unregister', 'apply-protection',
   'register-protection', 'repair-dirty-volumes', 'toggle-hub-power',
 ]);
 let storageActionInFlight = false;
@@ -112,7 +112,7 @@ function disableControls(container: HTMLElement): void {
 if (!desktop && !emptyPreview) {
   details = new Map(previewDetails.map(detail => [detail.pool.pool_id, detail]));
   histories.set(selected, previewHistory);
-  telemetry.set(selected, previewHistory.at(-1)!);
+  telemetry.set(selected, previewTelemetry);
 }
 
 function applyTheme(): void {
@@ -237,6 +237,7 @@ function render(focusHeading = false, preserveDraft = true): void {
       : config.pools.length && !creatingPool ? renderDashboard(data)
       : renderCreatePoolDashboard(builder(config, volumes, letters, !desktop, draft), config.pools.length > 0, data);
     updateDashboard(data);
+    updateThroughput(data);
     const creation = draftForm('builderForm');
     if (creation) updateBuilder(creation, volumes);
   } else if (view === 'volumes') {
@@ -305,7 +306,7 @@ function validatePath(badgeId: 'ntfsBadge' | 'poolRootBadge', path: string): voi
 function renderDiagnostics(): void {
   const current = details.get(selected);
   element('diagnosticsBody').innerHTML = protectionView(
-    protection, current, !desktop, config.pools.find(p => p.pool_id === selected), volumes,
+    protection, current, !desktop,
   );
 }
 
@@ -320,7 +321,7 @@ async function refreshDetails(): Promise<void> {
     try {
       return await call<PoolDetail>('get_pool_detail', { poolId: p.pool_id });
     } catch (error) {
-      return { ...details.get(p.pool_id), pool: p, error: errorText(error), space: null, masking: null } satisfies PoolDetail;
+      return { ...details.get(p.pool_id), pool: p, error: errorText(error), space: null } satisfies PoolDetail;
     }
   }));
   if (seq !== detailRequest) return;
@@ -483,11 +484,15 @@ async function applyProtection(): Promise<void> {
     const defenderError = next.defender_realtime_enabled !== false && next.defender_error;
     const compressionUnverified = next.backend_paths.some(path => path.ntfs_compressed == null);
     if (searchError || defenderError || unregistered.length || defenderUnverified || compressionUnverified) {
-      toast(t('일부 보호 규칙을 적용하거나 확인하지 못했어요. 상세 진단을 확인해 주세요.',
-        'Some protection rules could not be applied or verified. See Details.'), 'amber');
+      showResultDialog(t('보호 규칙 적용 결과', 'Protection rule results'),
+        t('일부 보호 규칙을 적용하거나 확인하지 못했어요. 상세 진단을 확인해 주세요.',
+          'Some protection rules could not be applied or verified. See Details.'), { tone: 'warning' });
     } else {
-      toast(t('보호 규칙을 적용했어요.', 'Protection rules applied.'), 'emerald');
+      showResultDialog(t('보호 규칙 적용 완료', 'Protection rules applied'),
+        t('보호 규칙을 적용했어요.', 'Protection rules applied.'), { tone: 'ok' });
     }
+  } catch (error) {
+    showResultDialog(t('보호 규칙 적용 실패', 'Protection rule application failed'), errorText(error), { tone: 'error' });
   } finally {
     protectionApplying = false;
     syncProtectionBanner();
@@ -500,6 +505,8 @@ async function repairDirtyVolumes(): Promise<void> {
   protectionRequest++;
   chkdskRunning = true;
   syncProtectionBanner();
+  const completedTitle = t('USB 파일시스템 복구 완료', 'USB filesystem repair completed');
+  const failedTitle = t('USB 파일시스템 복구 실패', 'USB filesystem repair failed');
   try {
     const summary = await call<ChkdskBatchSummary>('repair_dirty_volumes');
     protection = summary.protection;
@@ -508,9 +515,19 @@ async function repairDirtyVolumes(): Promise<void> {
       if (o.error) return `${name}: ${o.error}`;
       return o.exit_code != null ? `${name} (chkdsk ${o.exit_code})` : name;
     });
-    if (failures.length || summary.remount_errors.length) toast([...failures, ...summary.remount_errors].join('; '), 'coral');
-    else if (summary.left_unmounted_pools.length) toast(`${t('복구가 완료되었어요. 다음 풀을 수동으로 다시 마운트해 주세요', 'Repair completed. Remount these pools manually')}: ${summary.left_unmounted_pools.join(', ')}`, 'amber');
-    else toast(t('USB 파일시스템 검사·복구(chkdsk)를 완료했어요.', 'USB filesystem check and repair (chkdsk) completed.'), 'emerald');
+    if (failures.length || summary.remount_errors.length) {
+      showResultDialog(failedTitle, [...failures, ...summary.remount_errors].join('; '), { tone: 'error' });
+    } else if (summary.left_unmounted_pools.length) {
+      showResultDialog(completedTitle, t('복구가 완료되었어요. 다음 풀을 수동으로 다시 마운트해 주세요.',
+        'Repair completed. Remount these pools manually.'), {
+        detail: summary.left_unmounted_pools.join(', '), tone: 'warning',
+      });
+    } else {
+      showResultDialog(completedTitle, t('USB 파일시스템 검사·복구(chkdsk)를 완료했어요.',
+        'USB filesystem check and repair (chkdsk) completed.'), { tone: 'ok' });
+    }
+  } catch (error) {
+    showResultDialog(failedTitle, errorText(error), { tone: 'error' });
   } finally {
     chkdskRunning = false;
     syncProtectionBanner();
@@ -629,7 +646,7 @@ async function action(name: string, key: string): Promise<void> {
       const target = config.pools.find(p => p.pool_id === (key || selected));
       const detail = target ? details.get(target.pool_id) : undefined;
       if (!target || drains.has(target.pool_id) || (detail?.status !== 'offline' && detail?.status !== 'mounted')) break;
-      poolSettingsDialog(target, letters, !desktop, detail.status === 'mounted', refresh);
+      poolSettingsDialog(target, letters, !desktop, detail.status === 'mounted', detail.reserve_percent);
       break;
     }
     case 'scan': if (desktop) await scanDialog(refresh, selectRegisteredPool); else info(t('기존 풀 스캔', 'Scan for existing pools'),
@@ -646,33 +663,15 @@ async function action(name: string, key: string): Promise<void> {
       break;
     }
     case 'format':
-      if (volume) await formatDialog(volume, config, [], undefined, refresh);
+      if (volume) formatDialog(volume, config, refresh);
       break;
     case 'reset-assignment': {
       const membership = volume?.pool_membership;
       if (!desktop || !volume || !membership) break;
       const title = t('할당 해제', 'Release assignment');
       if (config.pools.some(p => p.pool_id === membership.pool_id)) {
-        const owner = details.get(membership.pool_id);
-        if (!drains.has(membership.pool_id) && owner?.status === 'offline') {
-          const members = owner.space?.members;
-          const minMembers = owner.raid_mode === 'raid5' ? 2 : 1;
-          if (members && members.length <= minMembers) {
-            info(title, `<p>${t(
-              minMembers === 2
-                ? 'RAID 5 풀의 최소 멤버 수(2대)예요. 멤버를 더 줄일 수 없어요.'
-                : '풀의 마지막 멤버예요. 대시보드에서 풀을 등록 해제한 뒤 다시 시도해 주세요.',
-              minMembers === 2
-                ? 'This RAID 5 pool is at its minimum member count (2). Remove no further members.'
-                : 'This is the last pool member. Unregister the pool from the dashboard and try again.',
-            )}</p>`);
-          } else {
-            removeDialog(owner, membership.member_id, refresh, volume.volume_guid);
-          }
-        } else {
-          info(title, `<p>${t('소속 풀을 안전하게 언마운트한 뒤 다시 시도해 주세요.',
-            'Safely unmount the owning pool and try again.')}</p>`);
-        }
+        info(title, `<p>${t('대시보드에서 풀을 등록 해제한 뒤 다시 시도해 주세요.',
+          'Unregister the pool from the dashboard and try again.')}</p>`);
         break;
       }
       confirm(title, t(
@@ -683,8 +682,25 @@ async function action(name: string, key: string): Promise<void> {
           volumeGuid: key, poolId: membership.pool_id, memberId: membership.member_id,
         });
         await refresh();
-        toast(t('볼륨의 할당을 해제했어요.', 'Volume assignment released.'), 'emerald');
-      });
+        showResultDialog(title, t('볼륨의 할당을 해제했어요.', 'Volume assignment released.'));
+      }, { keepOpen: true });
+      break;
+    }
+    case 'delete-usbpool': {
+      if (!desktop || !volume?.has_usbpool_dir) break;
+      const title = t('.usbpool 삭제', 'Delete .usbpool');
+      confirm(title, t(
+        `${volumeName(volume)}의 .usbpool을 삭제할까요? 이 볼륨의 기존 .usbpool 데이터가 영구 삭제돼요.`,
+        `Delete .usbpool from ${volumeName(volume)}? Existing .usbpool data on this volume will be permanently deleted.`,
+      ), title, async () => {
+        try {
+          await call('delete_volume_usbpool_dir', { volumeGuid: key });
+          await refresh();
+          showResultDialog(title, t('.usbpool을 삭제했어요.', 'Deleted .usbpool.'));
+        } catch (error) {
+          showResultDialog(t('.usbpool 삭제 실패', 'Failed to delete .usbpool'), errorText(error), { tone: 'error' });
+        }
+      }, { keepOpen: true });
       break;
     }
     case 'merge-disk': {
@@ -698,32 +714,17 @@ async function action(name: string, key: string): Promise<void> {
       await mergeDiskDialog(diskNumber, diskVolumes, config, refresh);
       break;
     }
-    case 'add':
-      if (!config.pools.some(p => poolStatus(snapshot(p.pool_id)) === 'offline')) return;
-      if (volume) chooseTargetPoolDialog(volume, config.pools, id => poolStatus(snapshot(id)), !desktop,
-        target => formatDialog(volume, config, [target], target.pool_id, refresh, snapshot(target.pool_id).detail));
+    case 'replace-member':
+      if (pool?.status === 'offline' && pool.raid_mode === 'raid5') replaceMemberDialog(pool, volumes, refresh);
       break;
-    case 'add-to-pool': {
-      const target = config.pools.find(p => p.pool_id === key);
-      if (target && poolStatus(snapshot(key)) === 'offline') {
-        chooseVolume(volumes, v => formatDialog(v, config, [target], target.pool_id, refresh, snapshot(target.pool_id).detail));
-      }
-      break;
-    }
-    case 'remove': {
-      const target = details.get(selected);
-      if (target) removeDialog(target, Number(key), refresh);
-      break;
-    }
-    case 'rebalance':
+    case 'compact':
+    case 'resync':
+    case 'backup-meta':
     case 'verify':
-      if (pool) maintenanceDialog(pool, name === 'verify', refresh);
+      if (pool?.status === 'offline') maintenanceDialog(pool, name, refresh);
       break;
     case 'rebuild-metadata':
       if (pool?.metadata_missing) rebuildMetadataDialog(pool, refresh);
-      break;
-    case 'resume-maintenance':
-      if (pool?.maintenance_pending) await resumeMaintenanceDialog(pool, refresh);
       break;
     case 'format-pool': {
       const target = config.pools.find(p => p.pool_id === (key || selected));
@@ -739,7 +740,7 @@ async function action(name: string, key: string): Promise<void> {
       const mounted = [...new Set(dirty.filter(m => m.is_pool_mounted).map(m => m.pool_name))];
       if (mounted.length) confirm(t('USB 파일시스템 복구', 'Repair USB filesystem'),
         `${t('다음 풀을 먼저 안전 언마운트한 뒤 관리자 권한(UAC)으로 chkdsk를 실행합니다. 정상 복구 후 자동으로 다시 마운트됩니다', 'The following pools will be safely unmounted and repaired after UAC approval. They will be automatically remounted after successful repair')}: ${mounted.join(', ')}`,
-        t('복구', 'Repair'), () => repairDirtyVolumes().catch(report));
+        t('복구', 'Repair'), repairDirtyVolumes, { keepOpen: true });
       else await repairDirtyVolumes();
       break;
     }
@@ -749,7 +750,8 @@ async function action(name: string, key: string): Promise<void> {
     case 'apply-protection':
       confirm(t('보호 규칙 일괄 적용', 'Apply protection rules'),
         t('저장소에 Defender 및 Windows Search 제외 규칙을 적용하고 NTFS 압축을 해제합니다. 관리자 승인이 필요해요.',
-          'Applies Defender and Windows Search exclusions and disables NTFS compression in storage folders. Administrator approval is required.'), t('적용', 'Apply'), applyProtection);
+          'Applies Defender and Windows Search exclusions and disables NTFS compression in storage folders. Administrator approval is required.'),
+        t('적용', 'Apply'), applyProtection, { keepOpen: true });
       break;
   }
 }
@@ -971,6 +973,8 @@ document.addEventListener('submit', event => {
       backup_root: String(data.get('backup_root') ?? '').trim(),
       theme: config.theme, language: config.language, close_action: data.get('close_action') as Settings['close_action'],
       launch_on_startup: data.has('launch_on_startup'),
+      backup_metadata_on_unmount: data.has('backup_metadata_on_unmount'),
+      auto_backup_metadata_while_mounted: data.has('auto_backup_metadata_while_mounted'),
     }, false).then(() => toast(t('설정을 저장했어요.', 'Settings saved.'), 'emerald')).catch(report);
   }
 });
@@ -986,16 +990,22 @@ async function connect(): Promise<void> {
       if (drains.has(sample.pool_id) || details.get(sample.pool_id)?.status === 'draining') return;
       const previous = poolStatus(snapshot(sample.pool_id));
       telemetry.set(sample.pool_id, sample);
-      const points = histories.get(sample.pool_id) ?? [];
-      points.push(sample);
-      if (points.length > 60) points.shift();
-      histories.set(sample.pool_id, points);
       const showPoolDashboard = view === 'dashboard' && !creatingPool;
       if ((showPoolDashboard || view === 'volumes') && config.pools.some(p => p.pool_id === sample.pool_id) &&
         previous !== poolStatus(snapshot(sample.pool_id))) {
         render();
       } else if (showPoolDashboard) {
         updateDashboard(dashboard(), sample.pool_id);
+      }
+    }),
+    on<Throughput>('pool://throughput', sample => {
+      if (drains.has(sample.pool_id) || details.get(sample.pool_id)?.status === 'draining') return;
+      const points = histories.get(sample.pool_id) ?? [];
+      points.push(sample);
+      if (points.length > 60) points.shift();
+      histories.set(sample.pool_id, points);
+      if (view === 'dashboard' && !creatingPool && !pausedHistories && sample.pool_id === selected) {
+        updateThroughput(dashboard());
       }
     }),
     on<Drain>('pool://drain-progress', drain => {
@@ -1031,15 +1041,10 @@ async function connect(): Promise<void> {
     on('pool://changed', queueRefresh),
     on('usb://devices-changed', queueRefresh),
     on<VolumeBenchmarkProgress>('volume://benchmark-progress', updateBenchmark),
-    on<string | { pool_id: string; message: string }>('pool://fault', payload => {
-      if (typeof payload === 'string') {
-        const name = config.pools.find(p => p.pool_id === payload)?.name ?? payload;
-        report(t(`${name} · USB 연결 또는 I/O 오류`, `${name} · USB connection or I/O error`));
-        return;
-      }
+    on<{ pool_id: string; message: string }>('pool://fault', payload => {
       const detail = details.get(payload.pool_id);
       if (detail?.status === 'mounted') {
-        details.set(payload.pool_id, { ...detail, error: payload.message });
+        details.set(payload.pool_id, { ...detail, faulted: true, error: payload.message });
       }
       report(payload.message);
       if (view === 'dashboard' && !creatingPool) render();

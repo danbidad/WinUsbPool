@@ -1,17 +1,16 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::ControlFlow;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use usbpool_app::drain::{drain_and_shutdown, DrainOptions};
-use usbpool_core::{scan_pools, PoolEngine, PoolManifest, PoolOpenOptions};
+use usbpool_core::{PoolEngine, PoolOpenOptions, ShutdownReport};
 use usbpool_fs::{MountOptions, MountedPool};
 use usbpool_win::hotplug::{HotplugEvent, HotplugWatcher};
 use usbpool_win::ipc::{
@@ -22,7 +21,10 @@ use windows_sys::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_SHUTDOWN_EVENT,
 };
 
-use crate::{mount, print_stats, Result};
+use crate::{
+    engine_error, engine_labels, member_paths, mount, open_engine, print_missing_members,
+    print_shutdown, print_stats, Result,
+};
 
 const SHUTDOWN_POLL: Duration = Duration::from_millis(20);
 // Retain completed jobs for ten minutes, subject to the history capacity.
@@ -53,28 +55,24 @@ impl ActiveMount {
         })
     }
 
-    fn close(self, drain: bool, drain_hot: bool) -> Result<()> {
-        self.close_with_fast_shutdown(drain, drain_hot, fast_shutdown)
-    }
-
     fn close_with_fast_shutdown(
         self,
         drain: bool,
-        drain_hot: bool,
+        backup_snapshot: bool,
         fast_shutdown: impl Fn() -> bool,
-    ) -> Result<()> {
+    ) -> Result<ShutdownReport> {
         let pool = self.mounted.detach_host();
         drain_and_shutdown(
             &pool,
             DrainOptions {
                 drain,
-                drain_hot,
+                backup_snapshot,
                 poll_interval: SHUTDOWN_POLL,
             },
             fast_shutdown,
             |_| {},
-        )?;
-        Ok(())
+        )
+        .map_err(|error| engine_error(&pool, &error).into())
     }
 }
 
@@ -90,6 +88,7 @@ impl ManagedMount for ActiveMount {
 
     fn close(self, drain: bool, cancelled: impl Fn() -> bool) -> Result<()> {
         self.close_with_fast_shutdown(drain, false, cancelled)
+            .map(|_| ())
     }
 }
 
@@ -114,17 +113,13 @@ impl ActiveMount {
             read_only,
             network_mode,
         } = request;
-        let members = if degraded {
-            degraded_members(Some(&meta_dir), &members)?
-        } else {
-            crate::member_paths(Some(&meta_dir), &members, &[])?
-        };
+        let members = member_paths(Some(&meta_dir), &members, &[])?;
         let options = PoolOpenOptions {
             meta_dir_override: Some(meta_dir),
             ..PoolOpenOptions::default()
         };
-        let pool = mount::open_pool(&members, options, degraded, read_only)?;
-        if pool.manifest().pool_id != pool_id {
+        let pool = open_engine(&members, options, degraded, read_only)?;
+        if pool.metadata().pool_id != pool_id {
             pool.shutdown_with_mode(false)?;
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -904,27 +899,13 @@ fn print_job(job: &DaemonJobInfo) {
 pub(crate) fn run_degraded(
     disks: &[PathBuf],
     mount_options: MountOptions,
-    mut open_options: PoolOpenOptions,
+    open_options: PoolOpenOptions,
     read_only: bool,
     interval: u64,
     fast_unmount: bool,
-    drain_hot: bool,
+    backup_on_unmount: bool,
 ) -> Result<()> {
-    let disks = degraded_members(open_options.meta_dir_override.as_deref(), disks)?;
-    if open_options.meta_dir_override.is_none() {
-        // Read a surviving manifest to supply the metadata override even if the disk
-        // disappears between discovery and opening the pool.
-        let manifest = disks
-            .iter()
-            .find_map(|disk| {
-                let file = File::open(disk.join("pool.json")).ok()?;
-                serde_json::from_reader::<_, PoolManifest>(io::BufReader::new(file)).ok()
-            })
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "no surviving member manifest")
-            })?;
-        open_options.meta_dir_override = Some(manifest.meta_dir);
-    }
+    let disks = member_paths(open_options.meta_dir_override.as_deref(), disks, &[])?;
     let (send, receive) = mpsc::sync_channel(1);
     let mut interrupted = false;
     ctrlc::set_handler(move || {
@@ -935,18 +916,26 @@ pub(crate) fn run_degraded(
             let _ = send.try_send(());
         }
     })?;
-    let pool = Arc::new(mount::open_pool(&disks, open_options, true, read_only)?);
+    let pool = Arc::new(open_engine(&disks, open_options, true, read_only)?);
     let active = ActiveMount::open(Arc::clone(&pool), mount_options)?;
     let drive = active.mount_point.clone();
     let started = Instant::now();
     let initial = pool.stats();
     let missing = pool.missing_members();
     if !missing.is_empty() {
-        println!("Missing members: {missing:?}. The pool is read-only.");
+        print_missing_members(&missing, &engine_labels(&pool));
+        println!(
+            "Degraded access: {}",
+            if pool.is_read_only() {
+                "read-only"
+            } else {
+                "writable"
+            }
+        );
     }
     println!(
         "Mounted {} at {drive}\\. Press Ctrl+C to unmount.",
-        pool.manifest().pool_name
+        pool.metadata().pool_name
     );
     if interval == 0 {
         let _ = receive.recv();
@@ -964,46 +953,15 @@ pub(crate) fn run_degraded(
         }
     }
     drop(receive);
-    active.close(!fast_unmount, drain_hot)?;
+    print_shutdown(&active.close_with_fast_shutdown(
+        !fast_unmount,
+        backup_on_unmount,
+        fast_shutdown,
+    )?);
     println!("Total I/O");
     print_stats(&pool, &pool.stats(), Some((&initial, started.elapsed())));
     println!("Unmounted {drive}");
     Ok(())
-}
-
-fn degraded_members(meta: Option<&Path>, disks: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    if !disks.is_empty() {
-        return Ok(disks.to_vec());
-    }
-    let meta = meta
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "--meta <DIR> is required for automatic discovery when --disks is omitted",
-            )
-        })?
-        .canonicalize()?;
-    let mut pools = scan_pools(&[])?
-        .into_iter()
-        .filter(|pool| pool.meta_dir.canonicalize().is_ok_and(|path| path == meta));
-    let pool = pools.next().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "no surviving members found for this metadata directory",
-        )
-    })?;
-    if pools.next().is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "multiple pools found for this metadata directory; pass --disks",
-        )
-        .into());
-    }
-    Ok(pool
-        .found_members
-        .into_iter()
-        .map(|member| member.root)
-        .collect())
 }
 
 fn fast_shutdown() -> bool {
@@ -1766,7 +1724,7 @@ mod tests {
         .unwrap();
         let pool =
             Arc::new(PoolEngine::open_with_options(&members, PoolOpenOptions::default()).unwrap());
-        let mounted_pool_id = pool.manifest().pool_id.clone();
+        let mounted_pool_id = pool.metadata().pool_id.clone();
         let entry = pool.create_file("shutdown-order.bin", 0).unwrap();
         pool.write_at(
             entry.id,
@@ -1842,8 +1800,8 @@ mod tests {
         };
         let predicate_called = AtomicBool::new(false);
 
-        active
-            .close_with_fast_shutdown(true, false, || {
+        let report = active
+            .close_with_fast_shutdown(true, true, || {
                 if !predicate_called.swap(true, Ordering::AcqRel) {
                     assert_eq!(
                         unsafe { GetLogicalDrives() } & drive_bit,
@@ -1860,6 +1818,7 @@ mod tests {
             })
             .unwrap();
 
+        assert!(!report.snapshot_backed_up);
         assert!(predicate_called.load(Ordering::Acquire));
         assert_eq!(unsafe { GetLogicalDrives() } & drive_bit, 0);
         assert!(

@@ -11,11 +11,11 @@ const [bundle] = await build({
     write: false,
   },
 });
-const { volumesView } = await import(`data:text/javascript;base64,${Buffer.from(bundle.output[0].code).toString('base64')}`);
+const { membershipBadge, volumesView } = await import(`data:text/javascript;base64,${Buffer.from(bundle.output[0].code).toString('base64')}`);
 
 function volume(guid, disk, partition, fields = {}) {
   return {
-    volume_guid: guid, label: guid, product_name: '', filesystem: 'exFAT', mount_folders: [],
+    volume_guid: guid, label: guid, product_name: '', filesystem: 'NTFS', mount_folders: [],
     has_media: true, bus_type: 'Usb', disk_number: disk, partition_number: partition,
     disk_partition_count: 1, disk_total_bytes: 1000, total_bytes: 500, free_bytes: 250,
     ...fields,
@@ -93,4 +93,9 @@ test('hub write limit and options are capped at sixteen', () => {
   assert.match(section, /Max 16 concurrent writes/);
   assert.match(section, /<option value="16" selected>/);
   assert.doesNotMatch(section, /<option value="17">/);
+});
+
+test('membership badges display one-based member numbers', () => {
+  const firstMember = membershipBadge({ pool_id: 'p', pool_name: 'Test pool', member_id: 0 }, []);
+  assert.match(firstMember, /Test pool · member 1/);
 });

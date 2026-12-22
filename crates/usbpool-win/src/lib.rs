@@ -14,7 +14,7 @@ mod search;
 pub mod startup;
 pub mod usb_topology;
 pub mod volumes;
-mod win;
+pub mod win;
 
 pub use error::{Result, WinError};
 pub use volumes::inspect_local_storage;

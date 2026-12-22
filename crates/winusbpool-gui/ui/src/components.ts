@@ -129,19 +129,12 @@ export function toggle(label: string, name: string, checked: boolean): string {
     <input type="checkbox" name="${name}" ${checked ? 'checked' : ''}></label>`;
 }
 
-export function cacheSizeFields(ram: string | number, disk: string | number, minRam = 16): string {
+export function cacheSizeFields(ram: string | number, disk: string | number, minRam = 16, disabled = false): string {
+  const attr = disabled ? ' disabled' : '';
   return field(t('RAM 캐시 (MiB)', 'RAM cache (MiB)'),
-    `<input class="input" name="ram_cache_mb" value="${html(ram)}" type="number" required min="${minRam}" max="65536">`) +
+    `<input class="input" name="ram_cache_mb" value="${html(ram)}" type="number" required min="${minRam}" max="65536"${attr}>`) +
     field(t('로컬 디스크 캐시 한도 (MiB)', 'Disk cache limit (MiB)'),
-      `<input class="input" name="cache_mb" value="${html(disk)}" type="number" required min="0" max="1048576">`);
-}
-
-export function syncCacheTiering(form: HTMLFormElement): void {
-  const disk = form.elements.namedItem('cache_mb') as HTMLInputElement | null;
-  const tier = form.elements.namedItem('tier') as HTMLInputElement | null;
-  if (!disk || !tier) return;
-  tier.disabled = disk.valueAsNumber === 0;
-  if (tier.disabled) tier.checked = false;
+      `<input class="input" name="cache_mb" value="${html(disk)}" type="number" required min="0" max="1048576"${attr}>`);
 }
 
 export function errorText(error: unknown): string {

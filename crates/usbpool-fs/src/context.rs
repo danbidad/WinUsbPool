@@ -5,8 +5,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use usbpool_core::v6::pool::diagnostics::{self, Histogram, TimingRow};
 use usbpool_core::{
-    FileEntry, FsBackend, NodeKind, PoolEngine, PoolError, SpaceReservationGuard, MAX_NAME_UTF16_UNITS,
+    FileEntry, FsBackend, NodeKind, PoolEngine, PoolError, SpaceReservationGuard,
+    MAX_NAME_UTF16_UNITS,
 };
 use windows_sys::Wdk::Storage::FileSystem::{FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE};
 use windows_sys::Win32::Foundation::{
@@ -30,7 +32,7 @@ use crate::security::SecurityDescriptor;
 use crate::time::{from_filetime, to_filetime};
 
 pub(crate) const SECTOR_SIZE: u16 = 4096;
-pub(crate) const ALLOCATION_UNIT: u64 = 256 * 1024;
+pub(crate) const ALLOCATION_UNIT: u64 = usbpool_core::v6::CLUSTER_SIZE as u64;
 
 const MAX_DENTRIES: usize = 4096;
 const DENTRY_RETRIES: usize = 3;
@@ -71,24 +73,23 @@ pub(crate) struct UsbPoolFs<B: FsBackend = PoolEngine> {
     pub(crate) timing: Option<Arc<FsTiming>>,
 }
 
-const TIMED_CALLBACKS: [&str; 17] = [
-    "get_security_by_name",
-    "create",
-    "open",
-    "overwrite",
-    "write",
-    "flush_fast",
-    "flush_slow",
-    "flush_volume",
-    "flush_directory",
-    "set_file_size",
-    "set_basic_info",
-    "cleanup",
-    "close",
-    "rename",
-    "read_directory",
-    "get_file_info",
-    "get_dir_info_by_name",
+const TIMED_CALLBACKS: [&str; 16] = [
+    "fs.GetSecurityByName",
+    "fs.Create",
+    "fs.Open",
+    "fs.Overwrite",
+    "fs.Write",
+    "fs.Flush",
+    "fs.FlushVolume",
+    "fs.FlushDirectory",
+    "fs.SetFileSize",
+    "fs.SetBasicInfo",
+    "fs.Cleanup",
+    "fs.Close",
+    "fs.Rename",
+    "fs.ReadDirectory",
+    "fs.GetFileInfo",
+    "fs.GetDirInfoByName",
 ];
 
 #[derive(Clone, Copy)]
@@ -98,8 +99,7 @@ enum TimedCallback {
     Open,
     Overwrite,
     Write,
-    FlushFast,
-    FlushSlow,
+    Flush,
     FlushVolume,
     FlushDirectory,
     SetFileSize,
@@ -114,10 +114,18 @@ enum TimedCallback {
 
 #[derive(Default)]
 pub(crate) struct FsTiming {
-    samples: [Mutex<Vec<u64>>; TIMED_CALLBACKS.len()],
+    samples: [Mutex<Histogram>; TIMED_CALLBACKS.len()],
 }
 
 impl FsTiming {
+    pub(crate) fn snapshot(&self) -> Vec<TimingRow> {
+        TIMED_CALLBACKS
+            .iter()
+            .zip(&self.samples)
+            .map(|(&name, histogram)| histogram.lock().unwrap().snapshot(name))
+            .collect()
+    }
+
     pub(crate) fn report(&self) {
         use std::io::Write;
 
@@ -128,44 +136,41 @@ impl FsTiming {
             "{:<22} {:>10} {:>12} {:>12} {:>12} {:>12} {:>12}",
             "callback", "count", "total_ms", "mean_us", "p50_us", "p99_us", "max_us",
         );
-        for (name, samples) in TIMED_CALLBACKS.iter().zip(&self.samples) {
-            let mut samples = samples.lock().unwrap();
-            samples.sort_unstable();
-            let count = samples.len();
-            let total_ns: u128 = samples.iter().map(|&ns| u128::from(ns)).sum();
-            let percentile = |percent: usize| {
-                let rank = (count * percent).div_ceil(100);
-                samples.get(rank.saturating_sub(1)).copied().unwrap_or(0) as f64 / 1_000.0
-            };
+        for row in self.snapshot() {
+            let TimingRow {
+                operation,
+                count,
+                total_us,
+                p50_us,
+                p99_us,
+                max_us,
+                ..
+            } = row;
+            let total_ms = total_us / 1_000.0;
+            let mean_us = total_us / count.max(1) as f64;
             let _ = writeln!(
                 stderr,
-                "{name:<22} {count:>10} {:>12.3} {:>12.3} {:>12.3} {:>12.3} {:>12.3}",
-                total_ns as f64 / 1_000_000.0,
-                total_ns as f64 / count.max(1) as f64 / 1_000.0,
-                percentile(50),
-                percentile(99),
-                percentile(100),
+                "{operation:<22} {count:>10} {total_ms:>12.3} {mean_us:>12.3} {p50_us:>12} {p99_us:>12} {max_us:>12.3}",
             );
         }
     }
 }
 
 struct CallbackTimer<'a> {
-    samples: &'a Mutex<Vec<u64>>,
+    samples: &'a Mutex<Histogram>,
     start: Instant,
 }
 
 impl Drop for CallbackTimer<'_> {
     fn drop(&mut self) {
-        let elapsed_ns = self.start.elapsed().as_nanos() as u64;
-        self.samples.lock().unwrap().push(elapsed_ns);
+        let elapsed = self.start.elapsed();
+        self.samples.lock().unwrap().record(elapsed);
     }
 }
 
 pub(crate) struct FileContext {
     file_id: u64,
     is_dir: bool,
-    created_new: bool,
     access: FILE_ACCESS_RIGHTS,
     dirty_handle: AtomicBool,
     closed_noted: AtomicBool,
@@ -184,14 +189,13 @@ struct AllocationReservation {
 
 impl<B: FsBackend> UsbPoolFs<B> {
     pub(crate) fn new(pool: Arc<B>, label: Option<String>) -> Result<Self> {
+        crate::check_winfsp()?;
         Ok(Self {
-            label: label.unwrap_or_else(|| pool.manifest().pool_name.clone()),
+            label: label.unwrap_or_else(|| pool.metadata().pool_name.clone()),
             pool,
             security: SecurityDescriptor::new()?,
             dentries: Mutex::new(DentryCache::default()),
-            timing: (std::env::var_os("WINUSBPOOL_TRACE_FS_TIMING").as_deref()
-                == Some(std::ffi::OsStr::new("1")))
-            .then(Arc::default),
+            timing: diagnostics::enabled().then(Arc::default),
         })
     }
 
@@ -208,7 +212,6 @@ impl<B: FsBackend> UsbPoolFs<B> {
         entry: FileEntry,
         info: &mut OpenFileInfo,
         dirty: bool,
-        created_new: bool,
         access: FILE_ACCESS_RIGHTS,
     ) -> Result<FileContext> {
         if info.normalized_name_size() > 0 {
@@ -223,7 +226,6 @@ impl<B: FsBackend> UsbPoolFs<B> {
         Ok(FileContext {
             file_id: entry.id,
             is_dir: entry.kind == NodeKind::Directory,
-            created_new,
             access,
             dirty_handle: AtomicBool::new(dirty),
             closed_noted: AtomicBool::new(false),
@@ -242,8 +244,7 @@ impl<B: FsBackend> UsbPoolFs<B> {
 
     fn finish_handle(&self, ctx: &FileContext) {
         ctx.space_reservation.lock().unwrap().take();
-        if !ctx.is_dir
-            && ctx.dirty_handle.load(Ordering::Acquire)
+        if ctx.dirty_handle.load(Ordering::Acquire)
             && !ctx.closed_noted.swap(true, Ordering::AcqRel)
         {
             self.pool.note_file_closed(ctx.file_id);
@@ -314,7 +315,7 @@ impl<B: FsBackend> UsbPoolFs<B> {
         entry: &FileEntry,
         mut parent: impl FnMut(u64) -> Result<Option<(u64, String)>>,
     ) -> Result<Option<String>> {
-        if entry.id == entry.parent_id {
+        if entry.name.is_empty() {
             return Ok(Some("\\".into()));
         }
         let mut components = vec![entry.name.clone()];
@@ -323,7 +324,7 @@ impl<B: FsBackend> UsbPoolFs<B> {
             let Some((parent_id, name)) = parent(id)? else {
                 return Ok(None);
             };
-            if id == parent_id {
+            if name.is_empty() {
                 break;
             }
             components.push(name);
@@ -348,7 +349,9 @@ impl<B: FsBackend> UsbPoolFs<B> {
             return Ok(());
         }
         self.mark_dirty(ctx);
-        self.pool.zero_range(ctx.file_id, start, end).map_err(pool_error)
+        self.pool
+            .zero_range(ctx.file_id, start, end)
+            .map_err(pool_error)
     }
 }
 
@@ -396,8 +399,10 @@ impl<B: FsBackend> FileSystemContext for UsbPoolFs<B> {
         info: &mut OpenFileInfo,
     ) -> Result<FileContext> {
         let _timer = self.time(TimedCallback::Open);
-        let entry = self.pool.stat_path_opened(&path(file_name)?).map_err(pool_error)?;
-        let tracked = entry.kind == NodeKind::File;
+        let entry = self
+            .pool
+            .stat_path_opened(&path(file_name)?)
+            .map_err(pool_error)?;
         let id = entry.id;
         let result = match entry.kind {
             NodeKind::Directory if create_options & FILE_NON_DIRECTORY_FILE != 0 => {
@@ -406,9 +411,9 @@ impl<B: FsBackend> FileSystemContext for UsbPoolFs<B> {
             NodeKind::File if create_options & FILE_DIRECTORY_FILE != 0 => {
                 Err(FspError::NTSTATUS(STATUS_NOT_A_DIRECTORY))
             }
-            _ => self.opened(entry, info, tracked, false, access),
+            _ => self.opened(entry, info, true, access),
         };
-        if tracked && result.is_err() {
+        if result.is_err() {
             self.pool.note_file_closed(id);
         }
         result
@@ -443,7 +448,7 @@ impl<B: FsBackend> FileSystemContext for UsbPoolFs<B> {
         }
         .map_err(pool_error)?;
         let id = entry.id;
-        let result = self.opened(entry, info, !is_dir, true, access);
+        let result = self.opened(entry, info, !is_dir, access);
         if result.is_err() && !is_dir {
             self.pool.note_file_closed(id);
         }
@@ -584,15 +589,8 @@ impl<B: FsBackend> FileSystemContext for UsbPoolFs<B> {
                     return self.get_file_info(ctx, info);
                 }
                 let reservation_gen = ctx.reservation_gen.load(Ordering::Acquire);
-                let slow = !ctx.created_new || !self.pool.is_writeback_cached();
-                let _timer = self.time(if slow {
-                    TimedCallback::FlushSlow
-                } else {
-                    TimedCallback::FlushFast
-                });
-                if slow {
-                    self.pool.flush_file(ctx.file_id).map_err(pool_error)?;
-                }
+                let _timer = self.time(TimedCallback::Flush);
+                self.pool.flush_file(ctx.file_id).map_err(pool_error)?;
                 // Flush returns only durability status. WinFsp needs live metadata here.
                 self.get_file_info(ctx, info)?;
                 let mut reservation = ctx.space_reservation.lock().unwrap();
@@ -677,12 +675,11 @@ impl<B: FsBackend> FileSystemContext for UsbPoolFs<B> {
                 return Err(FspError::NTSTATUS(STATUS_INVALID_PARAMETER));
             }
             let delta = new_size - entry.size;
-            let gen = ctx.reservation_gen.fetch_add(1, Ordering::AcqRel) + 1;
             if let Some(claim) = reservation.as_mut() {
                 self.pool
                     .replace_space_reservation(&mut claim.guard, delta)
                     .map_err(pool_error)?;
-                claim.gen = gen;
+                claim.gen = ctx.reservation_gen.fetch_add(1, Ordering::AcqRel) + 1;
                 claim.end = new_size;
                 claim.written_to_end = false;
             } else {
@@ -691,7 +688,7 @@ impl<B: FsBackend> FileSystemContext for UsbPoolFs<B> {
                     .try_reserve_space(Some(ctx.file_id), delta)
                     .map_err(pool_error)?;
                 *reservation = Some(AllocationReservation {
-                    gen,
+                    gen: ctx.reservation_gen.fetch_add(1, Ordering::AcqRel) + 1,
                     end: new_size,
                     written_to_end: false,
                     guard,
@@ -776,11 +773,12 @@ impl<B: FsBackend> FileSystemContext for UsbPoolFs<B> {
                 match exact {
                     "." | ".." => {
                         let dir = self.pool.stat_id(ctx.file_id).map_err(pool_error)?;
-                        if dir.id != dir.parent_id {
+                        if !dir.name.is_empty() {
                             if exact == "." {
                                 add(".", &dir)?;
                             } else {
-                                let parent = self.pool.stat_id(dir.parent_id).map_err(pool_error)?;
+                                let parent =
+                                    self.pool.stat_id(dir.parent_id).map_err(pool_error)?;
                                 add("..", &parent)?;
                             }
                         }
@@ -809,7 +807,7 @@ impl<B: FsBackend> FileSystemContext for UsbPoolFs<B> {
                 let dot_dot = matches("..");
                 if dot || dot_dot {
                     let dir = self.pool.stat_id(ctx.file_id).map_err(pool_error)?;
-                    if dir.id != dir.parent_id {
+                    if !dir.name.is_empty() {
                         if dot {
                             add(".", &dir)?;
                         }
@@ -844,7 +842,7 @@ impl<B: FsBackend> FileSystemContext for UsbPoolFs<B> {
         let (display_name, entry) = match name.as_str() {
             "." | ".." => {
                 let dir = self.pool.stat_id(ctx.file_id).map_err(pool_error)?;
-                if dir.id == dir.parent_id {
+                if dir.name.is_empty() {
                     return Err(not_found());
                 }
                 if name == "." {
@@ -1072,6 +1070,7 @@ mod tests {
                 PoolInitOptions {
                     meta_dir: Some(temp.path().join("ssd")),
                     reserve_percent: 0,
+                    member_quota_bytes: Some(4 * usbpool_core::v6::SLAB_DISK_BYTES),
                     ..PoolInitOptions::default()
                 },
             )
@@ -1091,10 +1090,10 @@ mod tests {
     }
 
     fn clean_file_context(file_id: u64) -> FileContext {
+        crate::check_winfsp().unwrap();
         FileContext {
             file_id,
             is_dir: false,
-            created_new: false,
             access: FILE_WRITE_DATA,
             dirty_handle: AtomicBool::new(false),
             closed_noted: AtomicBool::new(false),
@@ -1106,7 +1105,7 @@ mod tests {
     }
 
     #[test]
-    fn v5_writeback_flush_keeps_new_file_in_ram_until_reopened() {
+    fn flush_persists_new_and_reopened_file_writes() {
         use usbpool_core::{CacheMode, RaidMode};
 
         crate::check_winfsp().unwrap();
@@ -1117,7 +1116,6 @@ mod tests {
             PoolInitOptions {
                 raid_mode: RaidMode::Raid0,
                 cache_mode: CacheMode::WriteBack,
-                destage_grace_secs: 3600,
                 meta_dir: Some(temp.path().join("ssd")),
                 ..PoolInitOptions::default()
             },
@@ -1146,19 +1144,37 @@ mod tests {
         fs.write(&ctx, data, 0, false, false, &mut info).unwrap();
         fs.flush(Some(&ctx), &mut info).unwrap();
         assert_eq!(info.file_size, data.len() as u64);
-        assert_eq!(pool.stats().pending_stage_bytes, 0);
-        assert!(pool.stats().ram_dirty_bytes > 0);
+        assert_eq!(info.allocation_size, 16_384);
+        assert_eq!(pool.stats().staged_bytes, 0);
         let mut actual = vec![0; data.len()];
-        assert_eq!(pool.read_at(ctx.file_id, 0, &mut actual).unwrap(), data.len());
+        assert_eq!(
+            pool.read_at(ctx.file_id, 0, &mut actual).unwrap(),
+            data.len()
+        );
         assert_eq!(actual, data);
         fs.close(ctx);
 
         let ctx = fs.open(&path, 0, FILE_WRITE_DATA, &mut open_info).unwrap();
+        let suffix = b" and extended";
+        fs.write(&ctx, suffix, data.len() as u64, false, false, &mut info)
+            .unwrap();
         fs.flush(Some(&ctx), &mut info).unwrap();
-        assert_eq!(pool.stats().ram_dirty_bytes, 0);
-        assert!(pool.stats().pending_stage_bytes >= data.len() as u64);
+        let expected = [data.as_slice(), suffix.as_slice()].concat();
+        assert_eq!(info.file_size, expected.len() as u64);
         fs.close(ctx);
         pool.shutdown_with_mode(false).unwrap();
+        drop(fs);
+        drop(pool);
+
+        let reopened = PoolEngine::open(&roots).unwrap();
+        let id = reopened.stat_path("new.bin").unwrap().id;
+        let mut actual = vec![0; expected.len()];
+        assert_eq!(
+            reopened.read_at(id, 0, &mut actual).unwrap(),
+            expected.len()
+        );
+        assert_eq!(actual, expected);
+        reopened.shutdown_with_mode(false).unwrap();
     }
 
     mod read_directory_regression {
@@ -1230,7 +1246,11 @@ mod tests {
             crate::check_winfsp().unwrap();
             let fixture = Fixture::new();
             let fs = &fixture.fs;
-            let names = ["a".repeat(254), "c".repeat(255), format!("{}😀", "e".repeat(253))];
+            let names = [
+                "a".repeat(254),
+                "c".repeat(255),
+                format!("{}😀", "e".repeat(253)),
+            ];
             let legacy = ["b".repeat(256), format!("{}😀", "d".repeat(254))];
             for name in &names {
                 fs.pool.create_file(name, 0).unwrap();
@@ -1260,7 +1280,9 @@ mod tests {
             }
             drop(lock);
             let read = |marker, capacity| {
-                read_names(marker, capacity, |marker, buffer| mixed.read(marker, buffer))
+                read_names(marker, capacity, |marker, buffer| {
+                    mixed.read(marker, buffer)
+                })
             };
             assert_eq!(read(None, 2048), names);
             assert_eq!(read(None, 640), names[..1]);
@@ -1525,7 +1547,12 @@ mod tests {
                                         start.wait();
                                         let now = Instant::now();
                                         let size = read_first_page_with_owned_listing(
-                                            fs, root, pattern, &old_buffer, marker, buffer,
+                                            fs,
+                                            root,
+                                            pattern,
+                                            &old_buffer,
+                                            marker,
+                                            buffer,
                                         );
                                         owned = now.elapsed();
                                         size
@@ -1568,10 +1595,11 @@ mod tests {
                                 },
                             )
                     });
-                    assert!(Arc::ptr_eq(
-                        &snapshot,
-                        &fs.pool.list_dir_shared_by_id(root).unwrap()
-                    ));
+                    let current = fs.pool.list_dir_shared_by_id(root).unwrap();
+                    assert!(snapshot
+                        .iter()
+                        .map(|entry| (&entry.name, entry.id))
+                        .eq(current.iter().map(|entry| (&entry.name, entry.id))));
                     println!(
                         "children={count} match={rate}% handles={handles} max_owned={max_owned:?} max_shared={max_shared:?}"
                     );
@@ -1586,13 +1614,21 @@ mod tests {
         // F-06 contract: growing AllocationSize beyond the pool's effective free space must fail
         // with STATUS_DISK_FULL before recording the writable handle as dirty.
         let fixture = Fixture::new();
-        let entry = fixture.fs.pool.create_file("allocation-full.bin", 0).unwrap();
+        let entry = fixture
+            .fs
+            .pool
+            .create_file("allocation-full.bin", 0)
+            .unwrap();
         let context = clean_file_context(entry.id);
         let space = fixture.fs.pool.volume_space().unwrap();
         let requested_size = space
             .effective_total_bytes
             .saturating_add(1024 * 1024 * 1024)
-            .max(space.effective_free_bytes.saturating_add(1024 * 1024 * 1024))
+            .max(
+                space
+                    .effective_free_bytes
+                    .saturating_add(1024 * 1024 * 1024),
+            )
             .min(i64::MAX as u64);
         assert!(
             requested_size > space.effective_free_bytes && requested_size <= i64::MAX as u64,
@@ -1601,15 +1637,13 @@ mod tests {
 
         let error = fixture
             .fs
-            .set_file_size(
-                &context,
-                requested_size,
-                true,
-                &mut FileInfo::default(),
-            )
+            .set_file_size(&context, requested_size, true, &mut FileInfo::default())
             .unwrap_err();
 
-        assert!(matches!(error, FspError::NTSTATUS(STATUS_DISK_FULL)), "{error:?}");
+        assert!(
+            matches!(error, FspError::NTSTATUS(STATUS_DISK_FULL)),
+            "{error:?}"
+        );
         assert!(!context.dirty_handle.load(Ordering::Acquire));
         assert_eq!(fixture.fs.pool.stat_id(entry.id).unwrap().size, 0);
         fixture.shutdown();
@@ -1620,18 +1654,17 @@ mod tests {
         // F-06 contract: AllocationSize values above i64::MAX are rejected as invalid parameters
         // before any capacity check or file mutation.
         let fixture = Fixture::new();
-        let entry = fixture.fs.pool.create_file("allocation-range.bin", 0).unwrap();
+        let entry = fixture
+            .fs
+            .pool
+            .create_file("allocation-range.bin", 0)
+            .unwrap();
         let context = clean_file_context(entry.id);
         let requested_size = i64::MAX as u64 + 1;
 
         let error = fixture
             .fs
-            .set_file_size(
-                &context,
-                requested_size,
-                true,
-                &mut FileInfo::default(),
-            )
+            .set_file_size(&context, requested_size, true, &mut FileInfo::default())
             .unwrap_err();
 
         assert!(
@@ -1644,6 +1677,23 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_write_reports_disk_full_when_space_is_held_by_a_reservation() {
+        let fixture = Fixture::new();
+        let fs = &fixture.fs;
+        let file = fs.pool.create_file("unreserved.bin", 0).unwrap();
+        let ctx = clean_file_context(file.id);
+        let free = fs.pool.volume_space().unwrap().effective_free_bytes;
+        let guard = fs.pool.try_reserve_space(None, free).unwrap();
+        assert!(matches!(
+            fs.write(&ctx, &[1], 0, false, false, &mut FileInfo::default()),
+            Err(FspError::NTSTATUS(STATUS_DISK_FULL))
+        ));
+        assert_eq!(fs.pool.stat_id(file.id).unwrap().size, 0);
+        guard.release();
+        fixture.shutdown();
+    }
+
+    #[test]
     fn allocation_size_replaces_the_handles_reservation_and_close_releases_it() {
         let fixture = Fixture::new();
         let fs = &fixture.fs;
@@ -1652,13 +1702,13 @@ mod tests {
             .create_file("allocation-reservation.bin", 0)
             .unwrap();
         let context = clean_file_context(entry.id);
-        let stripe = fs.pool.manifest().stripe_size as u64;
+        let stripe = fs.pool.metadata().stripe_size as u64;
         let mut info = FileInfo::default();
         fs.set_file_size(&context, stripe, true, &mut info).unwrap();
-        let first = fs.pool.reserved_space_bytes();
-        assert!(first > stripe);
+        let first = fs.pool.volume_space().unwrap().reserved_write_bytes;
+        assert!(first >= stripe);
         fs.set_file_size(&context, stripe, true, &mut info).unwrap();
-        assert_eq!(fs.pool.reserved_space_bytes(), first);
+        assert_eq!(fs.pool.volume_space().unwrap().reserved_write_bytes, first);
         assert_eq!(fs.pool.stat_id(entry.id).unwrap().size, 0);
 
         let too_large = fs.pool.volume_space().unwrap().physical_usable_free_bytes + 1;
@@ -1666,11 +1716,11 @@ mod tests {
             .set_file_size(&context, too_large, true, &mut info)
             .unwrap_err();
         assert!(matches!(error, FspError::NTSTATUS(STATUS_DISK_FULL)));
-        assert_eq!(fs.pool.reserved_space_bytes(), first);
+        assert_eq!(fs.pool.volume_space().unwrap().reserved_write_bytes, first);
         fs.flush(Some(&context), &mut info).unwrap();
-        assert_eq!(fs.pool.reserved_space_bytes(), first);
+        assert_eq!(fs.pool.volume_space().unwrap().reserved_write_bytes, first);
         fs.close(context);
-        assert_eq!(fs.pool.reserved_space_bytes(), 0);
+        assert_eq!(fs.pool.volume_space().unwrap().reserved_write_bytes, 0);
         fixture.shutdown();
     }
 
@@ -1680,23 +1730,25 @@ mod tests {
         // clean writable handle into a tracked one.
         let fixture = Fixture::new();
         let entry = fixture.fs.pool.create_file("same-eof.bin", 0).unwrap();
-        fixture.fs.pool.write_at(entry.id, 0, b"existing contents").unwrap();
+        fixture
+            .fs
+            .pool
+            .write_at(entry.id, 0, b"existing contents")
+            .unwrap();
         let context = clean_file_context(entry.id);
         let current_size = fixture.fs.pool.stat_id(entry.id).unwrap().size;
         assert!(current_size > 0);
 
         fixture
             .fs
-            .set_file_size(
-                &context,
-                current_size,
-                false,
-                &mut FileInfo::default(),
-            )
+            .set_file_size(&context, current_size, false, &mut FileInfo::default())
             .unwrap();
 
         assert!(!context.dirty_handle.load(Ordering::Acquire));
-        assert_eq!(fixture.fs.pool.stat_id(entry.id).unwrap().size, current_size);
+        assert_eq!(
+            fixture.fs.pool.stat_id(entry.id).unwrap().size,
+            current_size
+        );
         fixture.shutdown();
     }
 
@@ -1736,7 +1788,11 @@ mod tests {
             ),
             (
                 "file>.txt",
-                &[("FILE.TXT", true), ("file1.txt", true), ("file12.txt", false)],
+                &[
+                    ("FILE.TXT", true),
+                    ("file1.txt", true),
+                    ("file12.txt", false),
+                ],
             ),
             (
                 "file\"",
@@ -1744,7 +1800,11 @@ mod tests {
             ),
             (
                 "école?.txt",
-                &[("ÉCOLE1.TXT", true), ("ÉCOLE.TXT", false), ("ecole1.txt", false)],
+                &[
+                    ("ÉCOLE1.TXT", true),
+                    ("ÉCOLE.TXT", false),
+                    ("ecole1.txt", false),
+                ],
             ),
         ];
         let mut scratch = Vec::with_capacity(260);
@@ -1825,7 +1885,10 @@ mod tests {
             expected
         );
         assert_eq!(stat_calls, 0);
-        assert_eq!(fixture.fs.dentries.lock().unwrap().entries.len(), cached_entries);
+        assert_eq!(
+            fixture.fs.dentries.lock().unwrap().entries.len(),
+            cached_entries
+        );
 
         fixture.shutdown();
     }
@@ -1835,13 +1898,12 @@ mod tests {
         let fixture = Fixture::new();
         crate::check_winfsp().unwrap();
         let entry = fixture.fs.pool.create_file("range.bin", 0).unwrap();
-        let stripe = fixture.fs.pool.manifest().stripe_size;
+        let stripe = fixture.fs.pool.metadata().stripe_size;
         let original = vec![0xa7; stripe + 32];
         fixture.fs.pool.write_at(entry.id, 0, &original).unwrap();
         let context = FileContext {
             file_id: entry.id,
             is_dir: false,
-            created_new: false,
             access: FILE_WRITE_DATA,
             dirty_handle: AtomicBool::new(false),
             closed_noted: AtomicBool::new(false),
@@ -1910,7 +1972,8 @@ mod tests {
             &roots,
             usbpool_core::PoolInitOptions {
                 meta_dir: Some(meta),
-                stripe_size: 4096,
+                stripe_size: 262_144,
+                member_quota_bytes: Some(2 * usbpool_core::v6::SLAB_DISK_BYTES),
                 reserve_percent: 0,
                 cache_mode: usbpool_core::CacheMode::WriteThrough,
                 compression: usbpool_core::CompressionCodec::None,
@@ -1919,11 +1982,33 @@ mod tests {
             },
         )
         .unwrap();
-        let pool = Arc::new(usbpool_core::PoolEngine::open(&roots).unwrap());
+        let pool = Arc::new(
+            usbpool_core::PoolEngine::open_with_options(
+                &roots,
+                PoolOpenOptions {
+                    device_identity_overrides: roots
+                        .iter()
+                        .enumerate()
+                        .map(|(index, root)| {
+                            (
+                                root.clone(),
+                                usbpool_core::MemberDeviceIdentity {
+                                    volume_id: Some(format!("reservation-volume-{index}")),
+                                    physical_disk_id: Some(index as u32),
+                                    transport: usbpool_core::device_id::StorageTransport::NonUsb,
+                                },
+                            )
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
         let fs = UsbPoolFs::new(Arc::clone(&pool), None).unwrap();
         let entry = pool.create_file("concurrent.bin", 0).unwrap();
         let context = clean_file_context(entry.id);
-        let stripe = pool.manifest().stripe_size;
+        let stripe = pool.metadata().stripe_size;
         let total = (stripe * 4) as u64;
         let mut info = FileInfo::default();
         fs.set_file_size(&context, total, true, &mut info).unwrap();
@@ -1959,7 +2044,10 @@ mod tests {
         fs.flush(Some(&context), &mut info).unwrap();
         assert!(context.space_reservation.lock().unwrap().is_none());
         let mut actual = vec![0u8; total as usize];
-        assert_eq!(pool.read_at(entry.id, 0, &mut actual).unwrap(), actual.len());
+        assert_eq!(
+            pool.read_at(entry.id, 0, &mut actual).unwrap(),
+            actual.len()
+        );
         for idx in 0..4usize {
             assert!(actual[idx * stripe..(idx + 1) * stripe]
                 .iter()
