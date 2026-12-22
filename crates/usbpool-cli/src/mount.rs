@@ -8,7 +8,9 @@ use usbpool_app::drain::{self, DrainEvent, DrainOptions};
 use usbpool_core::{PoolEngine, PoolOpenOptions};
 use usbpool_fs::{MountOptions, MountedPool};
 
-use crate::{engine_error, human_size, open_engine, print_shutdown, print_stats, Result};
+use crate::commands::open_engine;
+use crate::format::{engine_error, human_size, print_shutdown, print_stats};
+use crate::Result;
 
 pub(crate) fn drive_letter(value: &str) -> std::result::Result<String, String> {
     match value.as_bytes() {

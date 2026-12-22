@@ -9,6 +9,7 @@ fn main() {
         "src",
         "tauri.conf.json",
         "../ui/dist",
+        "../../usbpool-app/src",
         "../../usbpool-core/src",
         "../../usbpool-fs/src",
         "../../usbpool-win/src",

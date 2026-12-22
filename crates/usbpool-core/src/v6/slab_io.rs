@@ -548,6 +548,7 @@ pub struct SlabIoRuntime {
     limiter: Arc<HubWriteLimiter>,
     flight: Arc<IoFlightRecorder>,
     perf: Arc<Mutex<BTreeMap<u32, MemberPerf>>>,
+    wb_wake: Option<Arc<super::member_spill::WbWake>>,
 }
 
 impl SlabIoRuntime {
@@ -635,7 +636,13 @@ impl SlabIoRuntime {
             limiter,
             flight,
             perf: Arc::default(),
+            wb_wake: None,
         })
+    }
+
+    pub(crate) fn with_wb_wake(mut self, wake: Arc<super::member_spill::WbWake>) -> Self {
+        self.wb_wake = Some(wake);
+        self
     }
 
     pub(crate) fn member_write_speeds(&self) -> BTreeMap<u32, u64> {
@@ -971,6 +978,10 @@ impl SlabIoRuntime {
         let flight = Arc::clone(&self.flight);
         let limiter = Arc::clone(&self.limiter);
         let perf = Arc::clone(&self.perf);
+        let wb_wake = match op {
+            MemberOp::Write | MemberOp::Sync => self.wb_wake.clone(),
+            _ => None,
+        };
         let mut trace = IoTraceEvent::new(id as usize, hub);
         trace.op = match op {
             MemberOp::Read => "read",
@@ -1010,6 +1021,9 @@ impl SlabIoRuntime {
             trace.detail = result.as_ref().err().map(ToString::to_string);
             flight.record(trace);
             let _ = send.send(result);
+            if let Some(wake) = wb_wake {
+                wake.notify();
+            }
         });
         worker.queue.0.lock().unwrap().jobs[priority.hub_priority() as usize].push_back(job);
         worker.queue.1.notify_one();
@@ -1062,6 +1076,7 @@ fn validate_filesystem(location: &MemberRoot, label: &str, filesystem: &str) -> 
 #[cfg(windows)]
 mod platform {
     use super::*;
+    use crate::common::win_quiet::QuietVolumes;
     use std::{
         os::windows::{
             ffi::OsStrExt,
@@ -1077,29 +1092,10 @@ mod platform {
             FILE_SHARE_READ, FILE_SHARE_WRITE,
         },
         System::{
-            Diagnostics::Debug::{GetThreadErrorMode, SetThreadErrorMode, SEM_FAILCRITICALERRORS},
             Ioctl::{FSCTL_SET_COMPRESSION, FSCTL_SET_SPARSE},
             IO::DeviceIoControl,
         },
     };
-
-    struct Quiet(u32);
-    impl Quiet {
-        fn enter() -> io::Result<Self> {
-            let mut previous = 0;
-            ok(unsafe {
-                SetThreadErrorMode(GetThreadErrorMode() | SEM_FAILCRITICALERRORS, &mut previous)
-            })?;
-            Ok(Self(previous))
-        }
-    }
-    impl Drop for Quiet {
-        fn drop(&mut self) {
-            unsafe {
-                SetThreadErrorMode(self.0, null_mut());
-            }
-        }
-    }
 
     fn ok(value: i32) -> io::Result<()> {
         if value == 0 {
@@ -1124,7 +1120,7 @@ mod platform {
 
     pub(super) fn volume_root(path: &Path) -> io::Result<PathBuf> {
         use std::os::windows::ffi::OsStringExt;
-        let _quiet = Quiet::enter()?;
+        let _quiet = QuietVolumes::try_new()?;
         let path = wide(&fs::canonicalize(path)?)?;
         let mut root = vec![0; 32768];
         ok(unsafe { GetVolumePathNameW(path.as_ptr(), root.as_mut_ptr(), root.len() as u32) })?;
@@ -1132,7 +1128,7 @@ mod platform {
     }
 
     pub(super) fn volume_info(root: &Path) -> io::Result<(String, String)> {
-        let _quiet = Quiet::enter()?;
+        let _quiet = QuietVolumes::try_new()?;
         let root = wide(root)?;
         let mut label = [0u16; 256];
         let mut filesystem = [0u16; 64];
@@ -1155,7 +1151,7 @@ mod platform {
     }
 
     pub(super) fn configure_file(file: &File, sparse: bool) -> io::Result<()> {
-        let _quiet = Quiet::enter()?;
+        let _quiet = QuietVolumes::try_new()?;
         let mut returned = 0;
         // Clear inherited compression where it exists. Uncompressed volumes do not
         // need to implement this control code to host sparse slabs.
@@ -1192,7 +1188,7 @@ mod platform {
     }
 
     pub(super) fn flush_volume(root: &Path) -> io::Result<bool> {
-        let _quiet = Quiet::enter()?;
+        let _quiet = QuietVolumes::try_new()?;
         let mut guid = [0u16; 64];
         let root = wide(root)?;
         let result = (|| {

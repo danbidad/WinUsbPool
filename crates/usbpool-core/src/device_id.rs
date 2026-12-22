@@ -3,6 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+use crate::common::win_quiet::QuietVolumes;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MemberDeviceIdentity {
     pub volume_id: Option<String>,
@@ -108,7 +111,7 @@ pub fn resolve_member_identity(
     }
     if !overrides.is_empty() {
         #[cfg(windows)]
-        let _quiet = windows::QuietVolumes::new();
+        let _quiet = QuietVolumes::new();
 
         if let Ok(canonical_root) = crate::common::durable_fs::prospective_canonical_path(root) {
             let identity = overrides.get(&canonical_root).or_else(|| {
@@ -229,7 +232,7 @@ fn shared_groups(groups: impl Iterator<Item = Vec<usize>>) -> Vec<Vec<usize>> {
 #[cfg(windows)]
 #[doc(hidden)]
 pub mod windows {
-    use super::{MemberDeviceIdentity, StorageTransport};
+    use super::{MemberDeviceIdentity, QuietVolumes, StorageTransport};
     use std::collections::BTreeSet;
     use std::ffi::c_void;
     use std::fs;
@@ -251,9 +254,6 @@ pub mod windows {
         GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, FILE_DEVICE_DISK, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
-    use windows_sys::Win32::System::Diagnostics::Debug::{
-        GetThreadErrorMode, SetThreadErrorMode, SEM_FAILCRITICALERRORS,
-    };
     use windows_sys::Win32::System::Ioctl::{
         GUID_DEVINTERFACE_DISK, IOCTL_STORAGE_GET_DEVICE_NUMBER, STORAGE_DEVICE_NUMBER,
     };
@@ -272,28 +272,6 @@ pub mod windows {
             flags_and_attributes: u32,
             template_file: HANDLE,
         ) -> HANDLE;
-    }
-
-    pub(super) struct QuietVolumes(Option<u32>);
-
-    impl QuietVolumes {
-        pub(super) fn new() -> Self {
-            let mut previous = 0;
-            // Preserve the existing flags while suppressing dialogs for removable media errors.
-            let changed = unsafe {
-                SetThreadErrorMode(GetThreadErrorMode() | SEM_FAILCRITICALERRORS, &mut previous)
-            };
-            Self((changed != 0).then_some(previous))
-        }
-    }
-
-    impl Drop for QuietVolumes {
-        fn drop(&mut self) {
-            if let Some(previous) = self.0 {
-                // The probe runs synchronously on the thread that changed the mode.
-                unsafe { SetThreadErrorMode(previous, null_mut()) };
-            }
-        }
     }
 
     pub(super) fn probe(root: &Path) -> MemberDeviceIdentity {

@@ -180,7 +180,7 @@ fn redo_replays_unapplied_partial_degraded_and_truncated_tail() {
         };
         assert_replayed(&fx, &pool, file, &record);
         assert_eq!(read(&pool, neighbor), neighbor_bytes);
-        record.pool_gen = pool.metadata().pool_gen;
+        record.pool_gen = pool.live_metadata().unwrap().pool_gen;
         drop(pool);
         // Restore the already committed journal record to verify idempotence.
         RedoJournal::open(&fx.meta)
@@ -224,7 +224,7 @@ fn redo_replays_mirror_unapplied_partial_and_degraded() {
         };
         assert_mirror_replayed(&fx, &pool, file, &record);
         assert_eq!(read(&pool, neighbor), neighbor_bytes);
-        record.pool_gen = pool.metadata().pool_gen;
+        record.pool_gen = pool.live_metadata().unwrap().pool_gen;
         drop(pool);
         // Restore the already committed journal record to verify idempotence.
         RedoJournal::open(&fx.meta)

@@ -173,7 +173,11 @@ test('dashboard displays estimated free without estimated total or small/large b
     ...snapshot, selected: detail.pool.pool_id, pools: [detail.pool], snapshot: () => snapshot,
     history: [], volumes: [], preview: false,
   };
-  assert.match(renderDashboard(dashboard), /Large files RAID5 · Small files two-copy RAID1 mirror/);
+  assert.match(renderDashboard(dashboard), /<\/h2><span class="tag ">RAID 5<\/span>/);
+  const raid0Snapshot = { detail: { ...snapshot.detail, raid_mode: 'raid0' } };
+  assert.match(renderDashboard({
+    ...dashboard, ...raid0Snapshot, snapshot: () => raid0Snapshot,
+  }), /<\/h2><span class="tag ">RAID 0<\/span>/);
   updateDashboard(dashboard);
   const capacity = element('capacitySummary').innerHTML;
   assert.ok(capacity.includes('<dt>Estimated free</dt><dd>' + size(space.large_writable_bytes) + '</dd>'), capacity);

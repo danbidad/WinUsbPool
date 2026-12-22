@@ -204,7 +204,7 @@ pub enum SlabState {
     Draining,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Slab {
     pub slab_id: u32,
     pub kind: SlabKind,

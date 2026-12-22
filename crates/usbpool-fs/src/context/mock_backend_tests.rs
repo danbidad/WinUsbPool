@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::*;
 use std::time::Duration;
 use usbpool_core::{

@@ -5,28 +5,18 @@ use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use usbpool_app::drain::{drain_and_shutdown, DrainOptions};
-use usbpool_core::{PoolEngine, PoolOpenOptions, ShutdownReport};
-use usbpool_fs::{MountOptions, MountedPool};
-use usbpool_win::hotplug::{HotplugEvent, HotplugWatcher};
 use usbpool_win::ipc::{
     DaemonJobInfo, DaemonJobKind, DaemonJobState, DaemonMountInfo, DaemonRequest, DaemonResponse,
-    IpcClient, IpcServer, ListJobsPageRequest, MAX_JOB_LIST_BYTES,
-};
-use windows_sys::Win32::System::Console::{
-    SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT, CTRL_SHUTDOWN_EVENT,
+    ListJobsPageRequest, MAX_JOB_LIST_BYTES,
 };
 
-use crate::{
-    engine_error, engine_labels, member_paths, mount, open_engine, print_missing_members,
-    print_shutdown, print_stats, Result,
-};
+use super::SHUTDOWN_POLL;
+use crate::{mount, Result};
 
-const SHUTDOWN_POLL: Duration = Duration::from_millis(20);
 // Retain completed jobs for ten minutes, subject to the history capacity.
 const COMPLETED_JOB_TTL: Duration = Duration::from_secs(600);
 const MAX_COMPLETED_JOBS: usize = 512;
@@ -34,117 +24,19 @@ const MAX_JOB_ALIAS_BYTES: usize = 64 * 1024;
 const MAX_JOB_METADATA_BYTES: usize = 128 * 1024;
 // Even with six-byte JSON escapes, a job's metadata and message must fit on one page.
 const MAX_JOB_MESSAGE_BYTES: usize = 64 * 1024;
-static FAST_SHUTDOWN: AtomicBool = AtomicBool::new(false);
-static SHUTDOWN_COMPLETE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
-
-struct ActiveMount {
-    mount_point: String,
-    pool: Arc<PoolEngine>,
-    mounted: MountedPool,
-}
-
-impl ActiveMount {
-    fn open(pool: Arc<PoolEngine>, options: MountOptions) -> Result<Self> {
-        let mount_point = options.mount_point.clone();
-        let mounted = MountedPool::mount(Arc::clone(&pool), options)
-            .map_err(|error| io::Error::other(format!("mount {mount_point}: {error:?}")))?;
-        Ok(Self {
-            mount_point,
-            pool,
-            mounted,
-        })
-    }
-
-    fn close_with_fast_shutdown(
-        self,
-        drain: bool,
-        backup_snapshot: bool,
-        fast_shutdown: impl Fn() -> bool,
-    ) -> Result<ShutdownReport> {
-        let pool = self.mounted.detach_host();
-        drain_and_shutdown(
-            &pool,
-            DrainOptions {
-                drain,
-                backup_snapshot,
-                poll_interval: SHUTDOWN_POLL,
-            },
-            fast_shutdown,
-            |_| {},
-        )
-        .map_err(|error| engine_error(&pool, &error).into())
-    }
-}
-
-trait ManagedMount: Send + 'static {
+pub(super) trait ManagedMount: Send + 'static {
     fn status(&self) -> (bool, bool);
     fn close(self, drain: bool, cancelled: impl Fn() -> bool) -> Result<()>;
 }
 
-impl ManagedMount for ActiveMount {
-    fn status(&self) -> (bool, bool) {
-        (self.pool.is_degraded(), self.pool.is_faulted())
-    }
-
-    fn close(self, drain: bool, cancelled: impl Fn() -> bool) -> Result<()> {
-        self.close_with_fast_shutdown(drain, false, cancelled)
-            .map(|_| ())
-    }
-}
-
-struct MountRequest {
-    pool_id: String,
-    mount_point: String,
-    members: Vec<PathBuf>,
-    meta_dir: PathBuf,
-    degraded: bool,
-    read_only: bool,
-    network_mode: bool,
-}
-
-impl ActiveMount {
-    fn from_request(request: MountRequest) -> Result<Self> {
-        let MountRequest {
-            pool_id,
-            mount_point,
-            members,
-            meta_dir,
-            degraded,
-            read_only,
-            network_mode,
-        } = request;
-        let members = member_paths(Some(&meta_dir), &members, &[])?;
-        let options = PoolOpenOptions {
-            meta_dir_override: Some(meta_dir),
-            ..PoolOpenOptions::default()
-        };
-        let pool = open_engine(&members, options, degraded, read_only)?;
-        if pool.metadata().pool_id != pool_id {
-            pool.shutdown_with_mode(false)?;
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "pool ID does not match member metadata",
-            )
-            .into());
-        }
-        if fast_shutdown() {
-            pool.shutdown_with_mode(false)?;
-            return Err(io::Error::from(io::ErrorKind::ConnectionAborted).into());
-        }
-        let pool = Arc::new(pool);
-        Self::open(
-            Arc::clone(&pool),
-            MountOptions {
-                mount_point,
-                volume_label: None,
-                debug: false,
-                network_mode,
-            },
-        )
-        .inspect_err(|_| {
-            let _ = pool.shutdown_with_mode(false);
-        })
-    }
+pub(super) struct MountRequest {
+    pub(super) pool_id: String,
+    pub(super) mount_point: String,
+    pub(super) members: Vec<PathBuf>,
+    pub(super) meta_dir: PathBuf,
+    pub(super) degraded: bool,
+    pub(super) read_only: bool,
+    pub(super) network_mode: bool,
 }
 
 struct MountSlot<M> {
@@ -229,14 +121,14 @@ impl<M> DaemonState<M> {
     }
 }
 
-struct DaemonController<M> {
+pub(super) struct DaemonController<M> {
     state: Mutex<DaemonState<M>>,
     changed: Condvar,
     fast_shutdown: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl<M: ManagedMount> DaemonController<M> {
-    fn new(fast_shutdown: impl Fn() -> bool + Send + Sync + 'static) -> Arc<Self> {
+    pub(super) fn new(fast_shutdown: impl Fn() -> bool + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(DaemonState {
                 mounts: BTreeMap::new(),
@@ -250,7 +142,7 @@ impl<M: ManagedMount> DaemonController<M> {
         })
     }
 
-    fn handle(
+    pub(super) fn handle(
         self: &Arc<Self>,
         request: DaemonRequest,
         open: impl FnOnce(MountRequest) -> Result<M>,
@@ -665,7 +557,7 @@ impl<M: ManagedMount> DaemonController<M> {
         }
     }
 
-    fn shutdown(self: &Arc<Self>, drain: bool) -> Result<()> {
+    pub(super) fn shutdown(self: &Arc<Self>, drain: bool) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         if state.shutdown.is_none() {
             let jobs = state
@@ -756,19 +648,6 @@ fn job_result(job: &DaemonJobInfo) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn run(pipe: &str) -> Result<()> {
-    let mut server = IpcServer::bind(pipe)?;
-    let _notifications = ShutdownNotifications::register()?;
-    let controller = DaemonController::new(fast_shutdown);
-    let serving = server.serve_concurrent(fast_shutdown, |request| {
-        controller.handle(request, ActiveMount::from_request)
-    });
-    drop(server);
-    let cleanup = controller.shutdown(false);
-    serving?;
-    cleanup
-}
-
 fn response(result: Result<String>) -> DaemonResponse {
     match result {
         Ok(message) => DaemonResponse::Ok { message },
@@ -782,252 +661,17 @@ fn error_response(error: impl std::fmt::Display) -> DaemonResponse {
     }
 }
 
-pub(crate) fn client(pipe: &str, request: DaemonRequest) -> Result<()> {
-    let client = IpcClient::new(pipe)?;
-    let send = |request: &DaemonRequest| {
-        client.request(request).map_err(|error| {
-        let detail = if error.kind() == io::ErrorKind::PermissionDenied {
-            "access denied (if the daemon is running as Administrator, run this command as Administrator)".into()
-        } else {
-            error.to_string()
-        };
-        io::Error::new(
-            error.kind(),
-            format!("connect or send request to {pipe}: {detail}"),
-        )
-    })
-    };
-    let mut request = request;
-    loop {
-        let response = send(&request)?;
-        match (request, response) {
-            (DaemonRequest::Ping, DaemonResponse::Pong { pid }) => println!("Pong (PID {pid})"),
-            (DaemonRequest::ListMounts, DaemonResponse::Mounts { mounts }) => {
-                if mounts.is_empty() {
-                    println!("No mounted pools");
-                }
-                for mount in mounts {
-                    println!(
-                        "{} {} (degraded: {}, faulted: {})",
-                        mount.pool_id, mount.mount_point, mount.degraded, mount.faulted
-                    );
-                }
-            }
-            (DaemonRequest::Shutdown { .. }, DaemonResponse::Ok { message }) => {
-                println!("{message}")
-            }
-            (
-                DaemonRequest::StartUnmount { .. },
-                DaemonResponse::JobAccepted {
-                    job,
-                    effective_drain,
-                    joined_existing,
-                },
-            ) => {
-                print_job(&job);
-                if joined_existing {
-                    println!("Joined existing job (drain: {effective_drain})");
-                }
-            }
-            (
-                DaemonRequest::JobStatus { .. } | DaemonRequest::CancelJob { .. },
-                DaemonResponse::Job { job },
-            ) => {
-                print_job(&job);
-            }
-            (
-                previous @ (DaemonRequest::ListJobs | DaemonRequest::ListJobsPage(_)),
-                DaemonResponse::Jobs {
-                    jobs,
-                    next_after_job_id,
-                    has_more,
-                },
-            ) => {
-                for job in &jobs {
-                    print_job(job);
-                }
-                if has_more {
-                    let (previous_cursor, limit) = match previous {
-                        DaemonRequest::ListJobsPage(ListJobsPageRequest::ListJobs {
-                            after_job_id,
-                            limit,
-                        }) => (after_job_id.unwrap_or(0), limit),
-                        _ => (0, None),
-                    };
-                    let cursor = next_after_job_id
-                        .filter(|id| *id > previous_cursor)
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "daemon job page cursor did not advance",
-                            )
-                        })?;
-                    request = DaemonRequest::ListJobsPage(ListJobsPageRequest::ListJobs {
-                        after_job_id: Some(cursor),
-                        limit,
-                    });
-                    continue;
-                }
-            }
-            (_, DaemonResponse::Error { message }) => return Err(io::Error::other(message).into()),
-            (_, response) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("unexpected daemon response: {response:?}"),
-                )
-                .into())
-            }
-        }
-        return Ok(());
-    }
-}
-
-fn print_job(job: &DaemonJobInfo) {
-    print!(
-        "{} {} {:?} {:?}",
-        job.job_id, job.pool_id, job.kind, job.state
-    );
-    if let Some(request_id) = &job.request_id {
-        print!(" (request {request_id})");
-    }
-    if !job.message.is_empty() {
-        print!(" {}", job.message);
-    }
-    println!();
-}
-
-pub(crate) fn run_degraded(
-    disks: &[PathBuf],
-    mount_options: MountOptions,
-    open_options: PoolOpenOptions,
-    read_only: bool,
-    interval: u64,
-    fast_unmount: bool,
-    backup_on_unmount: bool,
-) -> Result<()> {
-    let disks = member_paths(open_options.meta_dir_override.as_deref(), disks, &[])?;
-    let (send, receive) = mpsc::sync_channel(1);
-    let mut interrupted = false;
-    ctrlc::set_handler(move || {
-        if interrupted {
-            FAST_SHUTDOWN.store(true, Ordering::Release);
-        } else {
-            interrupted = true;
-            let _ = send.try_send(());
-        }
-    })?;
-    let pool = Arc::new(open_engine(&disks, open_options, true, read_only)?);
-    let active = ActiveMount::open(Arc::clone(&pool), mount_options)?;
-    let drive = active.mount_point.clone();
-    let started = Instant::now();
-    let initial = pool.stats();
-    let missing = pool.missing_members();
-    if !missing.is_empty() {
-        print_missing_members(&missing, &engine_labels(&pool));
-        println!(
-            "Degraded access: {}",
-            if pool.is_read_only() {
-                "read-only"
-            } else {
-                "writable"
-            }
-        );
-    }
-    println!(
-        "Mounted {} at {drive}\\. Press Ctrl+C to unmount.",
-        pool.metadata().pool_name
-    );
-    if interval == 0 {
-        let _ = receive.recv();
-    } else {
-        let mut previous = initial.clone();
-        let mut last = started;
-        while let Err(mpsc::RecvTimeoutError::Timeout) =
-            receive.recv_timeout(Duration::from_secs(interval))
-        {
-            let now = Instant::now();
-            let current = pool.stats();
-            print_stats(&pool, &current, Some((&previous, now.duration_since(last))));
-            previous = current;
-            last = now;
-        }
-    }
-    drop(receive);
-    print_shutdown(&active.close_with_fast_shutdown(
-        !fast_unmount,
-        backup_on_unmount,
-        fast_shutdown,
-    )?);
-    println!("Total I/O");
-    print_stats(&pool, &pool.stats(), Some((&initial, started.elapsed())));
-    println!("Unmounted {drive}");
-    Ok(())
-}
-
-fn fast_shutdown() -> bool {
-    FAST_SHUTDOWN.load(Ordering::Acquire)
-}
-
-fn wait_for_fast_shutdown() {
-    FAST_SHUTDOWN.store(true, Ordering::Release);
-    let (lock, complete) = &SHUTDOWN_COMPLETE;
-    let finished = lock.lock().unwrap_or_else(|error| error.into_inner());
-    drop(
-        complete
-            .wait_while(finished, |finished| !*finished)
-            .unwrap_or_else(|error| error.into_inner()),
-    );
-}
-
-unsafe extern "system" fn console_control(event: u32) -> i32 {
-    match event {
-        CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_SHUTDOWN_EVENT => {
-            wait_for_fast_shutdown();
-            1
-        }
-        _ => 0,
-    }
-}
-
-struct ShutdownNotifications {
-    _session_watcher: Option<HotplugWatcher>,
-}
-
-impl ShutdownNotifications {
-    fn register() -> Result<Self> {
-        if unsafe { SetConsoleCtrlHandler(Some(console_control), 1) } == 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        let mut notifications = Self {
-            _session_watcher: None,
-        };
-        // Windows can deliver shutdown to the session window after WinFsp loads User32.
-        notifications._session_watcher = Some(HotplugWatcher::start(|event| {
-            if event == HotplugEvent::SystemShutdown {
-                wait_for_fast_shutdown();
-            }
-        })?);
-        Ok(notifications)
-    }
-}
-
-impl Drop for ShutdownNotifications {
-    fn drop(&mut self) {
-        let (lock, complete) = &SHUTDOWN_COMPLETE;
-        *lock.lock().unwrap_or_else(|error| error.into_inner()) = true;
-        complete.notify_all();
-        unsafe { SetConsoleCtrlHandler(Some(console_control), 0) };
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::server::ActiveMount;
     use super::*;
+    use usbpool_win::ipc::{IpcClient, IpcServer};
 
     use std::sync::atomic::AtomicUsize;
 
     use tempfile::tempdir;
-    use usbpool_core::{PoolInitOptions, PoolOpenOptions};
+    use usbpool_core::{PoolEngine, PoolInitOptions, PoolOpenOptions};
+    use usbpool_fs::MountOptions;
     use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
     const RESPONSIVE: Duration = Duration::from_millis(500);

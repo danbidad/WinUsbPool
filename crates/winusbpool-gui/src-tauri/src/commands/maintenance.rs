@@ -167,7 +167,9 @@ fn update_engine_detail(detail: &mut Value, engine: &PoolEngine) {
     detail["offline_member_ids"] = json!(offline_member_ids);
     detail["raid_mode"] = json!(metadata.raid_mode);
     detail["reserve_percent"] = json!(engine.reserve_percent());
-    detail["pool_gen"] = json!(metadata.pool_gen);
+    if let Ok(live_metadata) = engine.live_metadata() {
+        detail["pool_gen"] = json!(live_metadata.pool_gen);
+    }
     detail["slabs_large"] = json!(stats.slabs_large);
     detail["slabs_small"] = json!(stats.slabs_small);
     detail["large_used_bytes"] = json!(stats.large_used_bytes);

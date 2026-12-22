@@ -23,13 +23,13 @@ use windows_sys::Win32::{
         GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
     },
     Storage::FileSystem::{
-        CreateFileW, FindClose, FindFirstFileW, FindNextFileW, FlushFileBuffers, GetDriveTypeW,
-        GetFileAttributesW, GetVolumeInformationW, SetFileAttributesW, FILE_ATTRIBUTE_COMPRESSED,
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
-        FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_WRITE_DATA, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
-        WIN32_FIND_DATAW,
+        CreateFileW, FindClose, FindFirstFileW, FindNextFileW, FlushFileBuffers,
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetVolumeInformationW,
+        SetFileAttributesW, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
+        INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, WIN32_FIND_DATAW,
     },
     System::{
         Diagnostics::Debug::{GetThreadErrorMode, SetThreadErrorMode, SEM_FAILCRITICALERRORS},
@@ -49,6 +49,21 @@ use crate::{
 
 pub(crate) fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain([0]).collect()
+}
+
+/// Free bytes available to the current caller on the volume containing this path.
+pub fn disk_free_space_bytes(path: &Path) -> io::Result<u64> {
+    let mut caller_free_bytes = 0;
+    let path = wide(path);
+    ok(unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut caller_free_bytes,
+            null_mut(),
+            null_mut(),
+        )
+    })?;
+    Ok(caller_free_bytes)
 }
 
 pub(crate) fn from_wide(buf: &[u16]) -> OsString {

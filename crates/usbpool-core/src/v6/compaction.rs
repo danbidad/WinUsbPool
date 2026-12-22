@@ -96,8 +96,7 @@ impl State {
             tx.execute("DELETE FROM slabs WHERE slab_id=?1", [id])?;
             Ok(())
         })?;
-        self.slab_cache.remove(&id);
-        self.invalidate_capacity();
+        self.remove_cached_slab(id);
         self.stripe_masks_cache.retain(|&(slab, _), _| slab != id);
         self.disk_free_cache = None;
         Ok(true)

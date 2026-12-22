@@ -1,9 +1,8 @@
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    ptr,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -88,26 +87,8 @@ pub(crate) fn check_cancelled(cancelled: &impl Fn() -> bool) -> BenchmarkResult<
     Ok(())
 }
 
-// The GUI's existing Windows feature set omits Storage::FileSystem.
-#[link(name = "kernel32")]
-extern "system" {
-    fn GetDiskFreeSpaceExW(
-        directory: *const u16,
-        caller_free_bytes: *mut u64,
-        total_bytes: *mut u64,
-        total_free_bytes: *mut u64,
-    ) -> i32;
-}
-
 fn require_free_space(root: &Path) -> BenchmarkResult<()> {
-    let path: Vec<_> = root.as_os_str().encode_wide().chain([0]).collect();
-    let mut free = 0;
-    // The path is NUL terminated. Windows permits null for the unused outputs.
-    let ok =
-        unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut free, ptr::null_mut(), ptr::null_mut()) };
-    if ok == 0 {
-        return Err(io::Error::last_os_error().into());
-    }
+    let free = usbpool_win::win::disk_free_space_bytes(root)?;
     if free < MIN_FREE_BYTES {
         return Err(BenchmarkError::Failed(
             t(

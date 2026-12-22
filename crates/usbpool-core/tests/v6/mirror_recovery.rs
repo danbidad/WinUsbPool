@@ -360,6 +360,9 @@ fn a21_compaction_rejects_conflict_then_moves_crc_verified_survivor() {
     use usbpool_core::v6::{SLAB_DISK_BYTES, SLAB_STRIPES, STRIPE_SIZE};
     use usbpool_core::RaidMode;
 
+    const MANUAL_THRESHOLD: u8 = 40;
+    const SOURCE_ROWS: usize = 40;
+
     let (fx, _) = Fixture::with_mode(4, 0, RaidMode::Raid5, None, Some(SLAB_DISK_BYTES));
     let pool = fx.open_write_through();
     let anchor = make(&pool, "destination", &vec![0x61; CLUSTER_SIZE]);
@@ -381,17 +384,30 @@ fn a21_compaction_rejects_conflict_then_moves_crc_verified_survivor() {
             pool.flush_file(filler).unwrap();
         }
     }
-    let original = vec![0x63; CLUSTER_SIZE];
-    let file = make(&pool, "source", &original);
+    let original = vec![0x63; SOURCE_ROWS * STRIPE_SIZE];
+    let file = pool.create_file("source", 0).unwrap().id;
+    for (row, bytes) in original.chunks_exact(STRIPE_SIZE).enumerate() {
+        pool.write_at(file, (row * STRIPE_SIZE) as u64, bytes)
+            .unwrap();
+        if row % 8 == 7 {
+            pool.flush_file(file).unwrap();
+        }
+    }
     pool.flush_file(file).unwrap();
     let address @ (source, row, slot) = fx.address(file, 0);
     assert_ne!(source, destination);
-    pool.delete_path("filler").unwrap();
+    let last_cluster = (original.len() / CLUSTER_SIZE - 1) as u64;
+    assert_eq!(fx.address(file, last_cluster).0, source);
+
+    // Release half of the destination only after the source is 31.25% full.
+    // The 30% idle pass skips the active source, so only the 40% pass can start it.
+    let retained = SLAB_STRIPES / 2 * STRIPE_SIZE - CLUSTER_SIZE;
+    pool.set_file_size(filler, retained as u64).unwrap();
 
     let members = fx.members(source);
     rewrite_mirror_cluster(&fx, address, members[1], 0x64);
     let before = a24_usb_contents(&fx);
-    let error = pool.compact_slabs(30).unwrap_err();
+    let error = pool.compact_slabs(MANUAL_THRESHOLD).unwrap_err();
     assert!(
         matches!(&error, PoolError::MemberFailures { member_ids, detail }
             if *member_ids == members
@@ -412,11 +428,15 @@ fn a21_compaction_rejects_conflict_then_moves_crc_verified_survivor() {
     // Invalidate the conflicting copy's CRC so the original is the only valid copy.
     fx.corrupt_byte(members[1], source, row, slot, 0xff);
     assert!(!fx.cluster_crc_ok(members[1], source, row, slot));
-    assert_eq!(pool.compact_slabs(30).unwrap(), 1);
+    assert!(fx.cluster_crc_ok(members[0], source, row, slot));
+    assert!(pool.compact_slabs(MANUAL_THRESHOLD).unwrap() <= 1);
+    // Idle maintenance can finish a draining slab between explicit batches.
+    assert_eq!(pool.stats().compacted_slabs, 1);
     fx.assert_removed(source);
     assert_eq!(read(&pool, file), original);
     let (slab, row, _) = fx.address(file, 0);
     assert_eq!(slab, destination);
+    assert_eq!(fx.address(file, last_cluster).0, destination);
     fx.assert_mirror_row(slab, row, fx.stripe_mask(slab, row));
 }
 

@@ -8,6 +8,8 @@ use crate::common::durable_fs::default_meta_dir;
 use crate::common::durable_fs::{
     absolute_directory_path, canonicalize, disk_space, prospective_canonical_path,
 };
+#[cfg(windows)]
+use crate::common::win_quiet::QuietVolumes;
 use crate::v6::SUPERBLOCK_FILE;
 use crate::{PoolError, Result};
 use crate::{SuperblockV6, FORMAT_VERSION_V6};
@@ -435,39 +437,6 @@ fn volume_candidates() -> Vec<(PathBuf, Option<String>)> {
         }
     }
     candidates
-}
-
-#[cfg(windows)]
-struct QuietVolumes(Option<u32>);
-
-#[cfg(windows)]
-impl QuietVolumes {
-    fn new() -> Self {
-        use windows_sys::Win32::System::Diagnostics::Debug::{
-            GetThreadErrorMode, SetThreadErrorMode, SEM_FAILCRITICALERRORS,
-        };
-        let mut previous = 0;
-        // Preserve the caller's flags and suppress critical-error dialogs for media probes.
-        let changed = unsafe {
-            SetThreadErrorMode(GetThreadErrorMode() | SEM_FAILCRITICALERRORS, &mut previous)
-        };
-        Self((changed != 0).then_some(previous))
-    }
-}
-
-#[cfg(windows)]
-impl Drop for QuietVolumes {
-    fn drop(&mut self) {
-        if let Some(previous) = self.0 {
-            // Restore the original mode on the same thread.
-            unsafe {
-                windows_sys::Win32::System::Diagnostics::Debug::SetThreadErrorMode(
-                    previous,
-                    std::ptr::null_mut(),
-                );
-            }
-        }
-    }
 }
 
 #[cfg(test)]

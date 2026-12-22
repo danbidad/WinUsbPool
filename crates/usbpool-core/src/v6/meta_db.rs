@@ -95,6 +95,31 @@ pub(super) fn checkpoint_full(conn: &Connection) -> Result<()> {
 }
 
 impl MetaDb {
+    pub(super) fn ensure_extension_schema(&mut self) -> Result<()> {
+        self.run_tx(SyncMode::Full, |tx| {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS v6_member_labels (member_id INTEGER PRIMARY KEY,label TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS v6_member_perf (member_id INTEGER PRIMARY KEY, ewma_kib_s INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS v6_stage_size_cleanup (file_id INTEGER PRIMARY KEY);
+         CREATE TABLE IF NOT EXISTS v6_pending_row (tx_seq INTEGER PRIMARY KEY, body TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS v6_replacement_identity (member_id INTEGER PRIMARY KEY, token BLOB NOT NULL);
+         CREATE TABLE IF NOT EXISTS v6_stage_cleanup (file_id INTEGER NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, max_dirty_seq INTEGER NOT NULL DEFAULT 9223372036854775807);
+         CREATE INDEX IF NOT EXISTS v6_free_rows_fifo ON free_rows(freed_tx,slab_id,stripe_idx);",
+            )?;
+            let has_generation: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('v6_stage_cleanup') WHERE name='max_dirty_seq')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !has_generation {
+                tx.execute_batch(
+                    "ALTER TABLE v6_stage_cleanup ADD COLUMN max_dirty_seq INTEGER NOT NULL DEFAULT 9223372036854775807",
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let path = std::path::absolute(path)?;
         let mut conn = Connection::open(&path)?;
@@ -444,6 +469,13 @@ pub(crate) fn get_child(conn: &Connection, parent: u64, folded: &str) -> Result<
         .prepare_cached("SELECT * FROM nodes WHERE parent_id=?1 AND name_folded=?2")?
         .query_row(params![parent, folded], read_node)
         .optional()?)
+}
+
+pub(crate) fn list_child_nodes(conn: &Connection, parent: u64) -> Result<Vec<Node>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT * FROM nodes WHERE parent_id=?1 ORDER BY name_folded")?;
+    let rows = stmt.query_map([parent], read_node)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn read_node(r: &rusqlite::Row<'_>) -> rusqlite::Result<Node> {
@@ -972,12 +1004,21 @@ mod tests {
             .execute("INSERT INTO write_intent_bitmap VALUES (2,3,4)", [])
             .unwrap();
         drop(legacy);
+        let before_readonly = std::fs::read(&path).unwrap();
         let readonly = open_read_only(&path).unwrap();
+        let write_error = readonly
+            .execute("DELETE FROM write_intent_bitmap", [])
+            .unwrap_err();
+        assert!(matches!(
+            write_error,
+            rusqlite::Error::SqliteFailure(error, _) if error.code == rusqlite::ErrorCode::ReadOnly
+        ));
         assert_eq!(
             load_write_intents_with_epoch(&readonly).unwrap(),
             [((2, 3, 4), 0)].into()
         );
         drop(readonly);
+        assert_eq!(std::fs::read(&path).unwrap(), before_readonly);
         let mut db = MetaDb::open(&path).unwrap();
         let tx = db.conn.transaction().unwrap();
         assert_eq!(reserve_epoch_block(&tx, 1).unwrap(), 1);

@@ -12,7 +12,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_NO_BUFFERING, FILE_FLAG_SEQUENTIAL_SCAN, FILE_FLAG_WRITE_THROUGH,
 };
 
-use crate::{compression_label, mib, print_stats, Result, MIB};
+use crate::format::{compression_label, print_stats, MIB};
+use crate::{mib, Result};
 
 const ALIGNMENT: usize = 4096;
 
@@ -493,29 +494,29 @@ impl Transfer<'_> {
         options.pool_name = format!("usbpool-bench-{phase}");
         let write_back = options.cache_mode == CacheMode::WriteBack;
         PoolEngine::init(&members, options)
-            .map_err(|error| crate::member_error(&error, &crate::init_member_labels(&members)))?;
-        let pool = crate::open_engine(&members, PoolOpenOptions::default(), false, false)?;
+            .map_err(|error| crate::format::member_error(&error, &crate::format::init_member_labels(&members)))?;
+        let pool = crate::commands::open_engine(&members, PoolOpenOptions::default(), false, false)?;
         let file = pool
             .create_file("/sequential.bin", 0)
-            .map_err(|error| crate::engine_error(&pool, &error))?;
+            .map_err(|error| crate::format::engine_error(&pool, &error))?;
         let write_start = Instant::now();
         for (offset, len) in chunks(self.size, self.data.len()) {
             if pool
                 .write_at(file.id, offset, &self.data[..len])
-                .map_err(|error| crate::engine_error(&pool, &error))?
+                .map_err(|error| crate::format::engine_error(&pool, &error))?
                 != len
             {
                 return Err(io::Error::from(io::ErrorKind::WriteZero).into());
             }
         }
         pool.flush_file(file.id)
-            .map_err(|error| crate::engine_error(&pool, &error))?;
+            .map_err(|error| crate::format::engine_error(&pool, &error))?;
         let write = rate(self.size, write_start);
         let mut drained_write = write;
         if write_back {
             let drain_start = Instant::now();
             pool.drain_cache()
-                .map_err(|error| crate::engine_error(&pool, &error))?;
+                .map_err(|error| crate::format::engine_error(&pool, &error))?;
             drained_write = rate(self.size, write_start);
             println!(
                 "Foreground write: {write:.2} MiB/s, remaining USB drain: {:.3} s, write including drain: {drained_write:.2} MiB/s",
@@ -530,7 +531,7 @@ impl Transfer<'_> {
         for (offset, len) in chunks(self.size, self.data.len()) {
             if pool
                 .read_at(file.id, offset, &mut self.buffer[..len])
-                .map_err(|error| crate::engine_error(&pool, &error))?
+                .map_err(|error| crate::format::engine_error(&pool, &error))?
                 != len
             {
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
@@ -541,7 +542,7 @@ impl Transfer<'_> {
         println!("I/O after pool read");
         print_stats(&pool, &pool.stats(), Some((&before_read, read_time)));
         pool.shutdown()
-            .map_err(|error| crate::engine_error(&pool, &error))?;
+            .map_err(|error| crate::format::engine_error(&pool, &error))?;
         Ok((Rates { write, read }, drained_write))
     }
 }

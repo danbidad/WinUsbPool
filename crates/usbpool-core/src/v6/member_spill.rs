@@ -411,6 +411,76 @@ struct InflightPiece {
     cancelled: bool,
 }
 
+#[derive(Default)]
+struct WbWakeState {
+    gen: u64,
+    stop: bool,
+    #[cfg(test)]
+    waits: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct WbWake {
+    state: Mutex<WbWakeState>,
+    changed: Condvar,
+}
+
+impl WbWake {
+    pub(crate) fn generation(&self) -> Option<u64> {
+        let state = self.state.lock().unwrap();
+        (!state.stop).then_some(state.gen)
+    }
+
+    pub(crate) fn notify(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.gen = state.gen.wrapping_add(1);
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn stop(&self) {
+        self.state.lock().unwrap().stop = true;
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn wait(&self, seen_gen: u64, deadline: Option<Instant>) {
+        let state = self.state.lock().unwrap();
+        let unchanged = |state: &mut WbWakeState| state.gen == seen_gen && !state.stop;
+        #[cfg(test)]
+        let state = {
+            let mut state = state;
+            if unchanged(&mut state) {
+                state.waits += 1;
+            }
+            state
+        };
+        if let Some(deadline) = deadline {
+            drop(
+                self.changed
+                    .wait_timeout_while(
+                        state,
+                        deadline.saturating_duration_since(Instant::now()),
+                        unchanged,
+                    )
+                    .unwrap(),
+            );
+        } else {
+            drop(self.changed.wait_while(state, unchanged).unwrap());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waits(&self) -> usize {
+        self.state.lock().unwrap().waits
+    }
+}
+
+struct UnflushedRow {
+    epoch: WriteEpoch,
+    since: Instant,
+    // The first write to this row after the current flush captured its epochs.
+    since_after_flush: Option<Instant>,
+}
+
 pub(crate) struct MemberLane {
     health: LaneHealth,
     straggler: bool,
@@ -418,16 +488,15 @@ pub(crate) struct MemberLane {
     queue: VecDeque<PendingPiece>,
     in_flight: VecDeque<InflightPiece>,
     inflight_keys: HashSet<RowKey>,
-    unflushed_rows: BTreeMap<RowKey, WriteEpoch>,
+    unflushed_rows: BTreeMap<RowKey, UnflushedRow>,
     unflushed_bytes: u64,
-    last_write: Instant,
     flush_in_progress: bool,
     latest_index: HashMap<RowKey, LatestPending>,
     indexed_ram_bytes: u64,
 }
 
 impl MemberLane {
-    fn new(now: Instant) -> Self {
+    fn new() -> Self {
         Self {
             health: LaneHealth::Active,
             straggler: false,
@@ -437,7 +506,6 @@ impl MemberLane {
             inflight_keys: HashSet::new(),
             unflushed_rows: BTreeMap::new(),
             unflushed_bytes: 0,
-            last_write: now,
             flush_in_progress: false,
             latest_index: HashMap::new(),
             indexed_ram_bytes: 0,
@@ -472,13 +540,25 @@ impl MemberLane {
         self.unflushed_bytes = self
             .unflushed_rows
             .iter()
-            .map(|(key, epoch)| {
+            .map(|(key, row)| {
                 self.latest_index[key]
-                    .range(..=*epoch)
+                    .range(..=row.epoch)
                     .map(|(_, piece)| piece.data_len() as u64)
                     .sum::<u64>()
             })
             .sum();
+    }
+
+    fn flush_deadline(&self, min_bytes: u64, max_age: Duration, now: Instant) -> Option<Instant> {
+        if self.health == LaneHealth::Stale || self.flush_in_progress {
+            return None;
+        }
+        let oldest = self.unflushed_rows.values().map(|row| row.since).min()?;
+        Some(if self.unflushed_bytes >= min_bytes {
+            now
+        } else {
+            oldest + max_age
+        })
     }
 }
 
@@ -512,6 +592,7 @@ pub(crate) struct SchedulerStats {
 pub(crate) struct MemberWriteScheduler {
     inner: Mutex<SchedulerInner>,
     changed: Condvar,
+    pub(crate) wb_wake: Arc<WbWake>,
     hysteresis: Hysteresis,
     clock: fn() -> Instant,
 }
@@ -528,6 +609,7 @@ impl MemberWriteScheduler {
                 spill_budget,
             }),
             changed: Condvar::new(),
+            wb_wake: Arc::default(),
             hysteresis: Hysteresis {
                 enter: 32,
                 leave: 4,
@@ -584,10 +666,7 @@ impl MemberWriteScheduler {
     pub(crate) fn register_members(&self, members: impl IntoIterator<Item = u32>) {
         let mut inner = self.lock();
         for id in members {
-            inner
-                .lanes
-                .entry(id)
-                .or_insert_with(|| MemberLane::new((self.clock)()));
+            inner.lanes.entry(id).or_insert_with(MemberLane::new);
         }
     }
 
@@ -612,6 +691,7 @@ impl MemberWriteScheduler {
             lane.below_threshold_since = None;
         }
         self.changed.notify_all();
+        self.wb_wake.notify();
     }
 
     /// Returns false when the lane is stale and the caller must use its
@@ -626,10 +706,7 @@ impl MemberWriteScheduler {
         max_ram_only_per_row: usize,
     ) -> Result<bool> {
         let mut inner = self.lock();
-        let lane = inner
-            .lanes
-            .entry(member_id)
-            .or_insert_with(|| MemberLane::new((self.clock)()));
+        let lane = inner.lanes.entry(member_id).or_insert_with(MemberLane::new);
         if lane.health == LaneHealth::Stale {
             return Ok(false);
         }
@@ -698,6 +775,7 @@ impl MemberWriteScheduler {
         }
         self.refresh_health(&mut inner);
         self.changed.notify_all();
+        self.wb_wake.notify();
         Ok(true)
     }
 
@@ -852,12 +930,23 @@ impl MemberWriteScheduler {
         let flight = lane.in_flight.remove(index).unwrap();
         lane.inflight_keys.remove(&key);
         self.changed.notify_all();
+        if flight.cancelled || !ok {
+            self.wb_wake.notify();
+        }
 
         let released = if flight.cancelled {
             Self::release_piece(&mut inner.store, flight.piece)
         } else if ok {
-            lane.last_write = (self.clock)();
-            lane.unflushed_rows.insert(key, epoch);
+            let now = (self.clock)();
+            let row = lane.unflushed_rows.entry(key).or_insert(UnflushedRow {
+                epoch,
+                since: now,
+                since_after_flush: None,
+            });
+            row.epoch = epoch;
+            if lane.flush_in_progress {
+                row.since_after_flush.get_or_insert(now);
+            }
             lane.unflushed_bytes += flight.piece.data_len() as u64;
             Ok(())
         } else {
@@ -865,9 +954,21 @@ impl MemberWriteScheduler {
             Ok(())
         };
         if !ok {
-            Self::mark_stale_locked(&mut inner, member_id, (self.clock)())?;
+            Self::mark_stale_locked(&mut inner, member_id)?;
         }
         released
+    }
+
+    pub(crate) fn flush_deadline(
+        &self,
+        member_id: u32,
+        min_bytes: u64,
+        max_age: Duration,
+    ) -> Option<Instant> {
+        self.lock()
+            .lanes
+            .get(&member_id)?
+            .flush_deadline(min_bytes, max_age, (self.clock)())
     }
 
     /// Capture the rows covered by the next USB flush. The batch stays live
@@ -880,16 +981,20 @@ impl MemberWriteScheduler {
     ) -> Option<BTreeMap<RowKey, WriteEpoch>> {
         let mut inner = self.lock();
         let lane = inner.lanes.get_mut(&member_id)?;
-        if lane.health == LaneHealth::Stale
-            || lane.flush_in_progress
-            || lane.unflushed_rows.is_empty()
-            || (lane.unflushed_bytes < min_bytes
-                && (self.clock)().saturating_duration_since(lane.last_write) < max_age)
-        {
+        let now = (self.clock)();
+        if lane.flush_deadline(min_bytes, max_age, now)? > now {
             return None;
         }
         lane.flush_in_progress = true;
-        Some(lane.unflushed_rows.clone())
+        Some(
+            lane.unflushed_rows
+                .iter_mut()
+                .map(|(&key, row)| {
+                    row.since_after_flush = None;
+                    (key, row.epoch)
+                })
+                .collect(),
+        )
     }
 
     /// Acknowledge a flush and release its backing pieces. A newer version
@@ -910,17 +1015,20 @@ impl MemberWriteScheduler {
         }
         lane.flush_in_progress = false;
         self.changed.notify_all();
+        self.wb_wake.notify();
         if !ok {
-            return Self::mark_stale_locked(&mut inner, member_id, (self.clock)());
+            return Self::mark_stale_locked(&mut inner, member_id);
         }
 
         let mut released = Vec::new();
         for (&key, &epoch) in rows {
-            let Some(&latest) = lane.unflushed_rows.get(&key) else {
+            let Some(row) = lane.unflushed_rows.get_mut(&key) else {
                 continue;
             };
-            if latest <= epoch {
+            if row.epoch <= epoch {
                 lane.unflushed_rows.remove(&key);
+            } else if let Some(since) = row.since_after_flush.take() {
+                row.since = since;
             }
             if let Some(versions) = lane.latest_index.get_mut(&key) {
                 while versions
@@ -1065,14 +1173,12 @@ impl MemberWriteScheduler {
     pub(crate) fn mark_stale(&self, member_id: u32) -> Result<()> {
         let mut inner = self.lock();
         self.changed.notify_all();
-        Self::mark_stale_locked(&mut inner, member_id, (self.clock)())
+        self.wb_wake.notify();
+        Self::mark_stale_locked(&mut inner, member_id)
     }
 
-    fn mark_stale_locked(inner: &mut SchedulerInner, member_id: u32, now: Instant) -> Result<()> {
-        let lane = inner
-            .lanes
-            .entry(member_id)
-            .or_insert_with(|| MemberLane::new(now));
+    fn mark_stale_locked(inner: &mut SchedulerInner, member_id: u32) -> Result<()> {
+        let lane = inner.lanes.entry(member_id).or_insert_with(MemberLane::new);
         if lane.health == LaneHealth::Stale {
             return Ok(());
         }
@@ -1106,6 +1212,7 @@ impl MemberWriteScheduler {
         }
         self.refresh_health(&mut inner);
         self.changed.notify_all();
+        self.wb_wake.notify();
         Self::release_pieces(&mut inner.store, released)
     }
 

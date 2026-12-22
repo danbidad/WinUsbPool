@@ -413,6 +413,15 @@ impl PoolEngine {
         &self.metadata
     }
 
+    /// Return the pool metadata with the current reserve percentage and generations.
+    pub fn live_metadata(&self) -> Result<PoolMetadata> {
+        let mut metadata = self.metadata.clone();
+        metadata.reserve_percent = self.pool.reserve_percent();
+        (metadata.pool_gen, metadata.member_gen) =
+            self.pool.member_generations(metadata.member_id)?;
+        Ok(metadata)
+    }
+
     pub fn reserve_percent(&self) -> u8 {
         self.pool.reserve_percent()
     }
@@ -973,6 +982,62 @@ mod tests {
         .unwrap();
         assert_eq!(recovered.reserve_percent(), 20);
         recovered.shutdown().unwrap();
+    }
+
+    #[test]
+    fn live_metadata_matches_read_only_reopen_after_reserve_change_and_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut roots = [0, 1, 2].map(|i| temp.path().join(format!("member-{i}")));
+        let replacement = temp.path().join("replacement");
+        let identities: BTreeMap<_, _> = roots
+            .iter()
+            .chain(std::iter::once(&replacement))
+            .enumerate()
+            .map(|(i, root)| {
+                (
+                    root.clone(),
+                    MemberDeviceIdentity {
+                        volume_id: Some(format!("vol-{i}")),
+                        physical_disk_id: Some(i as u32),
+                        transport: crate::device_id::StorageTransport::Usb {
+                            device_id: format!("usb-{i}"),
+                            hub_id: "hub-shared".into(),
+                        },
+                    },
+                )
+            })
+            .collect();
+        PoolEngine::init(
+            &roots,
+            PoolInitOptions {
+                raid_mode: RaidMode::Raid5,
+                meta_dir: Some(temp.path().join("meta")),
+                reserve_percent: 0,
+                device_identity_overrides: identities.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let options = PoolOpenOptions {
+            device_identity_overrides: identities,
+            ..Default::default()
+        };
+        let pool = PoolEngine::open_degraded(&roots[..2], options.clone()).unwrap();
+        let opened = pool.metadata();
+        pool.set_reserve_percent(20).unwrap();
+        assert_eq!(pool.live_metadata().unwrap().reserve_percent, 20);
+        pool.rebuild_replaced_member(2, &replacement).unwrap();
+        let updated = pool.live_metadata().unwrap();
+        assert!(updated.pool_gen > opened.pool_gen);
+        assert!(updated.member_gen > opened.member_gen);
+        assert_eq!(opened.reserve_percent, 0);
+        pool.shutdown_with_mode(false).unwrap();
+
+        roots[2] = replacement;
+        let reopened = PoolEngine::open_with_options(&roots, options.with_read_only(true)).unwrap();
+        assert_eq!(&updated, reopened.metadata());
+        assert_eq!(updated, reopened.live_metadata().unwrap());
+        reopened.shutdown().unwrap();
     }
 
     #[test]

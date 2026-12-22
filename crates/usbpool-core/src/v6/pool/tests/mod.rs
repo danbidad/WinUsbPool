@@ -1,0 +1,370 @@
+use super::*;
+use crate::v6::{slab_bin_name, slab_crc_name, DATA_DIR_NAME};
+use sha2::{Digest, Sha256};
+use std::io::{Seek, SeekFrom, Write};
+
+mod concurrency;
+mod metadata;
+mod mirror;
+mod namespace;
+mod parity;
+mod replay;
+mod slab_lifecycle;
+mod space_cache;
+mod write_durability;
+mod writeback;
+
+const ROW: usize = 2 * super::super::STRIPE_SIZE;
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    members: Vec<SlabMember>,
+}
+
+fn test_identities(members: &[SlabMember]) -> BTreeMap<PathBuf, crate::MemberDeviceIdentity> {
+    members
+        .iter()
+        .map(|member| {
+            let root = member.location.root.clone();
+            let label = root.to_string_lossy().into_owned();
+            (
+                root,
+                crate::MemberDeviceIdentity {
+                    volume_id: Some(label.clone()),
+                    physical_disk_id: Some(member.location.member_id),
+                    transport: crate::device_id::StorageTransport::Usb {
+                        device_id: label,
+                        hub_id: "test-hub".into(),
+                    },
+                },
+            )
+        })
+        .collect()
+}
+
+fn attach_test_identities(pool: &V6Pool, members: &[SlabMember]) {
+    pool.with(|s| {
+        s.device_identities.extend(test_identities(members));
+        Ok(())
+    })
+    .unwrap();
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self::with_member_count(3)
+    }
+
+    fn with_member_count(count: u32) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let members = (0..count)
+            .map(|id| {
+                let root = dir.path().join(format!("usb-{id}"));
+                fs::create_dir(&root).unwrap();
+                SlabMember {
+                    location: MemberRoot {
+                        member_id: id,
+                        label: format!("WUP{id}"),
+                        root,
+                    },
+                    hub_id: None,
+                }
+            })
+            .collect();
+        Self { dir, members }
+    }
+
+    fn init(&self) -> V6Pool {
+        self.init_with_mode(RaidMode::Raid5)
+    }
+
+    fn init_with_mode(&self, raid_mode: RaidMode) -> V6Pool {
+        let pool = V6Pool::init(
+            self.members.clone(),
+            &self.dir.path().join("local"),
+            V6PoolConfig {
+                raid_mode,
+                member_quota_bytes: Some(4 * SLAB_DISK_BYTES),
+                ..V6PoolConfig::default()
+            },
+        )
+        .unwrap();
+        attach_test_identities(&pool, &self.members);
+        pool
+    }
+
+    fn open(&self, meta: &str, missing: Option<u32>) -> V6Pool {
+        let members: Vec<_> = self
+            .members
+            .iter()
+            .filter(|m| Some(m.location.member_id) != missing)
+            .cloned()
+            .collect();
+        V6Pool::open_with_device_identities(
+            members.clone(),
+            &self.dir.path().join(meta),
+            V6OpenOptions::default(),
+            test_identities(&members),
+        )
+        .unwrap()
+    }
+
+    fn bin(&self, id: u32, slab: u32) -> PathBuf {
+        self.members[id as usize]
+            .location
+            .root
+            .join(DATA_DIR_NAME)
+            .join(slab_bin_name(slab))
+    }
+
+    fn assert_removed(&self, slab: u32) {
+        for member in &self.members {
+            let data = member.location.root.join(DATA_DIR_NAME);
+            assert!(!data.join(slab_bin_name(slab)).exists());
+            assert!(!data.join(slab_crc_name(slab)).exists());
+        }
+    }
+}
+
+fn make(pool: &V6Pool, path: &str) -> u64 {
+    pool.create_file(path, 0).unwrap().id
+}
+
+fn read(pool: &V6Pool, file: u64) -> Vec<u8> {
+    let mut buf = vec![0; pool.stat_id(file).unwrap().size as usize];
+    assert_eq!(pool.read_at(file, 0, &mut buf).unwrap(), buf.len());
+    buf
+}
+
+fn wait_for_state(pool: &V6Pool, condition: impl Fn(&State) -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(guard) = pool.inner.state.try_lock() {
+            if condition(guard.as_ref().unwrap()) {
+                return true;
+            }
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    false
+}
+
+const CLEANUP_MTIME: i64 = 1_612_325_106_000_000_000;
+const CLEANUP_ATTRS: u32 = 0x20;
+
+fn stop_cleanup_workers(pool: &V6Pool) {
+    pool.stop_workers();
+    for worker in pool.threads.lock().unwrap().drain(..) {
+        worker.join().unwrap();
+    }
+}
+
+fn cleanup_marker_counts(pool: &V6Pool, file: u64) -> (u64, u64) {
+    pool.with(|s| {
+        Ok(s.db.connection().query_row(
+            "SELECT (SELECT count(*) FROM v6_stage_size_cleanup WHERE file_id=?1),
+                    (SELECT count(*) FROM v6_stage_cleanup WHERE file_id=?1)",
+            [file],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    })
+    .unwrap()
+}
+
+fn set_cleanup_test_info(pool: &V6Pool, file: u64) {
+    pool.set_file_times_and_attrs(file, Some(CLEANUP_ATTRS), None, Some(CLEANUP_MTIME), None)
+        .unwrap();
+}
+
+fn address(pool: &V6Pool, file: u64, logical: u64) -> Address {
+    pool.with(|s| Ok(s.locate(file, logical)?.unwrap()))
+        .unwrap()
+}
+
+fn assert_parity(pool: &V6Pool, id: u32, row: u8) {
+    pool.with(|s| {
+        let slab = s.slab(id)?;
+        let images = s.row_images(&slab, row)?;
+        assert_eq!(images.recovered, None);
+        let mut sum = vec![0; super::super::STRIPE_SIZE];
+        for image in images.images.values() {
+            for (a, b) in sum.iter_mut().zip(image) {
+                *a ^= b;
+            }
+        }
+        assert!(sum.iter().all(|&b| b == 0));
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn set_cluster_first_byte(fx: &Fixture, id: u32, addr: Address, byte: u8) {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .open(fx.bin(id, addr.slab))
+        .unwrap();
+    f.seek(SeekFrom::Start(
+        u64::from(addr.row) * crate::v6::STRIPE_SIZE as u64 + u64::from(addr.slot % 16) * CLUSTER,
+    ))
+    .unwrap();
+    f.write_all(&[byte]).unwrap();
+    f.sync_all().unwrap();
+}
+
+fn corrupt(fx: &Fixture, id: u32, addr: Address) {
+    set_cluster_first_byte(fx, id, addr, 0xff);
+}
+
+fn mirror_crash_row(s: &mut State, addr: Address, byte: u8) -> Result<RowWork> {
+    let slab = s.slab(addr.slab)?;
+    let writes = crate::v6::degraded::prepare_mirror_writes(
+        &slab,
+        &[(addr.slot, vec![byte; CLUSTER_SIZE])],
+    )?;
+    Ok((
+        addr.slab,
+        addr.row,
+        RedoKind::Rmw,
+        writes.into(),
+        Publish::default(),
+    ))
+}
+
+fn mirror_crash_overwrite(pool: &V6Pool, addr: Address) -> Result<()> {
+    let _drain = pool.inner.lock_drain("crash_test");
+    pool.with(|s| {
+        let row = mirror_crash_row(s, addr, 0x52)?;
+        s.commit_drain_rows(vec![row])
+    })
+}
+
+fn mirror_crash_open(root: &Path, members: Vec<SlabMember>) -> Result<V6Pool> {
+    let identities = test_identities(&members);
+    V6Pool::open_with_device_identities(
+        members,
+        &root.join("local"),
+        V6OpenOptions::default(),
+        identities,
+    )
+}
+
+fn mirror_crash_replacement(root: &Path, name: &str) -> SlabMember {
+    SlabMember {
+        location: MemberRoot {
+            root: root.join(name),
+            member_id: 1,
+            label: name.into(),
+        },
+        hub_id: None,
+    }
+}
+
+#[test]
+fn wt_cleanup_crash_child() {
+    let Some(root) = std::env::var_os("USBPOOL_TEST_WT_CLEANUP_ROOT").map(PathBuf::from) else {
+        return;
+    };
+    let point = std::env::var("USBPOOL_TEST_WT_CLEANUP_POINT").unwrap();
+    let members = (0..3)
+        .map(|id| SlabMember {
+            location: MemberRoot {
+                root: root.join(format!("usb-{id}")),
+                member_id: id,
+                label: format!("WUP{id}"),
+            },
+            hub_id: None,
+        })
+        .collect();
+    let pool = mirror_crash_open(&root, members).unwrap();
+    stop_cleanup_workers(&pool);
+    pool.override_cache(Some(CacheMode::WriteThrough), None, None)
+        .unwrap();
+    let file = pool.stat_path("target").unwrap().id;
+    if point == "completed-range" {
+        pool.write_at(file, 0, &vec![0x5a; CLUSTER_SIZE]).unwrap();
+        pool.set_file_size(file, 0).unwrap();
+        assert_eq!(cleanup_marker_counts(&pool, file), (1, 1));
+    } else {
+        pool.write_at(file, 0, b"old").unwrap();
+        set_cleanup_test_info(&pool, file);
+        if point == "completed-size" {
+            let other = pool.stat_path("other").unwrap().id;
+            pool.write_at(other, 0, b"other").unwrap();
+        }
+        assert_eq!(cleanup_marker_counts(&pool, file), (1, 0));
+        pool.with(|s| {
+            assert_eq!(
+                s.pending_size_cleanup.contains(&file),
+                point != "completed-size"
+            );
+            assert_eq!(
+                s.completed_size_cleanup.contains(&file),
+                point == "completed-size"
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+    if point != "after-info" {
+        assert_eq!(pool.write_at(file, 0, b"new content").unwrap(), 11);
+        assert_eq!(cleanup_marker_counts(&pool, file), (0, 0));
+    }
+    // Exit without running SQLite connection or pool destructors.
+    std::process::exit(86);
+}
+
+#[test]
+fn mirror_crash_child() {
+    use mirror_crash_hooks::{Fault, FAULT};
+
+    let Some(root) = std::env::var_os("USBPOOL_TEST_MIRROR_CRASH_ROOT").map(PathBuf::from) else {
+        return;
+    };
+    let count: u32 = std::env::var("USBPOOL_TEST_MIRROR_CRASH_MEMBERS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let point = std::env::var("USBPOOL_TEST_MIRROR_CRASH_POINT").unwrap();
+    let members: Vec<_> = (0..count)
+        .map(|id| SlabMember {
+            location: MemberRoot {
+                root: root.join(format!("usb-{id}")),
+                member_id: id,
+                label: format!("WUP{id}"),
+            },
+            hub_id: None,
+        })
+        .collect();
+    let online = members
+        .iter()
+        .filter(|member| {
+            !matches!(
+                point.as_str(),
+                "replacement-row" | "partial-evidence-before-redo"
+            ) || member.location.member_id != 1
+        })
+        .cloned()
+        .collect();
+    let pool = mirror_crash_open(&root, online).unwrap();
+    match point.as_str() {
+        "replacement-row" => {
+            let replacement = mirror_crash_replacement(&root, "replacement");
+            pool.rebuild_replaced_member_report(replacement).unwrap();
+        }
+        "last-bitmap" => {
+            pool.resync_member_report(members[1].clone()).unwrap();
+        }
+        "move-before-publish" | "move-published" | "reclaim-member" => {
+            pool.compact_slabs(30).unwrap();
+        }
+        _ => {
+            let file = pool.stat_path("crash-data").unwrap().id;
+            if point == "partial-evidence" {
+                assert!(pool.missing_members().is_empty());
+                FAULT.set(Some(Fault::WriteDisconnect));
+            }
+            mirror_crash_overwrite(&pool, address(&pool, file, 0)).unwrap();
+        }
+    }
+    panic!("crash point was not reached: {point}");
+}

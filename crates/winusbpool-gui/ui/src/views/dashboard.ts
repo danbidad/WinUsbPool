@@ -32,8 +32,8 @@ const autoMount = (pool: RegisteredPool) => pool.auto_mount
 
 function raidBadge(pool: RegisteredPool, detail: PoolSnapshot['detail']): string {
   switch (detail?.raid_mode ?? pool.raid_mode) {
-    case 'raid0': return badge('RAID 0 · v6');
-    case 'raid5': return badge('RAID5');
+    case 'raid0': return badge('RAID 0');
+    case 'raid5': return badge('RAID 5');
     default: return badge(t('RAID 설정 정보 없음', 'RAID configuration unavailable'));
   }
 }

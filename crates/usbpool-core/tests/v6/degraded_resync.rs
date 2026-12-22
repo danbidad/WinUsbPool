@@ -107,7 +107,7 @@ fn degraded_xor_write_resync_and_missing_member_diagnostics() {
             >= (large_data.len() + CLUSTER_SIZE) as u64
     );
     let lagging = SuperblockV6::read_member_root(&fx.roots[missing as usize]).unwrap();
-    assert!(lagging.member_gen < pool.metadata().pool_gen);
+    assert!(lagging.member_gen < pool.live_metadata().unwrap().pool_gen);
     assert_eq!(pool.resync_members(&fx.roots).unwrap(), 2);
     assert!(!pool.is_degraded());
     assert!(write_intents(&fx.db(), missing).unwrap().is_empty());

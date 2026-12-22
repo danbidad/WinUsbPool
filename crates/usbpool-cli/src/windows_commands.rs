@@ -190,7 +190,7 @@ fn format(
             info.access_paths
                 .first()
                 .map_or(info.volume_guid.as_str(), String::as_str),
-            crate::human_size(info.total_bytes),
+            crate::format::human_size(info.total_bytes),
             data.user_file_count,
             data.user_dir_count,
             if data.has_user_data && !no_backup {
