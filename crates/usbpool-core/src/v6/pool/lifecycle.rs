@@ -1219,35 +1219,47 @@ impl V6Pool {
                 }
             }
             if let Some(state) = guard.as_mut() {
-                if !state.read_only {
-                    state.writable()?;
-                    if !drain && state.cache_mode == CacheMode::WriteBack {
-                        state.sync_wb_locally(None)?;
+                if !drain && !state.read_only && state.pending {
+                    // Leave recovery records and stage cleanup markers for replay.
+                    // Only checkpoint existing local transactions.
+                    state.db.flush_durable()?;
+                    state.stage.flush_durable()?;
+                    report.pending_stage_bytes = state.stage.used_bytes()?;
+                    report.local_synced = state.streams.ids().into_iter().all(|id| {
+                        let stream = state.streams.get(id).unwrap();
+                        stream.staged_until >= stream.offset + stream.bytes.len() as u64
+                    }) && state.wb_rows.values().all(|row| row.prepared.is_none());
+                } else {
+                    if !state.read_only {
+                        state.writable()?;
+                        if !drain && state.cache_mode == CacheMode::WriteBack {
+                            state.sync_wb_locally(None)?;
+                        }
+                        state.clear_wb_reservations()?;
+                        state.flush_pending_usb_batch()?;
+                        state.clean_stage()?;
                     }
-                    state.clear_wb_reservations()?;
-                    state.flush_pending_usb_batch()?;
-                    state.clean_stage()?;
+                    if drain && !state.read_only {
+                        state.advance_generation()?;
+                        if backup_snapshot && state.roots.len() >= state.expected.len().min(3) {
+                            state.snapshot()?;
+                            report.snapshot_backed_up = true;
+                        }
+                    } else if !state.read_only {
+                        for id in state.streams.ids() {
+                            state.stage_stream_tail(id, false, SyncMode::Full)?;
+                            state.streams.forget(id);
+                        }
+                        if state.cache_mode == CacheMode::WriteThrough {
+                            state.stage.flush_durable()?;
+                        }
+                        state.flush_size_cleanup(None, SyncMode::Full)?;
+                        state.flush_range_cleanup(None, SyncMode::Full)?;
+                        state.persist_member_write_speeds_on_close()?;
+                    }
+                    state.flush_write_back_databases()?;
+                    report.pending_stage_bytes = state.pending_stage_bytes()?;
                 }
-                if drain && !state.read_only {
-                    state.advance_generation()?;
-                    if backup_snapshot && state.roots.len() >= state.expected.len().min(3) {
-                        state.snapshot()?;
-                        report.snapshot_backed_up = true;
-                    }
-                } else if !state.read_only {
-                    for id in state.streams.ids() {
-                        state.stage_stream_tail(id, false, SyncMode::Full)?;
-                        state.streams.forget(id);
-                    }
-                    if state.cache_mode == CacheMode::WriteThrough {
-                        state.stage.flush_durable()?;
-                    }
-                    state.flush_size_cleanup(None, SyncMode::Full)?;
-                    state.flush_range_cleanup(None, SyncMode::Full)?;
-                    state.persist_member_write_speeds_on_close()?;
-                }
-                state.flush_write_back_databases()?;
-                report.pending_stage_bytes = state.pending_stage_bytes()?;
                 guard.take();
             }
         }

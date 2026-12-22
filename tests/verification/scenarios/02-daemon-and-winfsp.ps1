@@ -1,4 +1,4 @@
-﻿$daemon = Start-TestDaemon 'ipc'
+﻿$daemon = Start-TestDaemon 'ipc' -AllowSharedDeviceForTest
 Invoke-Cli @('daemon-list','--pipe',$daemon.Address) | Out-Null
 Invoke-Cli @('daemon-jobs','--pipe',$daemon.Address) | Out-Null
 $pool = New-PoolFixture -Tag 'winfsp' -Count 3

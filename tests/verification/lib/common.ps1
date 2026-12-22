@@ -376,10 +376,12 @@ function Get-PoolArguments($Pool) {
     '--meta', $Pool.Meta, '--disks', ($Pool.Roots -join ',')
 }
 
-function Start-TestDaemon([string]$Tag) {
+function Start-TestDaemon([string]$Tag, [switch]$AllowSharedDeviceForTest) {
     $pipe = 'winusbpool-test-' + [Guid]::NewGuid().ToString('N')
     $address = '\\.\pipe\' + $pipe
-    $process = Start-VerificationProcess $ctx.Cli @('daemon','--pipe',$address) $Tag
+    $daemonArgs = @('daemon','--pipe',$address)
+    if ($AllowSharedDeviceForTest) { $daemonArgs += '--allow-shared-device-for-test' }
+    $process = Start-VerificationProcess $ctx.Cli $daemonArgs $Tag
     Wait-Verification {
         $client = [IO.Pipes.NamedPipeClientStream]::new('.', $pipe, [IO.Pipes.PipeDirection]::InOut)
         try { $client.Connect(100); $true } catch [TimeoutException] { $false } finally { $client.Dispose() }

@@ -1418,7 +1418,7 @@ mod tests {
                 read_only: false,
                 network_mode: false,
             },
-            ActiveMount::from_request,
+            |request| ActiveMount::from_request(request, false),
         );
         match duplicate {
             ControlFlow::Continue(DaemonResponse::Error { message }) => assert!(

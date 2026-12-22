@@ -1423,8 +1423,8 @@ fn consoleless_mount_uses_temp_pool() {
     let error = save_pool_cache(
         &state,
         &pool.pool_id,
-        256,
-        512,
+        pool.ram_cache_mb,
+        pool.cache_mb,
         Some(true),
         None,
         None,

@@ -2,7 +2,7 @@
 New-VerificationData $source 16 1
 $expected = @(Get-TreeHashes $source)
 Write-VerificationJson $expected (Join-Path $ctx.Stage 'reference.hashes.json')
-$daemon = Start-TestDaemon 'engine'
+$daemon = Start-TestDaemon 'engine' -AllowSharedDeviceForTest
 $cells = foreach ($layout in @('raid0-1','raid0-2','raid0-4','raid5-3','raid5-4','raid5-8')) {
     $mode, $count = $layout -split '-'
     foreach ($cache in @('write-back','write-through')) {
@@ -43,20 +43,22 @@ foreach ($cell in $cells) {
         Test-PoolScrubRepair $pool
         Invoke-Cli (@('snapshot-meta') + $poolArgs) | Out-Null
         $present = @($pool.Roots[0],$pool.Roots[2]) -join ','
-        $errorText = (Invoke-Cli @('rebuild','--disks',$present,'--meta',(Join-Path $ctx.Stage 'two-missing'),'--dry-run') @(1)) -join ' '
+        $errorText = (Invoke-Cli @('rebuild','--disks',$present,'--meta',(Join-Path $ctx.Stage 'two-missing'),'--dry-run') @(0,1)) -join ' '
         foreach ($id in @(1,3)) {
             if ($errorText -notmatch "ID $id, label: unavailable") { throw "Rebuild omitted missing ID $id and label" }
         }
+        if ($errorText -notmatch 'Unprotected stripes: [1-9]' -and $errorText -notmatch 'Lost bytes: [1-9]') { throw 'Rebuild omitted unprotected stripes and lost bytes' }
+        if ([IO.File]::Exists((Join-Path (Join-Path $ctx.Stage 'two-missing') 'meta_core.db'))) { throw 'Dry run wrote two-missing metadata' }
         Move-LostPoolMetadata $pool
         $rebuild = @('rebuild','--meta',$pool.Meta,'--disks',($pool.Roots -join ','),'--json')
         Invoke-Cli ($rebuild + '--dry-run') | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $ctx.Stage 'rebuild-preview.json')
         if ([IO.File]::Exists((Join-Path $pool.Meta 'meta_core.db'))) { throw 'Dry run wrote metadata' }
         Invoke-Cli $rebuild | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $ctx.Stage 'rebuild.json')
-        Invoke-Cli (@('compact','--threshold-pct','30') + $poolArgs) | Out-Null
+        Invoke-Cli (@('compact','--threshold-pct','30','--allow-shared-device-for-test') + $poolArgs) | Out-Null
         Test-DegradedPoolWrite $daemon $pool 0 $source
         $replacement = Join-Path $ctx.Stage 'replacement'
         $pool.Roots = @($pool.Roots[1..3])
-        Invoke-Cli (@('replace-member','--member-id','0','--new-disk',$replacement) + (Get-PoolArguments $pool)) | Out-Null
+        Invoke-Cli (@('replace-member','--member-id','0','--new-disk',$replacement,'--allow-shared-device-for-test') + (Get-PoolArguments $pool)) | Out-Null
         $pool.Roots = @($replacement) + $pool.Roots
     }
     Invoke-Cli (@('scrub','--verify-only') + (Get-PoolArguments $pool)) | Out-Null
@@ -84,7 +86,7 @@ foreach ($cell in $cells) {
         }
         finally { $stream.Dispose() }
         Wait-Verification { ![IO.Directory]::Exists($root) } 'mount cleanup after forced daemon termination'
-        $daemon = Start-TestDaemon "engine-replay-$tag"
+        $daemon = Start-TestDaemon "engine-replay-$tag" -AllowSharedDeviceForTest
         Mount-TestDaemon $daemon $pool
         if ((Get-FileHash -LiteralPath $replay -Algorithm SHA256).Hash -ne $payloadHash) { throw "SHA-256 crash replay mismatch for $tag" }
         if ($layout -eq 'raid0-4') { Assert-TreeHashes $expected $data "$tag-crash-replayed" }

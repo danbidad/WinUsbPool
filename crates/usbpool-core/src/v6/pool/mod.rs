@@ -678,7 +678,12 @@ impl State {
         } else {
             self.flight.capture_fault(&error.to_string());
         }
-        self.fault = Some(PoolFaultInfo::from_error(error));
+        let fault = PoolFaultInfo::from_error(error);
+        if self.fault.as_ref().is_none_or(|existing| {
+            existing.member_id.is_none() && fault.member_id.is_some()
+        }) {
+            self.fault = Some(fault);
+        }
     }
 
     pub(crate) fn member_failure(&mut self, id: u32, op: MemberOp, reason: String) -> PoolError {

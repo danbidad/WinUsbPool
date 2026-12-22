@@ -9,10 +9,12 @@ pub(crate) use maintenance::{compact, rebuild, replace_member, resync, scrub, sn
 #[cfg(all(test, windows))]
 pub(crate) use maintenance::run_replace_member;
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use usbpool_core::{resolve_pool_members, PoolEngine, PoolOpenOptions};
+use usbpool_core::device_id::StorageTransport;
+use usbpool_core::{resolve_pool_members, MemberDeviceIdentity, PoolEngine, PoolOpenOptions};
 
 #[cfg(windows)]
 use crate::format::root_label;
@@ -33,6 +35,48 @@ pub(crate) fn member_paths(
             "--meta <DIR> is required for automatic discovery when --disks is omitted",
         )
         .into()),
+    }
+}
+
+pub(crate) fn test_device_identity_overrides<'a>(
+    roots: impl IntoIterator<Item = &'a PathBuf>,
+    allow_shared_device_for_test: bool,
+) -> BTreeMap<PathBuf, MemberDeviceIdentity> {
+    if !allow_shared_device_for_test {
+        return BTreeMap::new();
+    }
+    roots
+        .into_iter()
+        .enumerate()
+        .map(|(id, root)| {
+            (
+                root.clone(),
+                MemberDeviceIdentity {
+                    volume_id: Some(format!("test-volume-{id}")),
+                    physical_disk_id: Some(id as u32),
+                    transport: StorageTransport::NonUsb,
+                },
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_device_overrides_require_opt_in_and_distinguish_roots() {
+        let roots = ["member-a", "member-b", "member-c"].map(PathBuf::from);
+        assert!(test_device_identity_overrides(&roots, false).is_empty());
+        let overrides = test_device_identity_overrides(&roots, true);
+        assert_eq!(overrides.len(), roots.len());
+        for (id, root) in roots.iter().enumerate() {
+            let identity = &overrides[root];
+            assert_eq!(identity.volume_id, Some(format!("test-volume-{id}")));
+            assert_eq!(identity.physical_disk_id, Some(id as u32));
+            assert_eq!(identity.transport, StorageTransport::NonUsb);
+        }
     }
 }
 

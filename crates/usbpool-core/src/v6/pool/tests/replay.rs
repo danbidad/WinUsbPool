@@ -1,6 +1,38 @@
 use super::*;
 
 #[test]
+fn pending_redo_preserves_the_first_member_fault_in_last_fault() {
+    let mut fx = Fixture::new();
+    let label = "Member 1 (Virtual Disk / WUP-VIRTUAL / test-volume)";
+    fx.members[0].location.label = label.into();
+    let pool = fx.init();
+    pool.with(|s| {
+        let _ = s.member_failure(0, MemberOp::Write, "member root disappeared".into());
+        Ok(())
+    })
+    .unwrap();
+
+    let first_fault = pool.last_fault().unwrap();
+    assert_eq!(first_fault.member_id, Some(0));
+    assert!(first_fault.reason.contains(label));
+    assert!(first_fault.reason.contains("member root disappeared"));
+
+    pool.with(|s| {
+        s.pending = true;
+        let error = s.writable().unwrap_err();
+        assert!(matches!(
+            &error,
+            PoolError::PoolFaulted(reason) if reason == "pending Redo must be replayed on reopen"
+        ));
+        s.remember(&error);
+        Ok(())
+    })
+    .unwrap();
+
+    assert_eq!(pool.last_fault(), Some(first_fault));
+}
+
+#[test]
 fn replay_watermark_stays_fixed_after_publishing_an_older_pending_row() {
     let fx = Fixture::new();
     let pool = fx.init();
@@ -141,6 +173,69 @@ fn leave_redo(pool: &V6Pool, file: u64, value: u8, partial: bool) -> Address {
     })
     .unwrap();
     addr
+}
+
+#[test]
+fn faulted_shutdown_checkpoints_local_stage_and_leaves_redo_for_reopen() {
+    use std::io::Read;
+
+    for mode in [CacheMode::WriteBack, CacheMode::WriteThrough] {
+        let fx = Fixture::new();
+        let pool = fx.init();
+        pool.override_cache(Some(mode), Some(0), None).unwrap();
+        let file = make(&pool, "redo");
+        pool.write_at(file, 0, &[0x11; CLUSTER_SIZE]).unwrap();
+        pool.drain_all().unwrap();
+
+        let staged = make(&pool, "staged");
+        pool.write_at(staged, 0, b"local stage").unwrap();
+        let addr = leave_redo(&pool, file, 0x33, false);
+        let redo_path = fx.dir.path().join("local").join(REDO_FILE);
+        let redo_before = fs::read(&redo_path).unwrap();
+        assert!(!redo_before.is_empty());
+        let slab_members = pool
+            .with(|s| Ok(s.slab_cache[&addr.slab].members.clone()))
+            .unwrap();
+        let member_rows = || {
+            slab_members
+                .iter()
+                .map(|&id| {
+                    let mut bin = File::open(fx.bin(id, addr.slab)).unwrap();
+                    bin.seek(SeekFrom::Start(
+                        u64::from(addr.row) * crate::v6::STRIPE_SIZE as u64,
+                    ))
+                    .unwrap();
+                    let mut row = vec![0; crate::v6::STRIPE_SIZE];
+                    bin.read_exact(&mut row).unwrap();
+                    row
+                })
+                .collect::<Vec<_>>()
+        };
+        let members_before = member_rows();
+
+        assert!(matches!(
+            pool.shutdown(true),
+            Err(PoolError::PoolFaulted(reason)) if reason == "pending Redo must be replayed on reopen"
+        ));
+        assert!(pool.inner.state.lock().unwrap().is_some());
+        assert!(!pool.threads.lock().unwrap().is_empty());
+
+        let report = pool.shutdown_report(false, true).unwrap();
+        assert!(report.local_synced);
+        assert!(!report.snapshot_backed_up);
+        assert_eq!(report.pending_stage_bytes, CLUSTER);
+        assert!(pool.inner.state.lock().unwrap().is_none());
+        assert!(*pool.stop.0.lock().unwrap());
+        assert!(pool.threads.lock().unwrap().is_empty());
+        assert_eq!(fs::read(&redo_path).unwrap(), redo_before);
+        assert_eq!(member_rows(), members_before);
+
+        let reopened = fx.open("local", None);
+        assert_eq!(read(&reopened, file), vec![0x33; CLUSTER_SIZE]);
+        assert_eq!(read(&reopened, staged), b"local stage");
+        assert_eq!(fs::metadata(&redo_path).unwrap().len(), 0);
+        assert_parity(&reopened, addr.slab, addr.row);
+    }
 }
 
 #[test]

@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicBool;
 
 use usbpool_core::{PoolEngine, PoolOpenOptions, RaidMode, ScrubOptions, ShutdownOptions};
 
-use super::open_engine;
+use super::{open_engine, test_device_identity_overrides};
 use crate::format::{
     engine_error, engine_labels, labeled_member, member_error, print_rebuild_report,
     print_resync_report, root_label, root_member_labels,
@@ -40,9 +40,16 @@ pub(crate) fn rebuild(
     Ok(())
 }
 
-pub(crate) fn compact(pool: MaintenancePool, threshold_pct: u8) -> Result<()> {
+pub(crate) fn compact(
+    pool: MaintenancePool,
+    threshold_pct: u8,
+    allow_shared_device_for_test: bool,
+) -> Result<()> {
     let roots = pool.member_paths()?;
-    let engine = open_engine(&roots, pool.open_options(), false, false)?;
+    let mut options = pool.open_options();
+    options.device_identity_overrides =
+        test_device_identity_overrides(&roots, allow_shared_device_for_test);
+    let engine = open_engine(&roots, options, false, false)?;
     let reclaimed = finish_operation(&engine, engine.compact_slabs(threshold_pct))?;
     println!("Reclaimed slabs: {reclaimed}");
     Ok(())
@@ -69,9 +76,15 @@ pub(crate) fn replace_member(
     pool: MaintenancePool,
     member_id: u32,
     new_disk: PathBuf,
+    allow_shared_device_for_test: bool,
 ) -> Result<()> {
     let roots = pool.member_paths()?;
-    run_replace_member(&roots, pool.open_options(), member_id, &new_disk)?;
+    let mut options = pool.open_options();
+    options.device_identity_overrides = test_device_identity_overrides(
+        roots.iter().chain(std::iter::once(&new_disk)),
+        allow_shared_device_for_test,
+    );
+    run_replace_member(&roots, options, member_id, &new_disk)?;
     Ok(())
 }
 

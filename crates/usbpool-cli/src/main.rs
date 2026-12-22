@@ -106,6 +106,8 @@ enum Command {
         pool: MaintenancePool,
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u8).range(0..=100))]
         threshold_pct: u8,
+        #[arg(long, hide = true)]
+        allow_shared_device_for_test: bool,
     },
     /// Synchronize dirty rows to reconnected pool members.
     Resync {
@@ -126,6 +128,8 @@ enum Command {
         member_id: u32,
         #[arg(long, value_name = "PATH")]
         new_disk: PathBuf,
+        #[arg(long, hide = true)]
+        allow_shared_device_for_test: bool,
     },
     /// Verify stored data and repair damage when a redundant copy is available.
     Scrub {
@@ -201,6 +205,8 @@ enum Command {
     Daemon {
         #[arg(long, default_value = usbpool_win::ipc::DEFAULT_PIPE_NAME)]
         pipe: String,
+        #[arg(long, hide = true)]
+        allow_shared_device_for_test: bool,
     },
     /// Check whether the daemon responds.
     #[cfg(windows)]
@@ -417,14 +423,16 @@ fn run(cli: Cli) -> Result<()> {
         Command::Compact {
             pool,
             threshold_pct,
-        } => commands::compact(pool, threshold_pct)?,
+            allow_shared_device_for_test,
+        } => commands::compact(pool, threshold_pct, allow_shared_device_for_test)?,
         Command::Resync { pool } => commands::resync(pool)?,
         Command::SnapshotMeta { pool } => commands::snapshot_meta(pool)?,
         Command::ReplaceMember {
             pool,
             member_id,
             new_disk,
-        } => commands::replace_member(pool, member_id, new_disk)?,
+            allow_shared_device_for_test,
+        } => commands::replace_member(pool, member_id, new_disk, allow_shared_device_for_test)?,
         #[cfg(windows)]
         Command::Volume { command } => windows_commands::volume(command)?,
         #[cfg(windows)]
@@ -434,7 +442,10 @@ fn run(cli: Cli) -> Result<()> {
             usbpool_win::admin::execute_admin_helper(&request, &response)?;
         }
         #[cfg(windows)]
-        Command::Daemon { pipe } => daemon::run(&pipe)?,
+        Command::Daemon {
+            pipe,
+            allow_shared_device_for_test,
+        } => daemon::run(&pipe, allow_shared_device_for_test)?,
         #[cfg(windows)]
         Command::DaemonPing { pipe } => {
             daemon::client(&pipe, usbpool_win::ipc::DaemonRequest::Ping)?
@@ -616,6 +627,27 @@ mod tests {
     const REPLACED: u32 = 1;
     const CAPTURE_CHILD: &str = "USBPOOL_REPLACE_MEMBER_TEST_CAPTURE_CHILD";
     const DATA: [u8; CLUSTER_SIZE] = [0x67; CLUSTER_SIZE];
+
+    #[test]
+    fn daemon_shared_device_flag_is_opt_in() {
+        for (args, expected) in [
+            (vec!["usbpool", "daemon"], false),
+            (
+                vec!["usbpool", "daemon", "--allow-shared-device-for-test"],
+                true,
+            ),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let Command::Daemon {
+                allow_shared_device_for_test,
+                ..
+            } = cli.command
+            else {
+                panic!("expected daemon command");
+            };
+            assert_eq!(allow_shared_device_for_test, expected);
+        }
+    }
 
     struct ReplacementFixture {
         _dir: tempfile::TempDir,

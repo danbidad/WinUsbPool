@@ -14,7 +14,7 @@ use windows_sys::Win32::System::Console::{
 };
 
 use super::SHUTDOWN_POLL;
-use crate::commands::{member_paths, open_engine};
+use crate::commands::{member_paths, open_engine, test_device_identity_overrides};
 use crate::format::{
     engine_error, engine_labels, print_missing_members, print_shutdown, print_stats,
 };
@@ -75,7 +75,10 @@ impl ManagedMount for ActiveMount {
 }
 
 impl ActiveMount {
-    pub(super) fn from_request(request: MountRequest) -> Result<Self> {
+    pub(super) fn from_request(
+        request: MountRequest,
+        allow_shared_device_for_test: bool,
+    ) -> Result<Self> {
         let MountRequest {
             pool_id,
             mount_point,
@@ -88,6 +91,10 @@ impl ActiveMount {
         let members = member_paths(Some(&meta_dir), &members, &[])?;
         let options = PoolOpenOptions {
             meta_dir_override: Some(meta_dir),
+            device_identity_overrides: test_device_identity_overrides(
+                &members,
+                allow_shared_device_for_test,
+            ),
             ..PoolOpenOptions::default()
         };
         let pool = open_engine(&members, options, degraded, read_only)?;
@@ -119,12 +126,14 @@ impl ActiveMount {
     }
 }
 
-pub(crate) fn run(pipe: &str) -> Result<()> {
+pub(crate) fn run(pipe: &str, allow_shared_device_for_test: bool) -> Result<()> {
     let mut server = IpcServer::bind(pipe)?;
     let _notifications = ShutdownNotifications::register()?;
     let controller = DaemonController::new(fast_shutdown);
     let serving = server.serve_concurrent(fast_shutdown, |request| {
-        controller.handle(request, ActiveMount::from_request)
+        controller.handle(request, |request| {
+            ActiveMount::from_request(request, allow_shared_device_for_test)
+        })
     });
     drop(server);
     let cleanup = controller.shutdown(false);
