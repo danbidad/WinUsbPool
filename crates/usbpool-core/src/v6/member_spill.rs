@@ -19,7 +19,7 @@ use std::{
 const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 const HEADER_BYTES: usize = 120;
 const CRC_BYTES: usize = 4;
-const LANE_INFLIGHT_LIMIT: usize = 8;
+const LANE_INFLIGHT_LIMIT: usize = 16;
 const FAST_LANE_RAM_CAP: usize = 16;
 
 pub(crate) type WriteEpoch = u64;
@@ -474,7 +474,14 @@ impl WbWake {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct FlushBatch {
+    pub epochs: BTreeMap<RowKey, WriteEpoch>,
+    pub written_gens: BTreeMap<RowKey, u64>,
+}
+
 struct UnflushedRow {
+    written_gen: u64,
     epoch: WriteEpoch,
     since: Instant,
     // The first write to this row after the current flush captured its epochs.
@@ -620,6 +627,7 @@ impl MemberWriteScheduler {
     }
 
     fn lock(&self) -> MutexGuard<'_, SchedulerInner> {
+        debug_assert_eq!(super::slab_io::active_hub_permits(), 0);
         self.inner.lock().unwrap()
     }
 
@@ -909,12 +917,24 @@ impl MemberWriteScheduler {
         Some(piece)
     }
 
+    #[cfg(test)]
     pub(crate) fn complete_inflight(
         &self,
         member_id: u32,
         key: RowKey,
         epoch: WriteEpoch,
         ok: bool,
+    ) -> Result<()> {
+        self.complete_inflight_with_generation(member_id, key, epoch, ok, 0)
+    }
+
+    pub(crate) fn complete_inflight_with_generation(
+        &self,
+        member_id: u32,
+        key: RowKey,
+        epoch: WriteEpoch,
+        ok: bool,
+        written_gen: u64,
     ) -> Result<()> {
         let mut inner = self.lock();
         let Some(lane) = inner.lanes.get_mut(&member_id) else {
@@ -939,11 +959,13 @@ impl MemberWriteScheduler {
         } else if ok {
             let now = (self.clock)();
             let row = lane.unflushed_rows.entry(key).or_insert(UnflushedRow {
+                written_gen,
                 epoch,
                 since: now,
                 since_after_flush: None,
             });
             row.epoch = epoch;
+            row.written_gen = written_gen;
             if lane.flush_in_progress {
                 row.since_after_flush.get_or_insert(now);
             }
@@ -973,12 +995,22 @@ impl MemberWriteScheduler {
 
     /// Capture the rows covered by the next USB flush. The batch stays live
     /// until complete_flush acknowledges it.
+    #[cfg(test)]
     pub(crate) fn take_unflushed_if_due(
         &self,
         member_id: u32,
         min_bytes: u64,
         max_age: Duration,
     ) -> Option<BTreeMap<RowKey, WriteEpoch>> {
+        self.take_flush_batch(member_id, min_bytes, max_age).map(|batch| batch.epochs)
+    }
+
+    pub(crate) fn take_flush_batch(
+        &self,
+        member_id: u32,
+        min_bytes: u64,
+        max_age: Duration,
+    ) -> Option<FlushBatch> {
         let mut inner = self.lock();
         let lane = inner.lanes.get_mut(&member_id)?;
         let now = (self.clock)();
@@ -986,15 +1018,13 @@ impl MemberWriteScheduler {
             return None;
         }
         lane.flush_in_progress = true;
-        Some(
-            lane.unflushed_rows
-                .iter_mut()
-                .map(|(&key, row)| {
-                    row.since_after_flush = None;
-                    (key, row.epoch)
-                })
-                .collect(),
-        )
+        let mut batch = FlushBatch::default();
+        for (&key, row) in &mut lane.unflushed_rows {
+            row.since_after_flush = None;
+            batch.epochs.insert(key, row.epoch);
+            batch.written_gens.insert(key, row.written_gen);
+        }
+        Some(batch)
     }
 
     /// Acknowledge a flush and release its backing pieces. A newer version
@@ -1239,7 +1269,6 @@ impl MemberWriteScheduler {
                 inner.lanes.get(id).is_none_or(|lane| {
                     lane.health != LaneHealth::Active
                         || lane.straggler
-                        || lane.in_flight.len() < LANE_INFLIGHT_LIMIT
                         || lane.queue.len() < FAST_LANE_RAM_CAP
                 })
             })
@@ -1402,13 +1431,27 @@ impl MemberWriteScheduler {
     }
 
     pub(crate) fn stats(&self) -> SchedulerStats {
-        let mut inner = self.lock();
+        self.stats_locked(&mut self.lock())
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn with_lock_for_test<T>(&self, op: impl FnOnce() -> T) -> T {
+        let _guard = self.lock();
+        op()
+    }
+
+    pub(crate) fn try_stats(&self) -> Option<SchedulerStats> {
+        let mut inner = self.inner.try_lock().ok()?;
+        Some(self.stats_locked(&mut inner))
+    }
+
+    fn stats_locked(&self, inner: &mut SchedulerInner) -> SchedulerStats {
         let mut stats = SchedulerStats {
-            ram_bytes: Self::ram_bytes(&inner),
+            ram_bytes: Self::ram_bytes(inner),
             spill_bytes: inner.store.total_bytes(),
             ..SchedulerStats::default()
         };
-        self.refresh_health(&mut inner);
+        self.refresh_health(inner);
         for lane in inner.lanes.values() {
             stats.queued += lane.queue.len();
             stats.in_flight += lane.in_flight.len();
@@ -1635,17 +1678,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SpillStore::new(dir.path(), POOL, 3).unwrap();
         let scheduler = MemberWriteScheduler::new(store, 100 * CLUSTER_SIZE as u64, RECORD_BYTES);
-        for row in 0..24 {
+        let total = LANE_INFLIGHT_LIMIT + FAST_LANE_RAM_CAP;
+        for row in 0..LANE_INFLIGHT_LIMIT {
             scheduler
-                .enqueue_piece(7, piece(row, row as u64 + 1, 1), 0)
+                .enqueue_piece(7, piece(row as u8, row as u64 + 1, 1), 0)
                 .unwrap();
         }
-        for _ in 0..8 {
+        for _ in 0..LANE_INFLIGHT_LIMIT {
             scheduler.pop_next_submittable(7).unwrap();
+        }
+        for row in LANE_INFLIGHT_LIMIT..total {
+            scheduler
+                .enqueue_piece(7, piece(row as u8, row as u64 + 1, 1), 0)
+                .unwrap();
         }
         assert!(!scheduler.wait_for_pacing(&[7], Duration::ZERO));
         scheduler
-            .spill_rows_durable(|key| key.stripe_idx == 23)
+            .spill_rows_durable(|key| key.stripe_idx == (total - 1) as u8)
             .unwrap();
         assert!(!scheduler.wait_for_spill_budget(Duration::ZERO));
         std::thread::scope(|scope| {
@@ -1662,8 +1711,31 @@ mod tests {
             assert!(pacing.join().unwrap());
         });
         assert!(scheduler.pop_next_submittable(7).is_none());
-        assert!(!scheduler.enqueue_piece(7, piece(25, 25, 1), 1).unwrap());
+        assert!(!scheduler
+            .enqueue_piece(7, piece(total as u8, total as u64, 1), 1)
+            .unwrap());
         assert!(scheduler.lock().store.active.is_none());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "assertion `left == right` failed")]
+    fn scheduler_lock_rejects_active_hub_operation() {
+        use super::super::slab_io::{HubOpKind, HubPriority, HubWriteLimiter};
+        let dir = tempfile::tempdir().unwrap();
+        let scheduler = scheduler(dir.path(), 100);
+        let limiter = HubWriteLimiter::default();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let _permit = limiter
+            .acquire_member_op(
+                Some(1),
+                7,
+                HubPriority::FastWrite,
+                HubOpKind::Write,
+                &cancel,
+            )
+            .unwrap();
+        drop(scheduler.lock());
     }
 
     #[test]

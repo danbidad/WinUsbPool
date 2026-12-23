@@ -1,6 +1,7 @@
 import { badge, button, effectiveDefenderExcluded, empty, field, header, html, ntfsCompressionBadge, panel, protectionCoverage, toggle } from '../components';
 import { languageOptions, t, themeOptions } from '../i18n';
 import type { Config, PoolDetail, Protection } from '../types';
+import { state } from '../state';
 
 function mark(value: boolean | null | undefined): string {
   return value == null ? badge(t('확인 불가', 'Unknown')) : value
@@ -71,9 +72,22 @@ export function settingsView(cfg: Config, preview: boolean): string {
     ['tray', t('트레이로 최소화', 'Minimize to tray')],
     ['exit', t('안전 언마운트 후 종료', 'Safely unmount and exit')],
   ].map(([value, label]) => `<option value="${value}" ${value === cfg.close_action ? 'selected' : ''}>${label}</option>`).join('');
+  const cooldowns = cfg.hub_switch_cooldown_ms ?? {};
+  const hubs = new Map(Object.keys(cooldowns).map(id => [id, id]));
+  for (const volume of state.volumes) {
+    const id = volume.usb_hub_id?.trim().toUpperCase();
+    if (id && volume.usb_hub_is_external) hubs.set(id, volume.usb_hub_name?.trim() || id);
+  }
+  const cooldownFields = [...hubs].sort(([a], [b]) => a.localeCompare(b)).map(([id, label]) =>
+    field(`<span class="hub-setting-id" title="${html(id)}">${html(label === id ? id : `${label} · ${id}`)}</span>`,
+      `<input class="input" type="number" min="0" max="500" step="1" name="hub-cooldown:${html(id)}"
+        value="${html(cooldowns[id])}" ${preview ? 'readonly' : ''}>`)).join('');
+  const saving = state.savingSettings;
   return header(t('설정', 'Settings'), '',
-    `<button class="button primary" type="submit" form="settingsForm" ${preview ? 'disabled' : ''}>${t('설정 저장', 'Save settings')}</button>`) +
-    `<form id="settingsForm" class="split settings-grid">
+    `<button class="button primary" type="submit" form="settingsForm" ${preview || saving ? 'disabled' : ''}>
+      ${saving ? t('저장 중…', 'Saving…') : t('설정 저장', 'Save settings')}</button>`) +
+    `${saving ? `<progress aria-label="${t('설정 저장 중', 'Saving settings')}"></progress>` : ''}
+    <form id="settingsForm" class="split settings-grid" aria-busy="${saving}" ${saving ? 'inert' : ''}>
       <div class="stack">
         ${panel(t('시작 및 창 동작', 'Startup and window behavior'), `
           ${toggle(t('Windows 시작 시 트레이에서 실행', 'Start in the tray with Windows'), 'launch_on_startup', cfg.launch_on_startup)}
@@ -85,6 +99,12 @@ export function settingsView(cfg: Config, preview: boolean): string {
         ${panel(t('표시', 'Display'), `
           ${field(t('테마', 'Theme'), `<select name="theme" id="settingsTheme">${themeOptions(cfg.theme)}</select>`)}
           ${field(t('표시 언어', 'Display language'), `<select name="language" id="settingsLanguage">${languageOptions(cfg.language)}</select>`)}`)}
+        ${panel(t('자동 복구 및 USB 허브', 'Automatic recovery and USB hubs'), `
+          ${toggle(t('USB 재연결 시 자동 복구', 'Recover automatically when USB reconnects'), 'auto_recover_on_reconnect', cfg.auto_recover_on_reconnect ?? true)}
+          ${toggle(t('USB 허브 전력 보호', 'USB hub power protection'), 'hub_power_protection_enabled', cfg.hub_power_protection_enabled ?? true)}
+          ${toggle(t('멤버 전환 시 쓰기 플러시 (실험적 · 기본 꺼짐)', 'Flush writes when switching members (experimental, off by default)'), 'hub_flush_on_switch', cfg.hub_flush_on_switch ?? false)}
+          ${cooldownFields ? `<p class="small muted">${t('허브별 전환 대기 시간 (0–500 ms). 비워 두면 기본값을 사용합니다.', 'Hub switch cooldown (0–500 ms). Leave blank to use the default.')}</p>${cooldownFields}`
+            : empty(t('전환 대기 시간을 설정하려면 외장 USB 허브를 연결해 주세요.', 'Connect an external USB hub to configure its switch cooldown.'))}`)}
       </div>
       ${panel(t('저장 경로', 'Storage paths'), `
         ${pathField(t('풀 저장소 루트', 'Pool storage root'), 'pool_root')}

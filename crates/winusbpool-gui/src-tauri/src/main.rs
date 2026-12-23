@@ -338,6 +338,8 @@ fn main() -> std::process::ExitCode {
             updater::check_for_updates,
             updater::install_update,
             commands::config::save_config,
+            commands::config::set_recovery_and_hub_settings,
+            commands::config::inspect_companion_hubs,
             commands::config::set_hub_external_power,
             commands::config::set_hub_write_limit,
             commands::config::set_volume_hub_override,

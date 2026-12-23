@@ -1,7 +1,11 @@
 import { badge, button, driveBadge, effectiveDefenderExcluded, empty, header, html, ntfsCompressionBadge, percent, poolBadge, poolStatus, protectionCoverage, protectionIssues, size } from '../components';
-import { t } from '../i18n';
+import { t, unmountLabel } from '../i18n';
 import { volumeName, volumePaths } from './catalog';
-import type { Drain, PoolSnapshot, Protection, RegisteredPool, Space, Throughput, Volume } from '../types';
+import type { Drain, Job, PoolRecoveryEvent, PoolSnapshot, Protection, RegisteredPool, Space, Throughput, Volume } from '../types';
+
+export const mountRequests = new Set<string>();
+export const recoveryJobs = new Map<string, Job>();
+export const recoveryBlocked = new Map<string, PoolRecoveryEvent>();
 
 export type Dashboard = PoolSnapshot & {
   pools: RegisteredPool[];
@@ -190,11 +194,15 @@ function renderPoolStrip(data: Dashboard): string {
       const snapshot = data.snapshot(id);
       const status = poolStatus(snapshot);
       const isSelected = id === data.selected;
+      const mounting = status === 'mounting' || mountRequests.has(id);
       const canUnmount = snapshot.detail?.status === 'mounted' && status !== 'draining';
+      const emergency = status === 'faulted' || status === 'host_lost';
       const quick = [
-        canUnmount ? button(t('안전 언마운트', 'Safely unmount'), 'unmount', id, 'mini', data.preview) : '',
-        status === 'offline' ? button(t('마운트', 'Mount'), 'mount', id, 'mini primary', data.preview || !!data.winfspError) : '',
-        status === 'mounting' ? `<span class="pool-card-progress">${t('마운트 중…', 'Mounting…')}</span>` : '',
+        canUnmount ? button(unmountLabel(emergency), 'unmount', id, emergency ? 'mini danger' : 'mini', data.preview) : '',
+        status === 'draining' ? button(unmountLabel(false), 'unmount', id, 'mini', true) : '',
+        !mounting && (status === 'offline' || status === 'tainted')
+          ? button(t('마운트', 'Mount'), 'mount', id, 'mini primary', data.preview || !!data.winfspError || status === 'tainted') : '',
+        mounting ? `<span class="pool-card-progress" role="status">${t('마운트 중…', 'Mounting…')}</span>` : '',
         status === 'draining' ? '<span class="pool-card-progress mono" data-drain-progress></span>' : '',
       ].join('');
       return `<article class="pool-card ${isSelected ? 'is-selected' : ''} ${status}" data-pool-id="${html(id)}">
@@ -203,7 +211,7 @@ function renderPoolStrip(data: Dashboard): string {
           <div class="pool-card-title">
             <button type="button" class="pool-card-select" data-action="select-pool" data-key="${html(id)}"
               aria-pressed="${isSelected}" aria-controls="poolWorkspace" title="${html(pool.name)}">${html(pool.name)}</button>
-            <div class="pool-card-badges">${raidBadge(pool, snapshot.detail)}${poolBadge(status)}${autoMount(pool)}</div>
+            <div class="pool-card-badges">${raidBadge(pool, snapshot.detail)}${poolBadge(mounting ? 'mounting' : status)}${recoveryJobs.has(id) && status !== 'recovering' ? poolBadge('recovering') : ''}${autoMount(pool)}</div>
           </div>
         </div>
         <div class="pool-card-cap">
@@ -224,15 +232,19 @@ export function renderDashboard(data: Dashboard): string {
   const { detail, volumes, selected, pools, preview, winfspError } = data;
   const pool = pools.find(entry => entry.pool_id === selected)!;
   const status = poolStatus(data);
-  const mounted = status === 'mounted';
-  const mounting = status === 'mounting';
+  const mounted = detail?.status === 'mounted' && status !== 'draining';
+  const mounting = status === 'mounting' || mountRequests.has(selected);
   const draining = status === 'draining';
-  const faulted = status === 'faulted';
+  const faulted = status === 'faulted' || status === 'host_lost';
+  const tainted = data.sample?.tainted ?? detail?.tainted;
+  const recovering = data.sample?.recovering ?? detail?.recovering;
+  const degraded = data.sample?.degraded_resync_needed ?? detail?.degraded_resync_needed;
+  const blocked = recoveryBlocked.get(selected);
   const offline = status === 'offline';
-  const canEditSettings = !preview && !draining && !mounting && (detail?.status === 'offline' || detail?.status === 'mounted');
+  const canEditSettings = !preview && !draining && !mounting && !recovering && (detail?.status === 'offline' || detail?.status === 'mounted');
   const canUnmount = !draining && !mounting && detail?.status === 'mounted';
   const canRebuildMetadata = !!detail?.metadata_missing && detail.status === 'offline';
-  const canMaintain = !preview && !draining && detail?.status === 'offline' && !detail.metadata_missing;
+  const canMaintain = !preview && !draining && !tainted && !recovering && detail?.status === 'offline' && !detail.metadata_missing;
   const menuLabel = t('풀 작업 메뉴', 'Pool actions');
   const members = poolSpace(data)?.members ?? [];
   const detectedVolumes = !members.length
@@ -303,14 +315,15 @@ export function renderDashboard(data: Dashboard): string {
         <div class="pool-context-identity">
           ${driveBadge(pool, status)}
           <div class="pool-context-title">
-            <div class="pool-context-title-row"><h2 id="poolTitle">${html(pool.name)}</h2>${raidBadge(pool, detail)}${poolBadge(status)}${autoMount(pool)}
+            <div class="pool-context-title-row"><h2 id="poolTitle">${html(pool.name)}</h2>${raidBadge(pool, detail)}${poolBadge(mounting ? 'mounting' : status)}${recoveryJobs.has(selected) && status !== 'recovering' ? poolBadge('recovering') : ''}${autoMount(pool)}
               ${pool.mount_mode === 'network' ? badge(t('네트워크 드라이브', 'Network drive')) : ''}</div>
             <span class="pool-context-sub mono path">${html(pool.mount_point)}\\ · ${html(detail?.active_cache_mode ?? pool.cache_mode)}</span>
           </div>
         </div>
         <div class="actions pool-context-actions">
-          ${button(canUnmount ? t('안전 언마운트', 'Safely unmount') : mounting ? t('마운트 중…', 'Mounting…') : t('마운트', 'Mount'),
-            canUnmount ? 'unmount' : 'mount', selected, canUnmount || canRebuildMetadata ? '' : 'primary', preview || mounting || (!canUnmount && (!offline || !!winfspError)))}
+          ${button(draining ? t('언마운트 중…', 'Unmounting…') : canUnmount ? unmountLabel(faulted) : mounting ? t('마운트 중…', 'Mounting…') : t('마운트', 'Mount'),
+            canUnmount || draining ? 'unmount' : 'mount', selected, canUnmount && faulted ? 'danger' : canUnmount || canRebuildMetadata ? '' : 'primary',
+            preview || draining || mounting || (!canUnmount && (!offline || !!winfspError || tainted)))}
           ${canRebuildMetadata ? button(t('메타데이터 재구성', 'Rebuild metadata'), 'rebuild-metadata', selected, 'primary', preview) : ''}
           <div class="pool-menu-wrap">
             <button type="button" class="button pool-menu-trigger" data-action="toggle-pool-menu"
@@ -334,6 +347,11 @@ export function renderDashboard(data: Dashboard): string {
         </div>
       </header>
       <div id="drainRegion"></div>
+      <div id="resyncRegion"></div>
+      ${tainted ? `<p class="pool-banner pool-error" role="alert">${t('이전 USB I/O 정리 대기 중 (USB 분리 또는 앱 재시작 필요)', 'Waiting for previous USB I/O to finish. Disconnect the USB device or restart the app.')}${(data.sample?.tainted_reason ?? detail?.tainted_reason) ? ` · ${html(data.sample?.tainted_reason ?? detail?.tainted_reason)}` : ''}</p>` : ''}
+      ${recovering && !recoveryJobs.has(selected) ? `<div class="pool-banner notice warning" role="status"><div class="pool-banner-body"><strong>${t('풀을 자동 복구 중이에요.', 'Recovering the pool automatically.')}</strong><progress aria-label="${t('자동 복구', 'Automatic recovery')}"></progress></div></div>` : ''}
+      ${degraded && !recovering && !recoveryJobs.has(selected) ? `<p class="pool-banner notice warning" role="status">${t('USB 멤버를 재동기화해야 해요.', 'USB members need to be resynchronized.')}</p>` : ''}
+      ${blocked ? `<p class="pool-banner pool-error" role="alert">${html(blocked.message)}</p>` : ''}
       ${mounting ? `<p class="pool-banner notice" role="status">${t('USB 멤버를 확인하고 풀을 마운트하고 있어요.', 'Checking USB members and mounting the pool.')}</p>` : ''}
       ${winfspError ? `<p class="pool-banner notice warning" role="alert">${t('WinFsp를 초기화할 수 없어요.', 'WinFsp could not initialize.')} ${html(winfspError)}</p>` : ''}
       ${faulted ? `<p class="pool-banner pool-error" role="alert">${html(detail?.error || t('USB 연결 또는 I/O 오류를 확인해 주세요.', 'Check the USB connection and I/O status.'))}</p>` : ''}
@@ -425,7 +443,8 @@ function updatePoolStrip(data: Dashboard, changedPool?: string): void {
     card.querySelector<HTMLElement>('[data-used-bar]')!.style.width = usedPercent + '%';
     card.querySelector<HTMLElement>('.reserve')!.style.width = reservePercent + '%';
     const progress = card.querySelector('[data-drain-progress]');
-    if (progress) progress.textContent = snapshot.drain ? `${Math.floor(drainPercent(snapshot.drain))}%` : '—';
+    if (progress) progress.textContent = snapshot.drain?.total_bytes
+      ? `${Math.floor(drainPercent(snapshot.drain))}%` : snapshot.drain?.phase ?? '—';
   }
   const mounted = mountedCount(data);
   stripSummary.textContent = t(`${mounted}개 마운트됨 · 총 가용 ${size(free)}`, `${mounted} mounted · ${size(free)} total free`);
@@ -438,6 +457,15 @@ export function updateDashboard(data: Dashboard, changedPool?: string): void {
   const throughput = document.getElementById('throughputSummary');
   const region = document.getElementById('drainRegion');
   if (!capacity || !throughput || !region) return;
+  const resync = document.getElementById('resyncRegion');
+  const job = recoveryJobs.get(data.selected);
+  if (job && resync) {
+    resync.innerHTML = `<div class="pool-banner notice warning"><div class="pool-banner-body">
+      <strong>${t('온라인 재동기화 중', 'Online resync in progress')}</strong>
+      <span class="small" role="status">${html(job.phase)}${job.total ? ` · ${job.completed} / ${job.total}` : ''}</span>
+      <progress max="100"${job.total ? ` value="${percent(job.completed, job.total)}"` : ''} aria-label="${t('재동기화 진행률', 'Resync progress')}"></progress>
+    </div></div>`;
+  } else resync?.replaceChildren();
   const { sample, detail, drain } = data;
   const pool = data.pools.find(entry => entry.pool_id === data.selected);
   const space = poolSpace(data);
@@ -486,7 +514,10 @@ export function updateDashboard(data: Dashboard, changedPool?: string): void {
         ${job ? button(t('로컬에 비상 저장 후 언마운트', 'Save locally and unmount'), 'cancel-job', job, 'mini danger') : ''}
         </div>`;
     }
-    region.querySelector('[data-phase]')!.textContent = `${drain.phase} · ${size(drain.remaining_bytes)} / ${size(drain.total_bytes)}`;
-    region.querySelector('progress')!.value = drainPercent(drain);
+    region.querySelector('[data-phase]')!.textContent = drain.total_bytes
+      ? `${drain.phase} · ${size(drain.remaining_bytes)} / ${size(drain.total_bytes)}` : drain.phase;
+    const progress = region.querySelector('progress')!;
+    if (drain.total_bytes) progress.value = drainPercent(drain);
+    else progress.removeAttribute('value');
   } else region.replaceChildren();
 }

@@ -107,6 +107,11 @@ pub struct AppConfig {
     pub hub_external_power: BTreeMap<String, bool>,
     #[serde(default)]
     pub hub_write_limits: BTreeMap<String, usize>,
+    pub hub_power_protection_enabled: bool,
+    #[serde(default, with = "hub_cooldowns")]
+    pub hub_switch_cooldown_ms: BTreeMap<String, u64>,
+    pub hub_flush_on_switch: bool,
+    pub auto_recover_on_reconnect: bool,
     #[serde(default)]
     pub volume_hub_overrides: BTreeMap<String, String>,
     #[serde(default)]
@@ -148,6 +153,10 @@ impl Default for AppConfig {
             volume_registry: BTreeMap::new(),
             hub_external_power: BTreeMap::new(),
             hub_write_limits: BTreeMap::new(),
+            hub_power_protection_enabled: true,
+            hub_switch_cooldown_ms: BTreeMap::new(),
+            hub_flush_on_switch: false,
+            auto_recover_on_reconnect: true,
             volume_hub_overrides: BTreeMap::new(),
             verified_defender_paths: BTreeSet::new(),
         }
@@ -183,11 +192,22 @@ impl AppConfig {
 
     fn normalize_hub_settings(&mut self) {
         for (hub_id, powered) in std::mem::take(&mut self.hub_external_power) {
-            self.set_hub_external_power(&hub_id, powered);
+            self.hub_external_power
+                .entry(hub_id.trim().to_ascii_uppercase())
+                .and_modify(|current| *current &= powered)
+                .or_insert(powered);
         }
         for (hub_id, limit) in std::mem::take(&mut self.hub_write_limits) {
-            self.set_hub_write_limit(&hub_id, Some(limit));
+            let key = hub_id.trim().to_ascii_uppercase();
+            if !key.is_empty() && limit > 0 {
+                let limit = limit.min(HUB_WRITE_LIMIT_MAX);
+                self.hub_write_limits
+                    .entry(key)
+                    .and_modify(|current| *current = (*current).min(limit))
+                    .or_insert(limit);
+            }
         }
+        self.hub_switch_cooldown_ms = hub_cooldowns::normalize(&self.hub_switch_cooldown_ms);
         for (volume_guid, hub_id) in std::mem::take(&mut self.volume_hub_overrides) {
             self.set_volume_hub_override(&volume_guid, Some(&hub_id));
         }
@@ -197,6 +217,10 @@ impl AppConfig {
         HubSettings {
             hub_external_power: self.hub_external_power.clone(),
             hub_write_limits: self.hub_write_limits.clone(),
+            hub_power_protection_enabled: self.hub_power_protection_enabled,
+            hub_switch_cooldown_ms: hub_cooldowns::normalize(&self.hub_switch_cooldown_ms),
+            hub_flush_on_switch: self.hub_flush_on_switch,
+            auto_recover_on_reconnect: self.auto_recover_on_reconnect,
             volume_hub_overrides: self.volume_hub_overrides.clone(),
         }
     }
@@ -207,7 +231,9 @@ impl AppConfig {
             .ok_or_else(|| AppError::Message("Missing configuration directory".into()))?;
         fs::create_dir_all(parent)?;
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer_pretty(&mut temp, self)?;
+        let mut config = self.clone();
+        config.normalize_hub_settings();
+        serde_json::to_writer_pretty(&mut temp, &config)?;
         temp.flush()?;
         temp.as_file().sync_all()?;
         temp.persist(path).map_err(|error| error.error)?;
@@ -293,11 +319,55 @@ fn read_config(path: &Path) -> io::Result<Vec<u8>> {
     })
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HubSettings {
     pub hub_external_power: BTreeMap<String, bool>,
     pub hub_write_limits: BTreeMap<String, usize>,
+    pub hub_power_protection_enabled: bool,
+    #[serde(default, with = "hub_cooldowns")]
+    pub hub_switch_cooldown_ms: BTreeMap<String, u64>,
+    pub hub_flush_on_switch: bool,
+    pub auto_recover_on_reconnect: bool,
     pub volume_hub_overrides: BTreeMap<String, String>,
+}
+
+impl Default for HubSettings {
+    fn default() -> Self {
+        AppConfig::default().hub_settings()
+    }
+}
+
+mod hub_cooldowns {
+    use super::*;
+
+    pub(super) fn normalize(values: &BTreeMap<String, u64>) -> BTreeMap<String, u64> {
+        let mut normalized = BTreeMap::<String, u64>::new();
+        for (id, &value) in values {
+            let id = id.trim().to_ascii_uppercase();
+            if !id.is_empty() {
+                let value = value.min(500);
+                normalized
+                    .entry(id)
+                    .and_modify(|current| *current = (*current).max(value))
+                    .or_insert(value);
+            }
+        }
+        normalized
+    }
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        values: &BTreeMap<String, u64>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        normalize(values).serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<BTreeMap<String, u64>, D::Error> {
+        BTreeMap::deserialize(deserializer).map(|values| normalize(&values))
+    }
 }
 
 impl HubSettings {
@@ -311,6 +381,18 @@ impl HubSettings {
         let mut config = AppConfig {
             hub_external_power: read_hub_field(&mut raw, "hub_external_power"),
             hub_write_limits: read_hub_field(&mut raw, "hub_write_limits"),
+            hub_power_protection_enabled: read_hub_field::<Option<bool>>(
+                &mut raw,
+                "hub_power_protection_enabled",
+            )
+            .unwrap_or(true),
+            hub_switch_cooldown_ms: read_hub_field(&mut raw, "hub_switch_cooldown_ms"),
+            hub_flush_on_switch: read_hub_field(&mut raw, "hub_flush_on_switch"),
+            auto_recover_on_reconnect: read_hub_field::<Option<bool>>(
+                &mut raw,
+                "auto_recover_on_reconnect",
+            )
+            .unwrap_or(true),
             volume_hub_overrides: read_hub_field(&mut raw, "volume_hub_overrides"),
             ..AppConfig::default()
         };
@@ -724,6 +806,49 @@ mod tests {
             config.volume_hub_overrides,
             BTreeMap::from([("volume-a".into(), "HUB B".into())])
         );
+    }
+
+    #[test]
+    fn hub_protection_fields_default_for_legacy_configs_and_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("gui-config.json");
+        fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+        for settings in [
+            HubSettings::load_best_effort(&path),
+            AppConfig::load(&path).unwrap().hub_settings(),
+            serde_json::from_str::<HubSettings>("{}").unwrap(),
+        ] {
+            assert!(settings.hub_power_protection_enabled);
+            assert!(settings.hub_switch_cooldown_ms.is_empty());
+            assert!(!settings.hub_flush_on_switch);
+            assert!(settings.auto_recover_on_reconnect);
+        }
+
+        fs::write(
+            &path,
+            r#"{
+            "hub_power_protection_enabled":false,
+            "hub_switch_cooldown_ms":{" Hub A ":900,"hub a":40," Hub B ":0," ":30},
+            "hub_flush_on_switch":true,
+            "auto_recover_on_reconnect":false
+        }"#,
+        )
+        .unwrap();
+        let mut config = AppConfig::load(&path).unwrap();
+        let settings = config.hub_settings();
+        assert_eq!(HubSettings::load_best_effort(&path), settings);
+        assert_eq!(
+            settings.hub_switch_cooldown_ms,
+            BTreeMap::from([("HUB A".into(), 500), ("HUB B".into(), 0)])
+        );
+        assert!(!settings.hub_power_protection_enabled);
+        assert!(settings.hub_flush_on_switch);
+        assert!(!settings.auto_recover_on_reconnect);
+        config.hub_switch_cooldown_ms.insert(" hub c ".into(), 700);
+        config.save(&path).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["hub_switch_cooldown_ms"]["HUB C"], 500);
+        assert!(saved["hub_switch_cooldown_ms"].get(" hub c ").is_none());
     }
 
     #[test]

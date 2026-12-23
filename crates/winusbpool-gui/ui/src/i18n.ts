@@ -42,6 +42,11 @@ export function t(ko: string, en: string): string {
   return dictionaries[locale][en] ?? en;
 }
 
+export function unmountLabel(emergency: boolean): string {
+  return emergency ? t('비상 언마운트 (로컬 저장)', 'Emergency unmount (save locally)')
+    : t('안전 언마운트', 'Safely unmount');
+}
+
 export function themeOptions(selected: Theme): string {
   return [
     ['system', t('시스템', 'System')],

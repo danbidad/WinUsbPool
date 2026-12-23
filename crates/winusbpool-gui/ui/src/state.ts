@@ -30,6 +30,16 @@ export const telemetry = new Map<string, Telemetry>();
 export const histories = new Map<string, Throughput[]>();
 
 export const drains = new Map<string, Drain>();
+export const storageActionsInFlight = new Set<string>();
+
+const poolActions = new Set([
+  'mount', 'unmount', 'replace-member', 'compact', 'resync', 'backup-meta', 'verify',
+  'rebuild-metadata', 'format-pool', 'unregister',
+]);
+
+export function storageActionKey(action: string, key: string): string {
+  return poolActions.has(action) ? `pool:${key}` : JSON.stringify([action, key]);
+}
 
 export const pathTimers = new Map<string, number>();
 
@@ -69,7 +79,6 @@ export const state = {
   detailRequest: 0,
   volumeRequest: 0,
   refreshTimer: undefined as number | undefined,
-  storageActionInFlight: false,
   savingSettings: false,
 };
 

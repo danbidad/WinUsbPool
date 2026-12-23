@@ -29,6 +29,10 @@ export type RegisteredPool = {
   compression: 'none';
 };
 export type Config = Settings & {
+  hub_power_protection_enabled?: boolean;
+  hub_switch_cooldown_ms?: Record<string, number>;
+  hub_flush_on_switch?: boolean;
+  auto_recover_on_reconnect?: boolean;
   pools: RegisteredPool[];
   hub_external_power?: Record<string, boolean>;
   hub_write_limits?: Record<string, number>;
@@ -197,7 +201,24 @@ export type PoolVerificationReport = {
 };
 export interface MemberStatus { member_id: number; connected: boolean; stale: boolean; member_gen: number | null; pool_gen: number; }
 
-export type PoolDetail = {
+type RecoveryFlags = {
+  degraded_resync_needed?: boolean;
+  host_lost?: boolean;
+  tainted?: boolean;
+  tainted_reason?: string | null;
+  recovering?: boolean;
+};
+
+export type CompanionHubs = {
+  aliases: Record<string, string>;
+  evidence: { hub_id: string; companion_hub_id: string; companion_symlink: string; port: number; companion_port: number }[];
+  suggestions: { hub_id: string; candidate_hub_id: string; container_id: string }[];
+};
+
+export type PoolRecoveryEvent = { pool_id: string; message: string };
+export type PoolHostLostEvent = PoolRecoveryEvent & { mount_point: string };
+
+export type PoolDetail = RecoveryFlags & {
   member_statuses?: MemberStatus[];
   stale_member_ids?: number[];
   offline_member_ids?: number[];
@@ -220,10 +241,11 @@ export type PoolDetail = {
   faulted?: boolean;
   reserve_percent?: number;
 };
-export type PoolStatus = 'mounted' | 'mounting' | 'offline' | 'draining' | 'faulted' | 'checking';
+export type PoolStatus = 'mounted' | 'mounting' | 'offline' | 'draining' | 'faulted' | 'checking'
+  | 'host_lost' | 'tainted' | 'degraded_resync_needed' | 'recovering';
 export type PoolSnapshot = { detail?: PoolDetail; sample?: Telemetry; drain?: Drain };
 export type LogEntry = { ts_ms: number; level: 'info' | 'warn' | 'error' | 'canceled'; message: string };
-export type Telemetry = {
+export type Telemetry = RecoveryFlags & {
   pool_id: string;
   staged_bytes: number;
   slabs_large: number;

@@ -48,6 +48,7 @@ fn space_cache_write_truncate_delete_compact_and_format() {
         pool.with(assert_oracles).unwrap();
         pool.format_contents().unwrap();
         pool.with(assert_oracles).unwrap();
+        pool.refresh_stats_summary_nonblocking();
         let stats = pool.stats_nonblocking().unwrap();
         assert_eq!(stats.logical_usb_bytes, 0);
         assert_eq!(stats.large_used_bytes + stats.small_used_bytes, 0);
@@ -121,6 +122,7 @@ fn space_cache_tracks_creating_and_reclaiming_slabs() {
             Ok(slab.slab_id)
         })
         .unwrap();
+    pool.refresh_stats_summary_nonblocking();
     assert_eq!(pool.stats_nonblocking().unwrap().slabs_small, 1);
     pool.with(|state| {
         state.commit(|tx| {
@@ -131,9 +133,11 @@ fn space_cache_tracks_creating_and_reclaiming_slabs() {
         assert_oracles(state)
     })
     .unwrap();
+    pool.refresh_stats_summary_nonblocking();
     assert_eq!(pool.stats_nonblocking().unwrap().slabs_small, 1);
     assert_eq!(pool.compact_slabs(30).unwrap(), 1);
     pool.with(assert_oracles).unwrap();
+    pool.refresh_stats_summary_nonblocking();
     assert_eq!(pool.stats_nonblocking().unwrap().slabs_small, 0);
 }
 
@@ -162,15 +166,18 @@ fn space_cache_intents_distinguish_reserved_and_live_rows() {
         assert_oracles(state)
     })
     .unwrap();
+    pool.refresh_stats_summary_nonblocking();
     assert_eq!(pool.stats_nonblocking().unwrap().dirty_write_intent_rows, 1);
     pool.set_file_size(file, 0).unwrap();
     pool.with(assert_oracles).unwrap();
+    pool.refresh_stats_summary_nonblocking();
     assert_eq!(pool.stats_nonblocking().unwrap().dirty_write_intent_rows, 0);
     pool.with(|state| {
         state.commit(|tx| meta_db::set_write_intent_with_epoch(tx, addr.slab, empty, 0, 0))?;
         assert_oracles(state)
     })
     .unwrap();
+    pool.refresh_stats_summary_nonblocking();
     assert_eq!(pool.stats_nonblocking().unwrap().dirty_write_intent_rows, 1);
 }
 

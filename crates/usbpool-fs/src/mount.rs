@@ -1,6 +1,14 @@
-use std::sync::{Arc, OnceLock};
+use std::{
+    sync::{mpsc, Arc, OnceLock},
+    thread,
+    time::Duration,
+};
 
 use usbpool_core::{FsBackend, PoolEngine, ShutdownOptions, ShutdownReport};
+use windows_sys::Win32::{
+    Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER},
+    Storage::FileSystem::QueryDosDeviceW,
+};
 use winfsp::host::{DebugMode, FileSystemHost, FileSystemParams, VolumeParams};
 use winfsp::{FspError, Result};
 
@@ -166,19 +174,63 @@ impl MountedPool {
         Arc::clone(&self.pool)
     }
 
+    /// Hand pool shutdown to the caller and wait up to `timeout` for host cleanup.
+    /// A false result means the host may still be stopping in the background.
+    pub fn detach_host_timeout(mut self, timeout: Duration) -> (Arc<PoolEngine>, bool) {
+        let pool = Arc::clone(&self.pool);
+        let Some(host) = self.host.take() else {
+            return (pool, true);
+        };
+        let timing = self.timing.take();
+        let detached = wait_for_host_cleanup(timeout, move || stop_host(host, timing));
+        (pool, detached)
+    }
+
+    /// Check the drive-letter mapping without calling into the mounted filesystem.
+    /// WinFsp network drive letters are also registered as DOS devices.
+    pub fn is_mount_point_mapped(mount_point: &str, _network_mode: bool) -> bool {
+        let drive = mount_point.trim_end_matches(['\\', '/']).as_bytes();
+        let [letter, b':'] = drive else {
+            return false;
+        };
+        if !letter.is_ascii_alphabetic() {
+            return false;
+        }
+        let name = [u16::from(letter.to_ascii_uppercase()), u16::from(b':'), 0];
+        let mut target = [0u16; 1024];
+        // The input and output buffers remain valid throughout the synchronous call.
+        unsafe {
+            QueryDosDeviceW(name.as_ptr(), target.as_mut_ptr(), target.len() as u32) != 0
+                || GetLastError() == ERROR_INSUFFICIENT_BUFFER
+        }
+    }
+
     fn stop_host(&mut self) -> bool {
-        if let Some(mut host) = self.host.take() {
-            host.stop();
-            host.unmount();
-            drop(host);
-            if let Some(timing) = self.timing.take() {
-                timing.report();
-            }
+        if let Some(host) = self.host.take() {
+            stop_host(host, self.timing.take());
             true
         } else {
             false
         }
     }
+}
+
+fn stop_host(mut host: FileSystemHost<UsbPoolFs>, timing: Option<Arc<FsTiming>>) {
+    host.stop();
+    host.unmount();
+    drop(host);
+    if let Some(timing) = timing {
+        timing.report();
+    }
+}
+
+fn wait_for_host_cleanup(timeout: Duration, cleanup: impl FnOnce() + Send + 'static) -> bool {
+    let (done, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        cleanup();
+        let _ = done.send(());
+    });
+    receiver.recv_timeout(timeout).is_ok()
 }
 
 impl Drop for MountedPool {
@@ -195,7 +247,37 @@ impl Drop for MountedPool {
 
 #[cfg(test)]
 mod tests {
-    use super::network_volume_prefix;
+    use super::*;
+
+    #[test]
+    fn queries_dos_device_mapping_in_both_modes() {
+        let drive = std::env::var("SystemDrive").unwrap().to_ascii_lowercase();
+        for network_mode in [false, true] {
+            assert!(MountedPool::is_mount_point_mapped(&drive, network_mode));
+            assert!(MountedPool::is_mount_point_mapped(
+                &format!("{drive}\\"),
+                network_mode
+            ));
+            assert!(!MountedPool::is_mount_point_mapped(
+                &format!("{drive}\\folder"),
+                network_mode
+            ));
+        }
+    }
+
+    #[test]
+    fn host_cleanup_times_out_while_blocked_and_continues_afterward() {
+        let (release, blocked) = mpsc::channel();
+        let (finished, completion) = mpsc::channel();
+        let detached = wait_for_host_cleanup(Duration::from_millis(20), move || {
+            blocked.recv().unwrap();
+            finished.send(()).unwrap();
+        });
+        release.send(()).unwrap();
+        completion.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!detached);
+        assert!(wait_for_host_cleanup(Duration::from_secs(5), || {}));
+    }
 
     #[test]
     fn network_prefix_cleans_share_label() {

@@ -125,6 +125,47 @@ pub(crate) enum RowPreparation {
     Full,
 }
 
+#[derive(Debug)]
+pub(crate) enum MemberReadError {
+    KnownUnavailable(u32),
+    Failed(PoolError),
+}
+
+impl From<PoolError> for MemberReadError {
+    fn from(error: PoolError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<MemberReadError> for PoolError {
+    fn from(error: MemberReadError) -> Self {
+        match error {
+            MemberReadError::KnownUnavailable(id) => PoolError::MissingMembers {
+                member_ids: vec![id],
+            },
+            MemberReadError::Failed(error) => error,
+        }
+    }
+}
+
+pub(crate) type MemberReadResult<T> = std::result::Result<T, MemberReadError>;
+
+pub(crate) struct PendingRowImages(Vec<(u32, MemberReadResult<MemberRead>)>);
+
+impl PendingRowImages {
+    pub(crate) fn wait(self) -> Vec<(u32, MemberReadResult<Vec<u8>>)> {
+        self.0
+            .into_iter()
+            .map(|(id, read)| {
+                (
+                    id,
+                    read.and_then(|read| read.wait().map(|(bytes, _)| bytes).map_err(Into::into)),
+                )
+            })
+            .collect()
+    }
+}
+
 pub(crate) struct MemberRead {
     mask: u16,
     usb: Option<(u16, Completion<(Vec<u8>, CrcRow)>)>,
@@ -179,10 +220,13 @@ impl State {
             if available[i] {
                 match self.checked_member_row(slab.slab_id, row, id, mask) {
                     Ok(data) => full[i] = Some(data),
-                    Err(PoolError::MemberIo { .. }) => {
+                    Err(
+                        MemberReadError::Failed(PoolError::MemberIo { .. })
+                        | MemberReadError::KnownUnavailable(_),
+                    ) => {
                         available[i] = self.member_row_available(slab.slab_id, row, id)?;
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(error.into()),
                 }
             }
         }
@@ -199,8 +243,11 @@ impl State {
                 } else if available[i] {
                     match self.checked_member_row(slab.slab_id, row, id, bit) {
                         Ok(bytes) => data[i] = Some(bytes),
-                        Err(PoolError::MemberIo { .. }) => result.repairs[i] |= bit,
-                        Err(error) => return Err(error),
+                        Err(
+                            MemberReadError::Failed(PoolError::MemberIo { .. })
+                            | MemberReadError::KnownUnavailable(_),
+                        ) => result.repairs[i] |= bit,
+                        Err(error) => return Err(error.into()),
                     }
                 }
             }
@@ -251,9 +298,10 @@ impl State {
         row: u8,
         id: u32,
         mask: u16,
-    ) -> Result<Vec<u8>> {
+    ) -> MemberReadResult<Vec<u8>> {
         let pending = self.enqueue_checked_member_row(slab, row, id, mask)?;
         self.observe(pending.wait().map(|(bytes, _)| bytes))
+            .map_err(Into::into)
     }
 
     pub(crate) fn enqueue_checked_member_row(
@@ -262,7 +310,7 @@ impl State {
         row: u8,
         id: u32,
         mask: u16,
-    ) -> Result<MemberRead> {
+    ) -> MemberReadResult<MemberRead> {
         self.enqueue_member_read(slab, row, id, mask, false)
     }
 
@@ -273,7 +321,12 @@ impl State {
         id: u32,
         mask: u16,
         verify_rebuild: bool,
-    ) -> Result<MemberRead> {
+    ) -> MemberReadResult<MemberRead> {
+        if verify_rebuild {
+            return Ok(Self::enqueue_rebuild_member_read(
+                &self.io, slab, row, id, mask,
+            )?);
+        }
         let key = RowKey {
             slab_id: slab,
             stripe_idx: row,
@@ -289,14 +342,8 @@ impl State {
             } else {
                 self.usb_row_available(slab, row, id)?
             };
-            if !verify_rebuild && !available {
-                return Err(self.member_failure(
-                    id,
-                    MemberOp::Read,
-                    format!(
-                        "slab {slab}, row {row}: member is offline or awaiting resynchronization"
-                    ),
-                ));
+            if !available {
+                return Err(MemberReadError::KnownUnavailable(id));
             }
             Some((
                 missing,
@@ -307,56 +354,113 @@ impl State {
         Ok(MemberRead { mask, usb, overlay })
     }
 
+    pub(crate) fn enqueue_rebuild_member_read(
+        io: &super::slab_io::SlabIoRuntime,
+        slab: u32,
+        row: u8,
+        id: u32,
+        mask: u16,
+    ) -> Result<MemberRead> {
+        Ok(MemberRead {
+            mask,
+            usb: Some((
+                mask,
+                io.enqueue_read_clusters_with_crcs(id, slab, row, mask)?,
+            )),
+            overlay: None,
+        })
+    }
+
     pub(crate) fn row_images(&mut self, slab: &Slab, row: u8) -> Result<RowImages> {
-        let mut images = BTreeMap::new();
-        let mut failures = Vec::new();
+        self.row_images_excluding(slab, row, None)
+    }
+
+    pub(crate) fn row_images_excluding(
+        &mut self,
+        slab: &Slab,
+        row: u8,
+        exclude: Option<u32>,
+    ) -> Result<RowImages> {
+        let pending = self.enqueue_row_images_excluding(slab, row, exclude)?;
+        self.finish_row_images(slab, row, exclude, pending.wait())
+    }
+
+    pub(crate) fn enqueue_row_images_excluding(
+        &mut self,
+        slab: &Slab,
+        row: u8,
+        exclude: Option<u32>,
+    ) -> Result<PendingRowImages> {
         self.wait_inflight_target(slab.slab_id, row)?;
-        let pending: Vec<_> = slab
+        let pending = slab
             .members
             .iter()
-            .map(|&id| {
+            .copied()
+            .filter(|id| Some(*id) != exclude)
+            .map(|id| {
                 (
                     id,
                     self.enqueue_checked_member_row(slab.slab_id, row, id, u16::MAX),
                 )
             })
             .collect();
-        for (id, completion) in pending {
-            let result = match completion {
-                Ok(completion) => self.observe(completion.wait().map(|(bytes, _)| bytes)),
-                Err(error) => Err(error),
-            };
+        Ok(PendingRowImages(pending))
+    }
+
+    pub(crate) fn finish_row_images(
+        &mut self,
+        slab: &Slab,
+        row: u8,
+        exclude: Option<u32>,
+        reads: Vec<(u32, MemberReadResult<Vec<u8>>)>,
+    ) -> Result<RowImages> {
+        let mut images = BTreeMap::new();
+        let mut known_unavailable = Vec::new();
+        let mut io_failures = Vec::new();
+        known_unavailable.extend(exclude);
+        for (id, result) in reads {
             match result {
                 Ok(data) => {
                     images.insert(id, data);
                 }
-                Err(e @ PoolError::MemberIo { .. }) => failures.push((id, e)),
-                Err(e) => return Err(e),
+                Err(MemberReadError::KnownUnavailable(id)) => known_unavailable.push(id),
+                Err(MemberReadError::Failed(error @ PoolError::MemberIo { .. })) => {
+                    self.record_member_io(&error);
+                    io_failures.push((id, error));
+                }
+                Err(error) => return Err(error.into()),
             }
         }
-        if failures.len() > 1 {
-            return Err(PoolError::MemberFailures {
-                member_ids: failures.iter().map(|(id, _)| *id).collect(),
-                detail: failures
+        let mirror =
+            exclude.is_some() && layout(self.config.raid_mode, slab.kind) == SlabLayout::Mirror2;
+        let allowed = usize::from(mirror || parity(self.config.raid_mode, slab, row).is_some());
+        if known_unavailable.len() + io_failures.len() > allowed {
+            let error = PoolError::MemberFailures {
+                member_ids: known_unavailable
                     .iter()
-                    .map(|(_, e)| e.to_string())
+                    .copied()
+                    .chain(io_failures.iter().map(|(id, _)| *id))
+                    .collect(),
+                detail: known_unavailable
+                    .iter()
+                    .map(|id| format!("member {id} is offline or awaiting resynchronization"))
+                    .chain(io_failures.iter().map(|(_, error)| error.to_string()))
                     .collect::<Vec<_>>()
                     .join(" / "),
-            });
+            };
+            self.remember(&error);
+            return Err(error);
         }
-        let recovered = if let Some((id, error)) = failures.pop() {
-            if self.config.raid_mode != RaidMode::Raid5 {
-                return Err(error);
-            }
+        let recovered = known_unavailable
+            .pop()
+            .or_else(|| io_failures.pop().map(|(id, _)| id));
+        if let Some(id) = recovered {
             let mut rebuilt = vec![0; STRIPE_SIZE];
             for image in images.values() {
                 xor_into(&mut rebuilt, image);
             }
             images.insert(id, rebuilt);
-            Some(id)
-        } else {
-            None
-        };
+        }
         Ok(RowImages { images, recovered })
     }
 
@@ -383,37 +487,52 @@ impl State {
                         }
                         return Ok(data);
                     }
-                    Err(PoolError::MemberIo { .. }) => failed = Some(member),
-                    Err(error) => return Err(error),
+                    Err(
+                        MemberReadError::Failed(PoolError::MemberIo { .. })
+                        | MemberReadError::KnownUnavailable(_),
+                    ) => failed = Some(member),
+                    Err(error) => return Err(error.into()),
                 }
             }
-            return Err(PoolError::MemberFailures {
+            let error = PoolError::MemberFailures {
                 member_ids: slab.members,
                 detail: format!(
                     "no valid mirror copy for slab {}, row {}, cluster {cluster}",
                     addr.slab, addr.row
                 ),
-            });
+            };
+            self.remember(&error);
+            return Err(error);
         }
         match self.checked_member_row(addr.slab, addr.row, id, 1 << cluster) {
             Ok(data) => Ok(data),
-            Err(error @ PoolError::MemberIo { .. }) if self.config.raid_mode == RaidMode::Raid5 => {
+            Err(
+                error @ (MemberReadError::Failed(PoolError::MemberIo { .. })
+                | MemberReadError::KnownUnavailable(_)),
+            ) if self.config.raid_mode == RaidMode::Raid5 => {
+                let error = PoolError::from(error);
                 let mut restored = vec![0; CLUSTER_SIZE];
                 for survivor in slab.members.into_iter().filter(|&member| member != id) {
                     match self.checked_member_row(addr.slab, addr.row, survivor, 1 << cluster) {
                         Ok(bytes) => xor_into(&mut restored, &bytes),
-                        Err(second @ PoolError::MemberIo { .. }) => {
-                            return Err(PoolError::MemberFailures {
+                        Err(
+                            second @ (MemberReadError::Failed(PoolError::MemberIo { .. })
+                            | MemberReadError::KnownUnavailable(_)),
+                        ) => {
+                            let second = PoolError::from(second);
+                            let failure = PoolError::MemberFailures {
                                 member_ids: vec![id, survivor],
                                 detail: format!("{error} / {second}"),
-                            });
+                            };
+                            self.remember(&failure);
+                            return Err(failure);
                         }
-                        Err(second) => return Err(second),
+                        Err(second) => return Err(second.into()),
                     }
                 }
                 Ok(restored)
             }
-            Err(e) => Err(e),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -478,7 +597,7 @@ impl State {
         let mut writes = BTreeMap::new();
         let mut failed = false;
         for (id, mask, completion) in pending {
-            match self.observe(completion.and_then(MemberRead::wait)) {
+            match completion.and_then(|read| self.observe(read.wait()).map_err(Into::into)) {
                 Ok((data_bytes, row_crcs)) => {
                     writes.insert(
                         id,
@@ -490,8 +609,11 @@ impl State {
                         },
                     );
                 }
-                Err(PoolError::MemberIo { .. }) => failed = true,
-                Err(error) => return Err(error),
+                Err(
+                    MemberReadError::Failed(PoolError::MemberIo { .. })
+                    | MemberReadError::KnownUnavailable(_),
+                ) => failed = true,
+                Err(error) => return Err(error.into()),
             }
         }
         if failed {
@@ -664,7 +786,7 @@ impl State {
                 }
                 inspection.image
             } else {
-                match self.row_images(&slab, row) {
+                match self.row_images_excluding(&slab, row, Some(id)) {
                     Ok(mut images) => images.images.remove(&id).unwrap(),
                     Err(
                         error @ (PoolError::MemberIo { .. } | PoolError::MemberFailures { .. }),
@@ -693,6 +815,7 @@ impl State {
             let verified = self.observe(result).and_then(|()| {
                 let result = self
                     .enqueue_member_read(slab_id, row, id, u16::MAX, true)
+                    .map_err(PoolError::from)
                     .and_then(MemberRead::wait)
                     .map(|(bytes, _)| bytes);
                 self.observe(result)

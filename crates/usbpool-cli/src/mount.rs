@@ -48,7 +48,7 @@ pub(crate) fn run(
     let mounted = MountedPool::mount(Arc::clone(&pool), mount_options)
         .map_err(|error| io::Error::other(format!("mount {drive}: {error:?}")))?;
     let started = Instant::now();
-    let initial = pool.stats();
+    let initial = pool.stats_nonblocking();
     println!(
         "Mounted {} at {drive}\\. Press Ctrl+C to unmount.",
         pool.metadata().pool_name
@@ -62,7 +62,7 @@ pub(crate) fn run(
         let mut last = started;
         while let Err(mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(interval) {
             let now = Instant::now();
-            let current = pool.stats();
+            let current = pool.stats_nonblocking();
             print_stats(&pool, &current, Some((&previous, now.duration_since(last))));
             previous = current;
             last = now;
@@ -73,7 +73,11 @@ pub(crate) fn run(
     let report = drain_and_shutdown(&pool, &fast_shutdown, !fast_unmount, backup_on_unmount)?;
     print_shutdown(&report);
     println!("Total I/O");
-    print_stats(&pool, &pool.stats(), Some((&initial, started.elapsed())));
+    print_stats(
+        &pool,
+        &pool.stats_nonblocking(),
+        Some((&initial, started.elapsed())),
+    );
     println!("Unmounted {drive}");
     Ok(())
 }
@@ -84,10 +88,10 @@ fn drain_and_shutdown(
     drain: bool,
     backup_on_unmount: bool,
 ) -> Result<usbpool_core::ShutdownReport> {
-    if drain && !pool.is_read_only() {
+    if drain && !pool.is_read_only_nonblocking() {
         println!(
             "Draining staged writes to USB ({} pending). Press Ctrl+C again for fast unmount.",
-            human_size(pool.stats().staged_bytes)
+            human_size(pool.stats_nonblocking().staged_bytes)
         );
     }
     let mut last_progress = Instant::now();

@@ -1,12 +1,12 @@
 import { refreshExpiry, setPoolMenuOpen, render, positionPoolMenu, shell, selectRegisteredPool, snapshot, dashboard, disableControls, renderDiagnostics, validatePath } from './render';
-import { state, storageActions, diagnosticsDialog, drains, telemetry, histories, stage } from './state';
-import type { View, Theme, Language, Settings, Telemetry, Throughput, Drain, Job, VolumeBenchmarkProgress, UpdateProgressEvent, LogEntry } from './types';
+import { state, storageActions, storageActionsInFlight, storageActionKey, diagnosticsDialog, drains, telemetry, histories, stage } from './state';
+import type { View, Theme, Language, Settings, Telemetry, Throughput, Drain, Job, VolumeBenchmarkProgress, UpdateProgressEvent, LogEntry, PoolHostLostEvent, PoolRecoveryEvent } from './types';
 import { windowAction, call, desktop, on } from './api';
-import { report, action, setHubWriteLimit, setVolumeHub, save, refresh, updateBenchmark } from './actions';
+import { report, action, setHubWriteLimit, setVolumeHub, save, refresh, refreshDetails, updateBenchmark } from './actions';
 import { element, toast, errorText, poolStatus, size } from './components';
 import { t } from './i18n';
 import { updateBuilder, reviewPool, showJob, showUpdateProgress, closeChoice, activityMarkup, updateDialogInfo } from './dialogs';
-import { updateDashboard, updateThroughput } from './views/dashboard';
+import { mountRequests, recoveryJobs, recoveryBlocked, updateDashboard, updateThroughput } from './views/dashboard';
 
 export function bindEvents(): void {
   // Capture before dialog handlers and native link or form actions.
@@ -60,14 +60,19 @@ export function bindEvents(): void {
       return;
     }
     if (!name) return;
-    const storageAction = storageActions.has(name);
-    if (storageAction && state.storageActionInFlight) {
+    const lock = storageActions.has(name) ? storageActionKey(name, key) : undefined;
+    if (lock && (storageActionsInFlight.has(lock) || (lock.startsWith('pool:') && drains.has(key)))) {
       toast(t('진행 중인 저장소 작업이 끝난 뒤 다시 시도해 주세요.', 'Wait for the active storage operation to finish.'), 'amber');
       return;
     }
-    if (storageAction) state.storageActionInFlight = true;
+    if (lock) storageActionsInFlight.add(lock);
     void action(name, key).catch(error => report(error, name === 'mount')).finally(() => {
-      if (storageAction) state.storageActionInFlight = false;
+      if (lock) storageActionsInFlight.delete(lock);
+      if (name === 'mount') mountRequests.delete(key);
+      if (name === 'mount' || name === 'unmount' || name === 'unmount-all') {
+        render();
+        void refreshDetails(8_000).catch(report);
+      }
     });
   });
 
@@ -157,7 +162,7 @@ export function bindEvents(): void {
     const data = new FormData(form);
     if (form.id === 'builderForm') {
       event.preventDefault();
-      if (!desktop || state.storageActionInFlight) return;
+      if (!desktop) return;
       const errorRegion = form.querySelector<HTMLElement>('#builderError')!;
       errorRegion.textContent = '';
       try {
@@ -167,7 +172,9 @@ export function bindEvents(): void {
       }
     } else if (form.id === 'settingsForm') {
       event.preventDefault();
-      if (!desktop) return;
+      if (!desktop || state.savingSettings) return;
+      const hubSwitchCooldownMs = Object.fromEntries([...data].flatMap(([name, value]) =>
+        name.startsWith('hub-cooldown:') && value !== '' ? [[name.slice('hub-cooldown:'.length), Number(value)]] : []));
       void save({
         pool_root: String(data.get('pool_root') ?? '').trim(),
         mount_root: String(data.get('mount_root') ?? '').trim(),
@@ -176,7 +183,12 @@ export function bindEvents(): void {
         launch_on_startup: data.has('launch_on_startup'),
         backup_metadata_on_unmount: data.has('backup_metadata_on_unmount'),
         auto_backup_metadata_while_mounted: data.has('auto_backup_metadata_while_mounted'),
-      }, false).then(() => toast(t('설정을 저장했어요.', 'Settings saved.'), 'emerald')).catch(report);
+      }, false, {
+        hubPowerProtectionEnabled: data.has('hub_power_protection_enabled'),
+        hubSwitchCooldownMs,
+        hubFlushOnSwitch: data.has('hub_flush_on_switch'),
+        autoRecoverOnReconnect: data.has('auto_recover_on_reconnect'),
+      }).then(() => toast(t('설정을 저장했어요.', 'Settings saved.'), 'emerald')).catch(report);
     }
   });
 }
@@ -190,11 +202,14 @@ export async function connect(): Promise<void> {
   await Promise.all([
     on<Telemetry>('pool://telemetry', sample => {
       if (drains.has(sample.pool_id) || state.details.get(sample.pool_id)?.status === 'draining') return;
-      const previous = poolStatus(snapshot(sample.pool_id));
+      const previous = snapshot(sample.pool_id);
       telemetry.set(sample.pool_id, sample);
       const showPoolDashboard = state.view === 'dashboard' && !state.creatingPool;
       if ((showPoolDashboard || state.view === 'volumes') && state.config.pools.some(p => p.pool_id === sample.pool_id) &&
-        previous !== poolStatus(snapshot(sample.pool_id))) {
+        (poolStatus(previous) !== poolStatus(snapshot(sample.pool_id)) ||
+          (previous.sample?.tainted_reason ?? previous.detail?.tainted_reason ?? null) !== (sample.tainted_reason ?? null) ||
+          Boolean(previous.sample?.recovering ?? previous.detail?.recovering) !== Boolean(sample.recovering) ||
+          Boolean(previous.sample?.degraded_resync_needed ?? previous.detail?.degraded_resync_needed) !== Boolean(sample.degraded_resync_needed))) {
         render();
       } else if (showPoolDashboard) {
         updateDashboard(dashboard(), sample.pool_id);
@@ -220,7 +235,10 @@ export async function connect(): Promise<void> {
         histories.delete(id);
         state.pausedHistories?.delete(id);
         const detail = state.details.get(id);
-        if (detail) state.details.set(id, { ...detail, status: 'offline', faulted: false });
+        if (detail) state.details.set(id, {
+          ...detail, status: 'offline', faulted: false, error: undefined, host_lost: false,
+          degraded_resync_needed: false,
+        });
         element('jobStatus').textContent = drain.phase;
         queueRefresh();
       } else {
@@ -238,7 +256,56 @@ export async function connect(): Promise<void> {
     }),
     on<Job>('job://progress', job => {
       element('jobStatus').textContent = job.phase;
+      if (job.job_id.startsWith('online-resync:')) {
+        const id = job.job_id.slice('online-resync:'.length);
+        const first = !recoveryJobs.has(id);
+        if (job.cancellable) {
+          recoveryJobs.set(id, job);
+          recoveryBlocked.delete(id);
+        } else {
+          recoveryJobs.delete(id);
+          queueRefresh();
+        }
+        if (state.view === 'dashboard' && !state.creatingPool) {
+          if (first || !job.cancellable) render();
+          else updateDashboard(dashboard(), id);
+        }
+        return;
+      }
       showJob(job);
+    }),
+    on<PoolHostLostEvent>('pool://host-lost', payload => {
+      const pool = state.config.pools.find(p => p.pool_id === payload.pool_id);
+      telemetry.delete(payload.pool_id);
+      state.detailRequest++;
+      if (pool) state.details.set(payload.pool_id, {
+        space: null, ...state.details.get(payload.pool_id), pool, status: 'mounted',
+        host_lost: true, error: payload.message,
+      });
+      report(payload.message, true);
+      if (state.view === 'dashboard' || state.view === 'volumes') render();
+      queueRefresh();
+    }),
+    on<PoolRecoveryEvent>('pool://auto-recovered', payload => {
+      recoveryBlocked.delete(payload.pool_id);
+      recoveryJobs.delete(payload.pool_id);
+      telemetry.delete(payload.pool_id);
+      const detail = state.details.get(payload.pool_id);
+      state.detailRequest++;
+      if (detail) state.details.set(payload.pool_id, {
+        ...detail, status: 'mounted', error: undefined, faulted: false, host_lost: false, recovering: false,
+      });
+      element('jobStatus').textContent = payload.message;
+      toast(payload.message, 'emerald');
+      if (state.view === 'dashboard' || state.view === 'volumes') render();
+      queueRefresh();
+    }),
+    on<PoolRecoveryEvent>('pool://auto-recovery-blocked', payload => {
+      recoveryJobs.delete(payload.pool_id);
+      recoveryBlocked.set(payload.pool_id, payload);
+      report(payload.message, true);
+      if (state.view === 'dashboard' && !state.creatingPool) render();
+      queueRefresh();
     }),
     on('pool://changed', queueRefresh),
     on('usb://devices-changed', queueRefresh),
@@ -246,10 +313,13 @@ export async function connect(): Promise<void> {
     on<{ pool_id: string; message: string }>('pool://fault', payload => {
       const detail = state.details.get(payload.pool_id);
       if (detail?.status === 'mounted') {
+        state.detailRequest++;
+        telemetry.delete(payload.pool_id);
         state.details.set(payload.pool_id, { ...detail, faulted: true, error: payload.message });
       }
       report(payload.message);
       if (state.view === 'dashboard' && !state.creatingPool) render();
+      queueRefresh();
     }),
     on<string>('app://error', report),
     on<UpdateProgressEvent>('app://update-progress', showUpdateProgress),

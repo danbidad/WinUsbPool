@@ -1,5 +1,8 @@
 use std::{
-    sync::mpsc::{self, RecvTimeoutError},
+    sync::{
+        mpsc::{self, RecvTimeoutError},
+        Arc,
+    },
     thread,
     time::Duration,
 };
@@ -33,6 +36,90 @@ pub fn drain_and_shutdown(
     })
 }
 
+/// Drain an owned engine, allowing a stalled drain worker to outlive cancellation.
+/// The timeout bounds the wait for the drain worker after fast shutdown returns.
+pub fn drain_and_shutdown_arc(
+    pool: Arc<PoolEngine>,
+    backup_snapshot: bool,
+    cancel_timeout: Duration,
+    on_progress: impl FnMut(DrainEvent),
+    should_cancel: impl FnMut() -> bool,
+) -> Result<ShutdownReport> {
+    drain_with_arc(
+        pool,
+        backup_snapshot,
+        cancel_timeout,
+        on_progress,
+        should_cancel,
+        PoolEngine::drain_cache,
+    )
+}
+
+fn fast_shutdown(pool: &PoolEngine) -> Result<ShutdownReport> {
+    pool.shutdown_with_options(ShutdownOptions {
+        drain: false,
+        backup_snapshot: false,
+    })
+}
+
+fn drain_with_arc(
+    pool: Arc<PoolEngine>,
+    backup_snapshot: bool,
+    cancel_timeout: Duration,
+    mut on_progress: impl FnMut(DrainEvent),
+    mut should_cancel: impl FnMut() -> bool,
+    drain: impl FnOnce(&PoolEngine) -> Result<()> + Send + 'static,
+) -> Result<ShutdownReport> {
+    if pool.is_read_only_nonblocking() || should_cancel() {
+        on_progress(DrainEvent::FastFallback(pool.stats_nonblocking()));
+        return fast_shutdown(&pool);
+    }
+
+    let (done, receiver) = mpsc::channel();
+    let worker_pool = Arc::clone(&pool);
+    let worker = thread::spawn(move || {
+        let result = drain(&worker_pool);
+        let _ = done.send(result);
+    });
+
+    const POLL_INTERVAL: Duration = Duration::from_millis(100);
+    let drained = loop {
+        let received = receiver.recv_timeout(POLL_INTERVAL);
+        if should_cancel() {
+            on_progress(DrainEvent::FastFallback(pool.stats_nonblocking()));
+            let close = fast_shutdown(&pool);
+            let detached = matches!(received, Err(RecvTimeoutError::Timeout))
+                && matches!(
+                    receiver.recv_timeout(cancel_timeout),
+                    Err(RecvTimeoutError::Timeout)
+                );
+            // The worker owns its engine reference and can finish independently after timeout.
+            drop(worker);
+            let mut report = close?;
+            if detached {
+                report.detached_workers += 1;
+            }
+            return Ok(report);
+        }
+        match received {
+            Ok(result) => break result,
+            Err(RecvTimeoutError::Disconnected) => {
+                break Err(PoolError::InvalidPoolState("drain worker panicked".into()));
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                on_progress(DrainEvent::Draining(pool.stats_nonblocking()));
+            }
+        }
+    };
+    on_progress(DrainEvent::Finishing(pool.stats_nonblocking()));
+    let close = pool.shutdown_with_options(ShutdownOptions {
+        drain: drained.is_ok(),
+        backup_snapshot,
+    });
+    drained?;
+    close
+}
+
 fn drain_with(
     pool: &PoolEngine,
     options: DrainOptions,
@@ -40,15 +127,9 @@ fn drain_with(
     mut on_event: impl FnMut(DrainEvent),
     drain: impl FnOnce() -> Result<()> + Send,
 ) -> Result<ShutdownReport> {
-    let fast_shutdown = || {
-        pool.shutdown_with_options(ShutdownOptions {
-            drain: false,
-            backup_snapshot: false,
-        })
-    };
-    if !options.drain || pool.is_read_only() || should_fast_shutdown() {
-        on_event(DrainEvent::FastFallback(pool.stats()));
-        return fast_shutdown();
+    if !options.drain || pool.is_read_only_nonblocking() || should_fast_shutdown() {
+        on_event(DrainEvent::FastFallback(pool.stats_nonblocking()));
+        return fast_shutdown(pool);
     }
 
     thread::scope(|scope| {
@@ -66,14 +147,14 @@ fn drain_with(
             );
             let fast = should_fast_shutdown();
             if waiting && !fast {
-                on_event(DrainEvent::Draining(pool.stats()));
+                on_event(DrainEvent::Draining(pool.stats_nonblocking()));
                 continue;
             }
 
             let close = fast.then(|| {
-                on_event(DrainEvent::FastFallback(pool.stats()));
+                on_event(DrainEvent::FastFallback(pool.stats_nonblocking()));
                 // Shut down before joining the active drain worker.
-                fast_shutdown()
+                fast_shutdown(pool)
             });
             let drained = worker.join().unwrap_or_else(|_| {
                 Err(PoolError::InvalidPoolState("drain worker panicked".into()))
@@ -85,7 +166,7 @@ fn drain_with(
                 return close;
             }
 
-            on_event(DrainEvent::Finishing(pool.stats()));
+            on_event(DrainEvent::Finishing(pool.stats_nonblocking()));
             let close = pool.shutdown_with_options(ShutdownOptions {
                 drain: drained.is_ok(),
                 backup_snapshot: options.backup_snapshot,
@@ -100,7 +181,7 @@ fn drain_with(
 mod tests {
     use super::*;
     use std::{path::PathBuf, time::Instant};
-    use usbpool_core::{CacheMode, PoolInitOptions, PoolOpenOptions};
+    use usbpool_core::{CacheMode, FsBackend, PoolInitOptions, PoolOpenOptions};
 
     fn pool_fixture() -> (tempfile::TempDir, [PathBuf; 2]) {
         let temp = tempfile::tempdir().unwrap();
@@ -188,6 +269,72 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(events.as_slice(), [DrainEvent::FastFallback(_)]));
+    }
+
+    #[test]
+    fn cancel_detaches_a_drain_worker_that_outlives_the_timeout() {
+        let (_temp, roots) = pool_fixture();
+        let pool = Arc::new(PoolEngine::open(&roots).unwrap());
+        let (release, blocked) = mpsc::channel();
+        let (exited, exit) = mpsc::channel();
+        let mut checks = 0;
+        let mut fallback = None;
+        let cancel_timeout = Duration::from_millis(25);
+        let result = drain_with_arc(
+            Arc::clone(&pool),
+            true,
+            cancel_timeout,
+            |event| {
+                if matches!(event, DrainEvent::FastFallback(_)) {
+                    fallback = Some(Instant::now());
+                }
+            },
+            || {
+                checks += 1;
+                checks > 1
+            },
+            move |pool| {
+                let result = blocked.recv_timeout(Duration::from_secs(5));
+                let _ = exited.send((result, pool.is_read_only()));
+                Ok(())
+            },
+        );
+        let elapsed = fallback.unwrap().elapsed();
+        release.send(()).unwrap();
+        assert_eq!(
+            exit.recv_timeout(Duration::from_secs(1)).unwrap(),
+            (Ok(()), true)
+        );
+        let report = result.unwrap();
+        assert!(elapsed >= cancel_timeout && elapsed < Duration::from_secs(1));
+        assert!(report.detached_workers >= 1);
+        assert!(report.local_synced);
+        assert!(!report.snapshot_backed_up);
+    }
+
+    #[test]
+    fn fast_fallback_reports_stats_without_draining_a_sealed_writeback_tail() {
+        let (_temp, roots) = pool_fixture();
+        let pool = PoolEngine::open(&roots).unwrap();
+        let file = pool.create_file("tail.bin", 0).unwrap();
+        pool.write_at(file.id, 0, &[0x42; 8192]).unwrap();
+        FsBackend::flush_file(&pool, file.id).unwrap();
+        pool.refresh_stats_summary_nonblocking();
+        assert!(pool.stats_nonblocking().staged_bytes > 0);
+        let initial_writes = pool.io_counters().usb_written_bytes;
+        let mut saw_fallback = false;
+        drain_and_shutdown(
+            &pool,
+            OPTIONS,
+            || true,
+            |event| {
+                assert!(matches!(event, DrainEvent::FastFallback(_)));
+                assert_eq!(pool.io_counters().usb_written_bytes, initial_writes);
+                saw_fallback = true;
+            },
+        )
+        .unwrap();
+        assert!(saw_fallback);
     }
 
     #[test]

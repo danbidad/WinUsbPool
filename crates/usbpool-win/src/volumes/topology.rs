@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::usb_topology::UsbTopologyInfo;
+use crate::usb_topology::{inspect_companion_hubs, normalize_hub_id, UsbTopologyInfo};
 
 use super::{
     enumerate::{access_key, canonical_guid, containing_volume_guid, list_volumes_for_topology},
@@ -43,6 +43,7 @@ pub struct MemberUsbTopology {
     pub usb3_member_roots: BTreeSet<PathBuf>,
     pub member_hub_groups: BTreeMap<u32, u32>,
     pub member_external_hubs: BTreeMap<u32, String>,
+    pub companion_hub_aliases: BTreeMap<String, String>,
 }
 
 impl MemberUsbTopology {
@@ -90,25 +91,101 @@ impl MemberUsbTopology {
         let mut member_hubs = BTreeMap::new();
         let mut hub_limits = BTreeMap::new();
 
-        let mut groups = BTreeMap::<&str, Vec<u32>>::new();
-        for (&member_id, hub_id) in &self.member_external_hubs {
-            if !hub_external_power.get(hub_id).copied().unwrap_or(false) {
-                groups.entry(hub_id).or_default().push(member_id);
-            }
-        }
-        let limited_groups = groups.into_iter().filter_map(|(hub_id, members)| {
-            let limit = hub_write_limits
-                .get(hub_id)
-                .copied()
-                .unwrap_or(default_max_concurrent);
-            (limit > 0).then_some((members, limit))
-        });
+        let limits = normalize_policy(hub_write_limits, usize::min);
+        let limited_groups =
+            self.unpowered_groups(hub_external_power)
+                .filter_map(|(ids, members)| {
+                    let limit = ids
+                        .iter()
+                        .filter_map(|id| limits.get(id).copied())
+                        // A zero limit historically disables a standalone group. Ignore
+                        // that invalid override for a verified companion group.
+                        .filter(|&limit| ids.len() == 1 || limit != 0)
+                        .min()
+                        .unwrap_or(default_max_concurrent);
+                    (limit > 0).then_some((members, limit))
+                });
         for (group_id, (members, limit)) in (1u32..).zip(limited_groups) {
             member_hubs.extend(members.into_iter().map(|member_id| (member_id, group_id)));
             hub_limits.insert(group_id, limit);
         }
         (member_hubs, hub_limits)
     }
+
+    /// Resolve unpowered group cooldowns using the same group IDs as the write limits.
+    pub fn unpowered_hub_switch_cooldowns_ms(
+        &self,
+        hub_external_power: &BTreeMap<String, bool>,
+        hub_write_limits: &BTreeMap<String, usize>,
+        default_max_concurrent: usize,
+        hub_switch_cooldown_ms: &BTreeMap<String, u64>,
+    ) -> BTreeMap<u32, u64> {
+        let (member_groups, _) = self.unpowered_hub_write_limits_with_overrides(
+            hub_external_power,
+            hub_write_limits,
+            default_max_concurrent,
+        );
+        let cooldowns = normalize_policy(hub_switch_cooldown_ms, u64::max);
+        self.unpowered_groups(hub_external_power)
+            .filter_map(|(ids, members)| {
+                let group = *member_groups.get(&members[0])?;
+                let cooldown = ids
+                    .iter()
+                    .filter_map(|id| cooldowns.get(id).copied())
+                    .max()
+                    .unwrap_or(60)
+                    .min(500);
+                Some((group, cooldown))
+            })
+            .collect()
+    }
+
+    fn unpowered_groups(
+        &self,
+        hub_external_power: &BTreeMap<String, bool>,
+    ) -> impl Iterator<Item = (BTreeSet<String>, Vec<u32>)> {
+        let power = normalize_policy(hub_external_power, |left, right| left && right);
+        let aliases: BTreeMap<_, _> = self
+            .companion_hub_aliases
+            .iter()
+            .map(|(alias, canonical)| (normalize_hub_id(alias), normalize_hub_id(canonical)))
+            .collect();
+        let mut groups = BTreeMap::<String, (BTreeSet<String>, Vec<u32>)>::new();
+        for (&member, id) in &self.member_external_hubs {
+            let id = normalize_hub_id(id);
+            if id.is_empty() {
+                continue;
+            }
+            let canonical = aliases.get(&id).unwrap_or(&id);
+            let (ids, members) = groups.entry(canonical.clone()).or_default();
+            ids.insert(id);
+            members.push(member);
+        }
+        for (alias, canonical) in aliases {
+            if let Some((ids, _)) = groups.get_mut(&canonical) {
+                ids.insert(canonical);
+                ids.insert(alias);
+            }
+        }
+        groups.into_values().filter(move |(ids, _)| {
+            ids.iter()
+                .any(|id| !power.get(id).copied().unwrap_or(false))
+        })
+    }
+}
+
+fn normalize_policy<T: Copy>(
+    values: &BTreeMap<String, T>,
+    merge: impl Fn(T, T) -> T,
+) -> BTreeMap<String, T> {
+    let mut normalized = BTreeMap::new();
+    for (id, &value) in values {
+        normalized
+            .entry(normalize_hub_id(id))
+            .and_modify(|current| *current = merge(*current, value))
+            .or_insert(value);
+    }
+    normalized
 }
 
 /// Map actual member IDs to known hub groups using the supplied inventory and GUID resolver.
@@ -192,19 +269,26 @@ fn collect_member_usb_topology<'a>(
             hub.map(|hub_id| (volume.volume_guid.as_str(), hub_id))
         })
         .collect();
-    let groups = crate::usb_topology::analyze_usb_hub_groups_by(volumes, |volume| {
-        external_hubs
-            .get(volume.volume_guid.as_str())
-            .copied()
-            .or_else(|| {
-                // Keep the detected USB root hub for placement when there is no override.
-                if volume.bus_type == BusKind::Usb {
-                    nonempty_hub_id(volume.usb_hub_id.as_deref())
-                } else {
-                    None
-                }
-            })
-    });
+    if !external_hubs.is_empty() {
+        topology.companion_hub_aliases = inspect_companion_hubs().aliases;
+    }
+    let groups = crate::usb_topology::analyze_usb_hub_groups_by(
+        volumes,
+        &topology.companion_hub_aliases,
+        |volume| {
+            external_hubs
+                .get(volume.volume_guid.as_str())
+                .copied()
+                .or_else(|| {
+                    // Keep the detected USB root hub for placement when there is no override.
+                    if volume.bus_type == BusKind::Usb {
+                        nonempty_hub_id(volume.usb_hub_id.as_deref())
+                    } else {
+                        None
+                    }
+                })
+        },
+    );
     for (id, root) in members {
         let Some(volume) = find_volume(root) else {
             continue;
@@ -218,7 +302,7 @@ fn collect_member_usb_topology<'a>(
         if let Some(hub_id) = external_hubs.get(volume.volume_guid.as_str()) {
             topology
                 .member_external_hubs
-                .insert(*id, hub_id.to_ascii_uppercase());
+                .insert(*id, normalize_hub_id(hub_id));
         }
     }
     topology
@@ -295,4 +379,41 @@ fn member_volume<'a>(
         })
         .max_by_key(|(_, len)| *len)
         .map(|(volume, _)| volume)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn companion_policy_uses_unpowered_minimum_limit_and_maximum_cooldown() {
+        let topology = MemberUsbTopology {
+            member_external_hubs: BTreeMap::from([
+                (2, " hub-a ".into()),
+                (4, "HUB-B".into()),
+                (6, "hub-c".into()),
+            ]),
+            companion_hub_aliases: BTreeMap::from([(" hub-B ".into(), "hub-a".into())]),
+            ..Default::default()
+        };
+        let power = BTreeMap::from([(" HUB-a ".into(), true), ("hub-b".into(), false)]);
+        let limits = BTreeMap::from([("hub-a".into(), 4), (" Hub-B ".into(), 2)]);
+        assert_eq!(
+            topology.unpowered_hub_write_limits_with_overrides(&power, &limits, 1),
+            (
+                BTreeMap::from([(2, 1), (4, 1), (6, 2)]),
+                BTreeMap::from([(1, 2), (2, 1)])
+            )
+        );
+        let cooldowns = BTreeMap::from([("HUB-A".into(), 25), (" hub-b ".into(), 900)]);
+        assert_eq!(
+            topology.unpowered_hub_switch_cooldowns_ms(&power, &limits, 1, &cooldowns),
+            BTreeMap::from([(1, 500), (2, 60)])
+        );
+        let power = BTreeMap::from([("hub-a".into(), true), ("hub-b".into(), true)]);
+        assert_eq!(
+            topology.unpowered_hub_switch_cooldowns_ms(&power, &limits, 1, &cooldowns),
+            BTreeMap::from([(1, 60)])
+        );
+    }
 }

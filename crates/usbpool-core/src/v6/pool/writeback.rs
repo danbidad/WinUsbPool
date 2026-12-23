@@ -1,6 +1,7 @@
 //! Write-back scheduling, spill recovery, and USB durability tracking.
 
 use super::*;
+use crate::v6::{member_spill::FlushBatch, slab_io::FlushOutcome};
 use super::write_drain::update_size;
 use crate::v6::{degraded::RowPreparation, STRIPE_CLUSTERS};
 
@@ -28,6 +29,9 @@ impl Drop for WbFlushRequest<'_> {
             .unwrap_or_else(|error| error.into_inner());
         if let Some(state) = guard.as_mut() {
             state.wb_flush_requests -= 1;
+            self.0
+                .wb_flush_requests
+                .store(state.wb_flush_requests, Ordering::Release);
         }
         drop(guard);
         self.0.scheduler.wb_wake.notify();
@@ -37,12 +41,13 @@ impl Drop for WbFlushRequest<'_> {
 impl Inner {
     pub(super) fn member_writer(&self, id: u32) {
         let wake = &self.scheduler.wb_wake;
-        let mut writes = VecDeque::<(RowKey, u64, Instant, Completion<()>)>::new();
-        let mut flush = None::<(BTreeMap<RowKey, u64>, Instant, Completion<()>)>;
+        let mut writes = VecDeque::<(RowKey, u64, u64, Instant, Completion<()>)>::new();
+        let mut flush = None::<(FlushBatch, Instant, Completion<FlushOutcome>)>;
+        let mut writer = None;
         while let Some(seen_gen) = wake.generation() {
             let mut flush_age = WB_FLUSH_IDLE;
             let result = (|| {
-                while let Some((key, epoch, started, completion)) = writes.front_mut() {
+                while let Some((key, epoch, written_gen, started, completion)) = writes.front_mut() {
                     let Some(result) = completion.try_wait() else {
                         if started.elapsed() >= WB_IO_TIMEOUT && !self.scheduler.is_stale(id) {
                             return Err(self.with(|state| {
@@ -55,32 +60,34 @@ impl Inner {
                         }
                         break;
                     };
-                    let (key, epoch) = (*key, *epoch);
+                    let (key, epoch, written_gen) = (*key, *epoch, *written_gen);
                     writes.pop_front();
                     if let Err(error) = result {
                         return self.with(|state| {
                             state.invalidate_capacity();
-                            self.scheduler.complete_inflight(id, key, epoch, false)?;
+                            self.scheduler.complete_inflight_with_generation(id, key, epoch, false, written_gen)?;
                             Err(error)
                         });
                     }
-                    self.scheduler.complete_inflight(id, key, epoch, true)?;
-                    self.with(|state| {
-                        state.release_quarantine(false);
-                        Ok(())
-                    })?;
+                    self.scheduler.complete_inflight_with_generation(id, key, epoch, true, written_gen)?;
+                    if self.has_quarantine.load(Ordering::Acquire) {
+                        self.with(|state| {
+                            state.release_quarantine(false);
+                            Ok(())
+                        })?;
+                    }
                 }
                 if let Some((_, started, completion)) = &mut flush {
                     if let Some(result) = completion.try_wait() {
                         let (rows, _, _) = flush.take().unwrap();
-                        if let Err(error) = result {
-                            return self.with(|state| {
+                        match result {
+                            Ok(outcome) => self.with(|state| state.finish_wb_flush_batch(id, &rows, outcome))?,
+                            Err(error) => return self.with(|state| {
                                 state.invalidate_capacity();
-                                self.scheduler.complete_flush(id, &rows, false)?;
+                                self.scheduler.complete_flush(id, &rows.epochs, false)?;
                                 Err(error)
-                            });
+                            }),
                         }
-                        self.with(|state| state.finish_wb_member_flush(id, &rows))?;
                     } else if started.elapsed() >= WB_IO_TIMEOUT && !self.scheduler.is_stale(id) {
                         return Err(self.with(|state| {
                             Ok(state.member_failure(
@@ -95,15 +102,24 @@ impl Inner {
                 if !self.scheduler.has_member_work(id) {
                     return Ok(());
                 }
-                let (io, force) =
-                    self.with(|state| Ok((Arc::clone(&state.io), state.wb_flush_requests != 0)))?;
-                if force {
+                if self.io_cancel.load(Ordering::Acquire) {
+                    return Err(PoolError::NotWritable);
+                }
+                // Keep the existing entry alive until every completion is reflected
+                // in State, but obtain a fresh entry before submitting more work.
+                let Some(entry) = self.enter_wb_writer() else {
+                    return Ok(());
+                };
+                writer = Some(entry);
+                let io = self.runtime.read().unwrap().upgrade();
+                let io = io.ok_or(PoolError::NotWritable)?;
+                if self.wb_flush_requests.load(Ordering::Acquire) != 0 {
                     flush_age = Duration::ZERO;
                 }
                 if flush.is_none() {
                     if let Some(rows) =
                         self.scheduler
-                            .take_unflushed_if_due(id, WB_FLUSH_BYTES, flush_age)
+                            .take_flush_batch(id, WB_FLUSH_BYTES, flush_age)
                     {
                         let priority = if self.scheduler.is_straggler(id) {
                             IoPriority::StragglerDrain
@@ -111,10 +127,10 @@ impl Inner {
                             IoPriority::FastWrite
                         };
                         let started = Instant::now();
-                        match io.enqueue_flush_member(id, priority) {
+                        match io.enqueue_flush_member_outcome(id, priority) {
                             Ok(completion) => flush = Some((rows, started, completion)),
                             Err(error) => {
-                                self.scheduler.complete_flush(id, &rows, false)?;
+                                self.scheduler.complete_flush(id, &rows.epochs, false)?;
                                 return Err(error);
                             }
                         }
@@ -146,12 +162,12 @@ impl Inner {
                         });
                     match submitted {
                         Ok(completion) => {
-                            writes.push_back((key, epoch, Instant::now(), completion))
+                            writes.push_back((key, epoch, io.generation(), Instant::now(), completion))
                         }
                         Err(error) => {
                             return self.with(|state| {
                                 state.invalidate_capacity();
-                                self.scheduler.complete_inflight(id, key, epoch, false)?;
+                                self.scheduler.complete_inflight_with_generation(id, key, epoch, false, io.generation())?;
                                 Err(error)
                             });
                         }
@@ -174,6 +190,10 @@ impl Inner {
                     Ok(())
                 });
             }
+            if writes.is_empty() && flush.is_none() {
+                writer = None;
+            }
+            let paused = self.wb_quiesce.0.lock().unwrap().pausing;
             let deadline = if self.scheduler.is_stale(id) {
                 // Timed-out I/O still owns its row until the actual completion.
                 None
@@ -181,11 +201,11 @@ impl Inner {
                 [
                     writes
                         .front()
-                        .map(|(_, _, started, _)| *started + WB_IO_TIMEOUT),
+                        .map(|(_, _, _, started, _)| *started + WB_IO_TIMEOUT),
                     flush
                         .as_ref()
                         .map(|(_, started, _)| *started + WB_IO_TIMEOUT),
-                    self.scheduler.flush_deadline(id, WB_FLUSH_BYTES, flush_age),
+                    (!paused).then(|| self.scheduler.flush_deadline(id, WB_FLUSH_BYTES, flush_age)).flatten(),
                 ]
                 .into_iter()
                 .flatten()
@@ -193,11 +213,14 @@ impl Inner {
             };
             wake.wait(seen_gen, deadline);
         }
+        drop(writer);
     }
 
     pub(super) fn wait_wb_usb(&self) -> Result<()> {
         self.with(|state| {
             state.wb_flush_requests += 1;
+            self.wb_flush_requests
+                .store(state.wb_flush_requests, Ordering::Release);
             Ok(())
         })?;
         let _request = WbFlushRequest(self);
@@ -597,6 +620,25 @@ impl State {
         Ok(())
     }
 
+    fn finish_wb_flush_batch(
+        &mut self,
+        member: u32,
+        batch: &FlushBatch,
+        outcome: FlushOutcome,
+    ) -> Result<()> {
+        let synced_gen = self.synced_runtime_gen.get(&member).copied().unwrap_or(0);
+        if batch.written_gens.values().any(|&written_gen| {
+            written_gen != outcome.runtime_gen && !outcome.volume_synced && synced_gen < written_gen
+        }) {
+            return Err(self.member_failure(
+                member,
+                MemberOp::Sync,
+                format!("flush from runtime {} cannot cover unsynced member writes", outcome.runtime_gen),
+            ));
+        }
+        self.finish_wb_member_flush(member, &batch.epochs)
+    }
+
     pub(super) fn finish_wb_member_flush(&mut self, member: u32, rows: &BTreeMap<RowKey, u64>) -> Result<()> {
         let current: Vec<_> = rows
             .iter()
@@ -666,9 +708,18 @@ impl State {
         !self.quarantine_rows.is_empty() || !self.quarantine_slots.is_empty()
     }
 
+    pub(super) fn update_quarantine_flag(&self) {
+        if let Some(inner) = self.quarantine_owner.upgrade() {
+            inner
+                .has_quarantine
+                .store(self.has_quarantine(), Ordering::Release);
+        }
+    }
+
     pub(super) fn quarantine_row(&mut self, key: RowKey, entry: QuarantineEntry) {
         if self.quarantine_rows.insert(key, entry).is_none() {
             self.quarantine_fifo.push_back(key);
+            self.update_quarantine_flag();
         }
     }
 
@@ -714,6 +765,7 @@ impl State {
             });
         }
         if slots_cleared || !released.is_empty() {
+            self.update_quarantine_flag();
             self.invalidate_capacity();
             self.scheduler.wb_wake.notify();
         }
@@ -1332,5 +1384,116 @@ impl V6Pool {
             apply_budgets(s);
             Ok(())
         })
+    }
+}
+
+#[cfg(all(test, windows))]
+mod runtime_swap_tests {
+    use super::*;
+
+    #[test]
+    fn fallback_flush_requires_old_runtime_sync_before_acknowledging_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let members = (0..3).map(|id| {
+            let root = dir.path().join(format!("member-{id}"));
+            fs::create_dir(&root).unwrap();
+            SlabMember {
+                hub_id: None,
+                location: MemberRoot { member_id: id, label: format!("member-{id}"), root },
+            }
+        }).collect::<Vec<_>>();
+        let pool = V6Pool::init(
+            members.clone(),
+            &dir.path().join("meta"),
+            V6PoolConfig {
+                raid_mode: RaidMode::Raid5,
+                member_quota_bytes: Some(4 * SLAB_DISK_BYTES),
+                ..Default::default()
+            },
+        ).unwrap();
+        pool.with(|state| {
+            for member in &members {
+                let root = member.location.root.clone();
+                let label = root.to_string_lossy().into_owned();
+                state.device_identities.insert(root, crate::MemberDeviceIdentity {
+                    volume_id: Some(label.clone()),
+                    physical_disk_id: Some(member.location.member_id),
+                    transport: crate::device_id::StorageTransport::Usb {
+                        device_id: label,
+                        hub_id: "test-hub".into(),
+                    },
+                });
+            }
+            Ok(())
+        }).unwrap();
+        pool.stop_workers();
+        for worker in std::mem::take(&mut *pool.threads.lock().unwrap()) {
+            worker.join().unwrap();
+        }
+        let file = pool.create_file("row", 0).unwrap().id;
+        let data = vec![0x67; 2 * crate::v6::STRIPE_SIZE];
+        pool.write_at(file, 0, &data).unwrap();
+        let (old_io, key, epoch) = pool.with(|state| {
+            let (&key, row) = state.wb_rows.first_key_value().unwrap();
+            Ok((Arc::clone(&state.io), key, row.epoch))
+        }).unwrap();
+
+        // Complete the writes under the same entry the production worker uses.
+        let writer = pool.inner.enter_wb_writer().unwrap();
+        let scheduler = &pool.inner.scheduler;
+        let id = 1;
+        let piece = scheduler.pop_next_submittable(id).unwrap();
+        old_io.apply_redo(key.slab_id, key.stripe_idx, IoPriority::FastWrite, RedoMemberWrite {
+            member_id: id,
+            cluster_mask: piece.cluster_mask,
+            row_crcs: piece.row_crcs,
+            data_bytes: Arc::unwrap_or_clone(scheduler.piece_payload(id, &piece).unwrap()),
+        }).unwrap();
+
+        assert!(old_io.has_dirty_handles_for_test(id).unwrap());
+        thread::scope(|scope| {
+            let swap = scope.spawn(|| pool.set_hub_write_limits(BTreeMap::new(), BTreeMap::new()));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !pool.inner.wb_quiesce.0.lock().unwrap().pausing {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            pool.with(|state| {
+                assert_eq!(state.io.generation(), old_io.generation());
+                scheduler.complete_inflight_with_generation(id, key, epoch, true, old_io.generation())
+            }).unwrap();
+            drop(writer);
+            swap.join().unwrap().unwrap();
+        });
+
+        assert!(!old_io.has_dirty_handles_for_test(id).unwrap());
+        let io = pool.with(|state| {
+            assert_eq!(state.synced_runtime_gen[&id], old_io.generation());
+            Ok(Arc::clone(&state.io))
+        }).unwrap();
+        io.force_flush_volume_fallback();
+        let outcome = io.enqueue_flush_member_outcome(id, IoPriority::FastWrite).unwrap().wait().unwrap();
+        assert!(!outcome.volume_synced);
+        assert_eq!(outcome.runtime_gen, io.generation());
+        assert_ne!(outcome.runtime_gen, old_io.generation());
+
+        let batch = scheduler.take_flush_batch(id, 0, Duration::ZERO).unwrap();
+        pool.with(|state| {
+            // Simulate a replacement without evidence of a sync of the old runtime.
+            let synced = state.synced_runtime_gen.remove(&id).unwrap();
+            let err = state.finish_wb_flush_batch(id, &batch, outcome).unwrap_err();
+            assert!(matches!(err, PoolError::MemberIo { op: MemberOp::Sync, .. }));
+            assert!(meta_db::write_intents(state.db.connection(), id)?.contains(&(key.slab_id, key.stripe_idx)));
+            assert!(!state.wb_rows[&key].usb_durable.contains(&id));
+
+            state.synced_runtime_gen.insert(id, synced);
+            state.finish_wb_flush_batch(id, &batch, outcome)?;
+            assert!(!meta_db::write_intents(state.db.connection(), id)?.contains(&(key.slab_id, key.stripe_idx)));
+            assert!(state.wb_rows[&key].usb_durable.contains(&id));
+            Ok(())
+        }).unwrap();
+        let mut read = vec![0; data.len()];
+        assert_eq!(pool.read_at(file, 0, &mut read).unwrap(), data.len());
+        assert_eq!(read, data);
     }
 }

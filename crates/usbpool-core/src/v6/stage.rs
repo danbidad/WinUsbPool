@@ -583,11 +583,13 @@ mod tests {
     fn stage_and_meta_keep_full_sync_with_default_wal_checkpoint_threshold() {
         // Contract: changing WAL checkpoint frequency must preserve the FULL commit
         // durability used by WT. Check the actual connections because these PRAGMAs are local.
+        // Stage keeps SQLite's default autocheckpoint (1000 pages); meta_db raises it
+        // to 8192 pages for fewer checkpoints on the larger metadata WAL.
         let dir = tempfile::tempdir().unwrap();
         let stage = StageStore::open_for_pool(dir.path(), [1; 16]).unwrap();
         let meta = meta_db::MetaDb::open(&dir.path().join(meta_db::META_DB_FILE)).unwrap();
-        for conn in [&stage.conn, meta.connection()] {
-            for (pragma, expected) in [("synchronous", 2), ("wal_autocheckpoint", 1000)] {
+        for (conn, autocheckpoint) in [(&stage.conn, 1000), (meta.connection(), 8192)] {
+            for (pragma, expected) in [("synchronous", 2), ("wal_autocheckpoint", autocheckpoint)] {
                 assert_eq!(
                     conn.pragma_query_value(None, pragma, |row| row.get::<_, i64>(0))
                         .unwrap(),

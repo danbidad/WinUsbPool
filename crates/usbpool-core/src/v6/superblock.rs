@@ -5,11 +5,13 @@ use super::{
 use crate::{common::durable_fs::write_atomic, MemberOp, PoolError, RaidMode, Result};
 use sha2::{Digest, Sha256};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
 const MAGIC: &[u8; 8] = b"WUP6M2SB";
+const MAX_SUPERBLOCK_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuperblockV6 {
@@ -74,13 +76,20 @@ impl SuperblockV6 {
 
     pub(crate) fn read_member_location(root: &Path) -> Result<(Self, PathBuf)> {
         let nested = root.join(".usbpool");
-        let (bytes, path) = match fs::read(nested.join(SUPERBLOCK_FILE)) {
-            Ok(bytes) => (bytes, nested),
+        let (file, path) = match fs::File::open(nested.join(SUPERBLOCK_FILE)) {
+            Ok(file) => (file, nested),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                (fs::read(root.join(SUPERBLOCK_FILE))?, root.to_path_buf())
+                (fs::File::open(root.join(SUPERBLOCK_FILE))?, root.to_path_buf())
             }
             Err(e) => return Err(e.into()),
         };
+        let mut bytes = Vec::with_capacity(SUPERBLOCK_BYTES);
+        file.take(MAX_SUPERBLOCK_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_SUPERBLOCK_BYTES {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "superblock exceeds 64 KiB").into(),
+            );
+        }
         Ok((Self::decode(&bytes)?, path))
     }
 
@@ -209,6 +218,28 @@ impl SuperblockV6 {
             .map_err(|e| member.error(MemberOp::Manifest, e))
     }
 
+    pub(crate) fn write_gated(
+        &self,
+        member: &super::slab_io::SlabMember,
+        limiter: &super::slab_io::HubWriteLimiter,
+        flight: &crate::common::flight::IoFlightRecorder,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
+        self.check_member(&member.location)?;
+        let bytes = self
+            .encode()
+            .map_err(|e| member.location.format_error(MemberOp::Manifest, e))?;
+        super::slab_io::write_atomic_gated(
+            limiter,
+            flight,
+            member,
+            &member.location.root.join(SUPERBLOCK_FILE),
+            &bytes,
+            "superblock",
+            cancel,
+        )
+    }
+
     pub fn read_from_root(member: &MemberRoot) -> Result<Self> {
         let result = Self::decode(
             &fs::read(member.root.join(SUPERBLOCK_FILE))
@@ -271,6 +302,25 @@ pub fn check_fencing(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_member_location_rejects_oversized_superblock() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join(".usbpool");
+        fs::create_dir(&nested).unwrap();
+        for root in [dir.path(), nested.as_path()] {
+            let path = root.join(SUPERBLOCK_FILE);
+            fs::File::create(&path)
+                .unwrap()
+                .set_len(MAX_SUPERBLOCK_BYTES + 1)
+                .unwrap();
+            assert!(matches!(
+                SuperblockV6::read_member_location(dir.path()),
+                Err(PoolError::Io(error)) if error.kind() == io::ErrorKind::InvalidData
+            ));
+            fs::remove_file(path).unwrap();
+        }
+    }
 
     #[test]
     fn roundtrip_and_fencing() {

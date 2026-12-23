@@ -16,31 +16,181 @@ use crate::{
     Result,
 };
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, path::Path, sync::Arc};
-use tauri::{AppHandle, Manager};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{mpsc, Arc},
+    thread,
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Emitter, Manager};
+use usbpool_app::open::apply_hub_topology_for_roots;
 use usbpool_core::{
     PoolEngine, PoolError, PoolOpenOptions, RaidMode, ResyncReport, FORMAT_VERSION_V6,
 };
 use usbpool_win::volumes::{self, VolumeInfo};
 
+struct DetailFlight {
+    cache: Arc<std::sync::Mutex<BTreeMap<String, crate::state::DetailEntry>>>,
+    id: String,
+}
+
+const OFFLINE_DETAIL_TIMEOUT: Duration = Duration::from_secs(3);
+
+impl Drop for DetailFlight {
+    fn drop(&mut self) {
+        if let Some(entry) = self.cache.lock_recover().get_mut(&self.id) {
+            entry.running = false;
+        }
+    }
+}
+
+fn begin_detail(state: &AppState, id: &str) -> std::result::Result<DetailFlight, Option<Value>> {
+    let mut cache = state.detail_cache.lock_recover();
+    let entry = cache.entry(id.to_owned()).or_default();
+    if entry.running {
+        entry.refresh_pending = true;
+        return Err(entry.cached.clone());
+    }
+    entry.running = true;
+    entry.refresh_pending = false;
+    entry.ready = false;
+    Ok(DetailFlight {
+        cache: Arc::clone(&state.detail_cache),
+        id: id.to_owned(),
+    })
+}
+
+fn wait_for_offline_detail(
+    receive: mpsc::Receiver<Result<Value>>,
+    deadline: Instant,
+    partial: impl FnOnce() -> Value,
+) -> Result<Value> {
+    match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(partial()),
+        Err(error) => Err(format!("Offline detail worker: {error}")),
+    }
+}
+
+fn cached_detail(base: Value, cached: Option<Value>, inspecting: bool) -> Value {
+    let mut detail =
+        if let Some(mut cached) = cached.filter(|cached| cached["status"] == base["status"]) {
+            let space = cached["space"].clone();
+            cached
+                .as_object_mut()
+                .unwrap()
+                .extend(base.as_object().unwrap().clone());
+            if base["faulted"] == false && base["host_lost"] == false && base["tainted"] == false {
+                cached["space"] = space;
+            }
+            cached
+        } else {
+            base
+        };
+    if detail["status"] == "offline" {
+        detail["inspecting"] = json!(inspecting);
+    }
+    detail
+}
+
 #[tauri::command]
 pub async fn get_pool_detail(app: AppHandle, pool_id: String) -> Result<Value> {
+    let state = app.state::<AppState>();
+    let pool = state.pool(&pool_id)?;
+    let base = {
+        let mounts = state.mounts.lock_recover();
+        detail_base(
+            &state,
+            &pool,
+            mounts.get(&pool_id).map(|m| (&*m.engine, m.host_lost)),
+        )
+    };
+    let offline = base["status"] == "offline";
+    if offline
+        && (base["tainted"] == true || base["recovering"] == true || state.is_operation_busy())
+    {
+        return Ok(base);
+    }
+    if offline {
+        let mut cache = state.detail_cache.lock_recover();
+        if let Some(entry) = cache.get_mut(&pool_id) {
+            if std::mem::take(&mut entry.ready) {
+                return Ok(cached_detail(base, entry.cached.clone(), false));
+            }
+        }
+    }
+    let flight = match begin_detail(&state, &pool_id) {
+        Ok(flight) => flight,
+        Err(cached) => return Ok(cached_detail(base, cached, offline)),
+    };
+    if offline {
+        let deadline = Instant::now() + OFFLINE_DETAIL_TIMEOUT;
+        let cache = Arc::clone(&flight.cache);
+        let (send, receive) = mpsc::sync_channel(0);
+        let worker_id = pool_id.clone();
+        thread::Builder::new()
+            .name("winusbpool-offline-detail".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    pool_detail_for_state(&app.state::<AppState>(), &worker_id)
+                }))
+                .unwrap_or_else(|payload| {
+                    Err(crate::diagnostics::panic_message(&*payload).into_owned())
+                });
+                let cached = result.as_ref().ok().cloned();
+                let deferred = send.send(result).is_err();
+                let notify = {
+                    let mut cache = flight.cache.lock_recover();
+                    let entry = cache.get_mut(&worker_id).expect("detail flight entry");
+                    let refresh_pending = std::mem::take(&mut entry.refresh_pending);
+                    let notify = (deferred || refresh_pending) && cached.is_some();
+                    entry.cached = cached;
+                    // The refresh triggered below consumes this result without probing again.
+                    entry.ready = notify
+                        && entry
+                            .cached
+                            .as_ref()
+                            .is_some_and(|detail| detail["status"] == "offline");
+                    notify
+                };
+                drop(flight);
+                if notify {
+                    let _ = app.emit("pool://changed", ());
+                }
+            })
+            .map_err(|error| format!("Offline detail worker: {error}"))?;
+        return background("get_pool_detail", move || {
+            wait_for_offline_detail(receive, deadline, || {
+                let cached = cache
+                    .lock_recover()
+                    .get(&pool_id)
+                    .and_then(|entry| entry.cached.clone());
+                cached_detail(base, cached, true)
+            })
+        })
+        .await;
+    }
     background("get_pool_detail", move || {
         let state = app.state::<AppState>();
-        pool_detail_for_state(&state, &pool_id)
+        let result = pool_detail_for_state(&state, &pool_id);
+        if let Ok(detail) = &result {
+            if let Some(entry) = flight.cache.lock_recover().get_mut(&pool_id) {
+                entry.cached = Some(detail.clone());
+            }
+        }
+        drop(flight);
+        result
     })
     .await
 }
 
-pub(super) fn pool_detail_for_state(state: &AppState, pool_id: &str) -> Result<Value> {
-    let pool = state.pool(pool_id)?;
-    let active = state.mounts.lock_recover().get(pool_id).map(|m| {
-        (
-            Arc::clone(&m.engine),
-            Arc::clone(&m.member_labels),
-            m.cache_mode,
-        )
-    });
+fn detail_base(
+    state: &AppState,
+    pool: &crate::config::RegisteredPool,
+    active: Option<(&PoolEngine, bool)>,
+) -> Value {
+    let pool_id = &pool.pool_id;
     let draining = state.draining.lock_recover().contains(pool_id);
     let mounting = state.mounting.lock_recover().contains(pool_id);
     let status = if draining {
@@ -52,29 +202,68 @@ pub(super) fn pool_detail_for_state(state: &AppState, pool_id: &str) -> Result<V
     } else {
         "offline"
     };
-    let mut detail = json!({ "pool": pool, "status": status, "space": null, "format_version": FORMAT_VERSION_V6 });
+    let safety = state.pool_safety(pool_id, active);
+    let mut detail = json!({
+        "pool": pool, "status": status, "space": null, "format_version": FORMAT_VERSION_V6,
+        "degraded_resync_needed": safety.degraded_resync_needed, "host_lost": safety.host_lost,
+        "tainted": safety.tainted, "tainted_reason": safety.tainted_reason, "recovering": safety.recovering,
+        "faulted": active.is_some_and(|(engine, _)| engine.is_faulted_nonblocking()),
+    });
+    if active.is_none() {
+        if let Some(mode) = pool.raid_mode {
+            detail["raid_mode"] = json!(mode);
+        }
+        if let Some(percent) = pool.reserve_percent {
+            detail["reserve_percent"] = json!(percent);
+        }
+    }
+    detail
+}
+
+pub(super) fn pool_detail_for_state(state: &AppState, pool_id: &str) -> Result<Value> {
+    let pool = state.pool(pool_id)?;
+    let active = state.mounts.lock_recover().get(pool_id).map(|m| {
+        (
+            Arc::clone(&m.engine),
+            Arc::clone(&m.member_labels),
+            m.cache_mode,
+            m.host_lost,
+            Arc::clone(&m.space_probe),
+        )
+    });
+    let mut detail = detail_base(
+        state,
+        &pool,
+        active
+            .as_ref()
+            .map(|(engine, _, _, lost, _)| (&**engine, *lost)),
+    );
     let raid_mode = active
         .as_ref()
-        .map(|(engine, _, _)| engine.metadata().raid_mode)
+        .map(|(engine, _, _, _, _)| engine.metadata().raid_mode)
         .or(pool.raid_mode);
     if let Some(mode) = raid_mode {
         detail["raid_mode"] = json!(mode);
     }
-    if let Some((engine, labels, cache_mode)) = active {
+    if let Some((engine, labels, cache_mode, host_lost, probe)) = active {
         detail["active_cache_mode"] = json!(cache_mode);
-        update_engine_detail(&mut detail, &engine);
+        update_engine_detail(&mut detail, &engine, pool.reserve_percent);
         let mut fallback = None;
-        if !engine.is_faulted() {
-            match engine.volume_space() {
-                Ok(space) => detail["space"] = json!(SpaceSnapshot::from(space)),
-                Err(error) => fallback = Some(error),
+        if !host_lost {
+            match crate::state::probe_space(&engine, &probe) {
+                Some(Ok(space)) => detail["space"] = json!(SpaceSnapshot::from(space)),
+                Some(Err(error)) => fallback = Some(error),
+                None => {}
             }
         }
-        let faulted = engine.is_faulted();
+        let faulted = engine.is_faulted_nonblocking();
+        if faulted {
+            detail["space"] = Value::Null;
+        }
         detail["faulted"] = json!(faulted);
         if faulted {
             detail["error"] = json!(pool_fault_message(
-                engine.last_fault().as_ref(),
+                engine.last_fault_nonblocking().as_ref(),
                 fallback.as_ref(),
                 &generic_pool_fault(),
                 &labels,
@@ -82,10 +271,10 @@ pub(super) fn pool_detail_for_state(state: &AppState, pool_id: &str) -> Result<V
         } else if let Some(error) = fallback {
             detail["error"] = json!(format_pool_error(&error, &labels));
         }
-    } else if !draining && !mounting {
-        if let Some(percent) = pool.reserve_percent {
-            detail["reserve_percent"] = json!(percent);
-        }
+    } else if detail["status"] == "offline"
+        && detail["tainted"] == false
+        && detail["recovering"] == false
+    {
         let db = pool.meta_dir.join(usbpool_core::v6::meta_db::META_DB_FILE);
         let metadata_missing = !db.is_file();
         detail["metadata_missing"] = json!(metadata_missing);
@@ -116,7 +305,7 @@ pub(super) fn pool_detail_for_state(state: &AppState, pool_id: &str) -> Result<V
         });
         match inspection {
             Ok(engine) => {
-                update_engine_detail(&mut detail, &engine);
+                update_engine_detail(&mut detail, &engine, pool.reserve_percent);
                 let space = engine.volume_space();
                 let close = engine.shutdown_with_mode(false);
                 match space.and_then(|space| close.map(|()| space)) {
@@ -146,12 +335,12 @@ pub(super) fn pool_detail_for_state(state: &AppState, pool_id: &str) -> Result<V
     Ok(detail)
 }
 
-fn update_engine_detail(detail: &mut Value, engine: &PoolEngine) {
+fn update_engine_detail(detail: &mut Value, engine: &PoolEngine, reserve_override: Option<u8>) {
     let metadata = engine.metadata();
-    let stats = engine.stats();
+    let stats = engine.stats_nonblocking();
     detail["member_ids"] = json!(metadata.member_ids);
-    detail["missing_member_ids"] = json!(engine.missing_members());
-    let member_statuses = engine.member_statuses();
+    detail["missing_member_ids"] = json!(engine.missing_members_nonblocking());
+    let member_statuses = engine.member_statuses_nonblocking();
     let stale_member_ids: Vec<u32> = member_statuses
         .iter()
         .filter(|s| s.connected && s.stale)
@@ -166,8 +355,12 @@ fn update_engine_detail(detail: &mut Value, engine: &PoolEngine) {
     detail["stale_member_ids"] = json!(stale_member_ids);
     detail["offline_member_ids"] = json!(offline_member_ids);
     detail["raid_mode"] = json!(metadata.raid_mode);
-    detail["reserve_percent"] = json!(engine.reserve_percent());
-    if let Ok(live_metadata) = engine.live_metadata() {
+    let live_metadata = engine.live_metadata_nonblocking();
+    detail["reserve_percent"] = json!(live_metadata.as_ref().map_or_else(
+        || reserve_override.unwrap_or(metadata.reserve_percent),
+        |metadata| metadata.reserve_percent,
+    ));
+    if let Some(live_metadata) = live_metadata {
         detail["pool_gen"] = json!(live_metadata.pool_gen);
     }
     detail["slabs_large"] = json!(stats.slabs_large);
@@ -208,7 +401,11 @@ async fn maintain<T: Send + 'static>(
             let pool = offline(&state, &pool_id)?;
             let job = state.job(job_id)?;
             let config = state.config();
-            let inventory = volumes::list_volumes(true).unwrap_or_default();
+            let inventory = match volumes::list_volumes(true) {
+                Ok(inventory) => inventory,
+                Err(error) if command == "resync_pool_members" => return Err(error.to_string()),
+                Err(_) => Vec::new(),
+            };
             let mut labels = pool_member_labels(&pool, &config, &inventory, &[]);
             let member_roots = roots(&pool).map_err(|error| format_pool_error(&error, &labels))?;
             let engine =
@@ -282,9 +479,30 @@ pub async fn resync_pool_members(
         job_id,
         "resync_pool_members",
         t("멤버 재동기화", "Resyncing members"),
-        |state, engine, _, labels| {
+        |state, engine, inventory, labels| {
             let pool = state.pool(&engine.metadata().pool_id)?;
             let attached = roots(&pool).map_err(|error| format_pool_error(&error, labels))?;
+            let returning = attached
+                .iter()
+                .map(|root| {
+                    let block = usbpool_core::SuperblockV6::read_member_root(root)
+                        .map_err(|error| describe_engine_error(&error, engine, labels))?;
+                    if block.pool_id_string() != pool.pool_id {
+                        return Err(format_pool_error(
+                            &PoolError::MemberMismatch(root.display().to_string()),
+                            labels,
+                        ));
+                    }
+                    Ok((block.member_id, root.clone()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            apply_hub_topology_for_roots(
+                engine,
+                &returning,
+                &state.config().hub_settings(),
+                inventory,
+            )
+            .map_err(|error| describe_engine_error(&error, engine, labels))?;
             engine
                 .resync_members_report(&attached)
                 .map_err(|error| describe_engine_error(&error, engine, labels))
@@ -423,4 +641,41 @@ pub async fn backup_pool_metadata(app: AppHandle, pool_id: String, job_id: Strin
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_detail_returns_partial_after_three_seconds_while_inspection_is_pending() {
+        let (send, receive) = mpsc::sync_channel(0);
+        let start = std::time::Instant::now();
+        let detail = wait_for_offline_detail(receive, start + OFFLINE_DETAIL_TIMEOUT, || {
+            cached_detail(json!({"status": "offline", "space": null}), None, true)
+        })
+        .unwrap();
+        assert!(start.elapsed() >= OFFLINE_DETAIL_TIMEOUT);
+        assert!(start.elapsed() < OFFLINE_DETAIL_TIMEOUT + Duration::from_secs(2));
+        assert_eq!(detail["inspecting"], true);
+        assert!(detail["space"].is_null());
+        drop(send);
+    }
+
+    #[test]
+    fn detail_single_flight_is_per_pool_and_releases_on_drop() {
+        let state = AppState::new(crate::config::GuiConfig::default(), Default::default());
+        let flight = begin_detail(&state, "a").ok().unwrap();
+        assert!(matches!(begin_detail(&state, "a"), Err(None)));
+        assert!(begin_detail(&state, "b").is_ok());
+        state
+            .detail_cache
+            .lock_recover()
+            .get_mut("a")
+            .unwrap()
+            .cached = Some(json!({"status":"mounted"}));
+        assert!(matches!(begin_detail(&state, "a"), Err(Some(_))));
+        drop(flight);
+        assert!(begin_detail(&state, "a").is_ok());
+    }
 }

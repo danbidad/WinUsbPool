@@ -268,7 +268,7 @@ pub(crate) struct IoFlightRecorder {
 
 // The ring stores an index into this sorted list and compact optional fields.
 // Public snapshots reconstruct the full field types.
-const TRACE_OPS: &[&str] = &["flush", "other", "read", "write"];
+const TRACE_OPS: &[&str] = &["create", "delete", "flush", "other", "read", "snapshot", "superblock", "write"];
 const TRACE_PRIORITIES: &[&str] = &["bg", "fast", "meta", "rt", "straggler"];
 
 #[cfg(test)]
@@ -379,6 +379,9 @@ struct IoFlightState {
     events: VecDeque<StoredIoTraceEvent>,
     in_flight: BTreeMap<usize, InFlightIo>,
     frozen: Option<IoFaultCapture>,
+    diagnostic_pending: bool,
+    last_diagnostic: Option<Instant>,
+    diagnostic_dumps: usize,
     member_labels: BTreeMap<u32, String>,
     disks: BTreeMap<u32, crate::DiskStatsSnapshot>,
 }
@@ -405,6 +408,9 @@ impl IoFlightRecorder {
                 events: VecDeque::with_capacity(capacity),
                 in_flight: BTreeMap::new(),
                 frozen: None,
+                diagnostic_pending: false,
+                last_diagnostic: None,
+                diagnostic_dumps: 0,
                 member_labels: BTreeMap::new(),
                 disks: BTreeMap::new(),
             }),
@@ -491,6 +497,38 @@ impl IoFlightRecorder {
         }
     }
 
+    pub(crate) fn clear_fault_freeze(&self) {
+        self.state.lock().unwrap().frozen = None;
+    }
+
+    pub(crate) fn record_member_error(&self, event: IoTraceEvent) {
+        let mut state = self.state.lock().unwrap();
+        self.record_locked(&mut state, event, Instant::now(), unix_ms());
+        state.diagnostic_pending = true;
+    }
+
+    pub(crate) fn take_diagnostic_snapshot_if_due(
+        &self,
+        min_interval: Duration,
+        max_dumps: usize,
+    ) -> Option<IoFlightSnapshot> {
+        let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
+        if state.frozen.is_some()
+            || !state.diagnostic_pending
+            || state.diagnostic_dumps >= max_dumps.min(5)
+            || state.last_diagnostic.is_some_and(|last| {
+                now.duration_since(last) < min_interval.max(Duration::from_secs(30))
+            })
+        {
+            return None;
+        }
+        state.diagnostic_pending = false;
+        state.last_diagnostic = Some(now);
+        state.diagnostic_dumps += 1;
+        Some(Self::snapshot_locked(&state))
+    }
+
     pub(crate) fn disk_stats(
         &self,
         ids: impl Iterator<Item = u32>,
@@ -520,6 +558,10 @@ impl IoFlightRecorder {
 
     pub(crate) fn snapshot(&self) -> IoFlightSnapshot {
         let state = self.state.lock().unwrap();
+        Self::snapshot_locked(&state)
+    }
+
+    fn snapshot_locked(state: &IoFlightState) -> IoFlightSnapshot {
         let (captured_unix_ms, fault_reason, in_flight) = if let Some(frozen) = &state.frozen {
             (
                 frozen.captured_unix_ms,
@@ -555,5 +597,43 @@ pub(crate) fn member_io_with_context(member_id: u32, op: MemberOp, source: io::E
         op,
         disconnected: is_device_disconnect(&source) || source.kind() == io::ErrorKind::NotConnected,
         source,
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_snapshots_respect_interval_and_session_limit_after_rearming() {
+        let flight = IoFlightRecorder::with_capacity(4);
+        let interval = Duration::from_secs(30);
+        let mut event = IoTraceEvent::new(0, Some(1));
+        event.phase = IoTracePhase::Error;
+        assert!(flight
+            .take_diagnostic_snapshot_if_due(interval, 5)
+            .is_none());
+        for _ in 0..5 {
+            flight.record_member_error(event.clone());
+            let snapshot = flight.take_diagnostic_snapshot_if_due(interval, 5).unwrap();
+            assert!(snapshot.fault_reason.is_none());
+            flight.record_member_error(event.clone());
+            assert!(flight
+                .take_diagnostic_snapshot_if_due(interval, 5)
+                .is_none());
+            flight.state.lock().unwrap().last_diagnostic = Some(Instant::now() - interval);
+        }
+        flight.capture_fault("first fatal fault");
+        flight.clear_fault_freeze();
+        assert!(flight.snapshot().fault_reason.is_none());
+        flight.record_member_error(event);
+        assert!(flight
+            .take_diagnostic_snapshot_if_due(interval, 5)
+            .is_none());
+        flight.capture_fault("second fatal fault");
+        assert_eq!(
+            flight.snapshot().fault_reason.as_deref(),
+            Some("second fatal fault")
+        );
     }
 }

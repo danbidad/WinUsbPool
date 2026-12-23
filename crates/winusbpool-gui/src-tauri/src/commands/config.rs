@@ -6,8 +6,13 @@ use crate::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{path::Component, path::Path, path::PathBuf, path::Prefix, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::{Component, Path, PathBuf, Prefix},
+    sync::Arc,
+};
 use tauri::{AppHandle, Manager, State};
+use usbpool_core::PoolEngine;
 use usbpool_win::{startup, volumes};
 
 #[tauri::command]
@@ -257,8 +262,8 @@ fn update_hub_config(
     let engines: Vec<_> = state
         .mounts
         .lock_recover()
-        .values()
-        .map(|mount| Arc::clone(&mount.engine))
+        .iter()
+        .map(|(id, mount)| (id.clone(), Arc::clone(&mount.engine)))
         .collect();
     let inventory = if engines.is_empty() {
         Vec::new()
@@ -266,13 +271,44 @@ fn update_hub_config(
         // Keep the existing configuration and limits if enumeration fails.
         fallible(volumes::list_volumes(true))?
     };
+    save_and_apply_hub_config(state, engines, &inventory, update)
+}
+
+fn save_and_apply_hub_config(
+    state: &AppState,
+    engines: Vec<(String, Arc<PoolEngine>)>,
+    inventory: &[volumes::VolumeInfo],
+    update: impl FnOnce(&mut GuiConfig) -> bool,
+) -> Result<GuiConfig> {
     let config = state.update_config_if_changed(update)?;
-    for engine in engines {
-        fallible(usbpool_app::open::apply_hub_topology(
+    let settings = config.hub_settings();
+    let mut failures = Vec::new();
+    for (id, engine) in engines {
+        // Snapshot pending roots before reading engine roots: resync can publish and clear them.
+        let pending = state
+            .pending_recovery_roots
+            .lock_recover()
+            .get(&id)
+            .cloned();
+        let mut roots: BTreeMap<_, _> = engine.member_roots_with_ids().into_iter().collect();
+        roots.extend(pending.into_iter().flatten());
+        let merged_roots: Vec<_> = roots.into_iter().collect();
+        if let Err(error) = usbpool_app::open::apply_hub_topology_for_roots(
             &engine,
-            &config.hub_settings(),
-            &inventory,
-        ))?;
+            &merged_roots,
+            &settings,
+            inventory,
+        ) {
+            let name = config
+                .pools
+                .iter()
+                .find(|pool| pool.pool_id == id)
+                .map_or(id.as_str(), |pool| pool.name.as_str());
+            failures.push(format!("{name} · Hub policy update failed: {error}"));
+        }
+    }
+    if !failures.is_empty() {
+        return Err(failures.join(" / "));
     }
     Ok(config)
 }
@@ -446,4 +482,229 @@ pub fn close_choice(
 #[tauri::command]
 pub fn exit_app(app: AppHandle) {
     tray::request_exit(&app);
+}
+
+#[tauri::command]
+pub async fn inspect_companion_hubs() -> Result<volumes::CompanionHubDiagnostics> {
+    background("inspect_companion_hubs", || {
+        Ok(volumes::inspect_companion_hubs())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_recovery_and_hub_settings(
+    app: AppHandle,
+    hub_power_protection_enabled: bool,
+    hub_switch_cooldown_ms: std::collections::BTreeMap<String, u64>,
+    hub_flush_on_switch: bool,
+    auto_recover_on_reconnect: bool,
+) -> Result<GuiConfig> {
+    require_unexpired()?;
+    background("set_recovery_and_hub_settings", move || {
+        let state = app.state::<AppState>();
+        let saved = update_hub_config(&state, |config| {
+            config.hub_power_protection_enabled = hub_power_protection_enabled;
+            config.hub_switch_cooldown_ms = hub_switch_cooldown_ms;
+            config.hub_switch_cooldown_ms = config.hub_settings().hub_switch_cooldown_ms;
+            config.hub_flush_on_switch = hub_flush_on_switch;
+            config.auto_recover_on_reconnect = auto_recover_on_reconnect;
+            true
+        });
+        if let Err(error) = &saved {
+            log(&app, Level::Warn, error);
+        }
+        super::changed(&app);
+        saved
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use usbpool_core::{config::InitialHubTopology, CacheMode, PoolInitOptions, PoolOpenOptions};
+
+    #[test]
+    fn saved_hub_settings_update_an_open_mount_engine_immediately() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots = [temp.path().join("member")];
+        PoolEngine::init(
+            &roots,
+            PoolInitOptions {
+                meta_dir: Some(temp.path().join("meta")),
+                cache_mode: CacheMode::WriteThrough,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let engine = Arc::new(
+            PoolEngine::open_with_options(
+                &roots,
+                PoolOpenOptions {
+                    initial_hub_topology: Some(InitialHubTopology {
+                        member_hub_groups: [(0, "OLD-HUB".into())].into(),
+                        hub_limits: [("OLD-HUB".into(), 1)].into(),
+                        protection_enabled: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let state = AppState::new(GuiConfig::default(), temp.path().join("config.json"));
+        let write = |name| {
+            let file = engine.create_file(name, 0).unwrap();
+            engine
+                .write_at(file.id, 0, &vec![0x42; 512 * 1024])
+                .unwrap();
+            engine.flush_all().unwrap();
+            engine.io_flight_snapshot().events
+        };
+        let before = write("before.bin");
+        assert!(before.iter().any(|event| event.hub_id.is_some()));
+        let _operation = state.operation.lock_recover();
+        let saved = save_and_apply_hub_config(
+            &state,
+            vec![(engine.metadata().pool_id.clone(), Arc::clone(&engine))],
+            &[],
+            |config| {
+                config.hub_power_protection_enabled = false;
+                true
+            },
+        )
+        .unwrap();
+        assert!(!saved.hub_power_protection_enabled);
+        let last_seq = engine.io_flight_snapshot().events.last().unwrap().seq;
+        let after = write("after.bin");
+        let mut new_events = after.iter().filter(|event| event.seq > last_seq);
+        assert!(new_events.clone().next().is_some());
+        assert!(new_events.all(|event| event.hub_id.is_none()));
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn saved_hub_settings_keep_the_group_for_a_pending_recovery_member() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots = [temp.path().join("present"), temp.path().join("returning")];
+        let meta = temp.path().join("meta");
+        let identities: BTreeMap<_, _> = roots
+            .iter()
+            .enumerate()
+            .map(|(id, root)| {
+                (
+                    root.clone(),
+                    usbpool_core::MemberDeviceIdentity {
+                        volume_id: Some(format!("test-volume-{id}")),
+                        physical_disk_id: Some(id as u32),
+                        transport: usbpool_core::device_id::StorageTransport::NonUsb,
+                    },
+                )
+            })
+            .collect();
+        PoolEngine::init(
+            &roots,
+            PoolInitOptions {
+                meta_dir: Some(meta.clone()),
+                raid_mode: usbpool_core::RaidMode::Raid5,
+                cache_mode: CacheMode::WriteThrough,
+                device_identity_overrides: identities.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let engine = Arc::new(
+            PoolEngine::open_degraded(
+                &roots[..1],
+                PoolOpenOptions {
+                    meta_dir_override: Some(meta),
+                    device_identity_overrides: identities,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let returning_id = 1;
+        assert!(engine.missing_members().contains(&returning_id));
+        assert!(engine
+            .member_roots_with_ids()
+            .iter()
+            .all(|(id, _)| *id != returning_id));
+
+        let volume_guid = roots[1]
+            .canonicalize()
+            .unwrap()
+            .ancestors()
+            .find_map(|path| volumes::mount_point_volume_guid(path).ok())
+            .unwrap();
+        let inventory: [volumes::VolumeInfo; 1] = serde_json::from_value(json!([{
+            "volume_guid": volume_guid,
+            "mount_folders": [],
+            "access_paths": [],
+            "label": "test USB volume",
+            "filesystem": "NTFS",
+            "drive_type": volumes::DriveKind::Removable,
+            "bus_type": volumes::BusKind::Usb,
+            "product_name": "",
+            "total_bytes": 0,
+            "free_bytes": 0,
+            "has_media": true,
+            "is_system_protected": false
+        }]))
+        .unwrap();
+        let state = AppState::new(GuiConfig::default(), temp.path().join("config.json"));
+        let id = engine.metadata().pool_id.clone();
+        let returning = vec![(returning_id, roots[1].clone())];
+        {
+            let _operation = state.operation.lock_recover();
+            state
+                .pending_recovery_roots
+                .lock_recover()
+                .insert(id.clone(), returning.clone());
+            usbpool_app::open::apply_hub_topology_for_roots(
+                &engine,
+                &returning,
+                &state.config().hub_settings(),
+                &inventory,
+            )
+            .unwrap();
+        }
+        {
+            let _operation = state.operation.lock_recover();
+            let saved = save_and_apply_hub_config(
+                &state,
+                vec![(id, Arc::clone(&engine))],
+                &inventory,
+                |config| {
+                    config.hub_flush_on_switch = true;
+                    true
+                },
+            )
+            .unwrap();
+            assert!(saved.hub_flush_on_switch);
+        }
+        let report = engine
+            .resync_members_incremental(&roots[1..], 64, &AtomicBool::new(false))
+            .unwrap();
+        assert!(report.complete, "{report:?}");
+        let last_seq = engine
+            .io_flight_snapshot()
+            .events
+            .last()
+            .map(|event| event.seq);
+        let file = engine.create_file("after-recovery.bin", 0).unwrap();
+        engine
+            .write_at(file.id, 0, &vec![0x42; 512 * 1024])
+            .unwrap();
+        engine.flush_all().unwrap();
+        let snapshot = engine.io_flight_snapshot();
+        let mut returning_events = snapshot.events.iter().filter(|event| {
+            last_seq.is_none_or(|seq| event.seq > seq) && event.member_id == returning_id as usize
+        });
+        assert!(returning_events.clone().next().is_some());
+        assert!(returning_events.all(|event| event.hub_id.is_some()));
+        engine.shutdown().unwrap();
+    }
 }

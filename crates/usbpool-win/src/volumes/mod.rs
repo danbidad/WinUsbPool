@@ -48,7 +48,10 @@ pub use topology::{
     MemberUsbTopology,
 };
 
-pub use crate::usb_topology::{analyze_usb_hub_groups, detect_shared_hub_warnings, UsbLinkSpeed};
+pub use crate::usb_topology::{
+    analyze_usb_hub_groups, detect_shared_hub_warnings, inspect_companion_hubs, normalize_hub_id,
+    CompanionHubDiagnostics, CompanionHubEvidence, CompanionHubSuggestion, UsbLinkSpeed,
+};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DriveKind {

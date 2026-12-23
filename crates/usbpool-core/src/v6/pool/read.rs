@@ -1,6 +1,7 @@
 //! Cluster and file reads, including degraded and mirror recovery.
 
 use super::{snapshot::snapshot_file_path, *};
+use crate::v6::degraded::MemberReadError;
 
 pub(super) fn row_lost_ranges(
     conn: &rusqlite::Connection,
@@ -250,7 +251,9 @@ impl State {
             .collect();
         for (mask, targets, completion) in pending {
             let result = match completion {
-                Ok(completion) => self.observe(completion.wait().map(|(bytes, _)| bytes)),
+                Ok(completion) => self
+                    .observe(completion.wait().map(|(bytes, _)| bytes))
+                    .map_err(MemberReadError::from),
                 Err(error) => Err(error),
             };
             match result {
@@ -261,19 +264,24 @@ impl State {
                         copy_cluster(output, logical, &bytes[from..from + CLUSTER_SIZE]);
                     }
                 }
-                Err(PoolError::MemberIo { .. }) => {
+                Err(
+                    MemberReadError::Failed(PoolError::MemberIo { .. })
+                    | MemberReadError::KnownUnavailable(_),
+                ) => {
                     let first = targets[0].1;
                     let slab = self.slab(first.slab)?;
                     if layout(self.config.raid_mode, slab.kind) == SlabLayout::Mirror2 {
                         let inspection = self.inspect_mirror(&slab, first.row, mask)?;
                         if inspection.lost != 0 {
-                            return Err(PoolError::MemberFailures {
+                            let error = PoolError::MemberFailures {
                                 member_ids: slab.members,
                                 detail: format!(
                                     "slab {}, row {}: no unambiguous mirror data in slots {:#x}",
                                     first.slab, first.row, inspection.lost
                                 ),
-                            });
+                            };
+                            self.remember(&error);
+                            return Err(error);
                         }
                         let mut repair = Vec::new();
                         for (logical, addr) in targets {
@@ -294,7 +302,7 @@ impl State {
                         copy_cluster(output, logical, &data);
                     }
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             }
         }
         for (logical, data) in stage_overlay {

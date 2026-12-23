@@ -21,6 +21,8 @@ pub struct ShutdownReport {
     pub pending_stage_bytes: u64,
     pub snapshot_backed_up: bool,
     pub local_synced: bool,
+    pub local_sync_error: Option<String>,
+    pub detached_workers: usize,
 }
 
 #[derive(Clone, Debug)]

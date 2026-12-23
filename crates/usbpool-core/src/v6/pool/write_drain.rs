@@ -61,12 +61,12 @@ impl Inner {
     }
 
     fn drain_unlocked(&self, file: Option<u64>, reason: &'static str) -> Result<()> {
-        let _drain = self.lock_drain(reason);
+        let _drain = self.lock_drain_during_resync(reason);
         self.drain_locked(file, reason)
     }
 
     fn create_large_slab_unlocked(&self, file: u64) -> Result<()> {
-        let _drain = self.lock_drain("create_large_slab");
+        let _drain = self.lock_drain_during_resync("create_large_slab");
         let Some(((io, slab), cached_at)) = self.with_file_for_write(file, |state| {
             state.can_write()?;
             if !state.full_rows(file)? {
@@ -158,7 +158,7 @@ impl Inner {
     }
 
     pub(super) fn flush_queued_rows_unlocked(&self) -> Result<()> {
-        let _drain = self.lock_drain("foreground_queued_rows");
+        let _drain = self.lock_drain_during_resync("foreground_queued_rows");
         self.flush_queued_rows_locked("foreground_queued_rows")
     }
 
@@ -2043,6 +2043,46 @@ impl State {
         Ok(Some(consumed.saturating_sub(prefix.len())))
     }
 
+    fn resync_overlapping_write(
+        &self,
+        file: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<Option<RowKey>> {
+        let Some(key) = self.resyncing_row else {
+            return Ok(None);
+        };
+        if len == 0 {
+            return Ok(None);
+        }
+        let end = offset
+            .checked_add(len as u64)
+            .filter(|&end| end <= SQLITE_END)
+            .ok_or(PoolError::InvalidPath)?;
+        let first_slot = u32::from(key.stripe_idx) * SLOTS_PER_ROW;
+        let overlaps = self
+            .db
+            .connection()
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM file_extents
+             WHERE file_id=?1 AND slab_id=?2
+             AND max(logical_cluster,?3,logical_cluster+?5-slab_slot_start)
+               < min(logical_cluster+cluster_len,?4,logical_cluster+?6-slab_slot_start))",
+            )?
+            .query_row(
+                params![
+                    file,
+                    key.slab_id,
+                    offset / CLUSTER,
+                    end.div_ceil(CLUSTER),
+                    first_slot,
+                    first_slot + SLOTS_PER_ROW
+                ],
+                |row| row.get::<_, bool>(0),
+            )?;
+        Ok(overlaps.then_some(key))
+    }
+
     fn write(
         &mut self,
         file: u64,
@@ -2520,6 +2560,9 @@ impl State {
 
     pub(super) fn background_maintenance(&mut self) -> Result<bool> {
         self.writable()?;
+        if self.resyncing_row.is_some() {
+            return Ok(false);
+        }
         let idle = self.last_activity.elapsed() >= self.drain_idle();
         let dirty = self.stage.used_bytes()? != 0 || self.streams.non_empty_count() != 0;
         if idle && !dirty {
@@ -2744,6 +2787,9 @@ impl V6Pool {
                 } else {
                     remaining
                 };
+                if let Some(key) = s.resync_overlapping_write(file, position, remaining.len())? {
+                    return Ok(WriteStep::WaitResync(key));
+                }
                 if s.row_write_pressure() && (!remaining.is_empty() || resume_rows) {
                     return Ok(WriteStep::FlushQueued);
                 }
@@ -2804,6 +2850,7 @@ impl V6Pool {
                 self.inner.wake_drain();
             }
             match step? {
+                WriteStep::WaitResync(key) => self.inner.wait_resync_row(key)?,
                 WriteStep::Progress {
                     len,
                     create_large_slab,

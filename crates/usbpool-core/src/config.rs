@@ -81,7 +81,17 @@ impl Default for PoolInitOptions {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct InitialHubTopology {
+    pub member_hub_groups: BTreeMap<u32, String>,
+    pub hub_limits: BTreeMap<String, usize>,
+    pub hub_switch_cooldown_ms: BTreeMap<String, u64>,
+    pub protection_enabled: bool,
+    pub flush_on_switch: bool,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct PoolOpenOptions {
+    pub initial_hub_topology: Option<InitialHubTopology>,
     pub auto_backup_snapshot: bool,
     /// In-memory fixture identities for the open pool, including returning and replacement roots.
     pub device_identity_overrides: BTreeMap<PathBuf, MemberDeviceIdentity>,

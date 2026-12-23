@@ -315,6 +315,8 @@ h3 { font-size: 13.5px; line-height: 1.45; font-weight: 650; }
 .pool-card:hover { border-color: var(--line-strong); }
 .pool-card.is-selected { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); background: var(--selected-soft); }
 .pool-card.faulted { border-color: var(--bad); }
+.pool-card.host_lost, .pool-card.tainted { border-color: var(--bad); }
+.pool-card.recovering, .pool-card.degraded_resync_needed { border-color: var(--warn); }
 .pool-card:has(.pool-card-select:focus-visible) { outline: 2px solid var(--accent); outline-offset: 3px; }
 .pool-card-top { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
 .pool-card-title { flex: 1; min-width: 0; }
@@ -332,6 +334,7 @@ h3 { font-size: 13.5px; line-height: 1.45; font-weight: 650; }
 }
 .drive-badge.mounted { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 .drive-badge.faulted { background: var(--bad-bg); border-color: var(--bad); color: var(--bad); }
+.drive-badge.host_lost, .drive-badge.tainted { background: var(--bad-bg); border-color: var(--bad); color: var(--bad); }
 .drive-badge.draining, .drive-badge.mounting { background: var(--warn-bg); border-color: var(--warn); color: var(--warn); }
 .auto-pill { padding: 1px 6px; border-radius: 4px; color: var(--accent); background: var(--selected); font-size: 10.5px; font-weight: 550; }
 .pool-card-cap { display: grid; gap: 4px; }
@@ -425,7 +428,7 @@ h3 { font-size: 13.5px; line-height: 1.45; font-weight: 650; }
 .pool-banner progress { width: 100%; height: 6px; accent-color: var(--warn); }
 .pool-error { background: var(--bad-bg); color: var(--bad); border: 1px dashed var(--bad); }
 .tree-panel .summary { border-bottom: 1px solid var(--line); }
-#drainRegion:not(:empty) ~ .summary, .pool-banner ~ .summary { margin-top: 12px; border-top: 1px solid var(--line); }
+#drainRegion:not(:empty) ~ .summary, #resyncRegion:not(:empty) ~ .summary, .pool-banner ~ .summary { margin-top: 12px; border-top: 1px solid var(--line); }
 .job-progress { display: grid; gap: 8px; }
 .job-progress progress { width: 100%; accent-color: var(--accent); }
 .job-phase { display: flex; align-items: center; gap: 8px; min-width: 0; }
@@ -464,6 +467,8 @@ h3 { font-size: 13.5px; line-height: 1.45; font-weight: 650; }
 .settings-grid .panel, .builder .panel { min-width: 0; }
 .settings-grid select, .builder select, .dialog-body select { min-width: 0; width: 100%; }
 .settings-grid .field-hint { margin: -6px 0 13px; }
+.hub-setting-id, .hub-inspection-list, .pool-banner { overflow-wrap: anywhere; }
+.hub-inspection-list { display: grid; gap: 8px; margin-block: 8px 14px; padding-inline-start: 20px; }
 .control-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 13px; }
 .control-row:last-child { margin-bottom: 0; }
 .control-row input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); }

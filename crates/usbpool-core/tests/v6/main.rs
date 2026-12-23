@@ -2,6 +2,7 @@ mod batched_writes;
 mod compaction_reclaim;
 mod degraded_resync;
 mod fencing_portability;
+mod hub_flight_contract;
 mod metadata_schema;
 mod mirror;
 mod mirror_capacity;

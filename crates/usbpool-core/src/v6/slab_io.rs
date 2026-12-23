@@ -11,12 +11,18 @@ use crate::{
 };
 use lru::LruCache;
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
+    marker::PhantomData,
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Condvar, Mutex},
+    rc::Rc,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, Arc, Condvar, Mutex,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -68,11 +74,54 @@ pub enum HubPriority {
 
 const PRIORITY_LEVELS: usize = 3;
 const MAX_FAST_PASSES: usize = 4;
-const MAX_DRAIN_WAIT: Duration = Duration::from_millis(500);
+const MAX_STARVATION_WAIT: Duration = Duration::from_millis(500);
+const BURST_TIME: Duration = Duration::from_millis(250);
+const BURST_BYTES: usize = 4 * 1024 * 1024;
+const BURST_OPS: usize = 16;
+const CANCEL_POLL: Duration = Duration::from_millis(10);
+const DEFAULT_COOLDOWN: Duration = Duration::from_millis(60);
+
+thread_local! {
+    static ACTIVE_HUB_PERMITS: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(crate) fn active_hub_permits() -> usize {
+    ACTIVE_HUB_PERMITS.get()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum HubOpKind {
+    Read,
+    Write,
+    Sync,
+    Delete,
+    Create,
+    MetaWrite,
+}
+
+impl HubOpKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Sync => "flush",
+            Self::Delete => "delete",
+            Self::Create => "create",
+            Self::MetaWrite => "superblock",
+        }
+    }
+}
 
 struct HubWaiter {
     ticket: u64,
     queued: Instant,
+}
+
+struct HeavyOp {
+    member: u32,
+    path: Option<PathBuf>,
+    done_at: Instant,
+    cooldown: Duration,
 }
 
 #[derive(Default)]
@@ -81,6 +130,10 @@ struct HubState {
     next_ticket: u64,
     waiting: [VecDeque<HubWaiter>; PRIORITY_LEVELS],
     fast_passes: usize,
+    limit: usize,
+    cooldown: Duration,
+    last_heavy: Option<HeavyOp>,
+    last_flushed: Option<Instant>,
 }
 
 impl HubState {
@@ -94,6 +147,36 @@ impl HubState {
         ticket
     }
 
+    fn select_queue(&self, now: Instant) -> Option<usize> {
+        let oldest = self
+            .waiting
+            .iter()
+            .enumerate()
+            .filter_map(|(index, queue)| Some((index, queue.front()?)))
+            .filter(|(_, waiter)| now.duration_since(waiter.queued) >= MAX_STARVATION_WAIT)
+            .min_by_key(|(_, waiter)| (waiter.queued, waiter.ticket));
+        if let Some((index, _)) = oldest {
+            return Some(index);
+        }
+        let drain = HubPriority::StragglerDrain as usize;
+        if !self.waiting[drain].is_empty() && self.fast_passes >= MAX_FAST_PASSES {
+            return Some(drain);
+        }
+        self.waiting.iter().position(|queue| !queue.is_empty())
+    }
+
+    fn grant(&mut self, index: usize) {
+        let drain = HubPriority::StragglerDrain as usize;
+        if index == drain || self.waiting[drain].is_empty() {
+            self.fast_passes = 0;
+        } else {
+            self.fast_passes += 1;
+        }
+        self.waiting[index].pop_front();
+        self.active += 1;
+    }
+
+    #[cfg(test)]
     fn try_grant(
         &mut self,
         limit: usize,
@@ -101,47 +184,46 @@ impl HubState {
         ticket: u64,
         now: Instant,
     ) -> bool {
-        if self.active >= limit {
-            return false;
-        }
-        let drain = HubPriority::StragglerDrain as usize;
-        let drain_waiting = self.waiting[drain].front();
-        let drain_due = drain_waiting.is_some_and(|waiter| {
-            self.fast_passes >= MAX_FAST_PASSES
-                || now.duration_since(waiter.queued) >= MAX_DRAIN_WAIT
-        });
-        let selected = if drain_due {
-            Some(drain)
-        } else {
-            self.waiting.iter().position(|queue| !queue.is_empty())
-        };
         let index = priority as usize;
-        if selected != Some(index)
+        if self.active >= limit
+            || self.select_queue(now) != Some(index)
             || self.waiting[index].front().map(|waiter| waiter.ticket) != Some(ticket)
         {
             return false;
         }
-        if index == drain || drain_waiting.is_none() {
-            self.fast_passes = 0;
-        } else {
-            self.fast_passes += 1;
-        }
-        self.waiting[index].pop_front();
-        self.active += 1;
+        self.grant(index);
         true
     }
+
+    fn cooldown_until(&self, member: u32, op: HubOpKind) -> Option<Instant> {
+        let last = self
+            .last_heavy
+            .as_ref()
+            .filter(|last| last.member != member)?;
+        let delay = if op == HubOpKind::Read {
+            last.cooldown / 3
+        } else {
+            last.cooldown
+        };
+        last.done_at.checked_add(delay)
+    }
 }
+
+type HubLock = Arc<(Mutex<HubState>, Condvar)>;
 
 #[derive(Default)]
 struct HubLimiterState {
     limits: BTreeMap<u32, usize>,
-    hubs: BTreeMap<u32, HubState>,
+    cooldowns: BTreeMap<u32, u64>,
+    hubs: BTreeMap<u32, HubLock>,
 }
 
 pub struct HubWriteLimiter {
     max: NonZeroUsize,
     state: Mutex<HubLimiterState>,
-    available: Condvar,
+    cancelled: AtomicBool,
+    protection_enabled: bool,
+    flush_on_switch: bool,
 }
 
 impl Default for HubWriteLimiter {
@@ -155,11 +237,59 @@ impl HubWriteLimiter {
         Self {
             max,
             state: Mutex::default(),
-            available: Condvar::new(),
+            cancelled: AtomicBool::new(false),
+            protection_enabled: true,
+            flush_on_switch: false,
         }
     }
 
-    pub fn acquire(&self, hub_id: Option<u32>) -> HubWritePermit<'_> {
+    pub(crate) fn with_policy(
+        limits: BTreeMap<u32, usize>,
+        cooldowns: BTreeMap<u32, u64>,
+        protection_enabled: bool,
+        flush_on_switch: bool,
+    ) -> Self {
+        let mut limiter = Self {
+            protection_enabled,
+            flush_on_switch,
+            ..Self::default()
+        };
+        limiter.state.get_mut().unwrap().cooldowns = cooldowns;
+        limiter.set_limits(limits);
+        limiter
+    }
+
+    pub(crate) fn with_updated_limits(&self, limits: BTreeMap<u32, usize>) -> Self {
+        Self::with_policy(
+            limits,
+            self.state.lock().unwrap().cooldowns.clone(),
+            self.protection_enabled,
+            self.flush_on_switch,
+        )
+    }
+
+    fn hub(&self, id: u32) -> HubLock {
+        let mut state = self.state.lock().unwrap();
+        let limit = state.limits.get(&id).copied().unwrap_or(self.max.get());
+        let cooldown = state
+            .cooldowns
+            .get(&id)
+            .copied()
+            .map(Duration::from_millis)
+            .unwrap_or(DEFAULT_COOLDOWN);
+        Arc::clone(state.hubs.entry(id).or_insert_with(|| {
+            Arc::new((
+                Mutex::new(HubState {
+                    limit,
+                    cooldown,
+                    ..HubState::default()
+                }),
+                Condvar::new(),
+            ))
+        }))
+    }
+
+    pub fn acquire(&self, hub_id: Option<u32>) -> HubWritePermit {
         self.acquire_with_priority(hub_id, HubPriority::FastWrite)
     }
 
@@ -167,27 +297,126 @@ impl HubWriteLimiter {
         &self,
         hub_id: Option<u32>,
         priority: HubPriority,
-    ) -> HubWritePermit<'_> {
-        if let Some(id) = hub_id {
-            let mut state = self.state.lock().unwrap();
-            let ticket = state.hubs.entry(id).or_default().enqueue(priority);
-            loop {
-                let limit = state.limits.get(&id).copied().unwrap_or(self.max.get());
-                if state.hubs.get_mut(&id).unwrap().try_grant(
-                    limit,
-                    priority,
-                    ticket,
-                    Instant::now(),
-                ) {
-                    self.available.notify_all();
-                    break;
-                }
-                state = self.available.wait(state).unwrap();
-            }
+    ) -> HubWritePermit {
+        // The legacy API reserves capacity without performing a member operation.
+        let mut permit = self
+            .acquire_member_op(
+                hub_id,
+                u32::MAX,
+                priority,
+                HubOpKind::Write,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        if permit.tracked {
+            ACTIVE_HUB_PERMITS.set(active_hub_permits() - 1);
+            permit.tracked = false;
         }
-        HubWritePermit {
-            limiter: self,
-            hub_id,
+        permit
+    }
+
+    pub fn acquire_member_op(
+        &self,
+        hub_id: Option<u32>,
+        member: u32,
+        priority: HubPriority,
+        op: HubOpKind,
+        cancel: &AtomicBool,
+    ) -> Option<HubWritePermit> {
+        if self.cancelled.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        let Some(id) = hub_id else {
+            return Some(HubWritePermit::default());
+        };
+        let hub = self.hub(id);
+        let index = priority as usize;
+        let mut state = hub.0.lock().unwrap();
+        let ticket = state.enqueue(priority);
+        let mut throttle = Duration::ZERO;
+        loop {
+            if self.cancelled.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+                state.waiting[index].retain(|waiter| waiter.ticket != ticket);
+                hub.1.notify_all();
+                return None;
+            }
+            let now = Instant::now();
+            if state.active < state.limit
+                && state.select_queue(now) == Some(index)
+                && state.waiting[index]
+                    .front()
+                    .is_some_and(|waiter| waiter.ticket == ticket)
+            {
+                if let Some(remaining) = self
+                    .protection_enabled
+                    .then(|| state.cooldown_until(member, op))
+                    .flatten()
+                    .and_then(|until| until.checked_duration_since(now))
+                    .filter(|remaining| !remaining.is_zero())
+                {
+                    state = hub
+                        .1
+                        .wait_timeout(state, remaining.min(CANCEL_POLL))
+                        .unwrap()
+                        .0;
+                    throttle += now.elapsed();
+                    continue;
+                }
+                let flush = if self.protection_enabled && self.flush_on_switch && state.limit == 1 {
+                    state
+                        .last_heavy
+                        .as_ref()
+                        .filter(|last| {
+                            last.member != member && Some(last.done_at) != state.last_flushed
+                        })
+                        .and_then(|last| {
+                            Some((
+                                last.done_at,
+                                last.path.clone()?,
+                                if op == HubOpKind::Read {
+                                    last.cooldown / 3
+                                } else {
+                                    last.cooldown
+                                },
+                            ))
+                        })
+                } else {
+                    None
+                };
+                state.grant(index);
+                hub.1.notify_all();
+                drop(state);
+                ACTIVE_HUB_PERMITS.set(active_hub_permits() + 1);
+                return Some(HubWritePermit {
+                    hub: Some(hub),
+                    member,
+                    throttle,
+                    flush,
+                    path: None,
+                    heavy: false,
+                    extended: false,
+                    tracked: true,
+                    protection_enabled: self.protection_enabled,
+                    thread_local: PhantomData,
+                });
+            }
+            state = hub.1.wait_timeout(state, CANCEL_POLL).unwrap().0;
+        }
+    }
+
+    pub(crate) fn cancel_all(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        for hub in self.state.lock().unwrap().hubs.values() {
+            let _guard = hub.0.lock().unwrap();
+            hub.1.notify_all();
+        }
+    }
+
+    fn wake(&self, hub_id: Option<u32>) {
+        if let Some(id) = hub_id {
+            let hub = self.hub(id);
+            let _guard = hub.0.lock().unwrap();
+            hub.1.notify_all();
         }
     }
 
@@ -195,8 +424,12 @@ impl HubWriteLimiter {
         for limit in limits.values_mut() {
             *limit = (*limit).max(1);
         }
-        self.state.lock().unwrap().limits = limits;
-        self.available.notify_all();
+        let mut state = self.state.lock().unwrap();
+        for (id, hub) in &state.hubs {
+            hub.0.lock().unwrap().limit = limits.get(id).copied().unwrap_or(self.max.get());
+            hub.1.notify_all();
+        }
+        state.limits = limits;
     }
 
     pub(crate) fn limits_snapshot(&self) -> BTreeMap<u32, usize> {
@@ -204,23 +437,187 @@ impl HubWriteLimiter {
     }
 }
 
-pub struct HubWritePermit<'a> {
-    limiter: &'a HubWriteLimiter,
-    hub_id: Option<u32>,
+#[derive(Default)]
+pub struct HubWritePermit {
+    hub: Option<HubLock>,
+    member: u32,
+    path: Option<PathBuf>,
+    heavy: bool,
+    extended: bool,
+    throttle: Duration,
+    flush: Option<(Instant, PathBuf, Duration)>,
+    tracked: bool,
+    protection_enabled: bool,
+    thread_local: PhantomData<Rc<()>>,
 }
 
-impl Drop for HubWritePermit<'_> {
-    fn drop(&mut self) {
-        if let Some(id) = self.hub_id {
-            let mut state = self.limiter.state.lock().unwrap();
-            let hub = state.hubs.get_mut(&id).unwrap();
-            hub.active -= 1;
-            if hub.active == 0 && hub.waiting.iter().all(VecDeque::is_empty) {
-                state.hubs.remove(&id);
+impl HubWritePermit {
+    fn protection_enabled(&self) -> bool {
+        self.protection_enabled
+    }
+
+    fn should_yield(&self) -> bool {
+        self.hub.as_ref().is_none_or(|hub| {
+            let state = hub.0.lock().unwrap();
+            state.limit != 1
+                || !state.waiting[HubPriority::Read as usize].is_empty()
+                || state
+                    .waiting
+                    .iter()
+                    .filter_map(VecDeque::front)
+                    .any(|waiter| waiter.queued.elapsed() >= BURST_TIME)
+        })
+    }
+
+    fn flush_switch(&mut self, cancel: &AtomicBool) -> io::Result<()> {
+        if let Some((done_at, path, cooldown)) = self.flush.take() {
+            let volume = platform::volume_root(&path)?;
+            if platform::flush_volume(&volume)? {
+                let hub = self.hub.as_ref().unwrap();
+                let started = Instant::now();
+                let mut state = hub.0.lock().unwrap();
+                if let Some(last) = state
+                    .last_heavy
+                    .as_mut()
+                    .filter(|last| last.done_at == done_at)
+                {
+                    last.done_at = started;
+                    state.last_flushed = Some(started);
+                }
+                while let Some(remaining) = cooldown.checked_sub(started.elapsed()) {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    state = hub
+                        .1
+                        .wait_timeout(state, remaining.min(CANCEL_POLL))
+                        .unwrap()
+                        .0;
+                }
+                self.throttle += started.elapsed();
             }
-            self.limiter.available.notify_all();
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, op: HubOpKind, elapsed: Duration, evicted_dirty: bool) {
+        self.heavy |= op != HubOpKind::Read || evicted_dirty;
+        self.extended |= elapsed >= Duration::from_millis(100)
+            || matches!(op, HubOpKind::Create | HubOpKind::Delete);
+    }
+}
+
+impl Drop for HubWritePermit {
+    fn drop(&mut self) {
+        if let Some(hub) = &self.hub {
+            if self.tracked {
+                ACTIVE_HUB_PERMITS.set(active_hub_permits() - 1);
+            }
+            let mut state = hub.0.lock().unwrap();
+            if self.heavy {
+                let cooldown = if self.extended && !state.cooldown.is_zero() {
+                    state
+                        .cooldown
+                        .saturating_mul(2)
+                        .min(Duration::from_millis(200))
+                } else {
+                    state.cooldown
+                };
+                state.last_heavy = Some(HeavyOp {
+                    member: self.member,
+                    path: self.path.take(),
+                    done_at: Instant::now(),
+                    cooldown,
+                });
+                state.last_flushed = None;
+            }
+            state.active -= 1;
+            hub.1.notify_all();
         }
     }
+}
+
+pub(crate) fn member_op_gated<T>(
+    limiter: &HubWriteLimiter,
+    flight: &IoFlightRecorder,
+    member: &SlabMember,
+    kind: HubOpKind,
+    bytes: usize,
+    label: &'static str,
+    cancel: &AtomicBool,
+    apply: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let mut trace = IoTraceEvent::new(member.location.member_id as usize, member.hub_id);
+    trace.op = label;
+    trace.priority = IoPriority::Meta.label();
+    trace.bytes = bytes;
+    trace.op_count = 1;
+    trace.sync = kind == HubOpKind::MetaWrite;
+    flight.record(trace.clone());
+    let waiting = Instant::now();
+    let mut permit = limiter
+        .acquire_member_op(
+            member.hub_id,
+            member.location.member_id,
+            HubPriority::FastWrite,
+            kind,
+            cancel,
+        )
+        .ok_or_else(|| io::Error::from(io::ErrorKind::Interrupted))?;
+    trace.hub_wait_ms = waiting.elapsed().as_millis() as u64;
+    trace.throttle_ms = permit.throttle.as_millis() as u64;
+    trace.phase = IoTracePhase::Start;
+    flight.record(trace.clone());
+    permit.path = Some(member.location.root.clone());
+    let throttle = permit.throttle;
+    let started = Instant::now();
+    let result = permit
+        .flush_switch(cancel)
+        .map_err(|e| member.location.error(MemberOp::Sync, e))
+        .and_then(|()| apply());
+    let elapsed = started
+        .elapsed()
+        .saturating_sub(permit.throttle.saturating_sub(throttle));
+    trace.throttle_ms = permit.throttle.as_millis() as u64;
+    permit.finish(kind, elapsed, false);
+    trace.io_ms = elapsed.as_millis() as u64;
+    trace.phase = if result.is_ok() {
+        IoTracePhase::Done
+    } else {
+        IoTracePhase::Error
+    };
+    trace.detail = result.as_ref().err().map(ToString::to_string);
+    flight.record(trace);
+    result
+}
+
+pub(crate) fn write_atomic_gated(
+    limiter: &HubWriteLimiter,
+    flight: &IoFlightRecorder,
+    member: &SlabMember,
+    target: &Path,
+    bytes: &[u8],
+    op_label: &'static str,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    let op = if op_label == "superblock" {
+        MemberOp::Manifest
+    } else {
+        MemberOp::Write
+    };
+    member_op_gated(
+        limiter,
+        flight,
+        member,
+        HubOpKind::MetaWrite,
+        bytes.len(),
+        op_label,
+        cancel,
+        || {
+            crate::common::durable_fs::write_atomic(target, bytes, true)
+                .map_err(|error| member.location.error(op, error))
+        },
+    )
 }
 
 struct CachedFile {
@@ -233,6 +630,7 @@ struct MemberFiles {
     dir: PathBuf,
     volume: PathBuf,
     handles: LruCache<(u32, bool), CachedFile>,
+    evicted_dirty: bool,
 }
 
 impl MemberFiles {
@@ -262,6 +660,7 @@ impl MemberFiles {
             if !self.handles.contains(&key) && self.handles.len() == self.handles.cap().get() {
                 if let Some((_, entry)) = self.handles.peek_lru() {
                     if entry.dirty {
+                        self.evicted_dirty = true;
                         entry.file.sync_all()?;
                     }
                 }
@@ -296,8 +695,13 @@ impl MemberFiles {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let volume_synced = platform::flush_volume(&self.volume)?;
-        self.flush_handles(volume_synced)
+        self.flush_volume_and_handles(false).map(|_| ())
+    }
+
+    fn flush_volume_and_handles(&mut self, force_fallback: bool) -> io::Result<bool> {
+        let volume_synced = if force_fallback { false } else { platform::flush_volume(&self.volume)? };
+        self.flush_handles(volume_synced)?;
+        Ok(volume_synced)
     }
 
     fn flush_handles(&mut self, volume_synced: bool) -> io::Result<()> {
@@ -481,29 +885,68 @@ fn bad_data(detail: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, detail.into())
 }
 
-type Job = Box<dyn FnOnce(&mut MemberFiles) + Send>;
+type ApplyJob =
+    Box<dyn FnOnce(&mut MemberFiles, &mut HubWritePermit, Duration, &AtomicBool) + Send>;
+
+struct Job {
+    kind: HubOpKind,
+    bytes: usize,
+    apply: ApplyJob,
+}
 
 #[derive(Default)]
 struct Queue {
     jobs: [VecDeque<Job>; PRIORITY_LEVELS],
     closed: bool,
+    abandoned: bool,
 }
 
 struct Worker {
     member: SlabMember,
     queue: Arc<(Mutex<Queue>, Condvar)>,
-    thread: Option<JoinHandle<()>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    cancel: Arc<AtomicBool>,
+    limiter: Arc<HubWriteLimiter>,
+}
+
+impl Worker {
+    fn abandon(&self) {
+        {
+            let mut queue = self.queue.0.lock().unwrap();
+            queue.closed = true;
+            queue.abandoned = true;
+            self.cancel.store(true, Ordering::Release);
+            queue.jobs.iter_mut().for_each(VecDeque::clear);
+        }
+        self.limiter.wake(self.member.hub_id);
+        self.queue.1.notify_all();
+    }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.queue.0.lock().unwrap().closed = true;
-        self.queue.1.notify_one();
-        if let Some(thread) = self.thread.take() {
+        self.abandon();
+        if let Some(thread) = self.thread.get_mut().unwrap().take() {
             let _ = thread.join();
         }
     }
 }
+
+#[cfg(windows)]
+fn cancel_synchronous_io(thread: &JoinHandle<()>) {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CancelSynchronousIo(thread: RawHandle) -> i32;
+    }
+
+    // The JoinHandle owns this handle until the join or its drop.
+    unsafe { CancelSynchronousIo(thread.as_raw_handle()) };
+}
+
+#[cfg(not(windows))]
+fn cancel_synchronous_io(_: &JoinHandle<()>) {}
 
 #[derive(Default)]
 struct MemberPerf {
@@ -543,15 +986,34 @@ impl MemberPerf {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FlushOutcome {
+    pub volume_synced: bool,
+    pub runtime_gen: u64,
+}
+
+static NEXT_RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(1);
+
 pub struct SlabIoRuntime {
+    generation: u64,
+    #[cfg(test)]
+    force_flush_volume_fallback: AtomicBool,
     workers: BTreeMap<u32, Worker>,
-    limiter: Arc<HubWriteLimiter>,
     flight: Arc<IoFlightRecorder>,
     perf: Arc<Mutex<BTreeMap<u32, MemberPerf>>>,
     wb_wake: Option<Arc<super::member_spill::WbWake>>,
 }
 
 impl SlabIoRuntime {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_flush_volume_fallback(&self) {
+        self.force_flush_volume_fallback.store(true, Ordering::Relaxed);
+    }
+
     pub fn open(members: Vec<SlabMember>) -> Result<Self> {
         Self::with_options(
             members,
@@ -588,7 +1050,17 @@ impl SlabIoRuntime {
                 platform::volume_info(&volume).map_err(|e| location.error(MemberOp::Probe, e))?;
             validate_filesystem(location, &label, &filesystem)?;
             let dir = location.root.join(DATA_DIR_NAME);
-            fs::create_dir_all(&dir).map_err(|e| location.error(MemberOp::Directory, e))?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            if !dir.is_dir() {
+                let mut permit = limiter
+                    .acquire_member_op(member.hub_id, id, HubPriority::FastWrite, HubOpKind::Create, &cancel)
+                    .ok_or(PoolError::Cancelled)?;
+                permit.path = Some(location.root.clone());
+                let started = Instant::now();
+                let result = permit.flush_switch(&cancel).and_then(|()| fs::create_dir_all(&dir));
+                permit.finish(HubOpKind::Create, started.elapsed(), false);
+                result.map_err(|e| location.error(MemberOp::Directory, e))?;
+            }
             let data_volume =
                 platform::volume_root(&dir).map_err(|e| location.error(MemberOp::Probe, e))?;
             if data_volume != volume {
@@ -601,9 +1073,14 @@ impl SlabIoRuntime {
                 dir,
                 volume,
                 handles: LruCache::new(handle_cache),
+                evicted_dirty: false,
             };
             let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
             let source = Arc::clone(&queue);
+            let worker_cancel = Arc::clone(&cancel);
+            let worker_limiter = Arc::clone(&limiter);
+            let hub_id = member.hub_id;
+            let root = location.root.clone();
             let thread = thread::Builder::new()
                 .name(format!("v6-member-{id}"))
                 .spawn(move || loop {
@@ -613,11 +1090,68 @@ impl SlabIoRuntime {
                             !queue.closed && queue.jobs.iter().all(VecDeque::is_empty)
                         })
                         .unwrap();
-                    let job = pending.jobs.iter_mut().find_map(VecDeque::pop_front);
+                    if pending.closed {
+                        break;
+                    }
+                    let priority = pending
+                        .jobs
+                        .iter()
+                        .position(|jobs| !jobs.is_empty())
+                        .unwrap();
+                    let mut job = pending.jobs[priority].pop_front().unwrap();
                     drop(pending);
-                    match job {
-                        Some(job) => job(&mut files),
-                        None => break,
+                    let waiting = Instant::now();
+                    let Some(mut permit) = worker_limiter.acquire_member_op(
+                        hub_id,
+                        id,
+                        [
+                            HubPriority::Read,
+                            HubPriority::FastWrite,
+                            HubPriority::StragglerDrain,
+                        ][priority],
+                        job.kind,
+                        &worker_cancel,
+                    ) else {
+                        break;
+                    };
+                    permit.path = Some(root.clone());
+                    let mut hub_wait = waiting.elapsed();
+                    let mut burst_bytes = 0;
+                    let mut burst_ops = 0;
+                    let burst_started = Instant::now();
+                    let mut priority = priority;
+                    loop {
+                        if worker_cancel.load(Ordering::Acquire) {
+                            break;
+                        }
+                        burst_bytes += job.bytes;
+                        burst_ops += 1;
+                        (job.apply)(&mut files, &mut permit, hub_wait, &worker_cancel);
+                        if !permit.protection_enabled()
+                            || burst_bytes >= BURST_BYTES
+                            || burst_ops >= BURST_OPS
+                            || burst_started.elapsed() >= BURST_TIME
+                            || permit.should_yield()
+                        {
+                            break;
+                        }
+                        let mut pending = source.0.lock().unwrap();
+                        if pending.closed {
+                            break;
+                        }
+                        let Some(next) = pending.jobs[..=priority]
+                            .iter()
+                            .position(|jobs| !jobs.is_empty())
+                        else {
+                            break;
+                        };
+                        if burst_bytes + pending.jobs[next][0].bytes > BURST_BYTES {
+                            break;
+                        }
+                        job = pending.jobs[next].pop_front().unwrap();
+                        priority = next;
+                        hub_wait = Duration::ZERO;
+                        permit.throttle = Duration::ZERO;
                     }
                 })
                 .map_err(|e| location.error(MemberOp::Open, e))?;
@@ -626,18 +1160,72 @@ impl SlabIoRuntime {
                 Worker {
                     member,
                     queue,
-                    thread: Some(thread),
+                    thread: Mutex::new(Some(thread)),
+                    cancel,
+                    limiter: Arc::clone(&limiter),
                 },
             );
         }
         flight.set_member_labels(labels);
         Ok(Self {
+            generation: NEXT_RUNTIME_GENERATION.fetch_add(1, Ordering::Relaxed),
+            #[cfg(test)]
+            force_flush_volume_fallback: AtomicBool::new(false),
             workers,
-            limiter,
             flight,
             perf: Arc::default(),
             wb_wake: None,
         })
+    }
+
+    pub(crate) fn cancel_pending(&self) {
+        for worker in self.workers.values() {
+            worker.abandon();
+        }
+        for worker in self.workers.values() {
+            if let Some(thread) = worker.thread.lock().unwrap().as_ref() {
+                cancel_synchronous_io(thread);
+            }
+        }
+    }
+
+    pub(crate) fn shutdown_bounded(
+        &self,
+        timeout: Duration,
+        meta_dir: &Path,
+        lock_file: Arc<File>,
+    ) -> usize {
+        self.cancel_pending();
+        let mut threads: Vec<_> = self
+            .workers
+            .values()
+            .filter_map(|worker| worker.thread.lock().unwrap().take())
+            .collect();
+        let deadline = Instant::now() + timeout;
+        while !threads.is_empty() {
+            let mut index = 0;
+            while index < threads.len() {
+                if threads[index].is_finished() {
+                    let _ = threads.swap_remove(index).join();
+                } else {
+                    index += 1;
+                }
+            }
+            if threads.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+            for worker in &threads {
+                cancel_synchronous_io(worker);
+            }
+            thread::sleep(
+                Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+        let detached = threads.len();
+        for worker in threads {
+            crate::v6::pool::watch_zombie(meta_dir, Some(Arc::clone(&lock_file)), worker);
+        }
+        detached
     }
 
     pub(crate) fn with_wb_wake(mut self, wake: Arc<super::member_spill::WbWake>) -> Self {
@@ -667,9 +1255,15 @@ impl SlabIoRuntime {
     }
 
     pub fn create_slab(&self, member: u32, slab: u32) -> Result<()> {
-        self.submit(member, IoPriority::Meta, MemberOp::Write, 0, move |files| {
-            files.create(slab)
-        })
+        self.enqueue_kind(
+            member,
+            IoPriority::Meta,
+            MemberOp::Write,
+            HubOpKind::Create,
+            0,
+            move |files| files.create(slab),
+        )?
+        .wait()
     }
 
     pub fn read_crc_row(&self, member: u32, slab: u32, row: u8) -> Result<CrcRow> {
@@ -759,6 +1353,64 @@ impl SlabIoRuntime {
         priority: IoPriority,
     ) -> Result<Completion<()>> {
         self.enqueue(member, priority, MemberOp::Sync, 0, MemberFiles::flush)
+    }
+
+    pub(crate) fn enqueue_flush_member_outcome(
+        &self,
+        member: u32,
+        priority: IoPriority,
+    ) -> Result<Completion<FlushOutcome>> {
+        let runtime_gen = self.generation();
+        #[cfg(test)]
+        let fallback = self.force_flush_volume_fallback.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let fallback = false;
+        self.enqueue(member, priority, MemberOp::Sync, 0, move |files| {
+            Ok(FlushOutcome { volume_synced: files.flush_volume_and_handles(fallback)?, runtime_gen })
+        })
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn has_dirty_handles_for_test(&self, member: u32) -> Result<bool> {
+        self.enqueue(member, IoPriority::Meta, MemberOp::Read, 0, |files| {
+            Ok(files.handles.iter().any(|(_, entry)| entry.dirty))
+        })?.wait()
+    }
+
+    pub(crate) fn flush_dirty_members_timeout(
+        &self,
+        members: impl IntoIterator<Item = u32>,
+        deadline: Instant,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let remaining = || {
+            if cancel.load(Ordering::Acquire) {
+                return Err(PoolError::NotWritable);
+            }
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            if timeout.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out flushing dirty handles before replacing the I/O runtime",
+                )
+                .into());
+            }
+            Ok(timeout)
+        };
+        for member in members {
+            remaining()?;
+            let completion = self.enqueue(member, IoPriority::Meta, MemberOp::Sync, 0, |files| {
+                files.flush_handles(false)
+            })?;
+            loop {
+                if let Some(result) = completion.wait_timeout(remaining()?.min(CANCEL_POLL)) {
+                    remaining()?;
+                    result?;
+                    break;
+                }
+            }
+        }
+        remaining().map(|_| ())
     }
 
     pub(crate) fn apply_redo(
@@ -898,31 +1550,38 @@ impl SlabIoRuntime {
         slab: u32,
         create_new: bool,
     ) -> Result<Completion<()>> {
-        self.enqueue(member, IoPriority::Meta, MemberOp::Write, 0, move |files| {
-            let mut created = false;
-            let result = (|| {
-                for (is_crc, size) in [(false, SLAB_BYTES), (true, SLAB_CRC_BYTES)] {
-                    let path = files.paths(slab, is_crc);
-                    let exists = path.try_exists()?;
-                    if create_new && exists {
-                        return Err(io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            format!("slab file already exists: {}", path.display()),
-                        ));
+        self.enqueue_kind(
+            member,
+            IoPriority::Meta,
+            MemberOp::Write,
+            HubOpKind::Create,
+            0,
+            move |files| {
+                let mut created = false;
+                let result = (|| {
+                    for (is_crc, size) in [(false, SLAB_BYTES), (true, SLAB_CRC_BYTES)] {
+                        let path = files.paths(slab, is_crc);
+                        let exists = path.try_exists()?;
+                        if create_new && exists {
+                            return Err(io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                format!("slab file already exists: {}", path.display()),
+                            ));
+                        }
+                        if !exists {
+                            create_sized_file(&path, size, !is_crc)?;
+                            created = true;
+                        }
+                        files.get(slab, is_crc, false)?;
                     }
-                    if !exists {
-                        create_sized_file(&path, size, !is_crc)?;
-                        created = true;
-                    }
-                    files.get(slab, is_crc, false)?;
+                    Ok(())
+                })();
+                if created {
+                    crate::common::durable_fs::sync_parent(&files.paths(slab, false))?;
                 }
-                Ok(())
-            })();
-            if created {
-                crate::common::durable_fs::sync_parent(&files.paths(slab, false))?;
-            }
-            result
-        })
+                result
+            },
+        )
     }
 
     pub(crate) fn delete_slab_members(
@@ -933,15 +1592,22 @@ impl SlabIoRuntime {
         let pending: Vec<_> = members
             .into_iter()
             .map(|member| {
-                self.enqueue(member, IoPriority::Meta, MemberOp::Write, 0, move |files| {
-                    for is_crc in [false, true] {
-                        files.handles.pop(&(slab, is_crc));
-                        let path = files.paths(slab, is_crc);
-                        crate::common::model::remove_if_present(&path)?;
-                        crate::common::durable_fs::sync_parent(&path)?;
-                    }
-                    Ok(())
-                })
+                self.enqueue_kind(
+                    member,
+                    IoPriority::Meta,
+                    MemberOp::Write,
+                    HubOpKind::Delete,
+                    0,
+                    move |files| {
+                        for is_crc in [false, true] {
+                            files.handles.pop(&(slab, is_crc));
+                            let path = files.paths(slab, is_crc);
+                            crate::common::model::remove_if_present(&path)?;
+                            crate::common::durable_fs::sync_parent(&path)?;
+                        }
+                        Ok(())
+                    },
+                )
             })
             .collect();
         pending.into_iter().map(|job| job?.wait()).collect()
@@ -966,6 +1632,23 @@ impl SlabIoRuntime {
         bytes: usize,
         apply: impl FnOnce(&mut MemberFiles) -> io::Result<T> + Send + 'static,
     ) -> Result<Completion<T>> {
+        let kind = match op {
+            MemberOp::Read => HubOpKind::Read,
+            MemberOp::Sync => HubOpKind::Sync,
+            _ => HubOpKind::Write,
+        };
+        self.enqueue_kind(id, priority, op, kind, bytes, apply)
+    }
+
+    fn enqueue_kind<T: Send + 'static>(
+        &self,
+        id: u32,
+        priority: IoPriority,
+        op: MemberOp,
+        kind: HubOpKind,
+        bytes: usize,
+        apply: impl FnOnce(&mut MemberFiles) -> io::Result<T> + Send + 'static,
+    ) -> Result<Completion<T>> {
         let worker = self
             .workers
             .get(&id)
@@ -976,56 +1659,77 @@ impl SlabIoRuntime {
         let hub = member.hub_id;
         let (send, receive) = mpsc::sync_channel(1);
         let flight = Arc::clone(&self.flight);
-        let limiter = Arc::clone(&self.limiter);
         let perf = Arc::clone(&self.perf);
         let wb_wake = match op {
             MemberOp::Write | MemberOp::Sync => self.wb_wake.clone(),
             _ => None,
         };
         let mut trace = IoTraceEvent::new(id as usize, hub);
-        trace.op = match op {
-            MemberOp::Read => "read",
-            MemberOp::Sync => "flush",
-            _ => "write",
-        };
+        trace.op = kind.label();
         trace.priority = priority.label();
         trace.sync = op == MemberOp::Sync;
         trace.op_count = 1;
         trace.bytes = bytes;
         let queued = Instant::now();
         self.flight.record(trace.clone());
-        let job = Box::new(move |files: &mut MemberFiles| {
-            trace.queue_wait_ms = queued.elapsed().as_millis() as u64;
-            let waiting = Instant::now();
-            // Reads may evict dirty handles, so that eviction also shares the hub limit.
-            let _permit = limiter.acquire_with_priority(hub, priority.hub_priority());
-            trace.hub_wait_ms = waiting.elapsed().as_millis() as u64;
-            trace.phase = IoTracePhase::Start;
-            flight.record(trace.clone());
-            let started = Instant::now();
-            let result = apply(files);
-            let elapsed = started.elapsed();
-            trace.io_ms = elapsed.as_millis() as u64;
-            if result.is_ok() && ((op == MemberOp::Write && bytes > 0) || op == MemberOp::Sync) {
-                perf.lock().unwrap().entry(id).or_default().record(
-                    op,
-                    bytes as u64,
-                    elapsed.as_micros() as u64,
-                );
-            }
-            trace.phase = if result.is_ok() {
-                IoTracePhase::Done
+        let apply = Box::new(
+            move |files: &mut MemberFiles,
+                  permit: &mut HubWritePermit,
+                  hub_wait: Duration,
+                  cancel: &AtomicBool| {
+                trace.queue_wait_ms = queued.elapsed().saturating_sub(hub_wait).as_millis() as u64;
+                trace.hub_wait_ms = hub_wait.as_millis() as u64;
+                trace.throttle_ms = permit.throttle.as_millis() as u64;
+                trace.phase = IoTracePhase::Start;
+                flight.record(trace.clone());
+                let throttle = permit.throttle;
+                let started = Instant::now();
+                files.evicted_dirty = false;
+                let result = permit.flush_switch(cancel).and_then(|()| apply(files));
+                let elapsed = started
+                    .elapsed()
+                    .saturating_sub(permit.throttle.saturating_sub(throttle));
+                trace.throttle_ms = permit.throttle.as_millis() as u64;
+                permit.finish(kind, elapsed, files.evicted_dirty);
+                trace.sync |= files.evicted_dirty;
+                trace.io_ms = elapsed.as_millis() as u64;
+                if result.is_ok() && ((op == MemberOp::Write && bytes > 0) || op == MemberOp::Sync)
+                {
+                    perf.lock().unwrap().entry(id).or_default().record(
+                        op,
+                        bytes as u64,
+                        elapsed.as_micros() as u64,
+                    );
+                }
+                trace.phase = if result.is_ok() {
+                    IoTracePhase::Done
+                } else {
+                    IoTracePhase::Error
+                };
+                trace.detail = result.as_ref().err().map(ToString::to_string);
+                flight.record(trace);
+                let _ = send.send(result);
+                if let Some(wake) = wb_wake {
+                    wake.notify();
+                }
+            },
+        );
+        let mut queue = worker.queue.0.lock().unwrap();
+        if queue.closed || queue.abandoned || worker.limiter.cancelled.load(Ordering::Acquire) {
+            return Err(member.location.error(op, io::Error::new(
+                io::ErrorKind::Interrupted,
+                "slab worker stopped",
+            )));
+        }
+        queue.jobs[priority.hub_priority() as usize].push_back(Job {
+            kind,
+            bytes: if kind == HubOpKind::Write {
+                bytes.min(STRIPE_SIZE)
             } else {
-                IoTracePhase::Error
-            };
-            trace.detail = result.as_ref().err().map(ToString::to_string);
-            flight.record(trace);
-            let _ = send.send(result);
-            if let Some(wake) = wb_wake {
-                wake.notify();
-            }
+                bytes
+            },
+            apply,
         });
-        worker.queue.0.lock().unwrap().jobs[priority.hub_priority() as usize].push_back(job);
         worker.queue.1.notify_one();
         Ok(Completion {
             receive,
@@ -1047,6 +1751,16 @@ impl<T> Completion<T> {
             Ok(result) => Some(result.map_err(|error| self.location.error(self.op, error))),
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => Some(Err(self
+                .location
+                .error(self.op, io::Error::other("slab worker stopped")))),
+        }
+    }
+
+    pub(crate) fn wait_timeout(&self, timeout: Duration) -> Option<Result<T>> {
+        match self.receive.recv_timeout(timeout) {
+            Ok(result) => Some(result.map_err(|error| self.location.error(self.op, error))),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some(Err(self
                 .location
                 .error(self.op, io::Error::other("slab worker stopped")))),
         }
@@ -1241,6 +1955,46 @@ mod platform {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn disabled_protection_runs_each_job_with_a_fresh_permit() {
+        let dir = tempfile::tempdir().unwrap();
+        let limiter = HubWriteLimiter::with_policy(
+            BTreeMap::from([(1, 1)]), BTreeMap::new(), false, false,
+        );
+        let runtime = SlabIoRuntime::with_options(
+            vec![SlabMember {
+                hub_id: Some(1),
+                location: MemberRoot {
+                    member_id: 0,
+                    label: "member".into(),
+                    root: dir.path().to_owned(),
+                },
+            }],
+            NonZeroUsize::new(DEFAULT_HANDLE_CACHE).unwrap(),
+            Arc::new(limiter),
+        ).unwrap();
+        let queue = &runtime.workers[&0].queue;
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut pending = queue.0.lock().unwrap();
+        for _ in 0..2 {
+            let send = send.clone();
+            pending.jobs[HubPriority::FastWrite as usize].push_back(Job {
+                kind: HubOpKind::Read,
+                bytes: 0,
+                apply: Box::new(move |_, permit, _, _| {
+                    send.send(permit.extended).unwrap();
+                    permit.extended = true;
+                }),
+            });
+        }
+        drop(pending);
+        queue.1.notify_one();
+        for _ in 0..2 {
+            assert!(!receive.recv_timeout(Duration::from_secs(2)).unwrap());
+        }
+    }
+
     #[test]
     fn hub_grants_read_then_fast_write_then_straggler_drain() {
         use HubPriority::*;
@@ -1336,6 +2090,7 @@ mod tests {
             dir: PathBuf::new(),
             volume: PathBuf::new(),
             handles: LruCache::new(NonZeroUsize::new(1).unwrap()),
+            evicted_dirty: false,
         };
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(b"dirty data").unwrap();
@@ -1372,6 +2127,297 @@ mod tests {
             drop(held);
             wait_done.recv().unwrap();
         });
+    }
+
+    #[test]
+    fn adaptive_cooldown_uses_op_duration_and_skips_same_member() {
+        let limiter = HubWriteLimiter::default();
+        let cancel = AtomicBool::new(false);
+        for (kind, duration, expected) in [
+            (HubOpKind::Write, 5, 60),
+            (HubOpKind::Write, 100, 120),
+            (HubOpKind::Delete, 1, 120),
+            (HubOpKind::Create, 1, 120),
+        ] {
+            let mut permit = limiter
+                .acquire_member_op(Some(1), 1, HubPriority::FastWrite, kind, &cancel)
+                .unwrap();
+            assert_eq!(permit.throttle, Duration::ZERO);
+            assert_eq!(active_hub_permits(), 1);
+            permit.finish(kind, Duration::from_millis(duration), false);
+            drop(permit);
+            assert_eq!(active_hub_permits(), 0);
+            let hub = limiter.hub(1);
+            let state = hub.0.lock().unwrap();
+            let done_at = state.last_heavy.as_ref().unwrap().done_at;
+            assert_eq!(state.cooldown_until(1, HubOpKind::Write), None);
+            assert_eq!(
+                state.cooldown_until(2, HubOpKind::Write),
+                Some(done_at + Duration::from_millis(expected))
+            );
+            assert_eq!(
+                state.cooldown_until(2, HubOpKind::Read),
+                Some(done_at + Duration::from_millis(expected / 3))
+            );
+        }
+        let permit = limiter
+            .acquire_member_op(
+                Some(1),
+                2,
+                HubPriority::FastWrite,
+                HubOpKind::Write,
+                &cancel,
+            )
+            .unwrap();
+        assert!(permit.throttle >= Duration::from_millis(100));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn disabled_protection_skips_switch_wait() {
+        let limiter = HubWriteLimiter::with_policy(BTreeMap::new(), BTreeMap::new(), false, true);
+        let cancel = AtomicBool::new(false);
+        let mut permit = limiter
+            .acquire_member_op(
+                Some(1),
+                1,
+                HubPriority::FastWrite,
+                HubOpKind::Delete,
+                &cancel,
+            )
+            .unwrap();
+        permit.finish(HubOpKind::Delete, Duration::ZERO, false);
+        drop(permit);
+        let next = limiter
+            .acquire_member_op(
+                Some(1),
+                2,
+                HubPriority::FastWrite,
+                HubOpKind::Write,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(next.throttle, Duration::ZERO);
+        assert!(next.flush.is_none());
+    }
+
+    #[test]
+    fn cancelled_acquire_removes_ticket_while_permit_is_held() {
+        let limiter = HubWriteLimiter::default();
+        let held = limiter.acquire(Some(3));
+        let cancel = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let (done, received) = mpsc::channel();
+            let limiter = &limiter;
+            let cancel = &cancel;
+            scope.spawn(move || {
+                let cancelled = limiter
+                    .acquire_member_op(Some(3), 2, HubPriority::Read, HubOpKind::Read, &cancel)
+                    .is_none();
+                done.send(cancelled).unwrap();
+            });
+            let hub = limiter.hub(3);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while hub.0.lock().unwrap().waiting[0].is_empty() {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            cancel.store(true, Ordering::Release);
+            limiter.wake(Some(3));
+            assert!(received.recv_timeout(Duration::from_millis(100)).unwrap());
+            assert!(hub.0.lock().unwrap().waiting[0].is_empty());
+        });
+        drop(held);
+    }
+
+    #[test]
+    fn atomic_metadata_write_uses_gate_and_trace() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut member = SlabMember {
+            hub_id: Some(42),
+            location: MemberRoot {
+                member_id: 1,
+                label: "metadata".into(),
+                root: dir.path().to_owned(),
+            },
+        };
+        let limiter = HubWriteLimiter::default();
+        let flight = IoFlightRecorder::default();
+        let target = dir.path().join("metadata");
+        let cancel = AtomicBool::new(true);
+        assert!(write_atomic_gated(
+            &limiter, &flight, &member, &target, b"first", "snapshot", &cancel
+        )
+        .is_err());
+        assert!(!target.exists());
+        cancel.store(false, Ordering::Release);
+        write_atomic_gated(
+            &limiter, &flight, &member, &target, b"first", "snapshot", &cancel,
+        )
+        .unwrap();
+        member.location.member_id = 2;
+        write_atomic_gated(
+            &limiter,
+            &flight,
+            &member,
+            &target,
+            b"second",
+            "superblock",
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"second");
+        assert!(flight
+            .snapshot()
+            .events
+            .iter()
+            .any(|event| event.op == "superblock"
+                && event.phase == IoTracePhase::Done
+                && event.hub_id == Some(42)
+                && event.throttle_ms > 0));
+        assert_eq!(active_hub_permits(), 0);
+    }
+
+    #[test]
+    fn bounded_shutdown_quarantines_worker_and_discards_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_dir = crate::common::durable_fs::canonicalize(dir.path()).unwrap();
+        let lock = crate::v6::pool::open_lock(&meta_dir).unwrap();
+        let runtime = SlabIoRuntime::open(vec![SlabMember {
+            hub_id: None,
+            location: MemberRoot {
+                member_id: 7,
+                label: "blocked".into(),
+                root: meta_dir.clone(),
+            },
+        }])
+        .unwrap();
+        let (started, running) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let active = runtime
+            .enqueue(7, IoPriority::FastWrite, MemberOp::Write, 0, move |_| {
+                started.send(()).unwrap();
+                blocked.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+        running.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(active.wait_timeout(Duration::ZERO).is_none());
+        let queued = runtime
+            .enqueue(7, IoPriority::FastWrite, MemberOp::Write, 0, |_| Ok(()))
+            .unwrap();
+        assert_eq!(
+            runtime.shutdown_bounded(Duration::from_millis(25), &meta_dir, Arc::new(lock)),
+            1
+        );
+        assert_eq!(crate::v6::pool::zombie_worker_count(dir.path()), 1);
+        assert!(matches!(
+            crate::v6::pool::open_lock(dir.path()),
+            Err(PoolError::Busy)
+        ));
+        assert!(queued.wait_timeout(Duration::ZERO).unwrap().is_err());
+        release.send(()).unwrap();
+        active
+            .wait_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while crate::v6::pool::zombie_worker_count(dir.path()) != 0 {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(crate::v6::pool::open_lock(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn worker_close_discards_jobs_waiting_for_the_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let limiter = Arc::new(HubWriteLimiter::default());
+        let runtime = SlabIoRuntime::with_options(
+            vec![SlabMember {
+                hub_id: Some(1),
+                location: MemberRoot {
+                    member_id: 7,
+                    label: "closing".into(),
+                    root: dir.path().into(),
+                },
+            }],
+            NonZeroUsize::new(2).unwrap(),
+            Arc::clone(&limiter),
+        )
+        .unwrap();
+        let _held = limiter.acquire(Some(1));
+        let pending: Vec<_> = (0..4)
+            .map(|_| {
+                runtime
+                    .enqueue(
+                        7,
+                        IoPriority::FastWrite,
+                        MemberOp::Write,
+                        STRIPE_SIZE,
+                        |_| -> io::Result<()> { panic!("closed worker executed a job") },
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let hub = limiter.hub(1);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while hub.0.lock().unwrap().waiting[1].is_empty() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        drop(runtime);
+        for completion in pending {
+            assert!(completion.wait().is_err());
+        }
+        assert!(hub.0.lock().unwrap().waiting[1].is_empty());
+    }
+
+    #[test]
+    fn worker_reuses_one_permit_for_four_mib() {
+        let dir = tempfile::tempdir().unwrap();
+        let limiter = Arc::new(HubWriteLimiter::default());
+        let runtime = SlabIoRuntime::with_options(
+            vec![SlabMember {
+                hub_id: Some(1),
+                location: MemberRoot {
+                    member_id: 7,
+                    label: "burst".into(),
+                    root: dir.path().into(),
+                },
+            }],
+            NonZeroUsize::new(2).unwrap(),
+            Arc::clone(&limiter),
+        )
+        .unwrap();
+        let held = limiter.acquire(Some(1));
+        let hub = limiter.hub(1);
+        let jobs: Vec<_> = (0..17)
+            .map(|_| {
+                let hub = Arc::clone(&hub);
+                runtime
+                    .enqueue(
+                        7,
+                        IoPriority::FastWrite,
+                        MemberOp::Write,
+                        STRIPE_SIZE,
+                        move |_| {
+                            assert_eq!(active_hub_permits(), 1);
+                            Ok(hub.0.lock().unwrap().next_ticket)
+                        },
+                    )
+                    .unwrap()
+            })
+            .collect();
+        drop(held);
+        let permits: Vec<_> = jobs.into_iter().map(|job| job.wait().unwrap()).collect();
+        assert!(permits[..16].iter().all(|ticket| *ticket == permits[0]));
+        assert_eq!(permits[16], permits[0] + 1);
+        assert!(runtime
+            .flight_snapshot()
+            .events
+            .iter()
+            .all(|event| event.throttle_ms == 0));
     }
 
     #[cfg(windows)]
@@ -1456,6 +2502,7 @@ mod tests {
             dir: dir.path().into(),
             volume: PathBuf::new(),
             handles: LruCache::new(NonZeroUsize::new(2).unwrap()),
+            evicted_dirty: false,
         };
         let slab = 1;
         let row = 3;

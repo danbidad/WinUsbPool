@@ -1,7 +1,11 @@
 //! Metadata snapshot backup, validation, and restoration.
 
+use crate::v6::slab_io::{member_op_gated, write_atomic_gated, HubOpKind};
+
 use super::{
-    lifecycle::{block_setting, io_runtime, raid_number, UsbEvidence, EVIDENCE_KEY, REPLACEMENT_KEY},
+    lifecycle::{
+        block_setting, io_runtime, raid_number, UsbEvidence, EVIDENCE_KEY, REPLACEMENT_KEY,
+    },
     read::row_lost_ranges,
     space::{decode_slab, StoredLayout},
     *,
@@ -14,6 +18,8 @@ pub(crate) fn restore_snapshot(
     blocks: &BTreeMap<u32, SuperblockV6>,
     missing_members: &[u32],
     options: &crate::RebuildOptions,
+    limiter: Arc<HubWriteLimiter>,
+    flight: Arc<IoFlightRecorder>,
 ) -> Result<crate::RebuildReport> {
     let sidecars = [
         "meta_core.db-wal",
@@ -58,10 +64,20 @@ pub(crate) fn restore_snapshot(
         let mut warnings = Vec::new();
         let mut last = None;
         for block in candidates {
-            let root = &nearby[&block.member_id].location;
+            let member = &nearby[&block.member_id];
+            let root = &member.location;
             let snapshot = root.root.join(META_SNAPSHOT_FILE);
             let result = (|| {
-                let db = MetaDb::restore_from_zst(&snapshot, &staged, block.meta_snapshot_sha256)?;
+                let db = member_op_gated(
+                    &limiter,
+                    &flight,
+                    member,
+                    HubOpKind::Read,
+                    0,
+                    "snapshot",
+                    &AtomicBool::new(false),
+                    || MetaDb::restore_from_zst(&snapshot, &staged, block.meta_snapshot_sha256),
+                )?;
                 validate_snapshot(db.connection(), block, usb_gen, blocks)?;
                 Ok(db)
             })();
@@ -78,7 +94,15 @@ pub(crate) fn restore_snapshot(
             let unavailable = restore_degraded_evidence(&mut db, blocks, missing_members)?;
             let mut report =
                 snapshot_recovery_report(db.connection(), block.raid_mode, &unavailable)?;
-            verify_snapshot_mirrors(db.connection(), nearby, blocks, &unavailable, &mut report)?;
+            verify_snapshot_mirrors(
+                db.connection(),
+                nearby,
+                blocks,
+                &unavailable,
+                &mut report,
+                Arc::clone(&limiter),
+                Arc::clone(&flight),
+            )?;
             drop(db);
             report.estimated_meta_bytes = fs::metadata(&staged)?.len();
             report.dry_run = options.dry_run;
@@ -207,6 +231,8 @@ fn verify_snapshot_mirrors(
     blocks: &BTreeMap<u32, SuperblockV6>,
     unavailable: &[u32],
     report: &mut crate::RebuildReport,
+    limiter: Arc<HubWriteLimiter>,
+    flight: Arc<IoFlightRecorder>,
 ) -> Result<()> {
     if !blocks
         .values()
@@ -219,7 +245,7 @@ fn verify_snapshot_mirrors(
         .filter(|(id, _)| blocks.contains_key(id))
         .map(|(&id, member)| (id, member.clone()))
         .collect();
-    let io = io_runtime(&roots, Arc::default(), Arc::default())?;
+    let io = io_runtime(&roots, limiter, flight)?;
     let mut stmt = db.prepare(
         "SELECT slab_id,kind,k,members_blob,state,stripe_idx
          FROM slabs JOIN stripe_alloc USING (slab_id) WHERE kind=1 AND live_clusters>0",
@@ -676,12 +702,15 @@ impl State {
         let settings: serde_json::Value = serde_json::from_str(&raw)?;
         for root in roots {
             // Publish the matching superblock before replacing another member's snapshot.
-            let result = crate::common::durable_fs::write_atomic(
+            let result = write_atomic_gated(
+                &self.limiter,
+                &self.flight,
+                &self.roots[&root.member_id],
                 &root.root.join(META_SNAPSHOT_FILE),
                 &compressed,
-                true,
-            )
-            .map_err(|error| root.error(MemberOp::Write, error));
+                "snapshot",
+                &AtomicBool::new(false),
+            );
             self.observe(result)?;
             let mut block = self.blocks[&root.member_id].clone();
             let mut config: serde_json::Value = serde_json::from_str(&block.config_json)?;
@@ -689,7 +718,12 @@ impl State {
             block.config_json = config.to_string();
             block.meta_snapshot_gen = snapshot_gen;
             block.meta_snapshot_sha256 = sha;
-            let result = block.write_atomic(&root);
+            let result = block.write_gated(
+                &self.roots[&root.member_id],
+                &self.limiter,
+                &self.flight,
+                &AtomicBool::new(false),
+            );
             self.observe(result)?;
             self.blocks.insert(root.member_id, block);
         }

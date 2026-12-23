@@ -745,6 +745,20 @@ pub fn set_write_intent_with_epoch(
     Ok(())
 }
 
+pub fn clear_write_intent_if_epoch(
+    tx: &Transaction<'_>,
+    slab_id: u32,
+    stripe_idx: u8,
+    member_id: u32,
+    expected_epoch: u64,
+) -> Result<bool> {
+    Ok(tx.execute(
+        "DELETE FROM write_intent_bitmap
+         WHERE slab_id=?1 AND stripe_idx=?2 AND member_id=?3 AND expected_epoch=?4",
+        params![slab_id, stripe_idx, member_id, expected_epoch],
+    )? == 1)
+}
+
 pub fn clear_write_intents_for_member(
     tx: &Transaction<'_>,
     member_id: u32,

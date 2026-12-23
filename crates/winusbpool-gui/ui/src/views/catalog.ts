@@ -1,6 +1,33 @@
-import { badge, button, empty, header, html, size } from '../components';
+import { badge, button, empty, header, html, panel, size } from '../components';
 import { t } from '../i18n';
-import type { BenchmarkStage, PoolSnapshot, RegisteredPool, Volume, VolumeBenchmarkResult, VolumeBenchmarkRun } from '../types';
+import type { BenchmarkStage, CompanionHubs, PoolSnapshot, RegisteredPool, Volume, VolumeBenchmarkResult, VolumeBenchmarkRun } from '../types';
+
+let companionHubs: CompanionHubs | undefined;
+let companionHubsError: string | undefined;
+
+export function setCompanionHubInspection(result?: CompanionHubs, error?: string): void {
+  companionHubs = result;
+  companionHubsError = error;
+}
+
+function companionHubPanel(): string {
+  const evidence = companionHubs?.evidence ?? [];
+  const suggestions = companionHubs?.suggestions ?? [];
+  if (!evidence.length && !suggestions.length && !companionHubsError) return '';
+  return panel(t('Companion Hub 연결', 'Companion hub connections'), `
+    ${companionHubsError ? `<p class="notice warning" role="status">${html(companionHubsError)}</p>` : ''}
+    ${evidence.length ? `<h3>${t('포트 정보로 확인된 병합 근거', 'Merges confirmed by port information')}</h3>
+      <ul class="hub-inspection-list">${evidence.map(row => `<li>
+        <span class="mono">${html(row.hub_id)} [${row.port}] ↔ ${html(row.companion_hub_id)} [${row.companion_port}]</span>
+        <div class="small muted">IOCTL_USB_GET_PORT_CONNECTOR_PROPERTIES · ${html(row.companion_symlink)}</div>
+      </li>`).join('')}</ul>` : ''}
+    ${suggestions.length ? `<h3>${t('같은 컨테이너 ID를 공유하는 후보', 'Candidates sharing a container ID')}</h3>
+      <p class="small muted">${t('아래 후보는 실제 연결을 확인할 때 참고하세요.', 'Use these suggestions to check the physical connections.')}</p>
+      <ul class="hub-inspection-list">${suggestions.map(row => `<li>
+        <span class="mono">${html(row.hub_id)} ↔ ${html(row.candidate_hub_id)}</span>
+        <div class="small muted">Container ID · ${html(row.container_id)}</div>
+      </li>`).join('')}</ul>` : ''}`);
+}
 
 export function isEmptyReader(volume: Volume): boolean {
   return !volume.has_media && volume.disk_total_bytes === 0;
@@ -523,5 +550,5 @@ export function volumesView(volumes: Volume[], showEmpty: boolean, preview: bool
     ${volumes.length ? `<div class="table-wrap"><table class="volume-table" role="table"><thead role="rowgroup"><tr role="row">${columns.map(c => `<th scope="col" role="columnheader">${c}</th>`).join('')}</tr></thead>
       <tbody role="rowgroup">${hubRows}${directRows}</tbody></table></div>`
       : `<div class="panel-body">${empty(t('표시할 USB 볼륨이 없어요.', 'No USB volumes to display.'))}</div>`}
-    </section>` + benchmarkComparison(benchmarks, volumes);
+    </section>` + (preview ? '' : companionHubPanel()) + benchmarkComparison(benchmarks, volumes);
 }

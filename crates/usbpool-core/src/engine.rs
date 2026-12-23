@@ -6,10 +6,12 @@ use crate::common::{
     flight::member_io_with_context,
     model::usage_file_len,
 };
+use crate::config::InitialHubTopology;
 use crate::device_id::{
     evaluate_fault_domains, inspect_member_devices_with_overrides, resolve_member_identity,
     MemberDeviceReport,
 };
+use crate::v6::slab_io::HubWriteLimiter;
 use crate::v6::{
     meta_db::META_DB_FILE, pool::open_lock, slab_io::SlabMember, stage::STAGE_FILE,
     superblock::MemberRoot, V6OpenOptions, V6Pool, V6PoolConfig, SLAB_STRIPES,
@@ -39,17 +41,31 @@ type MemberBlocks = BTreeMap<u32, (SlabMember, SuperblockV6)>;
 struct Hubs {
     groups: BTreeMap<u32, String>,
     limits: BTreeMap<String, usize>,
+    ids: BTreeMap<String, u32>,
 }
 
 impl Hubs {
-    fn ids(&self) -> BTreeMap<&String, u32> {
+    fn normalize(&mut self) {
         self.groups
-            .values()
-            .chain(self.limits.keys())
-            .collect::<BTreeSet<_>>()
+            .values_mut()
+            .for_each(|name| name.make_ascii_uppercase());
+        self.limits = std::mem::take(&mut self.limits)
             .into_iter()
-            .zip(1u32..)
-            .collect()
+            .map(|(name, limit)| (name.to_ascii_uppercase(), limit))
+            .collect();
+        self.register_ids();
+    }
+
+    fn member_groups(&self) -> BTreeMap<u32, u32> {
+        self.groups.iter().map(|(&member, name)| (member, self.ids[name])).collect()
+    }
+
+    fn register_ids(&mut self) {
+        let names: BTreeSet<_> = self.groups.values().chain(self.limits.keys()).collect();
+        for name in names {
+            let id = self.ids.len() as u32 + 1;
+            self.ids.entry(name.clone()).or_insert(id);
+        }
     }
 }
 
@@ -61,6 +77,7 @@ pub struct PoolEngine {
     file_read_bytes: AtomicU64,
     file_written_bytes: AtomicU64,
     hubs: Mutex<Hubs>,
+    member_recovery: Mutex<()>,
     device_identity_overrides: BTreeMap<PathBuf, MemberDeviceIdentity>,
 }
 
@@ -269,7 +286,11 @@ impl PoolEngine {
         Self::open_members(read_members(roots)?, options.into(), true)
     }
 
-    fn open_members(members: MemberBlocks, access: PoolOpenAccess, degraded: bool) -> Result<Self> {
+    fn open_members(
+        mut members: MemberBlocks,
+        access: PoolOpenAccess,
+        degraded: bool,
+    ) -> Result<Self> {
         let latest = &members.values().max_by_key(|(_, b)| b.pool_gen).unwrap().1;
         let missing = missing_members(&members);
         let allowed = usize::from(degraded && latest.raid_mode == RaidMode::Raid5);
@@ -295,7 +316,43 @@ impl PoolEngine {
             .unwrap_or_else(|| default_meta_dir(&latest.pool_id_string()));
         let meta = absolute_directory_path(&meta)?;
         let mut metadata = metadata(member, meta.clone(), &opts)?;
-        let pool = Arc::new(V6Pool::open_with_device_identities(
+        let (hubs, limiter) = if let Some(topology) = &opts.initial_hub_topology {
+            let mut hubs = Hubs {
+                groups: topology
+                    .member_hub_groups
+                    .iter()
+                    .map(|(&id, name)| (id, name.to_ascii_uppercase()))
+                    .collect(),
+                limits: topology
+                    .hub_limits
+                    .iter()
+                    .map(|(name, &limit)| (name.to_ascii_uppercase(), limit))
+                    .collect(),
+                ..Hubs::default()
+            };
+            hubs.register_ids();
+            let ids = &hubs.ids;
+            for (&id, (member, _)) in &mut members {
+                member.hub_id = hubs.groups.get(&id).map(|name| ids[name]);
+            }
+            let limiter = HubWriteLimiter::with_policy(
+                hubs.limits
+                    .iter()
+                    .map(|(name, &limit)| (ids[name], limit))
+                    .collect(),
+                topology
+                    .hub_switch_cooldown_ms
+                    .iter()
+                    .filter_map(|(name, &ms)| Some((*ids.get(&name.to_ascii_uppercase())?, ms)))
+                    .collect(),
+                topology.protection_enabled,
+                topology.flush_on_switch,
+            );
+            (hubs, Arc::new(limiter))
+        } else {
+            (Hubs::default(), Arc::default())
+        };
+        let pool = Arc::new(V6Pool::open_with_hub_limiter(
             members.into_values().map(|(member, _)| member).collect(),
             &meta,
             V6OpenOptions {
@@ -303,6 +360,7 @@ impl PoolEngine {
                 auto_backup_snapshot: opts.auto_backup_snapshot,
             },
             opts.device_identity_overrides.clone(),
+            limiter,
         )?);
         pool.override_cache(
             opts.cache_mode_override,
@@ -320,7 +378,8 @@ impl PoolEngine {
             stats_cache: Mutex::default(),
             file_read_bytes: AtomicU64::default(),
             file_written_bytes: AtomicU64::default(),
-            hubs: Mutex::default(),
+            hubs: Mutex::new(hubs),
+            member_recovery: Mutex::default(),
             device_identity_overrides: opts.device_identity_overrides,
         })
     }
@@ -454,6 +513,72 @@ impl PoolEngine {
     pub fn is_faulted(&self) -> bool {
         self.pool.is_faulted()
     }
+    pub fn is_faulted_nonblocking(&self) -> bool {
+        self.pool.with_summary(|s| s.is_faulted)
+    }
+
+    pub fn degraded_resync_needed_nonblocking(&self) -> bool {
+        self.pool.with_summary(|s| s.degraded_resync_needed)
+    }
+
+    pub fn is_read_only_nonblocking(&self) -> bool {
+        self.pool.with_summary(|s| s.read_only)
+    }
+
+    pub fn member_statuses_nonblocking(&self) -> Vec<crate::MemberStatus> {
+        self.pool.with_summary(|s| s.member_statuses.clone())
+    }
+
+    pub fn missing_members_nonblocking(&self) -> Vec<u32> {
+        self.pool.with_summary(|s| s.missing_members.clone())
+    }
+
+    pub fn last_fault_nonblocking(&self) -> Option<PoolFaultInfo> {
+        self.pool.with_summary(|s| s.last_fault.clone())
+    }
+
+    pub fn last_member_error_nonblocking(&self) -> Option<PoolFaultInfo> {
+        self.pool.with_summary(|s| s.last_member_error.clone())
+    }
+
+    pub fn refresh_stats_summary_nonblocking(&self) {
+        self.pool.refresh_stats_summary_nonblocking();
+    }
+
+    pub fn stats_nonblocking(&self) -> PoolStatsSnapshot {
+        self.pool
+            .stats_nonblocking()
+            .unwrap_or_else(incomplete_stats)
+    }
+
+    pub fn live_metadata_nonblocking(&self) -> Option<PoolMetadata> {
+        self.pool.with_summary(|s| {
+            let mut metadata = self.metadata.clone();
+            metadata.pool_gen = s.pool_gen?;
+            metadata.reserve_percent = s.reserve_percent;
+            metadata.member_gen = s
+                .member_statuses
+                .iter()
+                .find(|member| member.member_id == metadata.member_id)
+                .and_then(|member| member.member_gen)
+                .unwrap_or_default();
+            Some(metadata)
+        })
+    }
+
+    pub fn take_diagnostic_snapshot_if_due(
+        &self,
+        min_interval: Duration,
+        max_dumps: usize,
+    ) -> Option<IoFlightSnapshot> {
+        self.pool
+            .take_diagnostic_snapshot_if_due(min_interval, max_dumps)
+    }
+
+    pub fn zombie_worker_count(meta_dir: &Path) -> usize {
+        crate::v6::pool::zombie_worker_count(meta_dir)
+    }
+
     pub fn io_flight_snapshot(&self) -> IoFlightSnapshot {
         self.pool.io_flight_snapshot()
     }
@@ -526,6 +651,7 @@ impl PoolEngine {
                 return stats.clone();
             }
         }
+        self.refresh_stats_summary_nonblocking();
         match self.pool.stats_nonblocking() {
             Ok(stats) => {
                 *cache = Some((Instant::now(), stats.clone()));
@@ -588,16 +714,33 @@ impl PoolEngine {
         self.update_hubs(|hubs| hubs.limits = limits)
     }
 
+    pub fn set_hub_policy(&self, policy: InitialHubTopology) -> Result<()> {
+        let mut hubs = self.hubs.lock().unwrap();
+        let mut next = hubs.clone();
+        next.groups = policy.member_hub_groups;
+        next.limits = if policy.protection_enabled { policy.hub_limits } else { BTreeMap::new() };
+        next.normalize();
+        let limiter = HubWriteLimiter::with_policy(
+            next.limits.iter().map(|(name, &limit)| (next.ids[name], limit)).collect(),
+            policy.hub_switch_cooldown_ms.into_iter()
+                .filter_map(|(name, ms)| Some((*next.ids.get(&name.to_ascii_uppercase())?, ms)))
+                .collect(),
+            policy.protection_enabled,
+            policy.flush_on_switch,
+        );
+        self.pool.set_hub_policy(next.member_groups(), Arc::new(limiter))?;
+        *hubs = next;
+        Ok(())
+    }
+
     fn update_hubs(&self, set: impl FnOnce(&mut Hubs)) -> Result<()> {
         let mut hubs = self.hubs.lock().unwrap();
         let mut next = hubs.clone();
         set(&mut next);
-        let ids = next.ids();
+        next.normalize();
+        let ids = &next.ids;
         self.pool.set_hub_write_limits(
-            next.groups
-                .iter()
-                .map(|(&member, name)| (member, ids[name]))
-                .collect(),
+            next.member_groups(),
             next.limits
                 .iter()
                 .map(|(name, &limit)| (ids[name], limit))
@@ -612,6 +755,32 @@ impl PoolEngine {
     }
 
     pub fn resync_members_report(&self, roots: &[PathBuf]) -> Result<crate::ResyncReport> {
+        self.with_returning_members(roots, |members| self.pool.resync_members_report(members))
+    }
+
+    pub fn resync_members_incremental(
+        &self,
+        roots: &[PathBuf],
+        batch_rows: usize,
+        cancel: &AtomicBool,
+    ) -> Result<crate::ResyncReport> {
+        if cancel.load(Ordering::Acquire) {
+            return self
+                .pool
+                .resync_member_incremental(Vec::new(), batch_rows, cancel);
+        }
+        self.with_returning_members(roots, |members| {
+            self.pool
+                .resync_member_incremental(members, batch_rows, cancel)
+        })
+    }
+
+    fn with_returning_members(
+        &self,
+        roots: &[PathBuf],
+        resync: impl FnOnce(Vec<SlabMember>) -> Result<crate::ResyncReport>,
+    ) -> Result<crate::ResyncReport> {
+        let _recovery = self.member_recovery.lock().unwrap();
         let members = read_members(roots)?;
         if members
             .values()
@@ -621,20 +790,20 @@ impl PoolEngine {
                 "resync requires members of the open pool".into(),
             ));
         }
-        let hubs = self.hubs.lock().unwrap();
-        let ids = hubs.ids();
-        let result = self.pool.resync_members_report(
+        let slab_members = {
+            let hubs = self.hubs.lock().unwrap();
             members
                 .into_values()
                 .map(|(mut member, _)| {
                     member.hub_id = hubs
                         .groups
                         .get(&member.location.member_id)
-                        .map(|name| ids[name]);
+                        .map(|name| hubs.ids[name]);
                     member
                 })
-                .collect(),
-        );
+                .collect()
+        };
+        let result = resync(slab_members);
         self.invalidate_snapshots();
         result
     }
@@ -657,7 +826,7 @@ impl PoolEngine {
         }
         let path = prospective_member_path(member_id, new_root)?;
         // Serialize the check and publication against resync and other replacements.
-        let hubs = self.hubs.lock().unwrap();
+        let _recovery = self.member_recovery.lock().unwrap();
         let roots = self
             .member_roots_with_ids()
             .into_iter()
@@ -682,7 +851,10 @@ impl PoolEngine {
         fs::create_dir_all(&path)
             .map_err(|e| member_io_with_context(member_id, MemberOp::Directory, e))?;
         let mut member = slab_member(member_id, path);
-        member.hub_id = hubs.groups.get(&member_id).map(|name| hubs.ids()[name]);
+        member.hub_id = {
+            let hubs = self.hubs.lock().unwrap();
+            hubs.groups.get(&member_id).map(|name| hubs.ids[name])
+        };
         let result = self.pool.rebuild_replaced_member_report(member);
         self.invalidate_snapshots();
         result
@@ -833,12 +1005,98 @@ pub fn rebuild_meta_with_options(
         .into_iter()
         .map(|(id, (member, block))| ((id, member), (id, block)))
         .unzip();
-    crate::v6::pool::restore_snapshot(&meta_dir, &roots, &blocks, &missing_members, &options)
+    crate::v6::pool::restore_snapshot(
+        &meta_dir,
+        &roots,
+        &blocks,
+        &missing_members,
+        &options,
+        Arc::default(),
+        Arc::default(),
+    )
 }
 
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn returning_members_use_latest_policy_after_hubs_unlock() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots = [temp.path().join("member")];
+        PoolEngine::init(
+            &roots,
+            PoolInitOptions {
+                meta_dir: Some(temp.path().join("meta")),
+                ..Default::default()
+            },
+        ).unwrap();
+        let engine = PoolEngine::open(&roots).unwrap();
+        let policy = |name: &str| InitialHubTopology {
+            member_hub_groups: BTreeMap::from([(0, name.into())]),
+            hub_limits: BTreeMap::from([(name.into(), 1)]),
+            protection_enabled: true,
+            ..Default::default()
+        };
+        engine.set_hub_policy(policy("OLD")).unwrap();
+        let old_hub = engine.pool.member_hub_for_test(0);
+        engine.with_returning_members(&roots, |members| {
+            assert!(engine.hubs.try_lock().is_ok());
+            assert!(old_hub.is_some());
+            assert_eq!(members[0].hub_id, old_hub);
+            engine.set_hub_policy(policy("NEW"))?;
+            let latest_hub = engine.pool.member_hub_for_test(0);
+            assert!(latest_hub.is_some());
+            assert_ne!(latest_hub, old_hub);
+            let report = engine.pool.resync_members_report(members)?;
+            assert_eq!(engine.pool.member_hub_for_test(0), latest_hub);
+            Ok(report)
+        }).unwrap();
+        engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn cached_queries_return_while_state_or_scheduler_is_locked() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots = [temp.path().join("member")];
+        PoolEngine::init(
+            &roots,
+            PoolInitOptions {
+                meta_dir: Some(temp.path().join("meta")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pool = std::sync::Arc::new(PoolEngine::open(&roots).unwrap());
+        for lock_state in [true, false] {
+            let reader = std::sync::Arc::clone(&pool);
+            let (send, receive) = std::sync::mpsc::channel();
+            let query = || {
+                let worker = std::thread::spawn(move || {
+                    reader.refresh_stats_summary_nonblocking();
+                    assert!(!reader.is_faulted_nonblocking());
+                    assert!(!reader.degraded_resync_needed_nonblocking());
+                    assert!(!reader.is_read_only_nonblocking());
+                    assert_eq!(reader.member_statuses_nonblocking().len(), 1);
+                    assert!(reader.missing_members_nonblocking().is_empty());
+                    assert!(reader.last_fault_nonblocking().is_none());
+                    assert!(reader.last_member_error_nonblocking().is_none());
+                    assert!(!reader.stats_nonblocking().stats_incomplete);
+                    assert!(reader.live_metadata_nonblocking().is_some());
+                    send.send(()).unwrap();
+                });
+                (worker, receive.recv_timeout(Duration::from_secs(2)))
+            };
+            let worker = if lock_state {
+                pool.pool.with_state_lock_for_test(query)
+            } else {
+                pool.pool.with_scheduler_lock_for_test(query)
+            };
+            worker.0.join().unwrap();
+            worker.1.unwrap();
+        }
+        pool.shutdown().unwrap();
+    }
 
     #[test]
     fn pool_id_override_initializes_empty_v6_pool() {
@@ -906,6 +1164,41 @@ mod tests {
             .unwrap();
         assert!(report.snapshot_backed_up);
         assert_eq!(report.pending_stage_bytes, 0);
+    }
+
+    #[test]
+    fn open_traces_superblock_io_on_the_initial_hub() {
+        let temp = tempfile::tempdir().unwrap();
+        let roots = [temp.path().join("member")];
+        PoolEngine::init(
+            &roots,
+            PoolInitOptions {
+                meta_dir: Some(temp.path().join("meta")),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pool = PoolEngine::open_with_options(
+            &roots,
+            PoolOpenOptions {
+                initial_hub_topology: Some(crate::config::InitialHubTopology {
+                    member_hub_groups: BTreeMap::from([(0, "hub-test".into())]),
+                    hub_limits: BTreeMap::from([("HUB-TEST".into(), 1)]),
+                    protection_enabled: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let events = pool.io_flight_snapshot().events;
+        let superblocks: Vec<_> = events
+            .iter()
+            .filter(|event| event.op == "superblock")
+            .collect();
+        assert!(superblocks.len() >= 6);
+        assert!(superblocks.iter().all(|event| event.hub_id.is_some()));
+        pool.shutdown().unwrap();
     }
 
     #[test]

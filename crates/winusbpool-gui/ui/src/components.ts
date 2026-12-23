@@ -77,7 +77,11 @@ export function protectionIssues(protection: Protection | undefined) {
 export function poolStatus({ detail, sample, drain }: PoolSnapshot): PoolStatus {
   if (drain || detail?.status === 'draining') return 'draining';
   if (detail?.status === 'mounting') return 'mounting';
+  if (sample?.tainted ?? detail?.tainted) return 'tainted';
+  if (sample?.host_lost ?? detail?.host_lost) return 'host_lost';
   if (detail?.error || (sample?.faulted ?? detail?.faulted)) return 'faulted';
+  if (sample?.recovering ?? detail?.recovering) return 'recovering';
+  if (sample?.degraded_resync_needed ?? detail?.degraded_resync_needed) return 'degraded_resync_needed';
   return detail?.status ?? 'checking';
 }
 
@@ -88,6 +92,10 @@ export function poolBadge(status: PoolStatus): string {
     case 'offline': return badge(t('오프라인', 'Offline'));
     case 'draining': return badge(t('안전 언마운트 중', 'Safely unmounting'), 'amber');
     case 'faulted': return badge(t('장치 누락 또는 오류', 'Missing device or error'), 'coral');
+    case 'host_lost': return badge(t('마운트 연결 상실', 'Mount connection lost'), 'coral');
+    case 'tainted': return badge(t('USB I/O 정리 대기', 'USB I/O cleanup pending'), 'coral');
+    case 'recovering': return badge(t('자동 복구 중', 'Recovering'), 'amber');
+    case 'degraded_resync_needed': return badge(t('재동기화 필요', 'Resync needed'), 'amber');
     case 'checking': return badge(t('확인 중', 'Checking'));
   }
 }

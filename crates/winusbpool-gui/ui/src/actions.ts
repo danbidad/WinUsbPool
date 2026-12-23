@@ -1,27 +1,22 @@
 import { desktop, call } from './api';
-import { state, telemetry, histories, drains, diagnosticsDialog, browserVolumes, benchmarkResults } from './state';
+import { state, telemetry, histories, drains, diagnosticsDialog, browserVolumes, benchmarkResults, storageActionsInFlight, storageActionKey } from './state';
 import { t, setLocale } from './i18n';
 import { badge, errorText, element, toast, protectionIssues, poolStatus } from './components';
-import type { Config, PoolDetail, Volume, VolumeBenchmarkResult, VolumeBenchmarkProgress, VolumeBenchmarkRun, Protection, ChkdskBatchSummary, Settings } from './types';
+import type { CompanionHubs, Config, PoolDetail, Volume, VolumeBenchmarkResult, VolumeBenchmarkProgress, VolumeBenchmarkRun, Protection, ChkdskBatchSummary, Settings } from './types';
 import { applyTheme, render, renderDiagnostics, syncProtectionBanner, selectRegisteredPool, snapshot } from './render';
-import { benchmarkable, hubWriteLimit, volumeName } from './views/catalog';
+import { benchmarkable, hubWriteLimit, setCompanionHubInspection, volumeName } from './views/catalog';
+import { mountRequests, recoveryJobs, recoveryBlocked } from './views/dashboard';
 import { runPreviewBenchmark } from './preview';
 import { showResultDialog, updatesDialog, info, activityMarkup, poolSettingsDialog, scanDialog, switchDialog, formatDialog, confirm, mergeDiskDialog, replaceMemberDialog, maintenanceDialog, rebuildMetadataDialog, formatPoolDialog, unregisterDialog } from './dialogs';
 
-async function refreshDetails(): Promise<void> {
+export async function refreshDetails(timeoutMs = 12_000): Promise<void> {
   if (!desktop) return;
   const seq = ++state.detailRequest;
+  const deadline = performance.now() + timeoutMs;
   const previousHubPower = state.config.hub_external_power;
   const previousHubWriteLimits = state.config.hub_write_limits;
   const previousHubOverrides = state.config.volume_hub_overrides;
-  const next = await call<Config>('get_config');
-  const results = await Promise.all(next.pools.map(async p => {
-    try {
-      return await call<PoolDetail>('get_pool_detail', { poolId: p.pool_id });
-    } catch (error) {
-      return { ...state.details.get(p.pool_id), pool: p, error: errorText(error), space: null } satisfies PoolDetail;
-    }
-  }));
+  const next = await call<Config>('get_config', undefined, timeoutMs);
   if (seq !== state.detailRequest) return;
   state.config = {
     ...next,
@@ -33,18 +28,64 @@ async function refreshDetails(): Promise<void> {
   state.configReady = true;
   setLocale(next.language, state.systemLanguage);
   applyTheme();
-  state.details = new Map(results.map(result => [result.pool.pool_id, result]));
   if (!next.pools.some(p => p.pool_id === state.selected)) state.selected = next.pools[0]?.pool_id ?? '';
+  for (const id of state.details.keys()) {
+    if (!next.pools.some(pool => pool.pool_id === id)) {
+      state.details.delete(id);
+      recoveryBlocked.delete(id);
+      recoveryJobs.delete(id);
+    }
+  }
   for (const id of new Set([...telemetry.keys(), ...histories.keys()])) {
-    const current = state.details.get(id);
-    if (current?.status !== 'mounted' && !drains.has(id)) telemetry.delete(id);
-    if (!current || current.status === 'offline') {
+    if (!next.pools.some(pool => pool.pool_id === id)) {
+      telemetry.delete(id);
       histories.delete(id);
       state.pausedHistories?.delete(id);
     }
   }
   render();
   if (diagnosticsDialog.open) renderDiagnostics();
+  await Promise.all(next.pools.map(async ({ pool_id: id }) => {
+    const previousSample = telemetry.get(id);
+    try {
+      const detail = await call<PoolDetail>('get_pool_detail', { poolId: id },
+        timeoutMs === 12_000 ? timeoutMs : Math.max(1, deadline - performance.now()));
+      if (seq !== state.detailRequest) return;
+      state.details.set(id, detail);
+      if (detail.status !== 'mounted') telemetry.delete(id);
+      else if (previousSample && telemetry.get(id) === previousSample) {
+        telemetry.set(id, {
+          ...previousSample,
+          faulted: detail.faulted ?? previousSample.faulted,
+          host_lost: detail.host_lost,
+          tainted: detail.tainted,
+          tainted_reason: detail.tainted_reason,
+          recovering: detail.recovering,
+          degraded_resync_needed: detail.degraded_resync_needed,
+        });
+      }
+      if (detail.status === 'offline') {
+        histories.delete(id);
+        state.pausedHistories?.delete(id);
+      }
+      render();
+      if (diagnosticsDialog.open) renderDiagnostics();
+    } catch (error) {
+      if (seq === state.detailRequest) report(error);
+    }
+  }));
+}
+
+async function refreshCompanionHubs(seq: number): Promise<void> {
+  try {
+    const hubs = await call<CompanionHubs>('inspect_companion_hubs');
+    if (seq !== state.volumeRequest) return;
+    setCompanionHubInspection(hubs);
+  } catch (error) {
+    if (seq !== state.volumeRequest) return;
+    setCompanionHubInspection(undefined, errorText(error));
+  }
+  if (state.view === 'volumes') render();
 }
 
 async function refreshVolumes(): Promise<void> {
@@ -54,13 +95,14 @@ async function refreshVolumes(): Promise<void> {
     return;
   }
   const seq = ++state.volumeRequest;
+  void refreshCompanionHubs(seq);
   const [next, available] = await Promise.all([
     call<Volume[]>('list_volumes', { includeEmptyReaders: state.showEmpty }), call<string[]>('get_available_drive_letters'),
   ]);
   if (seq !== state.volumeRequest) return;
   state.volumes = next;
   state.letters = [...available].reverse();
-  if (state.view !== 'settings') render();
+  render();
   if (diagnosticsDialog.open) renderDiagnostics();
   try {
     const saved = await call<VolumeBenchmarkResult[]>('list_volume_benchmarks');
@@ -233,22 +275,38 @@ export async function refresh(): Promise<void> {
   for (const result of results) if (result.status === 'rejected') report(result.reason);
 }
 
-export async function save(settings: Settings, preserveDraft: boolean): Promise<void> {
+export async function save(settings: Settings, preserveDraft: boolean, recovery?: {
+  hubPowerProtectionEnabled: boolean;
+  hubSwitchCooldownMs: Record<string, number>;
+  hubFlushOnSwitch: boolean;
+  autoRecoverOnReconnect: boolean;
+}): Promise<void> {
   if (state.savingSettings) return;
   state.savingSettings = true;
   state.detailRequest++;
+  if (recovery) render();
   try {
     state.config = desktop ? await call<Config>('save_config', { settings }) : { ...state.config, ...settings };
-    state.detailRequest++;
+    if (desktop && recovery) {
+      state.config = await call<Config>('set_recovery_and_hub_settings', recovery);
+    }
     setLocale(state.config.language, state.systemLanguage);
     applyTheme();
     if (!preserveDraft) state.settingsDirty = false;
-    render();
     if (diagnosticsDialog.open) renderDiagnostics();
     void refreshProtection().catch(report);
   } finally {
+    state.detailRequest++;
     state.savingSettings = false;
+    render();
   }
+}
+
+function startDrain(id: string, fastMode: boolean): void {
+  drains.set(id, {
+    pool_id: id, total_bytes: 0, remaining_bytes: 0, done: false, job_id: null, cancellable: false,
+    phase: fastMode ? t('로컬에 저장하는 중…', 'Saving locally…') : t('언마운트를 준비하는 중…', 'Preparing to unmount…'),
+  });
 }
 
 export async function action(name: string, key: string): Promise<void> {
@@ -302,31 +360,46 @@ export async function action(name: string, key: string): Promise<void> {
     case 'benchmark-volume': await runBenchmark(key); break;
     case 'benchmark-all': if (state.benchmarkRun) await stopBenchmark(); else await runBenchmark(); break;
     case 'refresh-protection': await refreshProtection(); break;
-    case 'mount':
-      try {
-        await call('mount_pool', { poolId: key });
-        toast(t('풀을 마운트했어요.', 'Pool mounted.'), 'emerald');
-      } finally {
-        await refreshDetails();
-      }
+    case 'mount': {
+      mountRequests.add(key);
+      render();
+      await call('mount_pool', { poolId: key });
+      const detail = state.details.get(key);
+      if (detail) state.details.set(key, { ...detail, status: 'mounted', faulted: false, error: undefined });
+      recoveryBlocked.delete(key);
+      toast(t('풀을 마운트했어요.', 'Pool mounted.'), 'emerald');
       break;
-    case 'unmount':
+    }
+    case 'unmount': {
+      const status = poolStatus(snapshot(key));
+      const fastMode = status === 'faulted' || status === 'host_lost';
+      startDrain(key, fastMode);
+      render();
       try {
-        await call('unmount_pool', { poolId: key, fastMode: false });
+        await call('unmount_pool', { poolId: key, fastMode });
         toast(t('풀을 언마운트했어요.', 'Pool unmounted.'), 'emerald');
-      } finally {
-        await refreshDetails();
+      } catch (error) {
+        drains.delete(key);
+        throw error;
       }
       break;
-    case 'unmount-all':
+    }
+    case 'unmount-all': {
       if (!desktop) break;
+      const targets = state.config.pools.map(p => p.pool_id)
+        .filter(id => state.details.get(id)?.status === 'mounted' && !drains.has(id));
+      for (const id of targets) startDrain(id, false);
+      render();
       try {
         await call('unmount_all_pools', { fastMode: false });
-        toast(t('모든 풀을 안전하게 언마운트했어요.', 'All pools safely unmounted.'), 'emerald');
-      } finally {
-        await refreshDetails().catch(report);
+        showResultDialog(t('전체 언마운트 완료', 'Unmount all completed'),
+          t('모든 풀을 언마운트했어요.', 'All pools were unmounted.'));
+      } catch (error) {
+        for (const id of targets) drains.delete(id);
+        showResultDialog(t('일괄 언마운트 실패', 'Unable to unmount all pools'), errorText(error), { tone: 'error' });
       }
       break;
+    }
     case 'pool-settings': {
       const target = state.config.pools.find(p => p.pool_id === (key || state.selected));
       const detail = target ? state.details.get(target.pool_id) : undefined;
@@ -442,14 +515,15 @@ export async function action(name: string, key: string): Promise<void> {
 }
 
 export async function setVolumeHub(control: HTMLSelectElement): Promise<void> {
-  if (state.storageActionInFlight) {
+  const lock = storageActionKey('set-volume-hub', control.dataset.key ?? '');
+  if (storageActionsInFlight.has(lock)) {
     control.value = control.querySelector<HTMLOptionElement>('option[selected]')?.value ?? '';
     toast(t('진행 중인 저장소 작업이 끝난 뒤 다시 시도해 주세요.', 'Wait for the active storage operation to finish.'), 'amber');
     return;
   }
   const volumeGuids: string[] = JSON.parse(control.dataset.guids!);
   const hubId = control.value || null;
-  state.storageActionInFlight = true;
+  storageActionsInFlight.add(lock);
   try {
     if (desktop) {
       const next = await call<Config>('set_volume_hub_overrides', { volumeGuids, hubId });
@@ -464,20 +538,21 @@ export async function setVolumeHub(control: HTMLSelectElement): Promise<void> {
       state.config.volume_hub_overrides = overrides;
     }
   } finally {
-    state.storageActionInFlight = false;
+    storageActionsInFlight.delete(lock);
     render();
   }
 }
 
 export async function setHubWriteLimit(control: HTMLSelectElement): Promise<void> {
   const hubId = control.dataset.key!;
-  if (state.storageActionInFlight) {
+  const lock = storageActionKey('set-hub-write-limit', hubId);
+  if (storageActionsInFlight.has(lock)) {
     control.value = String(hubWriteLimit(state.config.hub_write_limits?.[hubId]));
     toast(t('진행 중인 저장소 작업이 끝난 뒤 다시 시도해 주세요.', 'Wait for the active storage operation to finish.'), 'amber');
     return;
   }
   const limit = Number(control.value);
-  state.storageActionInFlight = true;
+  storageActionsInFlight.add(lock);
   try {
     if (desktop) {
       const next = await call<Config>('set_hub_write_limit', { hubId, maxConcurrent: limit });
@@ -488,7 +563,7 @@ export async function setHubWriteLimit(control: HTMLSelectElement): Promise<void
     toast(t(`이 허브의 동시 쓰기를 최대 ${limit}개로 설정했어요.`,
       `Concurrent writes on this hub are limited to ${limit}.`), 'emerald');
   } finally {
-    state.storageActionInFlight = false;
+    storageActionsInFlight.delete(lock);
     render();
   }
 }

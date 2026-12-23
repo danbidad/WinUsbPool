@@ -1,9 +1,14 @@
 //! Best-effort USB disk ancestry and negotiated hub-port speed.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs::{self, OpenOptions},
+    io::Write,
     mem,
+    path::PathBuf,
     ptr::null_mut,
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -11,6 +16,11 @@ use usbpool_core::device_id::windows::{
     interface_instance, present_interfaces, usb_ancestry, GUID_DEVINTERFACE_USB_HUB,
 };
 use windows_sys::Win32::{
+    Devices::{
+        DeviceAndDriverInstallation::{CM_Get_DevNode_PropertyW, CM_Get_Parent},
+        Properties::{DEVPKEY_Device_ContainerId, DEVPROP_TYPE_GUID},
+        Usb::{IOCTL_USB_GET_PORT_CONNECTOR_PROPERTIES, USB_PORT_CONNECTOR_PROPERTIES},
+    },
     Foundation::GENERIC_WRITE,
     System::{
         Ioctl::{FILE_DEVICE_UNKNOWN, GUID_DEVINTERFACE_DISK},
@@ -53,6 +63,70 @@ pub struct UsbTopologyInfo {
     pub speed_warning: Option<String>,
 }
 
+pub fn normalize_hub_id(hub_id: &str) -> String {
+    hub_id.trim().to_ascii_uppercase()
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct CompanionHubEvidence {
+    pub hub_id: String,
+    pub companion_hub_id: String,
+    pub companion_symlink: String,
+    pub port: u32,
+    pub companion_port: u32,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct CompanionHubSuggestion {
+    pub hub_id: String,
+    pub candidate_hub_id: String,
+    pub container_id: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct CompanionHubDiagnostics {
+    /// Each verified hub ID maps to the lexicographically first ID in its group.
+    pub aliases: BTreeMap<String, String>,
+    pub evidence: Vec<CompanionHubEvidence>,
+    pub suggestions: Vec<CompanionHubSuggestion>,
+}
+
+/// Discover companion port mappings and suggestions for currently present hubs.
+pub fn inspect_companion_hubs() -> CompanionHubDiagnostics {
+    let Ok(_quiet) = crate::win::QuietVolumes::new() else {
+        return CompanionHubDiagnostics::default();
+    };
+    let hubs = present_hubs();
+    let locations = hubs
+        .keys()
+        .filter_map(|&node| {
+            let mut parent = 0;
+            if unsafe { CM_Get_Parent(&mut parent, node, 0) } != CR_SUCCESS
+                || !hubs.contains_key(&parent)
+            {
+                return None;
+            }
+            Some((node, (parent, usb_port_number(node)?)))
+        })
+        .collect::<HashMap<_, _>>();
+    let diagnostics = companion_hub_diagnostics(
+        &hubs,
+        &locations,
+        |parent, port| {
+            open_device(&hubs[&parent].interface, GENERIC_WRITE)
+                .map(|handle| {
+                    (0..=u16::MAX)
+                        .map_while(|index| query_companion_port(&handle, port, index))
+                        .collect()
+                })
+                .unwrap_or_default()
+        },
+        container_id,
+    );
+    log_companion_evidence(&diagnostics.evidence);
+    diagnostics
+}
+
 /// Identify the root hub built into a USB host controller.
 pub fn is_root_hub_instance_id(instance_id: &str) -> bool {
     const PREFIX: &str = "USB\\ROOT_HUB";
@@ -69,13 +143,15 @@ pub fn usb_speed_warning(speed: UsbLinkSpeed, supports_usb3: bool) -> Option<Str
 
 fn hub_groups<'a>(
     volumes: &'a [VolumeInfo],
+    aliases: &BTreeMap<String, String>,
     mut hub_id: impl FnMut(&'a VolumeInfo) -> Option<&'a str>,
 ) -> BTreeMap<String, Vec<&'a VolumeInfo>> {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for volume in volumes {
-        if let Some(hub) = hub_id(volume) {
+        if let Some(hub) = hub_id(volume).filter(|hub| !hub.trim().is_empty()) {
+            let id = normalize_hub_id(hub);
             groups
-                .entry(hub.to_ascii_uppercase())
+                .entry(aliases.get(&id).cloned().unwrap_or(id))
                 .or_default()
                 .push(volume);
         }
@@ -92,14 +168,30 @@ fn detected_usb_hub_id(volume: &VolumeInfo) -> Option<&str> {
 
 /// Map volume GUIDs to group IDs assigned in hub instance ID order.
 pub fn analyze_usb_hub_groups(volumes: &[VolumeInfo]) -> HashMap<String, u32> {
-    analyze_usb_hub_groups_by(volumes, detected_usb_hub_id)
+    analyze_usb_hub_groups_by(
+        volumes,
+        &volume_companion_aliases(volumes),
+        detected_usb_hub_id,
+    )
+}
+
+fn volume_companion_aliases(volumes: &[VolumeInfo]) -> BTreeMap<String, String> {
+    if volumes
+        .iter()
+        .any(|volume| volume.usb_hub_is_external && detected_usb_hub_id(volume).is_some())
+    {
+        inspect_companion_hubs().aliases
+    } else {
+        BTreeMap::new()
+    }
 }
 
 pub(crate) fn analyze_usb_hub_groups_by<'a>(
     volumes: &'a [VolumeInfo],
+    aliases: &BTreeMap<String, String>,
     hub_id: impl FnMut(&'a VolumeInfo) -> Option<&'a str>,
 ) -> HashMap<String, u32> {
-    hub_groups(volumes, hub_id)
+    hub_groups(volumes, aliases, hub_id)
         .into_values()
         .zip(1..)
         .flat_map(|(volumes, group)| {
@@ -113,7 +205,11 @@ pub(crate) fn analyze_usb_hub_groups_by<'a>(
 /// Return a warning for each volume on a hub shared by multiple USB disks.
 pub fn detect_shared_hub_warnings(volumes: &[VolumeInfo]) -> Vec<(String, String)> {
     let mut warnings = Vec::new();
-    for (hub, volumes) in hub_groups(volumes, detected_usb_hub_id) {
+    for (hub, volumes) in hub_groups(
+        volumes,
+        &volume_companion_aliases(volumes),
+        detected_usb_hub_id,
+    ) {
         let disks = volumes
             .iter()
             .map(|volume| volume.disk_number.ok_or(volume.volume_guid.as_str()))
@@ -174,6 +270,23 @@ struct Hub {
     interface: Vec<u16>,
 }
 
+fn present_hubs() -> HashMap<DevInst, Hub> {
+    present_interfaces(&GUID_DEVINTERFACE_USB_HUB)
+        .into_iter()
+        .filter_map(|interface| {
+            let (devinst, instance_id) = interface_instance(&interface)?;
+            Some((
+                devinst,
+                Hub {
+                    instance_id: normalize_hub_id(&instance_id),
+                    name: hub_name(devinst),
+                    interface,
+                },
+            ))
+        })
+        .collect()
+}
+
 impl DeviceInventory {
     fn read() -> Self {
         let disks = present_interfaces(&GUID_DEVINTERFACE_DISK)
@@ -185,20 +298,7 @@ impl DeviceInventory {
                 Some((number, instance))
             })
             .collect();
-        let hubs = present_interfaces(&GUID_DEVINTERFACE_USB_HUB)
-            .into_iter()
-            .filter_map(|interface| {
-                let (devinst, instance_id) = interface_instance(&interface)?;
-                Some((
-                    devinst,
-                    Hub {
-                        instance_id,
-                        name: hub_name(devinst),
-                        interface,
-                    },
-                ))
-            })
-            .collect();
+        let hubs = present_hubs();
         Self { disks, hubs }
     }
 
@@ -226,6 +326,225 @@ impl DeviceInventory {
 
 const CR_SUCCESS: u32 = 0;
 const CR_BUFFER_SMALL: u32 = 0x1a;
+
+fn container_id(node: DevInst) -> Option<uuid::Uuid> {
+    let mut bytes = [0u8; 16];
+    let mut length = bytes.len() as u32;
+    let mut kind = 0;
+    let status = unsafe {
+        CM_Get_DevNode_PropertyW(
+            node,
+            &DEVPKEY_Device_ContainerId,
+            &mut kind,
+            bytes.as_mut_ptr(),
+            &mut length,
+            0,
+        )
+    };
+    let id = uuid::Uuid::from_bytes_le(bytes);
+    (status == CR_SUCCESS && kind == DEVPROP_TYPE_GUID && length == 16 && !id.is_nil())
+        .then_some(id)
+}
+
+fn interface_key(link: &str) -> String {
+    let link = link.trim();
+    normalize_hub_id(
+        link.strip_prefix(r"\\?\")
+            .or_else(|| link.strip_prefix(r"\??\"))
+            .unwrap_or(link),
+    )
+}
+
+fn vid_pid(id: &str) -> Option<(&str, &str)> {
+    let hardware = id.strip_prefix("USB\\")?.split('\\').next()?;
+    let vid = hardware
+        .split('&')
+        .find_map(|part| part.strip_prefix("VID_"))?;
+    let pid = hardware
+        .split('&')
+        .find_map(|part| part.strip_prefix("PID_"))?;
+    Some((vid, pid))
+}
+
+fn companion_hub_diagnostics(
+    hubs: &HashMap<DevInst, Hub>,
+    locations: &HashMap<DevInst, (DevInst, u32)>,
+    mut query: impl FnMut(DevInst, u32) -> Vec<(String, u32)>,
+    mut container: impl FnMut(DevInst) -> Option<uuid::Uuid>,
+) -> CompanionHubDiagnostics {
+    let interfaces: HashMap<_, _> = hubs
+        .iter()
+        .map(|(&node, hub)| {
+            let path = from_wide(&hub.interface);
+            (interface_key(&path.to_string_lossy()), node)
+        })
+        .collect();
+    let mut result = CompanionHubDiagnostics::default();
+    for (&node, &(parent, port)) in locations {
+        for (symlink, companion_port) in query(parent, port) {
+            let Some(&companion_parent) = interfaces.get(&interface_key(&symlink)) else {
+                continue;
+            };
+            if companion_parent == parent || companion_port == 0 {
+                continue;
+            }
+            // The returned link names the parent of the companion, so also
+            // require a currently enumerated child hub on the exact port.
+            let mut children = locations.iter().filter_map(|(&child, &location)| {
+                (location == (companion_parent, companion_port)).then_some(child)
+            });
+            let Some(other) = children.next().filter(|_| children.next().is_none()) else {
+                continue;
+            };
+            let first = &hubs[&node].instance_id;
+            let second = &hubs[&other].instance_id;
+            if first == second {
+                continue;
+            }
+            result.evidence.push(CompanionHubEvidence {
+                hub_id: first.clone(),
+                companion_hub_id: second.clone(),
+                companion_symlink: symlink,
+                port,
+                companion_port,
+            });
+            let first_key = result.aliases.get(first).unwrap_or(first);
+            let second_key = result.aliases.get(second).unwrap_or(second);
+            let canonical = first_key.min(second_key).clone();
+            let replaced = first_key.max(second_key).clone();
+            for value in result
+                .aliases
+                .values_mut()
+                .filter(|value| **value == replaced)
+            {
+                value.clone_from(&canonical);
+            }
+            result.aliases.insert(first.clone(), canonical.clone());
+            result.aliases.insert(second.clone(), canonical);
+        }
+    }
+    result.evidence.sort();
+    result.evidence.dedup();
+
+    let mut containers = BTreeMap::<_, Vec<&str>>::new();
+    for (&node, hub) in hubs {
+        if let Some(id) = container(node).filter(|_| vid_pid(&hub.instance_id).is_some()) {
+            containers.entry(id).or_default().push(&hub.instance_id);
+        }
+    }
+    for (container_id, mut ids) in containers {
+        ids.sort_unstable();
+        for (index, &first) in ids.iter().enumerate() {
+            for &second in &ids[index + 1..] {
+                let first_key = result.aliases.get(first).map_or(first, String::as_str);
+                let second_key = result.aliases.get(second).map_or(second, String::as_str);
+                if first_key != second_key && vid_pid(first) != vid_pid(second) {
+                    result.suggestions.push(CompanionHubSuggestion {
+                        hub_id: first.into(),
+                        candidate_hub_id: second.into(),
+                        container_id: container_id.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    result
+}
+
+fn log_companion_evidence(evidence: &[CompanionHubEvidence]) {
+    static LOGGED: Mutex<BTreeSet<CompanionHubEvidence>> = Mutex::new(BTreeSet::new());
+    let current: BTreeSet<_> = evidence.iter().cloned().collect();
+    let Ok(mut logged) = LOGGED.lock() else {
+        return;
+    };
+    logged.retain(|item| current.contains(item));
+    for item in current.difference(&logged).cloned().collect::<Vec<_>>() {
+        let Some(directory) = std::env::var_os("LOCALAPPDATA")
+            .filter(|path| !path.is_empty())
+            .map(|path| PathBuf::from(path).join(usbpool_core::config::APP_DATA_DIR))
+        else {
+            return;
+        };
+        let elapsed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let entry = format!(
+            "[unix {}.{:03}] usb_companion_hub: {:?} + {:?}, symlink {:?}, port {} -> {}\n",
+            elapsed.as_secs(),
+            elapsed.subsec_millis(),
+            item.hub_id,
+            item.companion_hub_id,
+            item.companion_symlink,
+            item.port,
+            item.companion_port,
+        );
+        if fs::create_dir_all(&directory)
+            .and_then(|()| {
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(directory.join("gui.log"))
+            })
+            .and_then(|mut file| file.write_all(entry.as_bytes()))
+            .is_ok()
+        {
+            logged.insert(item);
+        }
+    }
+}
+
+fn query_companion_port(hub: &Handle, port: u32, index: u16) -> Option<(String, u32)> {
+    type Properties = USB_PORT_CONNECTOR_PROPERTIES;
+    const NAME_OFFSET: usize = mem::offset_of!(Properties, CompanionHubSymbolicLinkName);
+    let mut header = Properties {
+        ConnectionIndex: port,
+        CompanionIndex: index,
+        ..Default::default()
+    };
+    hub_query(hub, IOCTL_USB_GET_PORT_CONNECTOR_PROPERTIES, &mut header)?;
+    let length = header.ActualLength as usize;
+    if !(mem::size_of::<Properties>()..=64 * 1024).contains(&length) {
+        return None;
+    }
+    let mut words = vec![0u32; length.div_ceil(4)];
+    let raw = words.as_mut_ptr().cast::<u8>();
+    unsafe {
+        raw.cast::<Properties>().write(Properties {
+            ConnectionIndex: port,
+            CompanionIndex: index,
+            ..Default::default()
+        })
+    };
+    let returned = hub_query_buffer(
+        hub,
+        IOCTL_USB_GET_PORT_CONNECTOR_PROPERTIES,
+        raw,
+        length as u32,
+    )?;
+    if returned < NAME_OFFSET + 2 {
+        return None;
+    }
+    let header = unsafe { raw.cast::<Properties>().read() };
+    let actual = header.ActualLength as usize;
+    if actual > returned
+        || actual < NAME_OFFSET + 2
+        || (actual - NAME_OFFSET) % 2 != 0
+        || header.ConnectionIndex != port
+        || header.CompanionPortNumber == 0
+    {
+        return None;
+    }
+    let name = unsafe {
+        std::slice::from_raw_parts(
+            raw.add(NAME_OFFSET).cast::<u16>(),
+            (actual - NAME_OFFSET) / 2,
+        )
+    };
+    let end = name.iter().position(|&unit| unit == 0)?;
+    let link = String::from_utf16(&name[..end]).ok()?;
+    (!link.trim().is_empty()).then_some((link, u32::from(header.CompanionPortNumber)))
+}
+
 // Narrow cfgmgr32.h binding for hub names and USB port numbers.
 #[link(name = "cfgmgr32")]
 extern "system" {
@@ -323,14 +642,18 @@ struct Connection {
 fn hub_query<T>(hub: &Handle, code: u32, buffer: &mut T) -> Option<usize> {
     let raw = (buffer as *mut T).cast();
     let length = mem::size_of::<T>() as u32;
+    hub_query_buffer(hub, code, raw, length)
+}
+
+fn hub_query_buffer(hub: &Handle, code: u32, raw: *mut u8, length: u32) -> Option<usize> {
     let mut returned = 0;
     let status = unsafe {
         DeviceIoControl(
             hub.0,
             code,
-            raw,
+            raw.cast(),
             length,
-            raw,
+            raw.cast(),
             length,
             &mut returned,
             null_mut(),
@@ -393,7 +716,68 @@ fn probe_port(hub: &Handle, port: u32) -> Option<(UsbLinkSpeed, bool)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_root_hub_instance_id, UsbLinkSpeed};
+    use super::*;
+
+    fn hub(instance_id: &str, path: &str) -> Hub {
+        Hub {
+            instance_id: normalize_hub_id(instance_id),
+            name: None,
+            interface: path.encode_utf16().chain([0]).collect(),
+        }
+    }
+
+    #[test]
+    fn companion_merge_requires_exact_present_interface_and_port() {
+        let hubs = HashMap::from([
+            (1, hub(r"USB\ROOT_HUB30\1", r"\\?\root-a")),
+            (2, hub(r"USB\ROOT_HUB20\2", r"\\?\root-b")),
+            (3, hub(r" usb\vid_1000&pid_2000\a ", "hub-a")),
+            (4, hub(r"USB\VID_1001&PID_2001\B", "hub-b")),
+        ]);
+        let locations = HashMap::from([(3, (1, 1)), (4, (2, 7))]);
+        let shared_container = |_| Some(uuid::Uuid::from_u128(1));
+        for (link, port) in [("root-b-extra", 7), ("root-b", 8), ("", 7)] {
+            let result = companion_hub_diagnostics(
+                &hubs,
+                &locations,
+                |parent, _| {
+                    if parent == 1 {
+                        vec![(link.into(), port)]
+                    } else {
+                        vec![]
+                    }
+                },
+                shared_container,
+            );
+            assert!(result.aliases.is_empty());
+            assert!(result.evidence.is_empty());
+            assert_eq!(result.suggestions.len(), 1);
+        }
+        let result = companion_hub_diagnostics(
+            &hubs,
+            &locations,
+            |parent, _| {
+                if parent == 1 {
+                    vec![("ROOT-B".into(), 7)]
+                } else {
+                    vec![]
+                }
+            },
+            shared_container,
+        );
+        assert_eq!(result.aliases[&hubs[&4].instance_id], hubs[&3].instance_id);
+        assert!(result.suggestions.is_empty());
+        assert_eq!(
+            result.evidence,
+            [CompanionHubEvidence {
+                hub_id: hubs[&3].instance_id.clone(),
+                companion_hub_id: hubs[&4].instance_id.clone(),
+                companion_symlink: "ROOT-B".into(),
+                port: 1,
+                companion_port: 7,
+            }]
+        );
+    }
 
     #[test]
     fn root_hub_instance_ids_match_trimmed_ascii_prefix() {

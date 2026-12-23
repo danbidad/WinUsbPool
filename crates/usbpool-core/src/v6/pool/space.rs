@@ -331,6 +331,43 @@ pub(super) fn install_stats_cache(db: &MetaDb) -> Result<()> {
 }
 
 impl State {
+
+    pub(super) fn stats_summary(&self) -> Result<PoolStatsSnapshot> {
+        self.stats_summary_with_scheduler(self.scheduler.stats())
+    }
+
+    fn stats_summary_with_scheduler(
+        &self,
+        wb: crate::v6::member_spill::SchedulerStats,
+    ) -> Result<PoolStatsSnapshot> {
+        let DbStats {
+            slabs_large,
+            slabs_small,
+            physical_usb_bytes,
+            large_used_bytes,
+            small_used_bytes,
+            logical_usb_bytes,
+            dirty_write_intent_rows,
+        } = DbStats::cached(self.db.connection())?;
+        Ok(PoolStatsSnapshot {
+            staged_bytes: {
+                self.pending_stage_bytes()?
+                    .saturating_add(wb.ram_bytes)
+                    .saturating_add(wb.spill_bytes)
+            },
+            slabs_large,
+            slabs_small,
+            large_used_bytes,
+            small_used_bytes,
+            dirty_write_intent_rows,
+            compacted_slabs: self.compacted_slabs,
+            logical_usb_bytes,
+            physical_usb_bytes,
+            disks: self.flight.disk_stats(self.expected.keys().copied()),
+            ..Default::default()
+        })
+    }
+
     pub(super) fn reload_allocation_cache(&mut self) -> Result<()> {
         let allocation = StoredLayout::load(self.db.connection())?;
         self.invalidate_capacity();
@@ -394,8 +431,12 @@ impl State {
                     let (slab_id, stripe_idx) = key;
                     *self
                         .quarantine_slots
-                        .entry(RowKey { slab_id, stripe_idx })
+                        .entry(RowKey {
+                            slab_id,
+                            stripe_idx,
+                        })
                         .or_default() |= released;
+                    self.update_quarantine_flag();
                 }
             } else if old != 0 {
                 freed.insert(key);
@@ -1251,65 +1292,56 @@ impl V6Pool {
                 }
             }
             s.invalidate_capacity();
-            s.reserve_percent = percent;
+            if s.reserve_percent != percent {
+                s.reserve_percent = percent;
+                s.publish_health_summary();
+            }
             Ok(())
         })
     }
 
     pub(crate) fn stats(&self) -> Result<PoolStatsSnapshot> {
-        self.stats_with_wait(true)
-    }
-
-    pub(crate) fn stats_nonblocking(&self) -> Result<PoolStatsSnapshot> {
-        self.stats_with_wait(false)
-    }
-
-    fn stats_with_wait(&self, wait: bool) -> Result<PoolStatsSnapshot> {
-        if wait {
-            let _drain = self.inner.lock_drain("stats");
-            self.inner.flush_queued_rows_locked("stats")?;
-            self.inner.wait_wb_usb()?;
-            let files = self.with(|s| Ok(s.wb_sealed_tails.iter().copied().collect::<Vec<_>>()))?;
-            for file in files {
-                self.inner.drain_locked(Some(file), "stats")?;
-                self.with(|s| {
-                    if !s.stage.has_file(file) {
-                        s.wb_sealed_tails.remove(&file);
-                    }
-                    Ok(())
-                })?;
-            }
+        let _drain = self.inner.lock_drain("stats");
+        self.inner.flush_queued_rows_locked("stats")?;
+        self.inner.wait_wb_usb()?;
+        let files = self.with(|s| Ok(s.wb_sealed_tails.iter().copied().collect::<Vec<_>>()))?;
+        for file in files {
+            self.inner.drain_locked(Some(file), "stats")?;
+            self.with(|s| {
+                if !s.stage.has_file(file) {
+                    s.wb_sealed_tails.remove(&file);
+                }
+                Ok(())
+            })?;
         }
         self.with(|s| {
             s.reap_inflight()?;
-            let DbStats {
-                slabs_large,
-                slabs_small,
-                physical_usb_bytes,
-                large_used_bytes,
-                small_used_bytes,
-                logical_usb_bytes,
-                dirty_write_intent_rows,
-            } = DbStats::cached(s.db.connection())?;
-            Ok(PoolStatsSnapshot {
-                staged_bytes: {
-                    let wb = s.scheduler.stats();
-                    s.pending_stage_bytes()?
-                        .saturating_add(wb.ram_bytes)
-                        .saturating_add(wb.spill_bytes)
-                },
-                slabs_large,
-                slabs_small,
-                large_used_bytes,
-                small_used_bytes,
-                dirty_write_intent_rows,
-                compacted_slabs: s.compacted_slabs,
-                logical_usb_bytes,
-                physical_usb_bytes,
-                disks: s.flight.disk_stats(s.expected.keys().copied()),
-                ..Default::default()
-            })
+            s.stats_summary()
         })
+    }
+
+    pub(crate) fn refresh_stats_summary_nonblocking(&self) {
+        let Ok(guard) = self.inner.state.try_lock() else {
+            return;
+        };
+        let Some(state) = guard.as_ref() else {
+            return;
+        };
+        let Some(wb) = state.scheduler.try_stats() else {
+            return;
+        };
+        let snapshot = state.stats_summary_with_scheduler(wb).unwrap_or_else(|error| {
+            PoolStatsSnapshot {
+                stats_incomplete: true,
+                last_stats_error: Some(error.to_string()),
+                ..Default::default()
+            }
+        });
+        self.inner.summary.write().unwrap().stats_snapshot = snapshot;
+    }
+
+    pub(crate) fn stats_nonblocking(&self) -> Result<PoolStatsSnapshot> {
+        Ok(self.with_summary(|summary| summary.stats_snapshot.clone()))
     }
 
     pub(crate) fn reserve_write_space(

@@ -1,6 +1,6 @@
 use crate::{config::GuiConfig, config::RegisteredPool, i18n::t};
 use std::{collections::BTreeMap, collections::BTreeSet, path::Path, path::PathBuf};
-use usbpool_core::{PoolEngine, PoolError, PoolFaultInfo};
+use usbpool_core::{PoolEngine, PoolError, PoolFaultInfo, ResyncReport};
 use usbpool_win::volumes::VolumeInfo;
 
 fn member_label(id: u32) -> String {
@@ -146,4 +146,63 @@ pub(super) fn describe_engine_message(
     members: &BTreeMap<u32, String>,
 ) -> String {
     usbpool_app::error::describe_engine_message(message, engine, members, member_label)
+}
+
+pub(crate) fn with_pool_members(labels: &BTreeMap<u32, String>, reason: &str) -> String {
+    if labels.is_empty() {
+        return reason.to_owned();
+    }
+    let members = labels
+        .values()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{members} · {reason}")
+}
+
+pub(super) fn format_resync_incomplete(
+    report: &ResyncReport,
+    labels: &BTreeMap<u32, String>,
+) -> String {
+    let mut message = format!(
+        "Resync incomplete ({} rows completed, {} dirty rows remaining, {} rows failed)",
+        report.completed_rows, report.remaining_dirty_rows, report.failed_rows,
+    );
+    if let Some(fault) = report.faults.first() {
+        message.push_str(" · ");
+        let member = fault.match_indices("member ").find_map(|(index, prefix)| {
+            let id = fault[index + prefix.len()..].trim_start_matches("Some(");
+            let end = id.find(|c: char| !c.is_ascii_digit()).unwrap_or(id.len());
+            id[..end].parse::<u32>().ok()
+        });
+        if let Some(label) = member.and_then(|id| labels.get(&id)) {
+            message.push_str(label);
+            message.push_str(" · ");
+            message.push_str(fault);
+            return message;
+        }
+        message.push_str(fault);
+    }
+    with_pool_members(labels, &message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incomplete_resync_preserves_member_labels_and_fault() {
+        let report = ResyncReport {
+            completed_rows: 7,
+            remaining_dirty_rows: 5,
+            failed_rows: 2,
+            faults: vec!["member 1 write failed: CRC error".into()],
+            ..Default::default()
+        };
+        let labels = BTreeMap::from([(1, "Member 2 (Backup USB / Disk 4)".into())]);
+        let message = format_resync_incomplete(&report, &labels);
+        assert!(message.contains(&labels[&1]));
+        assert!(message.contains(&report.faults[0]));
+        assert!(message.contains("7 rows completed, 5 dirty rows remaining, 2 rows failed"));
+    }
 }

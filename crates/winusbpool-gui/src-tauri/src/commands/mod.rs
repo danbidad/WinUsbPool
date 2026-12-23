@@ -15,7 +15,7 @@ pub(super) mod volume_ops;
 pub(super) mod volumes;
 
 pub(crate) use config::explorer;
-pub(crate) use errors::{generic_pool_fault, pool_fault_message};
+pub(crate) use errors::{generic_pool_fault, pool_fault_message, with_pool_members};
 pub(crate) use mount::{
     mount_registered, try_auto_mount_registered, unmount_all_locked, unmount_all_registered,
     unmount_locked, unmount_registered,

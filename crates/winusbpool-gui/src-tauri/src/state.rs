@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
@@ -7,7 +7,7 @@ use std::{
         mpsc, Arc, Mutex, MutexGuard, PoisonError, TryLockError,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use serde::Serialize;
@@ -59,6 +59,12 @@ pub struct ActiveMount {
     pub throughput_sample: (Instant, PoolIoCounters),
     pub fault_reported: bool,
     pub core_fault_dumped: bool,
+    pub host_lost_streak: u8,
+    pub host_lost: bool,
+    pub last_sample_wall: SystemTime,
+    pub resume_grace_until: Instant,
+    pub space_probe: Arc<AtomicBool>,
+    pub network_mode: bool,
 }
 
 pub fn request_io_flight_dump(app: &AppHandle) {
@@ -158,12 +164,67 @@ pub fn request_io_flight_dump(app: &AppHandle) {
     });
 }
 
+#[derive(Default)]
+pub(crate) struct DetailEntry {
+    pub running: bool,
+    pub cached: Option<serde_json::Value>,
+    pub refresh_pending: bool,
+    pub ready: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct RecoveryHistory {
+    attempts: VecDeque<Instant>,
+    blocked_until: Option<Instant>,
+}
+
+impl RecoveryHistory {
+    pub fn blocked(&mut self, now: Instant) -> bool {
+        if self.blocked_until.is_some_and(|until| now < until) {
+            return true;
+        }
+        if self.blocked_until.take().is_some() {
+            self.attempts.clear();
+        }
+        self.attempts
+            .retain(|at| now.duration_since(*at) < Duration::from_secs(600));
+        if self.attempts.len() >= 3 {
+            self.blocked_until = Some(now + Duration::from_secs(1800));
+            return true;
+        }
+        false
+    }
+
+    pub fn record(&mut self, now: Instant) {
+        self.attempts.push_back(now);
+    }
+}
+
+#[derive(Clone, Default, Serialize)]
+pub(crate) struct PoolSafety {
+    pub degraded_resync_needed: bool,
+    pub host_lost: bool,
+    pub tainted: bool,
+    pub tainted_reason: Option<String>,
+    pub recovering: bool,
+}
+
 pub struct AppState {
     config: Mutex<GuiConfig>,
     config_path: PathBuf,
     pub mounts: Mutex<BTreeMap<String, ActiveMount>>,
     pub mounting: Mutex<BTreeSet<String>>,
     pub draining: Mutex<BTreeSet<String>>,
+    pub(crate) pool_transition: Mutex<()>,
+    pub(crate) tainted_pools: Mutex<BTreeMap<String, String>>,
+    pub(crate) recovering: Mutex<BTreeSet<String>>,
+    pub(crate) online_resync_cancel: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
+    pub(crate) pending_recovery_roots: Mutex<HashMap<String, Vec<(u32, PathBuf)>>>,
+    pub(crate) recovery_history: Mutex<BTreeMap<String, RecoveryHistory>>,
+    recovery_due: Mutex<BTreeMap<String, Instant>>,
+    pub(crate) recovery_retry: Mutex<BTreeSet<String>>,
+    recovery_dispatching: Arc<Mutex<BTreeSet<String>>>,
+    pub(crate) detail_cache: Arc<Mutex<BTreeMap<String, DetailEntry>>>,
     pub operation: Mutex<()>,
     active_operation: Mutex<Option<String>>,
     pub exiting: AtomicBool,
@@ -243,6 +304,16 @@ impl AppState {
             mounts: Mutex::default(),
             mounting: Mutex::default(),
             draining: Mutex::default(),
+            pool_transition: Mutex::default(),
+            tainted_pools: Mutex::default(),
+            recovering: Mutex::default(),
+            online_resync_cancel: Mutex::default(),
+            pending_recovery_roots: Mutex::default(),
+            recovery_history: Mutex::default(),
+            recovery_due: Mutex::default(),
+            recovery_retry: Mutex::default(),
+            recovery_dispatching: Arc::default(),
+            detail_cache: Arc::default(),
             operation: Mutex::default(),
             active_operation: Mutex::default(),
             exiting: AtomicBool::default(),
@@ -256,6 +327,19 @@ impl AppState {
             jobs: Mutex::default(),
             benchmark_run: Arc::default(),
             benchmark_results: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn pool_safety(&self, id: &str, active: Option<(&PoolEngine, bool)>) -> PoolSafety {
+        let tainted_reason = self.tainted_pools.lock_recover().get(id).cloned();
+        PoolSafety {
+            degraded_resync_needed: active
+                .is_some_and(|(engine, _)| engine.degraded_resync_needed_nonblocking()),
+            host_lost: active.is_some_and(|(_, lost)| lost),
+            tainted: tainted_reason.is_some(),
+            tainted_reason,
+            recovering: self.recovering.lock_recover().contains(id)
+                || self.online_resync_cancel.lock_recover().contains_key(id),
         }
     }
 
@@ -621,6 +705,8 @@ struct Telemetry {
     #[serde(flatten)]
     stats: PoolStatsSnapshot,
     faulted: bool,
+    #[serde(flatten)]
+    safety: PoolSafety,
     space: Option<SpaceSnapshot>,
 }
 
@@ -675,17 +761,166 @@ fn sample_throughput(app: &AppHandle) {
     }
 }
 
-fn sample_space(
-    is_faulted: impl Fn() -> bool,
-    volume_space: impl FnOnce() -> usbpool_core::Result<VolumeSpace>,
-) -> (Option<SpaceSnapshot>, bool, Option<usbpool_core::PoolError>) {
-    if is_faulted() {
-        return (None, true, None);
+pub(crate) fn probe_space(
+    engine: &Arc<PoolEngine>,
+    pending: &Arc<AtomicBool>,
+) -> Option<usbpool_core::Result<VolumeSpace>> {
+    let faulted = engine.is_faulted_nonblocking();
+    let engine = Arc::clone(engine);
+    bounded_probe(faulted, pending, Duration::from_secs(2), move || {
+        engine.volume_space_snapshot(Duration::from_secs(5))
+    })
+}
+
+fn bounded_probe<T: Send + 'static>(
+    faulted: bool,
+    pending: &Arc<AtomicBool>,
+    timeout: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    if faulted || pending.swap(true, Ordering::AcqRel) {
+        return None;
     }
-    match volume_space() {
-        Ok(space) => (Some(SpaceSnapshot::from(space)), is_faulted(), None),
-        Err(error) => (None, true, Some(error)),
+    struct Reset(Arc<AtomicBool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
     }
+    let reset = Reset(Arc::clone(pending));
+    let (send, receive) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("winusbpool-space".into())
+        .spawn(move || {
+            let _reset = reset;
+            let _ = send.send(work());
+        })
+        .ok()?;
+    receive.recv_timeout(timeout).ok()
+}
+
+fn host_sample(
+    streak: &mut u8,
+    last_wall: &mut SystemTime,
+    grace_until: &mut Instant,
+    wall: SystemTime,
+    now: Instant,
+    mapped: bool,
+) -> bool {
+    let elapsed = wall
+        .duration_since(*last_wall)
+        .or_else(|_| last_wall.duration_since(wall));
+    *last_wall = wall;
+    if elapsed.is_ok_and(|gap| gap > Duration::from_secs(10)) {
+        *grace_until = now + Duration::from_secs(30);
+    }
+    if mapped || now < *grace_until {
+        *streak = 0;
+    } else {
+        *streak = streak.saturating_add(1);
+    }
+    *streak >= 15
+}
+
+fn sample_hosts(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let wall = SystemTime::now();
+    let now = Instant::now();
+    let events: Vec<_> = state
+        .mounts
+        .lock_recover()
+        .iter_mut()
+        .filter_map(|(id, active)| {
+            let mapped =
+                MountedPool::is_mount_point_mapped(&active.mount_point, active.network_mode);
+            let lost = host_sample(
+                &mut active.host_lost_streak,
+                &mut active.last_sample_wall,
+                &mut active.resume_grace_until,
+                wall,
+                now,
+                mapped,
+            );
+            if mapped {
+                active.host_lost = false;
+            }
+            if !lost || std::mem::replace(&mut active.host_lost, true) {
+                return None;
+            }
+            Some((
+                id.clone(),
+                active.mount_point.clone(),
+                Arc::clone(&active.member_labels),
+            ))
+        })
+        .collect();
+    for (id, mount_point, labels) in events {
+        let name = state
+            .pool(&id)
+            .map_or_else(|_| id.clone(), |pool| pool.name);
+        let message = commands::with_pool_members(
+            &labels,
+            &t(
+                &format!("{name} · 가상 드라이브({mount_point}) 연결이 끊어졌어요."),
+                &format!("{name} · Virtual drive ({mount_point}) disconnected."),
+            ),
+        );
+        log(app, Level::Error, &message);
+        let _ = app.emit(
+            "pool://host-lost",
+            serde_json::json!({
+                "pool_id": id, "mount_point": mount_point, "message": message,
+            }),
+        );
+    }
+}
+
+fn save_member_diagnostic(app: &AppHandle, name: String, snapshot: usbpool_core::IoFlightSnapshot) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = (|| -> Result<PathBuf> {
+            use std::io::Write;
+            let config = fallible(GuiConfig::path())?;
+            let dir = config
+                .parent()
+                .ok_or_else(|| "Missing diagnostic directory".to_owned())?;
+            fallible(std::fs::create_dir_all(dir))?;
+            let (y, m, d, h, min, sec) = crate::clock::local_datetime();
+            let stem = format!("io-flight-member-err-{y:04}{m:02}{d:02}-{h:02}{min:02}{sec:02}");
+            for n in 0.. {
+                let path = if n == 0 {
+                    dir.join(format!("{stem}.log"))
+                } else {
+                    dir.join(format!("{stem}-{n}.log"))
+                };
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                {
+                    Ok(mut file) => {
+                        fallible(writeln!(file, "pool={name:?}\n{}", snapshot.format_text()))?;
+                        return Ok(path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            unreachable!()
+        })();
+        match result {
+            Ok(path) => log(
+                &app,
+                Level::Info,
+                format!("{name} · I/O diagnostic: {}", path.display()),
+            ),
+            Err(error) => log(
+                &app,
+                Level::Warn,
+                format!("{name} · I/O diagnostic: {error}"),
+            ),
+        }
+    });
 }
 
 fn sample(app: &AppHandle) {
@@ -694,14 +929,24 @@ fn sample(app: &AppHandle) {
         .mounts
         .lock_recover()
         .iter()
-        .map(|(id, mount)| (id.clone(), Arc::clone(&mount.engine)))
+        .map(|(id, mount)| {
+            (
+                id.clone(),
+                Arc::clone(&mount.engine),
+                Arc::clone(&mount.space_probe),
+            )
+        })
         .collect();
-    for (pool_id, engine) in engines {
-        let stats = engine.stats_snapshot(std::time::Duration::from_secs(10));
-        let (space, faulted, space_error) = sample_space(
-            || engine.is_faulted(),
-            || engine.volume_space_snapshot(std::time::Duration::from_secs(5)),
-        );
+    for (pool_id, engine, pending) in engines {
+        engine.refresh_stats_summary_nonblocking();
+        let stats = engine.stats_nonblocking();
+        let probe = probe_space(&engine, &pending);
+        let faulted = engine.is_faulted_nonblocking();
+        let (space, space_error) = match probe {
+            Some(Ok(space)) if !faulted => (Some(SpaceSnapshot::from(space)), None),
+            Some(Err(error)) => (None, Some(error)),
+            _ => (None, None),
+        };
         let mut mounts = state.mounts.lock_recover();
         let Some(active) = mounts
             .get_mut(&pool_id)
@@ -713,9 +958,10 @@ fn sample(app: &AppHandle) {
             pool_id: pool_id.clone(),
             stats,
             faulted,
+            safety: state.pool_safety(&pool_id, Some((&engine, active.host_lost))),
             space,
         };
-        let core_faulted = engine.is_faulted();
+        let core_faulted = faulted;
         let notify = faulted && !active.fault_reported;
         let dump_flight = notify || (core_faulted && !active.core_fault_dumped);
         let member_labels = notify.then(|| Arc::clone(&active.member_labels));
@@ -729,7 +975,9 @@ fn sample(app: &AppHandle) {
                 .pool(&pool_id)
                 .map_or_else(|_| pool_id.clone(), |pool| pool.name);
             if let Some(member_labels) = member_labels {
-                let fault = core_faulted.then(|| engine.last_fault()).flatten();
+                let fault = core_faulted
+                    .then(|| engine.last_fault_nonblocking())
+                    .flatten();
                 let cause = commands::pool_fault_message(
                     fault.as_ref(),
                     space_error.as_ref(),
@@ -754,12 +1002,70 @@ fn sample(app: &AppHandle) {
                 }
             }
         }
+        if let Some(snapshot) = engine.take_diagnostic_snapshot_if_due(Duration::from_secs(30), 5) {
+            let name = state
+                .pool(&pool_id)
+                .map_or_else(|_| pool_id.clone(), |pool| pool.name);
+            save_member_diagnostic(app, name, snapshot);
+        }
         let _ = app.emit("pool://telemetry", data);
     }
 }
 
 fn should_auto_mount_on_hotplug(no_auto_mount: bool, event: HotplugEvent) -> bool {
     !no_auto_mount && matches!(event, HotplugEvent::Arrival | HotplugEvent::Changed)
+}
+
+fn debounce_recovery(due: &mut BTreeMap<String, Instant>, id: String, now: Instant) {
+    due.insert(id, now + Duration::from_secs(3));
+}
+
+fn take_due_recovery(due: &mut BTreeMap<String, Instant>, now: Instant) -> Vec<String> {
+    let mut ready = Vec::new();
+    due.retain(|id, deadline| {
+        if *deadline <= now {
+            ready.push(id.clone());
+            false
+        } else {
+            true
+        }
+    });
+    ready
+}
+
+impl AppState {
+    pub(crate) fn defer_recovery(&self, id: &str) {
+        self.recovery_due
+            .lock_recover()
+            .entry(id.to_owned())
+            .or_insert_with(|| Instant::now() + Duration::from_secs(1));
+    }
+}
+
+fn dispatch_recovery(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state.exiting.load(Ordering::Acquire) || state.is_operation_busy() {
+        return;
+    }
+    let ready = take_due_recovery(&mut state.recovery_due.lock_recover(), Instant::now());
+    struct Reset(Arc<Mutex<BTreeSet<String>>>, String);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            self.0.lock_recover().remove(&self.1);
+        }
+    }
+    for id in ready {
+        if !state.recovery_dispatching.lock_recover().insert(id.clone()) {
+            state.defer_recovery(&id);
+            continue;
+        }
+        let reset = Reset(Arc::clone(&state.recovery_dispatching), id.clone());
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _reset = reset;
+            commands::mount::recover_on_reconnect(&app, &id);
+        });
+    }
 }
 
 pub fn start_hotplug_watcher(app: &AppHandle) -> Result<()> {
@@ -779,6 +1085,18 @@ pub fn start_hotplug_watcher(app: &AppHandle) -> Result<()> {
         };
         log(&hotplug, Level::Info, message);
         let _ = hotplug.emit("usb://devices-changed", format!("{event:?}"));
+        if matches!(event, HotplugEvent::Arrival | HotplugEvent::Changed) {
+            let state = hotplug.state::<AppState>();
+            if !no_auto_mount && state.config().auto_recover_on_reconnect {
+                let ids: BTreeSet<_> = state.mounts.lock_recover().keys().cloned().collect();
+                let retry = state.recovery_retry.lock_recover();
+                let now = Instant::now();
+                let mut due = state.recovery_due.lock_recover();
+                for id in ids.into_iter().chain(retry.iter().cloned()) {
+                    debounce_recovery(&mut due, id, now);
+                }
+            }
+        }
         if should_auto_mount_on_hotplug(no_auto_mount, event) {
             let hotplug = hotplug.clone();
             tauri::async_runtime::spawn_blocking(move || {
@@ -802,6 +1120,8 @@ pub fn start_monitoring(app: &AppHandle) -> Result<()> {
                 while !state.exit_ready.load(Ordering::Acquire) {
                     thread::sleep(Duration::from_secs(1));
                     sample_throughput(&throughput);
+                    sample_hosts(&throughput);
+                    dispatch_recovery(&throughput);
                 }
             }),
     )?;
@@ -832,6 +1152,104 @@ pub fn start_monitoring(app: &AppHandle) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn space_probe_timeout_retains_the_single_worker_reservation() {
+        let pending = Arc::new(AtomicBool::new(false));
+        let (release, wait) = mpsc::channel();
+        assert!(
+            bounded_probe(false, &pending, Duration::from_millis(5), move || wait
+                .recv())
+            .is_none()
+        );
+        assert!(pending.load(Ordering::Acquire));
+        assert!(bounded_probe(false, &pending, Duration::ZERO, || panic!(
+            "duplicate probe"
+        ))
+        .is_none());
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pending.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn hotplug_uses_latest_per_pool_deadline() {
+        let now = Instant::now();
+        let mut due = BTreeMap::new();
+        debounce_recovery(&mut due, "a".into(), now);
+        debounce_recovery(&mut due, "b".into(), now);
+        debounce_recovery(&mut due, "a".into(), now + Duration::from_secs(2));
+        assert!(take_due_recovery(&mut due, now + Duration::from_secs(2)).is_empty());
+        assert_eq!(
+            take_due_recovery(&mut due, now + Duration::from_secs(3)),
+            ["b"]
+        );
+        assert_eq!(
+            take_due_recovery(&mut due, now + Duration::from_secs(5)),
+            ["a"]
+        );
+    }
+
+    #[test]
+    fn recovery_circuit_opens_after_three_attempts_in_ten_minutes() {
+        let now = Instant::now();
+        let mut history = RecoveryHistory::default();
+        for seconds in [0, 100, 200] {
+            let at = now + Duration::from_secs(seconds);
+            assert!(!history.blocked(at));
+            history.record(at);
+        }
+        let trips = now + Duration::from_secs(599);
+        assert!(history.blocked(trips));
+        assert!(history.blocked(trips + Duration::from_secs(1799)));
+        assert!(!history.blocked(trips + Duration::from_secs(1800)));
+        history.record(trips + Duration::from_secs(1800));
+        assert!(!history.blocked(trips + Duration::from_secs(2400)));
+    }
+
+    #[test]
+    fn host_lost_requires_fifteen_samples_outside_resume_grace() {
+        let start = Instant::now();
+        let wall = SystemTime::now();
+        let mut last = wall;
+        let mut grace = start;
+        let mut streak = 0;
+        for offset in 1..=14 {
+            let elapsed = Duration::from_secs(offset);
+            assert!(!host_sample(
+                &mut streak,
+                &mut last,
+                &mut grace,
+                wall + elapsed,
+                start + elapsed,
+                false
+            ));
+        }
+        let elapsed = Duration::from_secs(15);
+        assert!(host_sample(
+            &mut streak,
+            &mut last,
+            &mut grace,
+            wall + elapsed,
+            start + elapsed,
+            false
+        ));
+        for offset in 16..=60 {
+            let elapsed = Duration::from_secs(offset);
+            let lost = host_sample(
+                &mut streak,
+                &mut last,
+                &mut grace,
+                wall + elapsed + Duration::from_secs(11),
+                start + elapsed,
+                false,
+            );
+            assert_eq!(lost, offset == 60);
+        }
+    }
 
     #[test]
     fn no_auto_mount_disables_hotplug_mounts_on_arrival_and_change() {
@@ -876,10 +1294,12 @@ mod tests {
 
     #[test]
     fn telemetry_skips_space_probe_for_already_faulted_pool() {
-        let (space, faulted, error) = sample_space(|| true, || panic!("faulted pool was probed"));
-        assert!(space.is_none());
-        assert!(faulted);
-        assert!(error.is_none());
+        let pending = Arc::new(AtomicBool::new(false));
+        let result = bounded_probe::<()>(true, &pending, Duration::ZERO, || {
+            panic!("faulted pool must skip capacity reads")
+        });
+        assert!(result.is_none());
+        assert!(!pending.load(Ordering::Acquire));
     }
 
     #[test]
