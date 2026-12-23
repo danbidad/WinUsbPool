@@ -799,6 +799,29 @@ impl V6Pool {
                     cus,
                     mut reservation,
                 } => {
+                    let chunk_end = position
+                        .checked_add(len as u64)
+                        .ok_or_else(|| invalid("invalid read bounds"))?;
+                    let mut any_partial_cu = false;
+                    for cu in &cus {
+                        let start = cu
+                            .run
+                            .logical_cluster
+                            .checked_mul(CLUSTER)
+                            .ok_or_else(|| invalid("invalid CU start"))?;
+                        let end = cu
+                            .run
+                            .end()?
+                            .checked_mul(CLUSTER)
+                            .ok_or_else(|| invalid("invalid CU end"))?;
+                        if position > start
+                            || chunk_end < end
+                            || cu.targets.len() != cu.run.cluster_len as usize
+                        {
+                            any_partial_cu = true;
+                            break;
+                        }
+                    }
                     let mut decoded = Vec::with_capacity(cus.len());
                     for cu in cus {
                         let start = cu.run.logical_cluster;
@@ -834,19 +857,30 @@ impl V6Pool {
                                 hook();
                             }
                         });
-                        let panic_payload = {
-                            // Cancellation can occur while the physical read is being decoded.
-                            let mut state = self.inner.state.lock().unwrap();
-                            state.as_mut().and_then(|state| {
+                        let state = if any_partial_cu {
+                            Some(self.inner.state.lock().unwrap())
+                        } else {
+                            match self.inner.state.try_lock() {
+                                Ok(state) => Some(state),
+                                Err(std::sync::TryLockError::WouldBlock) => None,
+                                Err(std::sync::TryLockError::Poisoned(error)) => panic!("{error}"),
+                            }
+                        };
+                        if let Some(mut state) = state {
+                            let panic_payload = state.as_mut().and_then(|state| {
                                 state.finish_read_decode(
                                     decoded,
                                     &mut reservation,
                                     &self.inner.io_cancel,
                                 )
-                            })
-                        };
-                        if let Some(payload) = panic_payload {
-                            std::panic::resume_unwind(payload);
+                            });
+                            drop(state);
+                            if let Some(payload) = panic_payload {
+                                std::panic::resume_unwind(payload);
+                            }
+                        } else {
+                            drop(decoded);
+                            drop(reservation);
                         }
                     }
                     read += len;
@@ -993,6 +1027,196 @@ mod cu_cache_tests {
 
     fn run_at(state: &State, file: u64, logical: u64) -> ExtentRun {
         meta_db::extents_overlapping(state.db.connection(), file, logical, logical + 1).unwrap()[0]
+    }
+
+    fn contended_read(
+        pool: &V6Pool,
+        file: u64,
+        offset: u64,
+        expected: &[u8],
+        full_cu: bool,
+        after_chunk: Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        thread::scope(|scope| {
+            let (acquire_tx, acquire_rx) = mpsc::channel();
+            let (locked_tx, locked_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+
+            let holder = scope.spawn(move || {
+                if acquire_rx.recv().is_ok() {
+                    let _state = pool.inner.state.lock().unwrap();
+                    let _ = locked_tx.send(());
+                    let _ = release_rx.recv();
+                }
+            });
+            let reader = scope.spawn(move || {
+                BEFORE_FINISH_DECODE.with(|hook| {
+                    hook.replace(Some(Box::new(move || {
+                        acquire_tx.send(()).unwrap();
+                        locked_rx.recv().unwrap();
+                        ready_tx.send(()).unwrap();
+                    })));
+                });
+                READ_CHUNK_DONE.with(|hook| {
+                    hook.replace(after_chunk.map(|callback| callback as Box<dyn FnOnce()>));
+                });
+                let mut output = vec![0; expected.len()];
+                let len = pool.read_at(file, offset, &mut output).unwrap();
+                assert_eq!(len, expected.len());
+                assert_eq!(output, expected);
+                done_tx.send(()).unwrap();
+            });
+
+            let ready = ready_rx.recv_timeout(Duration::from_secs(2));
+            let before_release = done_rx.recv_timeout(if full_cu {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(30)
+            });
+            // Dropping the sender releases the holder even on timeout or unwind.
+            drop(release_tx);
+            holder.join().unwrap();
+            reader.join().unwrap();
+            ready.unwrap();
+            if full_cu {
+                before_release.unwrap();
+            } else {
+                assert_eq!(before_release, Err(mpsc::RecvTimeoutError::Timeout));
+            }
+        });
+    }
+
+    #[test]
+    fn p3_t1_full_cu_returns_under_contention_without_caching() {
+        let fixture = CowFixture::new();
+        let pool = fixture.init();
+        let file = pool.create_file("full", 0).unwrap().id;
+        let data = vec![1; CU];
+        seed_cu(&pool, file, 0, &data);
+        contended_read(&pool, file, 0, &data, true, None);
+        assert_eq!(pool.inner.ram_budget.lock_ledger().read, 0);
+        assert_eq!(cache_bytes(&pool), 0);
+    }
+
+    #[test]
+    fn p3_t2_partial_cu_waits_and_populates_cache() {
+        let fixture = CowFixture::new();
+        let pool = fixture.init();
+        let file = pool.create_file("partial", 0).unwrap().id;
+        let data = vec![1; CU];
+        seed_cu(&pool, file, 0, &data);
+        contended_read(&pool, file, 0, &data[..4 * KIB as usize], false, None);
+        assert_eq!(cache_bytes(&pool), CU as u64);
+        pool.with(|state| {
+            let mut output = [0; 4096];
+            let ReadChunk::Ready {
+                len,
+                cus,
+                reservation,
+            } = state.read_chunk(file, 0, &mut output, &mut None)?
+            else {
+                panic!("expected a cache hit");
+            };
+            assert_eq!(len, output.len());
+            assert!(cus.is_empty() && reservation.is_none());
+            assert_eq!(output, [1; 4096]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn p3_t3_partial_cu_boundaries_cache_under_contention() {
+        let fixture = CowFixture::new();
+        let pool = Arc::new(fixture.init());
+        let start = 4096;
+        let first = vec![1; CU];
+        let second = vec![2; CU];
+
+        let cached = pool.create_file("next-cached", 0).unwrap().id;
+        seed_cu(&pool, cached, 0, &first);
+        seed_cu(&pool, cached, CU_CLUSTERS, &second);
+        warm(&pool, cached, CU as u64, 2);
+        let expected = [&first[start..], &second[..start]].concat();
+        contended_read(&pool, cached, start as u64, &expected, false, None);
+        assert_eq!(cache_bytes(&pool), 2 * CU as u64);
+
+        let hole = pool.create_file("next-hole", 0).unwrap().id;
+        seed_cu(&pool, hole, 0, &first);
+        seed_cu(&pool, hole, 2 * CU_CLUSTERS, &second);
+        let expected_hole = [&first[start..], &[0; 4096]].concat();
+        contended_read(&pool, hole, start as u64, &expected_hole, false, None);
+        assert_eq!(cache_bytes(&pool), 3 * CU as u64);
+
+        let pressured = pool.create_file("next-pressured", 0).unwrap().id;
+        seed_cu(&pool, pressured, 0, &first);
+        seed_cu(&pool, pressured, CU_CLUSTERS, &second);
+        pool.override_cache(None, Some(16 * MIB), None).unwrap();
+        let pressure = pool
+            .with(|state| {
+                state.cu_cache.clear();
+                let cost = |logical| {
+                    CU as u64
+                        + (u64::from(run_at(state, pressured, logical).physical_len) + 1) * CLUSTER
+                };
+                let first_cost = cost(0);
+                let bytes = {
+                    let mut ledger = state.ram_budget.lock_ledger();
+                    let bytes = state.read_ram_available(&ledger)? - first_cost;
+                    ledger.read += bytes;
+                    bytes
+                };
+                let pressure = RamReservationGuard {
+                    budget: Arc::clone(&state.ram_budget),
+                    work: RamWork::Read,
+                    bytes,
+                    active: true,
+                };
+                let mut output = vec![0; CU];
+                let ReadChunk::Ready {
+                    len,
+                    cus,
+                    reservation,
+                } = state.read_chunk(pressured, start as u64, &mut output, &mut None)?
+                else {
+                    panic!("expected CU0 to fit under RAM pressure");
+                };
+                assert_eq!(len, 252 * KIB as usize);
+                assert_eq!(cus.len(), 1);
+                assert_eq!(cus[0].run.logical_cluster, 0);
+                drop(cus);
+                drop(reservation);
+                Ok(pressure)
+            })
+            .unwrap();
+        let pool_for_hook = Arc::clone(&pool);
+        contended_read(
+            &pool,
+            pressured,
+            start as u64,
+            &expected,
+            false,
+            Some(Box::new(move || {
+                assert_eq!(cache_bytes(&pool_for_hook), CU as u64);
+                drop(pressure);
+            })),
+        );
+        assert_eq!(cache_bytes(&pool), 2 * CU as u64);
+
+        let unaligned = pool.create_file("unaligned", 0).unwrap().id;
+        seed_cu(&pool, unaligned, 0, &first);
+        contended_read(&pool, unaligned, start as u64, &first[start..], false, None);
+        assert_eq!(cache_bytes(&pool), 3 * CU as u64);
+
+        let tail = pool.create_file("tail", 0).unwrap().id;
+        let tail_data = vec![3; 3 * CLUSTER_SIZE];
+        seed_cu(&pool, tail, 0, &tail_data);
+        contended_read(&pool, tail, 0, &tail_data[..33 * KIB as usize], false, None);
+        assert_eq!(cache_bytes(&pool), (3 * CU + tail_data.len()) as u64);
     }
 
     #[test]
