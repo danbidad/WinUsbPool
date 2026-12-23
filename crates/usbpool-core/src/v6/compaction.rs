@@ -3,7 +3,7 @@ use super::{
     degraded::{parity, redo_image, xor_into},
     member_spill::RowKey,
     meta_db,
-    pool::{Address, Publish, State},
+    pool::{Address, ExtentMapping, Publish, State},
     redo::RedoKind,
     CLUSTER_SIZE, SLAB_STRIPES, STRIPE_CLUSTERS, STRIPE_SIZE,
 };
@@ -42,6 +42,10 @@ impl State {
     fn reclaim_slab(&mut self, slab: &Slab) -> Result<bool> {
         self.checkpoint_released_rows()?;
         if self.wb_slab_busy(slab.slab_id)
+            || self
+                .large_stream_rows
+                .keys()
+                .any(|key| key.slab_id == slab.slab_id)
             || !self.empty(slab.slab_id)?
             || slab.members.iter().any(|id| !self.roots.contains_key(id))
         {
@@ -78,6 +82,7 @@ impl State {
             self.invalidate_capacity();
             self.free_rows_fifo.retain(|&(slab, _)| slab != id);
         }
+        self.invalidate_cu_slab(id);
         #[cfg(test)]
         if super::pool::mirror_crash_hooks::at("reclaim-member") {
             let first = self
@@ -97,6 +102,8 @@ impl State {
             Ok(())
         })?;
         self.remove_cached_slab(id);
+        self.space_reclaim_gen += 1;
+        self.compaction_failed_slabs.remove(&id);
         self.stripe_masks_cache.retain(|&(slab, _), _| slab != id);
         self.disk_free_cache = None;
         Ok(true)
@@ -141,6 +148,9 @@ impl State {
             return Ok((0, false));
         };
         self.checkpoint_released_rows()?;
+        if self.compaction_failed_slabs.get(&id) == Some(&self.space_reclaim_gen) {
+            return Ok((0, false));
+        }
         if self.wb_slab_busy(id) {
             return Ok((0, false));
         }
@@ -170,44 +180,75 @@ impl State {
             self.slab_cache.get_mut(&id).unwrap().state = SlabState::Draining;
             self.invalidate_capacity();
         }
-        let references: Vec<(u64, u64, u32, u32)> = {
-            let mut stmt = self.db.connection().prepare_cached(
-                    "SELECT file_id,logical_cluster,cluster_len,slab_slot_start FROM file_extents WHERE slab_id=?1")?;
-            let rows =
-                stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        let references: Vec<_> = {
+            let columns = self.db.extent_columns();
+            let mut stmt = self.db.connection().prepare_cached(&format!(
+                "SELECT {columns},file_id FROM file_extents WHERE slab_id=?1
+                 ORDER BY CASE WHEN codec<>0 THEN physical_len ELSE 1 END DESC,
+                          slab_slot_start"
+            ))?;
+            let rows = stmt.query_map([id], |r| meta_db::ExtentRun::from_row(r.get(8)?, r))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
         let mut allocator = self.allocator()?;
         let mut moves = Vec::new();
-        for (file, start, len, slot) in references {
-            for i in 0..len {
-                let slot = slot + i;
+        let mut moved_slots = 0;
+        'allocate: for run in references {
+            let units = if run.is_compressed() {
+                1
+            } else {
+                run.cluster_len
+            };
+            for offset in 0..units {
+                let (cluster_len, physical_len) = if run.is_compressed() {
+                    (run.cluster_len, run.physical_len)
+                } else {
+                    (1, 1)
+                };
+                let source_slot = run.slab_slot_start + offset;
                 let source = Address {
                     slab: id,
-                    row: (slot / 128) as u8,
-                    slot: (slot % 128) as u8,
+                    row: (source_slot / 128) as u8,
+                    slot: (source_slot % 128) as u8,
                 };
-                match self.allocate_small(&mut allocator, false) {
-                    Ok(destination) => {
-                        moves.push((file, start + u64::from(i), source, destination))
-                    }
-                    Err(PoolError::OutOfSpace(_)) => break,
-                    Err(error) => return Err(error),
-                }
+                let destination =
+                    match allocator.allocate_clusters(SlabKind::Small, physical_len as usize) {
+                        Ok(slot) => Address {
+                            slab: slot.slab_id,
+                            row: slot.stripe_idx,
+                            slot: slot.cluster_mask.trailing_zeros() as u8,
+                        },
+                        Err(PoolError::OutOfSpace(_)) => break 'allocate,
+                        Err(error) => return Err(error),
+                    };
+                let mapping = ExtentMapping {
+                    file_id: run.file_id,
+                    logical_cluster: run.logical_cluster + u64::from(offset),
+                    address: destination,
+                    cluster_len,
+                    physical_len,
+                    codec: run.codec,
+                    compressed_bytes: run.compressed_bytes,
+                };
+                moved_slots += u64::from(physical_len);
+                moves.push((source, mapping));
             }
         }
         // Skip relocation unless all live slots fit elsewhere.
-        if moves.len() as u64 == live {
-            moves.sort_by_key(|(_, _, _, d)| (d.slab, d.row));
+        if moved_slots == live {
+            let destination_row =
+                |mapping: &ExtentMapping| (mapping.address.slab, mapping.address.row);
+            moves.sort_by_key(|(_, mapping)| destination_row(mapping));
             let batch: Vec<_> = moves
-                .chunk_by(|a, b| (a.3.slab, a.3.row) == (b.3.slab, b.3.row))
+                .chunk_by(|a, b| destination_row(&a.1) == destination_row(&b.1))
                 .take(8)
                 .collect();
             let mut mirror_images = BTreeMap::new();
             if mirrored {
                 let mut masks = BTreeMap::<u8, u16>::new();
-                for &(_, _, source, _) in batch.iter().flat_map(|group| group.iter()) {
-                    *masks.entry(source.row).or_default() |= 1 << source.slot;
+                for (source, mapping) in batch.iter().flat_map(|group| group.iter()) {
+                    let mask = u16::MAX >> (16 - mapping.physical_len);
+                    *masks.entry(source.row).or_default() |= mask << source.slot;
                 }
                 for (src_row, mask) in masks {
                     let inspection = self.inspect_mirror(&slab, src_row, mask)?;
@@ -234,25 +275,32 @@ impl State {
 
             let mut rows = Vec::new();
             for group in batch {
-                let target = self.slab(group[0].3.slab)?;
-                let row = group[0].3.row;
+                let (slab_id, row) = destination_row(&group[0].1);
+                let target = self.slab(slab_id)?;
                 let mut publish = Publish::default();
                 let mut changes = Vec::new();
-                for &(file, logical, source, destination) in group {
-                    publish.mappings.push((file, logical, destination, 1));
-                    let data = if mirrored {
-                        let start = usize::from(source.slot) * CLUSTER_SIZE;
-                        mirror_images[&source.row][start..start + CLUSTER_SIZE].to_vec()
-                    } else {
-                        self.read_address(source)?
-                    };
-                    changes.push((destination.slot, data));
+                for (source, mapping) in group {
+                    publish.mappings.push(mapping.clone());
+                    for offset in 0..mapping.physical_len as u8 {
+                        let source = Address {
+                            slot: source.slot + offset,
+                            ..*source
+                        };
+                        let data = if mirrored {
+                            let start = usize::from(source.slot) * CLUSTER_SIZE;
+                            mirror_images[&source.row][start..start + CLUSTER_SIZE].to_vec()
+                        } else {
+                            self.read_address(source)?
+                        };
+                        changes.push((mapping.address.slot + offset, data));
+                    }
                 }
                 let (kind, writes) =
                     self.prepare_row(&target, row, &changes, false, RedoKind::Compaction)?;
                 rows.push((target.slab_id, row, kind, writes, publish));
             }
             self.commit_drain_rows(rows)?;
+            self.invalidate_cu_slab(id);
             #[cfg(test)]
             super::pool::mirror_crash_hooks::crash("move-published");
             let more = !self.empty(id)?;
@@ -260,6 +308,8 @@ impl State {
             self.compacted_slabs = self.compacted_slabs.saturating_add(deleted);
             Ok((deleted, more))
         } else {
+            self.compaction_failed_slabs
+                .insert(id, self.space_reclaim_gen);
             self.commit(|tx| {
                 tx.execute("UPDATE slabs SET state=0 WHERE slab_id=?1", [id])?;
                 Ok(())

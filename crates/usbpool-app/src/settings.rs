@@ -56,24 +56,14 @@ pub struct RegisteredPool {
     pub ram_cache_mb: u64,
     #[serde(default = "default_cache_mb")]
     pub cache_mb: u64,
-    #[serde(default, deserialize_with = "deserialize_registered_compression")]
+    #[serde(default)]
     pub compression: CompressionCodec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_compression: Option<CompressionCodec>,
 }
 
-fn deserialize_registered_compression<'de, D>(
-    deserializer: D,
-) -> std::result::Result<CompressionCodec, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(rename_all = "lowercase")]
-    enum SavedCompression {
-        #[serde(alias = "lz4", alias = "zstd")]
-        None,
-    }
-
-    SavedCompression::deserialize(deserializer).map(|SavedCompression::None| CompressionCodec::None)
+fn default_config_version() -> u32 {
+    2
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -88,6 +78,8 @@ pub struct ManagedVolumeRecord {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    #[serde(default = "default_config_version")]
+    pub config_version: u32,
     pub pool_root: PathBuf,
     pub mount_root: PathBuf,
     pub backup_root: PathBuf,
@@ -139,6 +131,7 @@ impl Default for AppConfig {
             )
         };
         Self {
+            config_version: default_config_version(),
             pool_root,
             mount_root,
             backup_root,
@@ -174,7 +167,16 @@ impl AppConfig {
     pub fn load(path: &Path) -> Result<Self> {
         match read_config(path) {
             Ok(bytes) => {
-                let raw: serde_json::Value = serde_json::from_slice(&bytes)?;
+                let mut raw: serde_json::Value = serde_json::from_slice(&bytes)?;
+                let version = raw.get("config_version").and_then(|v| v.as_u64()).unwrap_or(1);
+                if version < 2 {
+                    if let Some(pools) = raw.get_mut("pools").and_then(|pools| pools.as_array_mut()) {
+                        for pool in pools.iter_mut().filter_map(|pool| pool.as_object_mut()) {
+                            pool.insert("compression".into(), "none".into());
+                            pool.remove("pending_compression");
+                        }
+                    }
+                }
                 let has_close_action = raw.get("close_action").is_some();
                 let mut config: Self = serde_json::from_value(raw)?;
                 if let Some(minimize) = config.minimize_to_tray.take() {
@@ -182,6 +184,7 @@ impl AppConfig {
                         config.close_action = if minimize { "tray" } else { "exit" }.into();
                     }
                 }
+                config.config_version = default_config_version();
                 config.normalize_hub_settings();
                 Ok(config)
             }
@@ -232,6 +235,7 @@ impl AppConfig {
         fs::create_dir_all(parent)?;
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         let mut config = self.clone();
+        config.config_version = default_config_version();
         config.normalize_hub_settings();
         serde_json::to_writer_pretty(&mut temp, &config)?;
         temp.flush()?;
@@ -441,6 +445,7 @@ mod tests {
             ram_cache_mb: default_ram_cache_mb(),
             cache_mb: default_cache_mb(),
             compression: CompressionCodec::None,
+            pending_compression: None,
         });
         let volume = config.record("volume-guid", Some('R'), "Archive");
         volume.managed_mount_path = Some(root.join(format!("{label}-managed-mount")));
@@ -625,6 +630,40 @@ mod tests {
     }
 
     #[test]
+    fn compression_config_migrates_v1_and_roundtrips_v2() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(CONFIG_FILE);
+        let mut config = config_with_saved_paths(temp.path(), "codec");
+        for version in [None, Some(1_u32)] {
+            for codec in ["lz4", "zstd"] {
+                let mut raw = serde_json::to_value(&config).unwrap();
+                if let Some(version) = version {
+                    raw["config_version"] = version.into();
+                } else {
+                    raw.as_object_mut().unwrap().remove("config_version");
+                }
+                raw["pools"][0]["compression"] = codec.into();
+                raw["pools"][0]["pending_compression"] = "zstd_fast".into();
+                fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+                let loaded = AppConfig::load(&path).unwrap();
+                assert_eq!(loaded.config_version, 2);
+                assert_eq!(loaded.pools[0].compression, CompressionCodec::None);
+                assert_eq!(loaded.pools[0].pending_compression, None);
+                loaded.save(&path).unwrap();
+                assert_eq!(AppConfig::load(&path).unwrap().pools[0].compression, CompressionCodec::None);
+            }
+        }
+        for codec in [CompressionCodec::Lz4, CompressionCodec::ZstdFast, CompressionCodec::Zstd] {
+            config.pools[0].compression = codec;
+            config.pools[0].pending_compression = Some(CompressionCodec::None);
+            config.save(&path).unwrap();
+            let loaded = AppConfig::load(&path).unwrap();
+            assert_eq!(loaded.pools[0].compression, codec);
+            assert_eq!(loaded.pools[0].pending_compression, Some(CompressionCodec::None));
+        }
+    }
+
+    #[test]
     fn registered_pool_loads_legacy_fields_and_defaults_compression() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("gui-config.json");
@@ -636,6 +675,7 @@ mod tests {
         pool.insert("auto_tier_enabled".into(), serde_json::json!(true));
         pool.insert("batch_file_deletes".into(), serde_json::json!(false));
         pool.insert("destage_limit_mbps".into(), serde_json::json!(480));
+        legacy.as_object_mut().unwrap().remove("config_version");
         fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
 
         let restored = AppConfig::load(&path).unwrap();

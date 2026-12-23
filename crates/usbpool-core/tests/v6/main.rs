@@ -1,5 +1,6 @@
 mod batched_writes;
 mod compaction_reclaim;
+mod compression;
 mod degraded_resync;
 mod fencing_portability;
 mod hub_flight_contract;

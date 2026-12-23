@@ -558,8 +558,14 @@ fn a24_usb_contents(fx: &Fixture) -> BTreeMap<std::path::PathBuf, Option<[u8; 32
             if entry.file_type().unwrap().is_dir() {
                 walk(&path, contents);
             } else {
-                let digest = Sha256::digest(fs::read(&path).unwrap()).into();
-                contents.insert(path, Some(digest));
+                let digest = if entry.file_name() == "member_v6.lock" {
+                    // Windows denies byte reads while the pool owns this lock.
+                    assert_eq!(entry.metadata().unwrap().len(), 0);
+                    Sha256::digest([])
+                } else {
+                    Sha256::digest(fs::read(&path).unwrap())
+                };
+                contents.insert(path, Some(digest.into()));
             }
         }
     }
@@ -707,7 +713,7 @@ fn a24_invalid_layout_is_rejected_before_open_writes() {
 #[test]
 fn a24_invalid_snapshot_is_rejected_before_restore_writes() {
     use sha2::{Digest, Sha256};
-    use usbpool_core::v6::{superblock::SuperblockV6, META_SNAPSHOT_FILE, SUPERBLOCK_FILE};
+    use usbpool_core::v6::{superblock::SuperblockV6, SUPERBLOCK_FILE};
 
     let fx = Fixture::new(3, RAM);
     let pool = fx.open();
@@ -732,7 +738,8 @@ fn a24_invalid_snapshot_is_rejected_before_restore_writes() {
             }
         })
         .collect();
-    let snapshot = fs::File::open(roots[0].join(META_SNAPSHOT_FILE)).unwrap();
+    let active = SuperblockV6::read_member_root(&roots[0]).unwrap();
+    let snapshot = fs::File::open(roots[0].join(active.snapshot_file_name())).unwrap();
     fs::write(&tampered, zstd::stream::decode_all(snapshot).unwrap()).unwrap();
     let db = rusqlite::Connection::open(&tampered).unwrap();
     assert_eq!(db.execute(A24_WIDEN_MIRROR, []).unwrap(), 1);
@@ -745,7 +752,7 @@ fn a24_invalid_snapshot_is_rejected_before_restore_writes() {
     for root in &roots {
         let mut block = SuperblockV6::read_member_root(root).unwrap();
         block.meta_snapshot_sha256 = Sha256::digest(&compressed).into();
-        fs::write(root.join(META_SNAPSHOT_FILE), &compressed).unwrap();
+        fs::write(root.join(block.snapshot_file_name()), &compressed).unwrap();
         fs::write(root.join(SUPERBLOCK_FILE), block.encode().unwrap()).unwrap();
     }
     let usb_before = a24_usb_contents(&fx);
@@ -1060,4 +1067,77 @@ fn a33_unverifiable_identity_reopen_ok_new_protection_refused() {
         let err = pool.rebuild_replaced_member(1, &replacement).unwrap_err();
         assert!(matches!(err, PoolError::InvalidConfig(_)), "{err:?}");
     }
+}
+
+#[test]
+fn restores_validated_legacy_v7_snapshot_as_v8() {
+    use sha2::{Digest, Sha256};
+    use usbpool_core::v6::{superblock::SuperblockV6, META_SNAPSHOT_FILE, SUPERBLOCK_FILE};
+
+    let fx = Fixture::new(3, RAM);
+    let pool = fx.open();
+    let data = vec![0x4a; CLUSTER_SIZE];
+    let file = make(&pool, "legacy-v7", &data);
+    pool.shutdown_with_options(ShutdownOptions {
+        drain: true,
+        backup_snapshot: true,
+    })
+    .unwrap();
+    let source = SuperblockV6::read_member_root(&fx.roots[0]).unwrap();
+    let staging = fx.other("original-v7.sqlite");
+    let raw = zstd::stream::decode_all(
+        fs::File::open(fx.roots[0].join(source.snapshot_file_name())).unwrap(),
+    )
+    .unwrap();
+    fs::write(&staging, raw).unwrap();
+    let db = rusqlite::Connection::open(&staging).unwrap();
+    db.execute_batch(
+        "PRAGMA user_version=7;
+         ALTER TABLE file_extents DROP COLUMN physical_len;
+         ALTER TABLE file_extents DROP COLUMN codec;
+         ALTER TABLE file_extents DROP COLUMN compressed_bytes;
+         ALTER TABLE write_intent_bitmap DROP COLUMN expected_epoch;
+         DROP TABLE v6_pending_batch;
+         DROP TABLE v6_restore_identity;",
+    )
+    .unwrap();
+    drop(db);
+    let snapshot = zstd::stream::encode_all(fs::File::open(staging).unwrap(), 3).unwrap();
+    for root in &fx.roots {
+        let mut block = SuperblockV6::read_member_root(root).unwrap();
+        let mut config: serde_json::Value = serde_json::from_str(&block.config_json).unwrap();
+        config.as_object_mut().unwrap().remove("meta_snapshot_slot");
+        config
+            .as_object_mut()
+            .unwrap()
+            .remove("meta_snapshot_uncompressed_bytes");
+        block.config_json = config.to_string();
+        block.meta_snapshot_sha256 = Sha256::digest(&snapshot).into();
+        fs::write(root.join(META_SNAPSHOT_FILE), &snapshot).unwrap();
+        fs::write(root.join(SUPERBLOCK_FILE), block.encode().unwrap()).unwrap();
+    }
+
+    let recovered = fx.other("recovered-v7");
+    usbpool_core::rebuild_meta_with_options(&fx.roots, &recovered, RebuildOptions::default())
+        .unwrap();
+    let db = rusqlite::Connection::open(recovered.join(META_DB_FILE)).unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+            .unwrap(),
+        8
+    );
+    let token_len: usize = db
+        .query_row(
+            "SELECT length(token) FROM v6_restore_identity WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(token_len, 16);
+    drop(db);
+    let restored =
+        PoolEngine::open_with_options(&fx.roots, a24_options(&fx, recovered).with_read_only(true))
+            .unwrap();
+    assert_eq!(read(&restored, file), data);
+    restored.shutdown().unwrap();
 }

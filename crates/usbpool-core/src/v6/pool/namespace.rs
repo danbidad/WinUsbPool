@@ -245,16 +245,122 @@ impl State {
         Ok(entry(node))
     }
 
-    fn zero(&mut self, file: u64, start: u64, end: u64, new_size: Option<u64>) -> Result<()> {
-        self.can_write()?;
-        if !self.wb_rows.is_empty() && self.wb_rows.values().any(|row| row.files.contains(&file)) {
-            self.sync_wb_locally(Some(file))?;
+    fn zero_compressed(
+        &mut self,
+        file: u64,
+        bytes: Range<u64>,
+        old_size: u64,
+        new_size: Option<u64>,
+        compressed: &[ExtentRun],
+    ) -> Result<()> {
+        self.spill_stream(file)?;
+        let mut publish = Publish {
+            set_size: new_size.map(|size| (file, size, now_ns())),
+            ..Publish::default()
+        };
+        let mut affected = vec![bytes.start / CLUSTER..bytes.end.div_ceil(CLUSTER)];
+        let mut partial = Vec::new();
+        for &cu in compressed {
+            let end = cu.end()?;
+            let cu_start = cu
+                .logical_cluster
+                .checked_mul(CLUSTER)
+                .ok_or(PoolError::InvalidPath)?;
+            let cu_end = old_size.min(end.checked_mul(CLUSTER).ok_or(PoolError::InvalidPath)?);
+            let fully_covered = bytes.start <= cu_start && cu_end <= bytes.end;
+            affected.push(cu.logical_cluster..end);
+            if !fully_covered {
+                partial.push(cu);
+            }
         }
+        let requested: Vec<_> = partial
+            .iter()
+            .map(|cu| Ok(cu.logical_cluster..cu.end()?))
+            .collect::<Result<_>>()?;
+        if !requested.is_empty() {
+            self.ensure_write_space(Some(file), None, &requested)?;
+        }
+        let mut survivors = Vec::new();
+        for cu in partial {
+            let mut data = self.cow_cu_image(cu)?;
+            for (index, cluster) in data.chunks_exact_mut(CLUSTER_SIZE).enumerate() {
+                let logical = cu.logical_cluster + index as u64;
+                let base = logical * CLUSTER;
+                let lo = bytes.start.saturating_sub(base).min(CLUSTER) as usize;
+                let hi = bytes.end.saturating_sub(base).min(CLUSTER) as usize;
+                cluster[lo..hi].fill(0);
+                let valid = old_size.saturating_sub(base).min(CLUSTER) as usize;
+                cluster[valid..].fill(0);
+                if cluster.iter().any(|&byte| byte != 0) {
+                    survivors.push((logical, cluster.to_vec()));
+                }
+            }
+        }
+        for logical in BTreeSet::from([bytes.start / CLUSTER, (bytes.end - 1) / CLUSTER]) {
+            if compressed.iter().any(|cu| {
+                logical >= cu.logical_cluster
+                    && logical - cu.logical_cluster < u64::from(cu.cluster_len)
+            }) {
+                continue;
+            }
+            let base = logical * CLUSTER;
+            let lo = bytes.start.saturating_sub(base).min(CLUSTER) as usize;
+            let hi = bytes.end.saturating_sub(base).min(CLUSTER) as usize;
+            let valid = old_size.saturating_sub(base).min(CLUSTER) as usize;
+            if lo == 0 && hi >= valid {
+                continue;
+            }
+            let mut cluster = self.cluster(file, logical)?;
+            cluster[lo..hi].fill(0);
+            cluster[valid..].fill(0);
+            if cluster.iter().any(|&byte| byte != 0) {
+                survivors.push((logical, cluster));
+            }
+        }
+        affected.sort_unstable_by_key(|range| range.start);
+        for range in affected {
+            if let Some((_, _, end)) = publish
+                .remove_ranges
+                .last_mut()
+                .filter(|last| range.start <= last.2)
+            {
+                *end = (*end).max(range.end);
+            } else {
+                publish.remove_ranges.push((file, range.start, range.end));
+            }
+        }
+        for (file, start, end) in publish.remove_ranges.clone() {
+            publish.clear_range(file, start, end, self.stage.generation());
+        }
+        self.commit_cow_clusters(file, publish, survivors)
+    }
+
+    fn zero_locked(
+        &mut self,
+        file: u64,
+        start: u64,
+        end: u64,
+        new_size: Option<u64>,
+    ) -> Result<()> {
         let size = self.require_file(file)?.size;
         if end < start {
             return Err(PoolError::InvalidPath);
         }
         let end = end.min(size);
+        if start < end && !self.extent_free_files.contains(&file) {
+            let compressed: Vec<_> = meta_db::extents_overlapping(
+                self.db.connection(),
+                file,
+                start / CLUSTER,
+                end.div_ceil(CLUSTER),
+            )?
+            .into_iter()
+            .filter(ExtentRun::is_compressed)
+            .collect();
+            if !compressed.is_empty() {
+                return self.zero_compressed(file, start..end, size, new_size, &compressed);
+            }
+        }
         if start >= end {
             if let Some(size) = new_size {
                 self.commit_with_size_cleanup(file, |tx| {
@@ -268,7 +374,6 @@ impl State {
             }
             return Ok(());
         }
-        self.flush_pending_usb_batch()?;
         let drop_stream = new_size.is_some()
             && self.streams.get(file).is_some_and(|stream| {
                 stream.offset >= start && stream.offset + stream.bytes.len() as u64 <= end
@@ -346,6 +451,9 @@ impl State {
             }
             Ok(())
         })?;
+        if !ranges.is_empty() {
+            self.invalidate_cu_file(file);
+        }
         if drop_stream {
             self.streams.forget(file);
         }
@@ -426,6 +534,7 @@ impl State {
             Ok(())
         })?;
         let post_apply = diagnostics::time(&self.timings, "v6.delete.post_apply", None);
+        self.bump_content_gen(id);
         self.apply_mask_changes(masks);
         let cancelled = self.finish_cancel_wb_file(id, &cancel_keys);
         if mode == SyncMode::Full && !self.db.has_unsynced_normal() {
@@ -438,6 +547,8 @@ impl State {
         }
         self.nodes.get_mut().remove(id);
         self.extent_free_files.remove(&id);
+        self.cancel_compress_jobs(Some(id));
+        self.large_stream_rows.retain(|_, owner| *owner != id);
         self.streams.forget(id);
         drop(post_apply);
         cancelled?;
@@ -511,6 +622,7 @@ impl State {
         })?;
         self.apply_mask_changes(masks);
         let cancelled = if let Some(id) = target {
+            self.bump_content_gen(id);
             let cancelled = self.finish_cancel_wb_file(id, &cancel_keys);
             self.nodes.get_mut().remove(id);
             self.extent_free_files.remove(&id);
@@ -519,6 +631,8 @@ impl State {
             if has_stage_size {
                 self.pending_size_cleanup.insert(id);
             }
+            self.cancel_compress_jobs(Some(id));
+            self.large_stream_rows.retain(|_, owner| *owner != id);
             self.streams.forget(id);
             cancelled
         } else {
@@ -553,7 +667,10 @@ impl V6Pool {
     pub(crate) fn note_file_opened(&self, id: u64) {
         let _ = self.with(|s| {
             *s.open_files.entry(id).or_default() += 1;
-            s.streams.reopen(id);
+            if s.streams.reopen(id).is_some() {
+                s.cancel_tail_compress_jobs(id);
+                s.ram_budget.notify_all();
+            }
             Ok(())
         });
     }
@@ -565,7 +682,8 @@ impl V6Pool {
                 if *count == 0 {
                     s.open_files.remove(&id);
                     s.writable()?;
-                    if s.wb_enabled() {
+                    if s.wb_enabled() || s.compression != CompressionCodec::None {
+                        s.schedule_compression(id, true)?;
                         return Ok(if s.streams.close(id, Instant::now()) {
                             DrainAction::Wake
                         } else {
@@ -599,7 +717,10 @@ impl V6Pool {
         self.with(|s| {
             let entry = s.walk(&path_parts(path)?)?;
             *s.open_files.entry(entry.id).or_default() += 1;
-            s.streams.reopen(entry.id);
+            if s.streams.reopen(entry.id).is_some() {
+                s.cancel_tail_compress_jobs(entry.id);
+                s.ram_budget.notify_all();
+            }
             Ok(entry)
         })
     }
@@ -658,23 +779,57 @@ impl V6Pool {
     }
 
     pub fn zero_range(&self, file: u64, start: u64, end: u64) -> Result<()> {
-        self.inner.with_file(file, |s| {
-            s.zero(file, start, end, None)?;
-            self.wake_namespace_barrier(s);
-            Ok(())
-        })
+        let _drain = self.inner.lock_drain("zero_or_resize");
+        self.zero_or_resize_locked(file, start, Some(end))
+            .map(|_| ())
     }
 
     pub fn set_file_size(&self, file: u64, size: u64) -> Result<FileEntry> {
         if size > SQLITE_END {
             return Err(PoolError::InvalidPath);
         }
-        self.inner.with_file(file, |s| {
-            let old = s.require_file(file)?.size;
-            s.zero(file, size, size.max(old), Some(size))?;
-            self.wake_namespace_barrier(s);
-            s.stat_id(file)
-        })
+        let _drain = self.inner.lock_drain("zero_or_resize");
+        self.zero_or_resize_locked(file, size, None)
+    }
+
+    fn zero_or_resize_locked(
+        &self,
+        file: u64,
+        start: u64,
+        zero_end: Option<u64>,
+    ) -> Result<FileEntry> {
+        loop {
+            let result = self.inner.with_file_locked(file, |s| {
+                let size = s.require_file(file)?.size;
+                let end = zero_end.unwrap_or(start.max(size));
+                let new_size = zero_end.is_none().then_some(start);
+                let covered_end = end.min(size);
+                let runs = s.compressed_write_extents(file, start, covered_end)?;
+                let partial = runs.into_iter().filter(|run| {
+                    let cu_start = run.logical_cluster * CLUSTER;
+                    let cu_end = size.min(cu_start + u64::from(run.cluster_len) * CLUSTER);
+                    start > cu_start || covered_end < cu_end
+                });
+                let _reservation = match s.reserve_cow(partial)? {
+                    CowRam::Ready(reservation) => reservation,
+                    CowRam::Wait(generation) => return Ok(Err(generation)),
+                };
+                s.zero_locked(file, start, end, new_size)?;
+                if start < covered_end || new_size.is_some_and(|new_size| size != new_size) {
+                    s.bump_content_gen(file);
+                }
+                self.wake_namespace_barrier(s);
+                Ok(Ok(s.stat_id(file)?))
+            })?;
+            match result {
+                Ok(entry) => return Ok(entry),
+                Err(generation) => self.inner.ram_budget.wait_for_change(
+                    generation,
+                    &self.inner.io_cancel,
+                    false,
+                )?,
+            }
+        }
     }
 
     pub fn set_file_times_and_attrs(
@@ -713,6 +868,9 @@ impl V6Pool {
             if old != new {
                 s.commit_with_size_cleanup(file, |tx| meta_db::upsert_node(tx, &node))?;
                 s.nodes.get_mut().insert(node.clone());
+                if old.1 != new.1 {
+                    s.invalidate_cu_file(file);
+                }
             }
             if modified.is_some() {
                 if let Some(stream) = s.streams.get_mut(file) {
@@ -797,6 +955,12 @@ impl V6Pool {
                 Ok(())
             })?;
             s.clear_lookup_caches();
+            s.pool_format_gen = s.pool_format_gen.wrapping_add(1);
+            s.file_content_gen.clear();
+            s.clear_cu_cache();
+            s.cancel_compress_jobs(None);
+            s.compaction_failed_slabs.clear();
+            s.large_stream_rows.clear();
             s.reload_allocation_cache()?;
             s.invalidate_capacity();
         s.disk_free_cache = None;

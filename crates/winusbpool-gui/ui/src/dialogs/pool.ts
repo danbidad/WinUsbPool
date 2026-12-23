@@ -1,4 +1,4 @@
-import type { MountMode, RegisteredPool, PoolDetail, Scan, RaidMode, Config, Volume, DataReport } from '../types';
+import type { CompressionCodec, MountMode, RegisteredPool, PoolDetail, Scan, RaidMode, Config, Volume, DataReport } from '../types';
 import { str, select, choice, textInput, show, submitButton, form, showResultDialog, showConfirm, showOperationProgress, runJob, dialog, confirmDialog } from './core';
 import { field, html, cacheSizeFields, toggle, element, errorText, badge, size, options, empty, panel } from '../components';
 import { t } from '../i18n';
@@ -14,6 +14,12 @@ function mountModeField(mode: MountMode, disabled = false): string {
   return field(t('마운트 모드', 'Mount mode'), select('mount_mode',
     choice('disk', t('로컬 디스크 (기본)', 'Local disk (default)'), mode) +
     choice('network', t('네트워크 드라이브 (고속 쓰기)', 'Network drive (fast writes)'), mode), disabled));
+}
+
+function compressionField(codec: CompressionCodec, disabled = false): string {
+  const labels = { none: t('끄기', 'Off'), lz4: 'LZ4', zstd_fast: 'Zstd Fast', zstd: 'Zstd' };
+  return field(t('압축', 'Compression'), select('compression',
+    Object.entries(labels).map(([value, label]) => choice(value, label, codec)).join(''), disabled));
 }
 
 const networkModeNote = () => t(
@@ -34,6 +40,7 @@ export function poolSettingsDialog(pool: RegisteredPool, letters: string[], prev
         ${driveOptions.map(letter => choice(letter, letter + ':', currentLetter)).join('')}</select>`)}
       ${mountModeField(pool.mount_mode ?? 'disk', mounted)}
       ${field(t('쓰기 캐시 모드', 'Write cache mode'), select('cache_mode', ['write-back', 'write-through'].map(mode => choice(mode, mode, pool.cache_mode)).join(''), mounted))}
+      ${compressionField(pool.pending_compression ?? pool.compression, mounted)}
       ${cacheSizeFields(pool.ram_cache_mb, pool.cache_mb, 16, mounted)}
       ${field(t('수명 보호 예약 (%)', 'Endurance reserve (%)'), textInput('reserve_percent', String(reserveValue), 'type="number" required min="0" max="50" step="1"'))}
     </div>
@@ -43,6 +50,9 @@ export function poolSettingsDialog(pool: RegisteredPool, letters: string[], prev
       ? t('드라이브 문자·마운트 모드·캐시 설정은 안전 언마운트 후 바꿀 수 있어요. 수명 보호 예약과 자동 마운트는 바로 저장돼요.',
         'Safely unmount the pool to change the drive letter, mount mode, or cache settings. Endurance reserve and auto-mount save immediately.')
       : t('수명 보호 예약은 마운트 중에도 즉시 적용돼요.', 'Endurance reserve changes take effect immediately while mounted.')}</p>
+    <p class="small muted">${mounted
+      ? t('압축을 변경하려면 풀을 안전 언마운트해 주세요.', 'Safely unmount the pool to change compression.')
+      : t('압축 변경은 다음 마운트에 적용돼요.', 'Compression changes take effect on the next mount.')}</p>
     <p class="small muted">${networkModeNote()}</p>`;
   show(t('풀 설정', 'Pool settings'), body, submitButton(t('저장', 'Save')), async values => {
     const ramCacheMb = mounted ? pool.ram_cache_mb : Number(values.get('ram_cache_mb'));
@@ -51,6 +61,9 @@ export function poolSettingsDialog(pool: RegisteredPool, letters: string[], prev
     const cacheMode = mounted ? pool.cache_mode : str(values, 'cache_mode');
     const driveLetter = mounted ? undefined : (str(values, 'letter').toUpperCase() || undefined);
     const mountMode = mounted ? (pool.mount_mode ?? 'disk') : selectedMountMode(values);
+    const selectedCompression = str(values, 'compression');
+    const compression = !mounted && selectedCompression !== (pool.pending_compression ?? pool.compression)
+      ? selectedCompression : undefined;
     const selectedReserve = Number(values.get('reserve_percent'));
     const reservePercent = selectedReserve !== reserveValue ||
       (mounted && currentReservePercent != null && selectedReserve !== currentReservePercent)
@@ -66,7 +79,7 @@ export function poolSettingsDialog(pool: RegisteredPool, letters: string[], prev
     progress.hidden = false;
     try {
       await call<boolean>('update_pool_cache', {
-        poolId: pool.pool_id, ramCacheMb, cacheMb, autoMount, cacheMode, driveLetter, mountMode, reservePercent,
+        poolId: pool.pool_id, ramCacheMb, cacheMb, autoMount, cacheMode, driveLetter, mountMode, reservePercent, compression,
       });
       showResultDialog(t('풀 설정 저장 완료', 'Pool settings saved'), t('풀 설정을 저장했어요.', 'Pool settings saved.'));
     } catch (error) {
@@ -289,6 +302,7 @@ export function builder(cfg: Config, volumes: Volume[], letters: string[], previ
           ${mountModeField(selectedMountMode(draft))}
           ${field(t('수명 보호 예약 (%)', 'Endurance reserve (%)'), textInput('reserve', str(draft, 'reserve') || '0', 'type="number" required min="0" max="50"'))}
           ${field(t('쓰기 캐시 모드', 'Write cache mode'), select('cache', ['write-back', 'write-through'].map(c => choice(c, c, str(draft, 'cache') || 'write-back')).join('')))}
+          ${compressionField((str(draft, "compression") || "none") as CompressionCodec)}
           ${cacheSizeFields(initial ? 512 : str(draft, 'ram_cache_mb'), initial ? 4096 : str(draft, 'cache_mb'))}
         </div>
         ${toggle(t('Windows 시작 시 자동 마운트', 'Auto-mount at Windows startup'), 'auto', checked('auto', false))}
@@ -462,7 +476,7 @@ export function reviewPool(values: FormData, cfg: Config, volumes: Volume[], ref
         showOperationProgress(title);
       }
       await runJob<Mutation>('create_pool_wizard', job_id => ({ req: {
-        job_id, name, drive_letter, format_version: 6, compression: 'none', cache_mode: str(values, 'cache'),
+        job_id, name, drive_letter, format_version: 6, compression: str(values, 'compression') || 'none', cache_mode: str(values, 'cache'),
         raid_mode: raidMode,
         mount_mode: selectedMountMode(final),
         reserve_percent: Number(str(values, 'reserve')), cluster_bytes: Number(str(final, 'cluster')),

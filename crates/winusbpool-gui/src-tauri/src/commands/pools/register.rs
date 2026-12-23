@@ -44,6 +44,7 @@ pub(in crate::commands) fn registration(
         ram_cache_mb,
         cache_mb,
         compression: m.compression,
+        pending_compression: None,
     }
 }
 

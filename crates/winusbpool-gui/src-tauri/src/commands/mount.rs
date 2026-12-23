@@ -293,8 +293,9 @@ pub(super) fn mount_locked_with_notify(
     member_roots: &[PathBuf],
     notify: impl Fn(),
 ) -> Result<()> {
-    if state.mounts.lock_recover().contains_key(id) {
-        return Ok(());
+    let mounted = state.mounts.lock_recover().get(id).map(|active| Arc::clone(&active.engine));
+    if let Some(engine) = mounted {
+        return persist_mounted_compression(state, id, &engine);
     }
     let started = Instant::now();
     let pool = match offline(state, id) {
@@ -313,6 +314,7 @@ pub(super) fn mount_locked_with_notify(
     match result {
         Ok((active, timings)) => {
             let point = active.mount_point.clone();
+            let saved = persist_mounted_compression(state, id, &active.engine);
             state.mounts.lock_recover().insert(id.into(), active);
             drop(mounting_guard);
             notify();
@@ -327,7 +329,7 @@ pub(super) fn mount_locked_with_notify(
                     started.elapsed().as_millis(),
                 ),
             );
-            Ok(())
+            saved
         }
         Err(error) => {
             drop(mounting_guard);
@@ -343,6 +345,23 @@ pub(super) fn mount_locked_with_notify(
             Err(error)
         }
     }
+}
+
+pub(super) fn persist_mounted_compression(state: &AppState, id: &str, engine: &PoolEngine) -> Result<()> {
+    if engine.is_read_only_nonblocking() {
+        return Ok(());
+    }
+    let codec = engine.metadata().compression;
+    state.try_update_config_if_changed(|config| {
+        let Some(pool) = config.pools.iter_mut().find(|pool| pool.pool_id == id) else {
+            return Ok(false);
+        };
+        let changed = pool.compression != codec || pool.pending_compression.is_some();
+        pool.compression = codec;
+        pool.pending_compression = None;
+        Ok(changed)
+    })?;
+    Ok(())
 }
 
 pub fn mount_registered(app: &AppHandle, id: &str) -> Result<()> {
@@ -1342,8 +1361,10 @@ pub(crate) fn recover_on_reconnect(app: &AppHandle, id: &str) {
                     )
                 },
             )?;
+            let saved = persist_mounted_compression(&state, id, &active.engine);
             state.mounts.lock_recover().insert(id.to_owned(), active);
             state.recovery_retry.lock_recover().remove(id);
+            saved?;
             let message = with_pool_members(
                 &labels,
                 &t(
@@ -1479,6 +1500,7 @@ mod tests {
             ram_cache_mb: 64,
             cache_mb: 64,
             compression: usbpool_core::CompressionCodec::None,
+            pending_compression: None,
         };
         config.pools.push(pool.clone());
         config.volume_registry.insert(

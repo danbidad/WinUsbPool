@@ -209,13 +209,38 @@ impl SuperblockV6 {
         })
     }
 
+    pub(super) fn snapshot_slot(&self) -> Option<u8> {
+        let config: serde_json::Value = serde_json::from_str(&self.config_json).ok()?;
+        match config["meta_snapshot_slot"].as_u64()? {
+            0 => Some(0),
+            1 => Some(1),
+            _ => None,
+        }
+    }
+
+    pub fn snapshot_file_name(&self) -> &'static str {
+        match self.snapshot_slot() {
+            Some(slot) => Self::snapshot_slot_file_name(slot),
+            None => super::META_SNAPSHOT_FILE,
+        }
+    }
+
+    pub(super) fn snapshot_slot_file_name(slot: u8) -> &'static str {
+        ["meta_core.db.zst.0", "meta_core.db.zst.1"][usize::from(slot)]
+    }
+
     pub fn write_atomic(&self, member: &MemberRoot) -> Result<()> {
         self.check_member(member)?;
         let bytes = self
             .encode()
             .map_err(|e| member.format_error(MemberOp::Manifest, e))?;
-        write_atomic(&member.root.join(SUPERBLOCK_FILE), &bytes, true)
-            .map_err(|e| member.error(MemberOp::Manifest, e))
+        write_atomic(&member.root.join(SUPERBLOCK_FILE), &bytes, true).map_err(|e| {
+            if e.raw_os_error() == Some(32) {
+                crate::PoolError::Busy
+            } else {
+                member.error(MemberOp::Manifest, e)
+            }
+        })
     }
 
     pub(crate) fn write_gated(
@@ -238,6 +263,16 @@ impl SuperblockV6 {
             "superblock",
             cancel,
         )
+        .map_err(|error| {
+            if error
+                .io_error()
+                .is_some_and(|e| e.raw_os_error() == Some(32))
+            {
+                crate::PoolError::Busy
+            } else {
+                error
+            }
+        })
     }
 
     pub fn read_from_root(member: &MemberRoot) -> Result<Self> {

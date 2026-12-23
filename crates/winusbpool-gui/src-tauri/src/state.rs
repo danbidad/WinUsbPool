@@ -1319,6 +1319,7 @@ mod tests {
             ram_cache_mb: crate::config::default_ram_cache_mb(),
             cache_mb: crate::config::default_cache_mb(),
             compression: usbpool_core::CompressionCodec::None,
+            pending_compression: None,
         };
         let mut config = GuiConfig::default();
         config.pools.push(pool.clone());

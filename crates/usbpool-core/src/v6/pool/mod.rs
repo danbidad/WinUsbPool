@@ -4,33 +4,34 @@ mod lifecycle;
 mod namespace;
 mod read;
 mod snapshot;
-mod space;
+pub(super) mod space;
 mod write_drain;
 mod writeback;
 
 pub(crate) use lifecycle::{open_lock, remove_db, watch_zombie, zombie_worker_count};
-pub(crate) use snapshot::restore_snapshot;
+pub(crate) use snapshot::{resolve_restore_manifest, restore_snapshot};
 
+use diagnostics::{BatchSize, TimingRow, Timings};
 #[cfg(all(test, windows))]
 use lifecycle::{block_setting, UsbEvidence, EVIDENCE_KEY, REPLACEMENT_KEY};
 use namespace::NodeCache;
-use write_drain::{queue_cleanup, queue_size_cleanup};
 use space::{change_mask, release_runs};
-use diagnostics::{BatchSize, TimingRow, Timings};
+use write_drain::{queue_cleanup, queue_size_cleanup};
 
 use super::{
     allocator::{
         layout, slab_row_mask, MemberCapacity, Slab, SlabAllocator, SlabKind, SlabLayout, SlabState,
     },
     compaction::V6ScrubReport,
+    compression::ZstdDecoderPool,
     invalid,
     member_spill::{MemberWriteScheduler, PendingPiece, PieceStorage, RowKey, SpillStore},
     meta_db::{self, ExtentRun, MetaDb, Node, SyncMode, META_DB_FILE},
     redo::{
-        RedoJournal, RedoKind, RedoMemberWrite, RedoRecord, REDO_FILE,
+        RedoJournal, RedoKind, RedoMemberWrite, RedoRecord, REDO_FILE, REDO_FLAG_BATCH_MEMBER,
         REDO_FLAG_MIRROR_SCRUB_REPAIR,
     },
-    seq_writer::SequentialStreamTracker,
+    seq_writer::{SequentialStreamTracker, Stream},
     slab_io::{
         Completion, HubWriteLimiter, IoPriority, SlabIoRuntime, SlabMember, DEFAULT_HANDLE_CACHE,
     },
@@ -47,8 +48,8 @@ use crate::{
         model::{name_key, now_ns, path_parts, remove_if_present, valid_name},
         space::{MemberSpace, SpaceReservation, SpaceReservationGuard, SpaceReservationLedger},
     },
-    CacheMode, FileEntry, MemberOp, NodeKind, PoolError, PoolStatsSnapshot, RaidMode, Result,
-    ShutdownReport, VolumeSpace,
+    CacheMode, CompressionCodec, FileEntry, MemberOp, NodeKind, PoolError, PoolStatsSnapshot,
+    RaidMode, Result, ShutdownReport, VolumeSpace,
 };
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
@@ -79,10 +80,10 @@ const WB_FLUSH_IDLE: Duration = Duration::from_secs(2);
 const WB_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const RUNTIME_SWAP_TIMEOUT: Duration = Duration::from_secs(5);
 
-const CLUSTER: u64 = CLUSTER_SIZE as u64;
+pub(super) const CLUSTER: u64 = CLUSTER_SIZE as u64;
 const ROOT: u64 = 1;
-const SLOTS_PER_ROW: u32 = 128;
-const SQLITE_END: u64 = i64::MAX as u64;
+pub(super) const SLOTS_PER_ROW: u32 = 128;
+pub(super) const SQLITE_END: u64 = i64::MAX as u64;
 const DRAIN_IDLE: Duration = Duration::from_secs(4);
 const WT_DRAIN_BATCH_BYTES: u64 = 4 * 1024 * 1024;
 const WT_DRAIN_BACKPRESSURE_BYTES: u64 = 8 * 1024 * 1024;
@@ -101,6 +102,7 @@ pub struct V6PoolConfig {
     #[serde(default)]
     pub member_quotas_bytes: BTreeMap<u32, u64>,
     pub max_cache_bytes: u64,
+    pub compression: CompressionCodec,
 }
 
 impl Default for V6PoolConfig {
@@ -111,6 +113,7 @@ impl Default for V6PoolConfig {
             member_quota_bytes: None,
             member_quotas_bytes: BTreeMap::new(),
             max_cache_bytes: 256 * 1024 * 1024,
+            compression: CompressionCodec::None,
         }
     }
 }
@@ -128,6 +131,7 @@ impl V6PoolConfig {
 pub struct V6OpenOptions {
     pub read_only: bool,
     pub auto_backup_snapshot: bool,
+    pub compression_override: Option<CompressionCodec>,
 }
 
 pub struct V6Pool {
@@ -140,6 +144,8 @@ pub struct V6Pool {
 struct Inner {
     timings: Option<Arc<Timings>>,
     state: Mutex<Option<State>>,
+    ram_budget: Arc<RamBudgetCondvar>,
+    compress_queue: (Mutex<Option<VecDeque<CompressJob>>>, Condvar),
     summary: Arc<RwLock<CachedEngineSummary>>,
     runtime: RwLock<Weak<SlabIoRuntime>>,
     runtime_swap_lock: TimedLock,
@@ -194,11 +200,14 @@ impl TimedLock {
 
     fn lock_until(&self, deadline: Instant, cancel: &AtomicBool) -> Result<TimedLockGuard<'_>> {
         let locked = self.locked.lock().unwrap();
-        let (mut locked, _) = self.cv.wait_timeout_while(
-            locked,
-            deadline.saturating_duration_since(Instant::now()),
-            |locked| *locked && !cancel.load(Ordering::Acquire),
-        ).unwrap();
+        let (mut locked, _) = self
+            .cv
+            .wait_timeout_while(
+                locked,
+                deadline.saturating_duration_since(Instant::now()),
+                |locked| *locked && !cancel.load(Ordering::Acquire),
+            )
+            .unwrap();
         time_remaining(deadline, cancel, "waiting for the I/O coordination lock")?;
         *locked = true;
         Ok(TimedLockGuard(self))
@@ -377,8 +386,20 @@ pub(crate) struct State {
     summary: Arc<RwLock<CachedEngineSummary>>,
     pub db: MetaDb,
     pub config: V6PoolConfig,
+    compression: CompressionCodec,
+    decoder_reserved: bool,
+    compress_jobs: HashMap<(u64, u64), CompressJobEntry>,
+    next_compress_job: u64,
     cache_mode: CacheMode,
     ram_cache_bytes: u64,
+    ram_budget: Arc<RamBudgetCondvar>,
+    file_content_gen: HashMap<u64, u64>,
+    pool_format_gen: u64,
+    cu_mapping_gen: u64,
+    cu_cache: CuReadCache,
+    pub(crate) space_reclaim_gen: u64,
+    pub(crate) compaction_failed_slabs: HashMap<u32, u64>,
+    pub(crate) large_stream_rows: BTreeMap<RowKey, u64>,
     assembly_reserved_bytes: u64,
     reserve_percent: u8,
     reservations: Arc<Mutex<SpaceReservationLedger>>,
@@ -391,7 +412,7 @@ pub(crate) struct State {
     extent_free_files: HashSet<u64>,
     pub io: Arc<SlabIoRuntime>,
     pub(crate) scheduler: Arc<MemberWriteScheduler>,
-    wb_rows: BTreeMap<RowKey, WbRow>,
+    wb_rows: WbRows,
     wb_extents: BTreeMap<u64, BTreeMap<u64, ExtentRun>>,
     wb_epochs: Range<u64>,
     wb_reserved: BTreeMap<RowKey, u64>,
@@ -446,6 +467,7 @@ pub(crate) struct State {
     tx_seq: u64,
     next_seq: u64,
     redo_in_flight: bool,
+    active_cow_batch: bool,
     read_only: bool,
     pending: bool,
     limiter: Arc<HubWriteLimiter>,
@@ -455,7 +477,298 @@ pub(crate) struct State {
     backup_at: Instant,
     backed_up_tx: Option<u64>,
     maintained_tx: u64,
-    _lock: Arc<File>,
+    locks: Arc<lifecycle::PoolLocks>,
+}
+
+const CU_BYTES: usize = super::compression::MAX_CU_BYTES;
+const MIB: u64 = 1024 * 1024;
+const KIB: u64 = 1024;
+const DECODER_SLOT_BYTES: u64 = 256 * KIB;
+
+fn decoder_slots(ram_cache_bytes: u64) -> usize {
+    let cpu = thread::available_parallelism().map_or(1, |count| count.get().min(4));
+    if ram_cache_bytes < 16 * MIB {
+        1
+    } else if ram_cache_bytes < 64 * MIB {
+        cpu.min(2)
+    } else {
+        cpu
+    }
+}
+
+fn encoder_context_bytes(codec: CompressionCodec) -> u64 {
+    match codec {
+        CompressionCodec::None => 0,
+        CompressionCodec::Lz4 => 64 * KIB,
+        CompressionCodec::ZstdFast => 768 * KIB,
+        CompressionCodec::Zstd => 1536 * KIB,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CuCacheKey {
+    pool_format_gen: u64,
+    file_id: u64,
+    file_incarnation: i64,
+    file_content_gen: u64,
+    logical_cluster: u64,
+    cluster_len: u32,
+    slab_id: u32,
+    slab_slot_start: u32,
+    physical_len: u32,
+    codec: u8,
+    compressed_bytes: u32,
+}
+
+struct CuReadCache {
+    entries: lru::LruCache<CuCacheKey, Box<[u8]>>,
+    bytes: u64,
+    by_file: HashMap<u64, HashSet<CuCacheKey>>,
+    by_slab: HashMap<u32, HashSet<CuCacheKey>>,
+}
+
+impl CuReadCache {
+    fn new() -> Self {
+        Self {
+            entries: lru::LruCache::unbounded(),
+            bytes: 0,
+            by_file: HashMap::new(),
+            by_slab: HashMap::new(),
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    fn peek(&self, key: &CuCacheKey) -> Option<&[u8]> {
+        self.entries.peek(key).map(Box::as_ref)
+    }
+
+    fn get(&mut self, key: &CuCacheKey) -> Option<&[u8]> {
+        self.entries.get(key).map(Box::as_ref)
+    }
+
+    fn contains(&self, key: &CuCacheKey) -> bool {
+        self.entries.contains(key)
+    }
+
+    fn insert(&mut self, key: CuCacheKey, raw: Box<[u8]>) {
+        debug_assert!(!self.contains(&key));
+        self.bytes += raw.len() as u64;
+        self.entries.put(key, raw);
+        #[cfg(test)]
+        read::inject_finish_decode_panic(2);
+        self.by_file.entry(key.file_id).or_default().insert(key);
+        self.by_slab.entry(key.slab_id).or_default().insert(key);
+    }
+
+    fn remove_index<K: Eq + std::hash::Hash>(
+        index: &mut HashMap<K, HashSet<CuCacheKey>>,
+        id: K,
+        key: &CuCacheKey,
+    ) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = index.entry(id) {
+            entry.get_mut().remove(key);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+    }
+
+    fn pop_lru(&mut self) {
+        if let Some((key, raw)) = self.entries.pop_lru() {
+            self.bytes -= raw.len() as u64;
+            Self::remove_index(&mut self.by_file, key.file_id, &key);
+            Self::remove_index(&mut self.by_slab, key.slab_id, &key);
+        }
+    }
+
+    fn shrink_to(&mut self, limit: u64) {
+        while self.bytes() > limit {
+            self.pop_lru();
+        }
+    }
+
+    fn invalidate_file(&mut self, file: u64) {
+        if let Some(keys) = self.by_file.remove(&file) {
+            for key in keys {
+                self.bytes -= self.entries.pop(&key).unwrap().len() as u64;
+                Self::remove_index(&mut self.by_slab, key.slab_id, &key);
+            }
+        }
+    }
+
+    fn invalidate_slab(&mut self, slab: u32) {
+        if let Some(keys) = self.by_slab.remove(&slab) {
+            for key in keys {
+                self.bytes -= self.entries.pop(&key).unwrap().len() as u64;
+                Self::remove_index(&mut self.by_file, key.file_id, &key);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.by_file.clear();
+        self.by_slab.clear();
+        self.bytes = 0;
+    }
+}
+
+struct RamBudgetCondvar {
+    ledger: Mutex<RamReservations>,
+    changed: Condvar,
+    zstd_decoders: ZstdDecoderPool,
+    shutting_down: AtomicBool,
+}
+
+#[derive(Default)]
+struct RamReservations {
+    generation: u64,
+    read: u64,
+    compress: u64,
+    compress_count: usize,
+}
+
+#[derive(Clone, Copy)]
+enum RamWork {
+    Read,
+    Compress,
+}
+
+struct RamReservationGuard {
+    budget: Arc<RamBudgetCondvar>,
+    work: RamWork,
+    bytes: u64,
+    active: bool,
+}
+
+impl RamReservationGuard {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl RamBudgetCondvar {
+    fn lock_ledger(&self) -> MutexGuard<'_, RamReservations> {
+        self.ledger.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn notify_all(&self) {
+        let mut ledger = self.lock_ledger();
+        ledger.generation = ledger.generation.wrapping_add(1);
+        self.changed.notify_all();
+    }
+
+    fn wait_for_change(
+        &self,
+        generation: u64,
+        cancel: &AtomicBool,
+        shutdown_drain: bool,
+    ) -> Result<()> {
+        let cancelled = || {
+            cancel.load(Ordering::Acquire)
+                || (!shutdown_drain && self.shutting_down.load(Ordering::Acquire))
+        };
+        let _ledger = self
+            .changed
+            .wait_while(self.lock_ledger(), |ledger| {
+                ledger.generation == generation && !cancelled()
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        if cancelled() {
+            return Err(PoolError::NotWritable);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RamReservationGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut ledger = self.budget.lock_ledger();
+        match self.work {
+            RamWork::Read => ledger.read -= self.bytes,
+            RamWork::Compress => {
+                ledger.compress -= self.bytes;
+                ledger.compress_count -= 1;
+            }
+        }
+        ledger.generation = ledger.generation.wrapping_add(1);
+        self.budget.changed.notify_all();
+    }
+}
+
+struct CompressJobEntry {
+    job_id: u64,
+    cancelled: Arc<AtomicBool>,
+    content_gen: u64,
+    stream_gen: u64,
+    actual_len: usize,
+}
+
+impl CompressJobEntry {
+    fn is_full(&self) -> bool {
+        self.actual_len == CU_BYTES
+    }
+
+    fn matches_stream(&self, stream: &Stream, logical_start: u64) -> bool {
+        self.content_gen == stream.content_gen
+            && stream.cu_len(logical_start, !self.is_full()) == Some(self.actual_len)
+            && (self.is_full() || self.stream_gen == stream.stream_gen)
+    }
+}
+
+struct CompressToken {
+    job_id: u64,
+    file: u64,
+    logical_start: u64,
+    actual_len: usize,
+    eof_offset: u64,
+    content_gen: u64,
+    stream_gen: u64,
+    file_incarnation: i64,
+    pool_format_gen: u64,
+    codec: CompressionCodec,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct CompressJob {
+    token: CompressToken,
+    input: Vec<u8>,
+    reservation: RamReservationGuard,
+}
+
+struct CompressRegistration<'a> {
+    inner: &'a Inner,
+    key: (u64, u64),
+    job_id: u64,
+}
+
+impl Drop for CompressRegistration<'_> {
+    fn drop(&mut self) {
+        if let Some(state) = self.inner.state.lock().unwrap().as_mut() {
+            state.remove_compress_job(self.key, self.job_id);
+        }
+    }
+}
+
+#[cfg(test)]
+static BENCH_COMPRESSION_WORKERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn compression_workers() -> usize {
+    #[cfg(test)]
+    {
+        let workers = BENCH_COMPRESSION_WORKERS.load(Ordering::Relaxed);
+        if workers != 0 {
+            return workers;
+        }
+    }
+    (thread::available_parallelism().map_or(1, NonZeroUsize::get) / 2).clamp(1, 2)
 }
 
 // Store committed nodes only. Size and mtime overlays are applied at stat time.
@@ -494,10 +807,23 @@ enum DrainAction {
 
 enum WriteStep {
     WaitResync(RowKey),
+    WaitRam(u64),
     Progress { len: usize, create_large_slab: bool },
     FlushQueued,
     DrainStage,
     Done(FileEntry, DrainAction),
+}
+
+enum CompressedRowStep {
+    Idle,
+    Wait(u64),
+    Create,
+    Published,
+}
+
+enum CowRam {
+    Ready(Option<RamReservationGuard>),
+    Wait(u64),
 }
 
 struct PreparedRow {
@@ -521,6 +847,77 @@ struct WbRow {
     usb_durable: BTreeSet<u32>,
     required: usize,
     prepared: Option<PreparedRow>,
+}
+
+#[derive(Default)]
+struct WbRows {
+    rows: BTreeMap<RowKey, WbRow>,
+    compressed: BTreeSet<RowKey>,
+}
+
+impl std::ops::Deref for WbRows {
+    type Target = BTreeMap<RowKey, WbRow>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl<'a> IntoIterator for &'a WbRows {
+    type Item = (&'a RowKey, &'a WbRow);
+    type IntoIter = std::collections::btree_map::Iter<'a, RowKey, WbRow>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.rows.iter()
+    }
+}
+
+impl WbRows {
+    fn has_compressed(&self) -> bool {
+        self.compressed.iter().any(|key| {
+            self.rows[key].prepared.as_ref().is_some_and(|prepared| {
+                prepared
+                    .publish
+                    .mappings
+                    .iter()
+                    .any(|mapping| mapping.codec != 0)
+            })
+        })
+    }
+
+    fn insert(&mut self, key: RowKey, row: WbRow) {
+        if row.prepared.as_ref().is_some_and(|prepared| {
+            prepared
+                .publish
+                .mappings
+                .iter()
+                .any(|mapping| mapping.codec != 0)
+        }) {
+            self.compressed.insert(key);
+        } else {
+            self.compressed.remove(&key);
+        }
+        self.rows.insert(key, row);
+    }
+
+    fn get_mut(&mut self, key: &RowKey) -> Option<&mut WbRow> {
+        self.rows.get_mut(key)
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut WbRow> {
+        self.rows.values_mut()
+    }
+
+    fn remove(&mut self, key: &RowKey) -> Option<WbRow> {
+        self.compressed.remove(key);
+        self.rows.remove(key)
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&RowKey, &mut WbRow) -> bool) {
+        self.rows.retain(|key, row| keep(key, row));
+        self.compressed
+            .retain(|key| self.rows.get(key).is_some_and(|row| row.prepared.is_some()));
+    }
 }
 
 struct RowWriteOutcome {
@@ -593,7 +990,7 @@ pub(crate) mod mirror_crash_hooks {
 #[derive(Default)]
 struct MaskChanges(Vec<((u32, u8), u128, u128)>);
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct Address {
     pub slab: u32,
     pub row: u8,
@@ -602,7 +999,12 @@ pub(crate) struct Address {
 
 impl Address {
     fn from_run(run: ExtentRun, logical: u64) -> Self {
-        let slot = run.slab_slot_start + (logical - run.logical_cluster) as u32;
+        let slot = run.slab_slot_start
+            + if run.is_compressed() {
+                0
+            } else {
+                (logical - run.logical_cluster) as u32
+            };
         Self {
             slab: run.slab_id,
             row: (slot / SLOTS_PER_ROW) as u8,
@@ -618,13 +1020,94 @@ impl Address {
             slab_id: self.slab,
             slab_slot_start: u32::from(self.row) * SLOTS_PER_ROW + u32::from(self.slot),
             flags: 0,
+            physical_len: len,
+            codec: 0,
+            compressed_bytes: 0,
         }
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExtentMapping {
+    pub file_id: u64,
+    pub logical_cluster: u64,
+    pub address: Address,
+    pub cluster_len: u32,
+    #[serde(default)]
+    pub physical_len: u32,
+    #[serde(default)]
+    pub codec: u8,
+    #[serde(default)]
+    pub compressed_bytes: u32,
+}
+
+impl ExtentMapping {
+    pub(crate) fn raw(
+        file_id: u64,
+        logical_cluster: u64,
+        address: Address,
+        cluster_len: u32,
+    ) -> Self {
+        Self {
+            file_id,
+            logical_cluster,
+            address,
+            cluster_len,
+            physical_len: cluster_len,
+            codec: 0,
+            compressed_bytes: 0,
+        }
+    }
+
+    pub(crate) fn effective_physical_len(&self) -> u32 {
+        if self.physical_len == 0 {
+            self.cluster_len
+        } else {
+            self.physical_len
+        }
+    }
+
+    pub(crate) fn to_extent_run(&self) -> ExtentRun {
+        ExtentRun {
+            physical_len: self.effective_physical_len(),
+            codec: self.codec,
+            compressed_bytes: self.compressed_bytes,
+            ..self
+                .address
+                .run(self.file_id, self.logical_cluster, self.cluster_len)
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum MappingCompat {
+    // Serde structs can also accept sequences. Match the old tuple first so
+    // its omitted physical length is normalized by the Raw constructor.
+    LegacyTuple(u64, u64, Address, u32),
+    Struct(ExtentMapping),
+}
+
+fn deserialize_mappings_compat<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<ExtentMapping>, D::Error> {
+    Ok(Vec::<MappingCompat>::deserialize(deserializer)?
+        .into_iter()
+        .map(|mapping| match mapping {
+            MappingCompat::Struct(mapping) => mapping,
+            MappingCompat::LegacyTuple(file, logical, address, len) => {
+                ExtentMapping::raw(file, logical, address, len)
+            }
+        })
+        .collect())
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Publish {
-    pub mappings: Vec<(u64, u64, Address, u32)>,
+    #[serde(deserialize_with = "deserialize_mappings_compat")]
+    pub mappings: Vec<ExtentMapping>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_ranges: Vec<(u64, u64, u64)>,
     pub clear_stage: Vec<(u64, u64, u64)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clear_stage_max_seq: Vec<u64>,
@@ -632,6 +1115,8 @@ pub(crate) struct Publish {
     pub extend: Option<(u64, u64, i64)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extends: Vec<(u64, u64, i64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_size: Option<(u64, u64, i64)>,
 }
 
 type StageRange = (u64, u64, u64, u64);
@@ -675,7 +1160,9 @@ impl Publish {
     }
 
     fn remove_file(&mut self, file: u64) {
-        self.mappings.retain(|&(id, ..)| id != file);
+        self.mappings.retain(|mapping| mapping.file_id != file);
+        self.remove_ranges.retain(|&(id, ..)| id != file);
+        self.set_size = self.set_size.filter(|&(id, ..)| id != file);
         self.extend = self.extend.filter(|&(id, ..)| id != file);
         self.extends.retain(|&(id, ..)| id != file);
         let mut index = 0;
@@ -816,7 +1303,9 @@ impl Inner {
         deadline: Instant,
         replace: impl FnOnce(&mut State) -> Result<T>,
     ) -> Result<T> {
-        let _swap = self.runtime_swap_lock.lock_until(deadline, &self.io_cancel)?;
+        let _swap = self
+            .runtime_swap_lock
+            .lock_until(deadline, &self.io_cancel)?;
         let pause = WbPause(self);
         {
             let mut state = self.wb_quiesce.0.lock().unwrap();
@@ -842,7 +1331,10 @@ impl Inner {
             }
         }
         let (io, members) = self.with_until(deadline, |state| {
-            let members = state.roots.keys().copied()
+            let members = state
+                .roots
+                .keys()
+                .copied()
                 .filter(|id| !state.stale.contains(id))
                 .collect::<Vec<_>>();
             Ok((Arc::clone(&state.io), members))
@@ -890,7 +1382,11 @@ impl Inner {
             match self.state.try_lock() {
                 Ok(guard) => {
                     time_remaining(deadline, &self.io_cancel, "waiting for pool state")?;
-                    return if guard.is_some() { Ok(guard) } else { Err(PoolError::NotWritable) };
+                    return if guard.is_some() {
+                        Ok(guard)
+                    } else {
+                        Err(PoolError::NotWritable)
+                    };
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {
                     thread::sleep(remaining.min(Duration::from_millis(5)));
@@ -910,11 +1406,48 @@ impl Inner {
     }
 
     fn apply_state_op<T>(state: &mut State, op: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
+        let was_faulted = state.basic_fault();
         let result = op(state);
         if let Err(error @ PoolError::MemberIo { .. }) = &result {
             state.remember(error);
         }
+        if !was_faulted && state.basic_fault() {
+            state.ram_budget.notify_all();
+        }
         result
+    }
+
+    fn with_file_locked<T>(
+        &self,
+        file: u64,
+        op: impl FnOnce(&mut State) -> Result<T>,
+    ) -> Result<T> {
+        loop {
+            let mut guard = self.state()?;
+            let state = guard.as_mut().unwrap();
+            if state.draining_files.contains(&file)
+                || state.flushing_files.contains(&file)
+                || state.unflushed_files.contains(&file)
+            {
+                drop(guard);
+                self.flush_queued_rows_locked("zero_or_resize")?;
+                continue;
+            }
+            if state.large_stream_rows.values().any(|&owner| owner == file) {
+                drop(guard);
+                self.drain_compressed_streams(Some(file), true, false)?;
+                continue;
+            }
+            state.require_file(file)?;
+            return Self::apply_state_op(state, |state| {
+                state.can_write()?;
+                state.flush_pending_usb_batch()?;
+                if state.wb_rows.values().any(|row| row.files.contains(&file)) {
+                    state.sync_wb_locally(Some(file))?;
+                }
+                op(state)
+            });
+        }
     }
 
     fn with_file<T>(&self, file: u64, op: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
@@ -967,11 +1500,7 @@ impl Inner {
                     guard = self.state()?;
                     continue;
                 }
-                let result = op(state);
-                if let Err(error @ PoolError::MemberIo { .. }) = &result {
-                    state.remember(error);
-                }
-                return result;
+                return Self::apply_state_op(state, op);
             }
             let _timer = diagnostics::time(&self.timings, "v6.drain.file_gate_wait", None);
             guard = self.drain_done.wait(guard).unwrap();
@@ -1007,7 +1536,11 @@ impl Inner {
         }
     }
 
-    fn lock_drain_until(&self, reason: &'static str, deadline: Instant) -> Result<TimedLockGuard<'_>> {
+    fn lock_drain_until(
+        &self,
+        reason: &'static str,
+        deadline: Instant,
+    ) -> Result<TimedLockGuard<'_>> {
         debug_assert_eq!(super::slab_io::active_hub_permits(), 0);
         let _timer = diagnostics::time(&self.timings, "v6.drain.lock_wait", Some(reason));
         loop {
@@ -1053,10 +1586,160 @@ impl Inner {
 }
 
 impl State {
+    fn ram_limit_for_background(&self) -> Result<u64> {
+        let progress = (self.ram_cache_bytes / 4).clamp(MIB, 4 * MIB);
+        Ok(self
+            .ram_cache_bytes
+            .saturating_sub(self.codec_context_bytes() + progress))
+    }
+
+    fn codec_context_bytes(&self) -> u64 {
+        let decoder_bytes = if self.decoder_reserved {
+            self.ram_budget.zstd_decoders.reserved_slots() as u64 * DECODER_SLOT_BYTES
+        } else {
+            0
+        };
+        decoder_bytes + encoder_context_bytes(self.compression) * compression_workers() as u64
+    }
+
+    fn ram_base_without_cache(&self) -> u64 {
+        self.scheduler.ram_usage()
+            + self.assembly_reserved_bytes
+            + self.streams.buffered_bytes() as u64
+            + self.streams.prepared_cu_bytes()
+    }
+
+    fn ram_base(&self) -> u64 {
+        self.ram_base_without_cache() + self.cu_cache.bytes()
+    }
+
+    fn cu_cache_cap(&self) -> u64 {
+        match self.ram_cache_bytes / MIB {
+            0..16 => 0,
+            16..32 => 2 * MIB,
+            _ => (self.ram_cache_bytes / 4).min(32 * MIB),
+        }
+    }
+
+    fn evict_cu_cache_for_background(&mut self, needed: u64) -> Result<()> {
+        while self.cu_cache.bytes() != 0 && self.background_ram_available()? < needed {
+            self.cu_cache.pop_lru();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn invalidate_cu_slab(&mut self, slab: u32) {
+        self.cu_mapping_gen = self.cu_mapping_gen.wrapping_add(1);
+        self.cu_cache.invalidate_slab(slab);
+    }
+
+    fn invalidate_cu_file(&mut self, file: u64) {
+        self.cu_mapping_gen = self.cu_mapping_gen.wrapping_add(1);
+        self.cu_cache.invalidate_file(file);
+    }
+
+    fn clear_cu_cache(&mut self) {
+        self.cu_mapping_gen = self.cu_mapping_gen.wrapping_add(1);
+        self.cu_cache.clear();
+    }
+
+    fn background_ram_available(&self) -> Result<u64> {
+        self.background_ram_available_at(self.ram_base())
+    }
+
+    fn background_ram_available_without_cache(&self) -> Result<u64> {
+        self.background_ram_available_at(self.ram_base_without_cache())
+    }
+
+    fn background_ram_available_at(&self, base: u64) -> Result<u64> {
+        #[cfg(test)]
+        let t0 = std::time::Instant::now();
+        let limit = self.ram_limit_for_background()?;
+        let ledger = self.ram_budget.lock_ledger();
+        let available = limit.saturating_sub(base + ledger.compress).min(
+            self.ram_cache_bytes
+                .saturating_sub(base + self.codec_context_bytes() + ledger.read + ledger.compress),
+        );
+        #[cfg(test)]
+        {
+            // Diagnostic only (plan §4.2 B9-a): count queries while the
+            // background budget is at/below its floor instead of changing
+            // any admission decision.
+            if available < 64 * 1024 {
+                crate::v6::pool::write_drain::BENCH_BG_RAM_SHORT.fetch_add(1, Ordering::Relaxed);
+                crate::v6::pool::write_drain::BENCH_BG_RAM_SHORT_NS
+                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+        }
+        Ok(available)
+    }
+
+    fn read_ram_available(&self, ledger: &RamReservations) -> Result<u64> {
+        Ok(self.ram_cache_bytes.saturating_sub(
+            self.ram_base() + self.codec_context_bytes() + ledger.read + ledger.compress,
+        ))
+    }
+
+    fn reserve_cow(&mut self, runs: impl IntoIterator<Item = ExtentRun>) -> Result<CowRam> {
+        let mut bytes = 0;
+        let mut survivors = 0;
+        let scratch = if !self.stale.is_empty() || !self.missing_ids().is_empty() {
+            CU_BYTES as u64
+        } else {
+            CLUSTER
+        };
+        for run in runs.into_iter().filter(ExtentRun::is_compressed) {
+            let overlays = (run.logical_cluster..run.end()?)
+                .filter(|&logical| {
+                    self.stage.contains_cluster(run.file_id, logical)
+                        || self.stream_overlap(run.file_id, logical).is_some()
+                })
+                .count() as u64
+                * CLUSTER;
+            bytes = bytes
+                .max(u64::from(run.physical_len) * CLUSTER + CU_BYTES as u64 + overlays + scratch);
+            survivors += u64::from(run.cluster_len) * CLUSTER;
+        }
+        if bytes == 0 {
+            return Ok(CowRam::Ready(None));
+        }
+        bytes += survivors;
+        let budget = Arc::clone(&self.ram_budget);
+        let mut ledger = budget.lock_ledger();
+        while self.cu_cache.bytes() != 0 && self.read_ram_available(&ledger)? < bytes {
+            self.cu_cache.pop_lru();
+        }
+        if self.read_ram_available(&ledger)? < bytes {
+            if self.is_faulted()? {
+                return Err(PoolError::PoolFaulted(
+                    "COW RAM budget unavailable in a faulted pool".into(),
+                ));
+            }
+            return Ok(CowRam::Wait(ledger.generation));
+        }
+        ledger.read += bytes;
+        drop(ledger);
+        Ok(CowRam::Ready(Some(RamReservationGuard {
+            budget: Arc::clone(&self.ram_budget),
+            work: RamWork::Read,
+            bytes,
+            active: true,
+        })))
+    }
+
+    fn bump_content_gen(&mut self, file: u64) {
+        let generation = self.file_content_gen.entry(file).or_default();
+        *generation = generation.wrapping_add(1);
+        self.invalidate_cu_file(file);
+    }
+
     fn publish_health_summary(&self) {
         let mut health = CachedEngineSummary::health_from_state(self);
         let mut cached = self.summary.write().unwrap();
         health.stats_snapshot = std::mem::take(&mut cached.stats_snapshot);
+        if health.is_faulted && !cached.is_faulted {
+            self.ram_budget.notify_all();
+        }
         *cached = health;
     }
 
@@ -1266,7 +1949,6 @@ impl State {
         }
         Ok(())
     }
-
 }
 
 impl V6Pool {
@@ -1437,38 +2119,56 @@ mod fault_state_tests {
     fn hub_update_times_out_on_drain_and_preserves_policy() {
         let (_dir, pool, _, _) = fixture();
         let timeout = Duration::from_millis(30);
-        let original = pool.with(|s| {
-            Ok((
-                s.roots.iter().map(|(&id, root)| (id, root.hub_id)).collect::<BTreeMap<_, _>>(),
-                Arc::clone(&s.limiter),
-                Arc::clone(&s.io),
-                s.hub_assignments.clone(),
-                meta_db::load_write_intents_with_epoch(s.db.connection())?,
-            ))
-        }).unwrap();
+        let original = pool
+            .with(|s| {
+                Ok((
+                    s.roots
+                        .iter()
+                        .map(|(&id, root)| (id, root.hub_id))
+                        .collect::<BTreeMap<_, _>>(),
+                    Arc::clone(&s.limiter),
+                    Arc::clone(&s.io),
+                    s.hub_assignments.clone(),
+                    meta_db::load_write_intents_with_epoch(s.db.connection())?,
+                ))
+            })
+            .unwrap();
         thread::scope(|scope| {
             let drain = pool.inner.drain_lock.lock().unwrap();
             let (send, receive) = std::sync::mpsc::channel();
             let pool = &pool;
             scope.spawn(move || {
-                send.send(pool.update_hub_runtime_with_timeout(timeout, BTreeMap::new(), |_| {
-                    panic!("policy update ran while drain was locked")
-                })).unwrap();
+                send.send(
+                    pool.update_hub_runtime_with_timeout(timeout, BTreeMap::new(), |_| {
+                        panic!("policy update ran while drain was locked")
+                    }),
+                )
+                .unwrap();
             });
             let result = receive.recv_timeout(Duration::from_secs(1));
             drop(drain);
-            assert!(matches!(result.unwrap(), Err(PoolError::Io(error)) if error.kind() == io::ErrorKind::TimedOut));
+            assert!(
+                matches!(result.unwrap(), Err(PoolError::Io(error)) if error.kind() == io::ErrorKind::TimedOut)
+            );
         });
         pool.with(|s| {
-            let roots = s.roots.iter().map(|(&id, root)| (id, root.hub_id)).collect::<BTreeMap<_, _>>();
+            let roots = s
+                .roots
+                .iter()
+                .map(|(&id, root)| (id, root.hub_id))
+                .collect::<BTreeMap<_, _>>();
             assert_eq!(roots, original.0);
             assert!(Arc::ptr_eq(&s.limiter, &original.1));
             assert!(Arc::ptr_eq(&s.io, &original.2));
             assert_eq!(s.hub_assignments, original.3);
             assert!(!s.hub_policy_applied);
-            assert_eq!(meta_db::load_write_intents_with_epoch(s.db.connection())?, original.4);
+            assert_eq!(
+                meta_db::load_write_intents_with_epoch(s.db.connection())?,
+                original.4
+            );
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
     }
 
     #[test]
@@ -1482,9 +2182,12 @@ mod fault_state_tests {
                 scope.spawn(move || {
                     let timeout = Duration::from_millis(30);
                     let result = if direct_swap {
-                        pool.inner.replace_io_runtime_safely_until(Instant::now() + timeout, |_| -> Result<()> {
-                            panic!("runtime replacement ran while state was locked")
-                        })
+                        pool.inner.replace_io_runtime_safely_until(
+                            Instant::now() + timeout,
+                            |_| -> Result<()> {
+                                panic!("runtime replacement ran while state was locked")
+                            },
+                        )
                     } else {
                         pool.update_hub_runtime_with_timeout(timeout, BTreeMap::new(), |_| {
                             panic!("policy update ran while state was locked")
@@ -1494,7 +2197,9 @@ mod fault_state_tests {
                 });
                 let result = receive.recv_timeout(Duration::from_secs(1));
                 drop(state);
-                assert!(matches!(result.unwrap(), Err(PoolError::Io(error)) if error.kind() == io::ErrorKind::TimedOut));
+                assert!(
+                    matches!(result.unwrap(), Err(PoolError::Io(error)) if error.kind() == io::ErrorKind::TimedOut)
+                );
                 assert!(!pool.inner.wb_quiesce.0.lock().unwrap().pausing);
             });
         }
@@ -1511,13 +2216,22 @@ mod fault_state_tests {
             scope.spawn(move || {
                 let deadline = Instant::now() + Duration::from_secs(3);
                 started.send(()).unwrap();
-                let result = pool.inner.lock_drain_until("cancel_test", deadline).map(drop);
+                let result = pool
+                    .inner
+                    .lock_drain_until("cancel_test", deadline)
+                    .map(drop);
                 send.send(result).unwrap();
             });
             waiting.recv().unwrap();
-            assert!(matches!(receive.recv_timeout(Duration::from_millis(30)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+            assert!(matches!(
+                receive.recv_timeout(Duration::from_millis(30)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
             pool.signal_io_cancel();
-            assert!(matches!(receive.recv_timeout(Duration::from_secs(1)), Ok(Err(PoolError::NotWritable))));
+            assert!(matches!(
+                receive.recv_timeout(Duration::from_secs(1)),
+                Ok(Err(PoolError::NotWritable))
+            ));
         });
         drop(drain);
     }
@@ -1569,11 +2283,12 @@ mod fault_state_tests {
         assert_eq!(intents.get(&(0, 0, 1)), Some(&17));
 
         let permit = limiter.acquire(Some(21));
-        let result = pool
-            .inner
-            .replace_io_runtime_safely_with_timeout(Duration::from_millis(100), |_| -> Result<()> {
+        let result = pool.inner.replace_io_runtime_safely_with_timeout(
+            Duration::from_millis(100),
+            |_| -> Result<()> {
                 panic!("runtime replacement ran before dirty handles were flushed")
-            });
+            },
+        );
         drop(permit);
 
         assert!(matches!(

@@ -14,6 +14,8 @@ export type Settings = {
   backup_metadata_on_unmount: boolean;
   auto_backup_metadata_while_mounted: boolean;
 };
+export type CompressionCodec = "none" | "lz4" | "zstd_fast" | "zstd";
+
 export type RegisteredPool = {
   reserve_percent?: number | null;
   pool_id: string;
@@ -26,7 +28,8 @@ export type RegisteredPool = {
   cache_mode: 'write-back' | 'write-through';
   ram_cache_mb: number;
   cache_mb: number;
-  compression: 'none';
+  compression: CompressionCodec;
+  pending_compression?: CompressionCodec | null;
 };
 export type Config = Settings & {
   hub_power_protection_enabled?: boolean;
@@ -219,6 +222,12 @@ export type PoolRecoveryEvent = { pool_id: string; message: string };
 export type PoolHostLostEvent = PoolRecoveryEvent & { mount_point: string };
 
 export type PoolDetail = RecoveryFlags & {
+  compression?: CompressionCodec;
+  pending_compression?: CompressionCodec | null;
+  compressed_logical_bytes?: number | null;
+  compressed_stored_bytes?: number | null;
+  compressed_payload_bytes?: number | null;
+  data_slot_savings_bytes?: number | null;
   member_statuses?: MemberStatus[];
   stale_member_ids?: number[];
   offline_member_ids?: number[];

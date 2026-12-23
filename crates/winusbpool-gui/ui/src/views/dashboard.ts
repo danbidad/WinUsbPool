@@ -497,6 +497,19 @@ export function updateDashboard(data: Dashboard, changedPool?: string): void {
     capacityRows.push([t('물리 가용 용량', 'Usable physical capacity'),
       `${size(space.physical_total_bytes)} · ${t('여유', 'Free')} ${size(space.physical_free_bytes)}`, 'is-wide']);
   }
+  const codecLabels = { none: t('끄기', 'Off'), lz4: 'LZ4', zstd_fast: 'Zstd Fast', zstd: 'Zstd' };
+  const codec = detail?.compression ?? pool?.compression;
+  const pending = detail ? detail.pending_compression : pool?.pending_compression;
+  const logical = detail?.compressed_logical_bytes;
+  const payload = detail?.compressed_payload_bytes;
+  capacityRows.push(
+    [t('현재 압축 설정', 'Current compression'), codec ? codecLabels[codec] : 'N/A'],
+    [t('압축으로 줄어든 데이터 슬롯', 'Data slot savings'),
+      detail?.data_slot_savings_bytes == null ? 'N/A' : size(detail.data_slot_savings_bytes)],
+    [t('페이로드 압축률 (20 B 헤더 포함)', 'Payload compression ratio (20 B headers included)'),
+      logical != null && payload ? (logical / payload).toFixed(2) + '×' : 'N/A'],
+  );
+  if (pending) capacityRows.push([t('다음 마운트 압축 설정', 'Compression on next mount'), codecLabels[pending]]);
   capacity.innerHTML = summary(capacityRows);
   throughput.innerHTML = summary([
     [t('로컬 디스크 캐시 한도', 'Local disk cache limit'), pool ? size(pool.cache_mb * 1024 * 1024) : '—'],

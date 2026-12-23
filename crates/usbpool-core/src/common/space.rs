@@ -1,4 +1,4 @@
-use crate::{DeviceFaultDomainReport, MemberState, PoolMetadata};
+use crate::{stats::CompressionStats, DeviceFaultDomainReport, MemberState, PoolMetadata};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -170,5 +170,6 @@ pub struct PoolInfo {
     pub dirty_write_intent_rows: u64,
     pub logical_usb_bytes: u64,
     pub physical_usb_bytes: u64,
+    pub compression: CompressionStats,
     pub reserved_usb_bytes: u64,
 }

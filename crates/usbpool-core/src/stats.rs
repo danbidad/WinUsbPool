@@ -1,5 +1,14 @@
 //! Statistics for the slab engine.
 
+/// Sizes of active compressed units, excluding parity and slab metadata.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
+pub struct CompressionStats {
+    pub compressed_logical_bytes: u64,
+    pub compressed_stored_bytes: u64,
+    /// Encoded bytes including frame headers, excluding slot padding.
+    pub compressed_payload_bytes: u64,
+}
+
 /// Cumulative file and member I/O bytes since the pool was opened.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PoolIoCounters {
@@ -20,6 +29,7 @@ pub struct PoolStatsSnapshot {
     pub compacted_slabs: u64,
     pub logical_usb_bytes: u64,
     pub physical_usb_bytes: u64,
+    pub compression: CompressionStats,
     pub disks: Vec<DiskStatsSnapshot>,
     pub stats_incomplete: bool,
     pub last_stats_error: Option<String>,

@@ -5,7 +5,11 @@ use crate::v6::{
     slab_io::{active_hub_permits, member_op_gated, HubOpKind},
 };
 
-use super::{namespace::new_node, snapshot::validate_storage_layout, *};
+use super::{
+    namespace::new_node,
+    snapshot::{validate_storage_layout, RESTORE_MANIFEST},
+    *,
+};
 
 struct ResyncRowGuard<'a> {
     inner: &'a Inner,
@@ -93,7 +97,11 @@ fn monitor_zombie(meta_dir: &Path, reap: impl FnOnce() + Send + 'static) {
     });
 }
 
-pub(crate) fn watch_zombie(meta_dir: &Path, lock_file: Option<Arc<File>>, worker: JoinHandle<()>) {
+pub(crate) fn watch_zombie(
+    meta_dir: &Path,
+    lock_file: Option<Arc<impl Send + Sync + 'static>>,
+    worker: JoinHandle<()>,
+) {
     monitor_zombie(meta_dir, move || {
         let _ = worker.join();
         drop(lock_file);
@@ -125,6 +133,158 @@ impl<F: FnOnce()> Drop for ScopeGuard<F> {
     }
 }
 
+const MEMBER_LOCK: &str = "member_v6.lock";
+const META_LOCK: &str = "pool_v6.lock";
+
+#[derive(Default)]
+pub(super) struct PoolLocks {
+    _meta: Option<File>,
+    members: Mutex<BTreeMap<PathBuf, File>>,
+    _superblocks: Vec<File>,
+    _temp: Option<TempDirGuard>,
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new() -> Result<Self> {
+        let path = std::env::temp_dir().join(format!("usbpool-ro-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn lock_error(error: std::fs::TryLockError) -> PoolError {
+    match error {
+        std::fs::TryLockError::WouldBlock => PoolError::Busy,
+        std::fs::TryLockError::Error(error) => share_error(error),
+    }
+}
+
+fn share_error(error: io::Error) -> PoolError {
+    if cfg!(windows) && error.raw_os_error() == Some(32) {
+        PoolError::Busy
+    } else {
+        error.into()
+    }
+}
+
+fn shared_lock(path: &Path) -> Result<Option<File>> {
+    match OpenOptions::new().read(true).open(path) {
+        Ok(file) => {
+            file.try_lock_shared().map_err(lock_error)?;
+            Ok(Some(file))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(share_error(error)),
+    }
+}
+
+fn probe_superblock(root: &Path) -> Result<()> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join(SUPERBLOCK_FILE))
+        .map_err(share_error)?;
+    Ok(())
+}
+
+fn protect_superblock(root: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        options.share_mode(FILE_SHARE_READ);
+    }
+    Ok(options
+        .open(root.join(SUPERBLOCK_FILE))
+        .map_err(share_error)?)
+}
+
+impl PoolLocks {
+    fn acquire_writable(&self, root: &Path, existing: bool) -> Result<()> {
+        let mut members = self.members.lock().unwrap();
+        let root = canonicalize(root)?;
+        if members.contains_key(&root) {
+            return Ok(());
+        }
+        let path = root.join(MEMBER_LOCK);
+        // For legacy members, detect an existing reader before creating a lock
+        // file and repeat the mandatory probe under the exclusive lock.
+        if existing && !path.try_exists()? {
+            probe_superblock(&root)?;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(share_error)?;
+        file.try_lock().map_err(lock_error)?;
+        if existing {
+            probe_superblock(&root)?;
+        }
+        members.insert(root, file);
+        Ok(())
+    }
+}
+
+fn copy_inspection_files(from: &Path, to: &Path) -> Result<()> {
+    const FILES: [&str; 5] = [
+        META_DB_FILE,
+        "meta_core.db-wal",
+        STAGE_FILE,
+        "stage_v6.db-wal",
+        REDO_FILE,
+    ];
+    let stamps = || -> Result<Vec<_>> {
+        FILES
+            .iter()
+            .map(|name| match fs::metadata(from.join(name)) {
+                Ok(meta) => Ok(Some((meta.len(), meta.modified()?))),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error.into()),
+            })
+            .collect()
+    };
+    for _ in 0..3 {
+        let before = stamps()?;
+        let mut changed = false;
+        for (name, stamp) in FILES.iter().zip(&before) {
+            let target = to.join(name);
+            if stamp.is_some() {
+                let copy = || -> io::Result<u64> {
+                    let mut source = File::open(from.join(name))?;
+                    io::copy(&mut source, &mut File::create(&target)?)
+                };
+                match copy() {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        changed = true;
+                        break;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            } else {
+                remove_if_present(&target)?;
+            }
+        }
+        if !changed && before == stamps()? && before[0].is_some() {
+            return Ok(());
+        }
+    }
+    Err(PoolError::Busy)
+}
+
 pub(crate) fn open_lock(dir: &Path) -> Result<File> {
     fs::create_dir_all(dir)?;
     if zombie_worker_count(dir) != 0 {
@@ -135,7 +295,7 @@ pub(crate) fn open_lock(dir: &Path) -> Result<File> {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join("pool_v6.lock"))?;
+        .open(dir.join(META_LOCK))?;
     file.try_lock().map_err(|error| match error {
         std::fs::TryLockError::WouldBlock => PoolError::Busy,
         std::fs::TryLockError::Error(error) => error.into(),
@@ -154,12 +314,14 @@ pub(super) fn io_runtime(
     roots: &BTreeMap<u32, SlabMember>,
     limiter: Arc<HubWriteLimiter>,
     flight: Arc<IoFlightRecorder>,
+    read_only: bool,
 ) -> Result<SlabIoRuntime> {
     SlabIoRuntime::with_recorder(
         roots.values().cloned().collect(),
         NonZeroUsize::new(DEFAULT_HANDLE_CACHE).unwrap(),
         limiter,
         flight,
+        read_only,
     )
 }
 
@@ -195,7 +357,10 @@ fn supplied_members(members: Vec<SlabMember>, dir: &Path) -> Result<BTreeMap<u32
     Ok(roots)
 }
 
-pub(super) fn store_member_write_speeds(tx: &Transaction<'_>, speeds: &BTreeMap<u32, u64>) -> Result<()> {
+pub(super) fn store_member_write_speeds(
+    tx: &Transaction<'_>,
+    speeds: &BTreeMap<u32, u64>,
+) -> Result<()> {
     if !speeds.is_empty() {
         let mut stmt = tx.prepare("INSERT OR REPLACE INTO v6_member_perf VALUES (?1, ?2)")?;
         for (&id, &speed) in speeds {
@@ -279,6 +444,7 @@ impl State {
     }
 
     fn save_for_fast_shutdown(&mut self) -> std::result::Result<(), String> {
+        self.clear_cu_cache();
         if self.read_only {
             return Ok(());
         }
@@ -290,22 +456,48 @@ impl State {
         };
         if self.pending {
             // Leave unpublished Redo transactions for recovery.
-            record("spill writeback rows", self.scheduler.spill_rows_durable(|_| true).map(|_| ()));
+            record(
+                "spill writeback rows",
+                self.scheduler.spill_rows_durable(|_| true).map(|_| ()),
+            );
             if self.wb_rows.values().any(|row| row.prepared.is_some()) {
-                record("preserve writeback rows", Err(invalid("prepared rows remain")));
+                record(
+                    "preserve writeback rows",
+                    Err(invalid("prepared rows remain")),
+                );
             }
         } else {
-            record("sync local writeback", self.sync_wb_locally(None).map(|_| ()));
+            record(
+                "sync local writeback",
+                self.sync_wb_locally(None).map(|_| ()),
+            );
         }
         for id in self.streams.ids() {
-            record(&format!("save stream tail for file {id}"), self.stage_stream_tail(id, false, SyncMode::Full).map(|_| ()));
+            record(
+                &format!("save stream tail for file {id}"),
+                self.stage_stream_tail(id, false, SyncMode::Full)
+                    .map(|_| ()),
+            );
         }
         if !self.pending {
-            record("save member write speeds", self.persist_member_write_speeds_on_close());
+            record(
+                "save member write speeds",
+                self.persist_member_write_speeds_on_close(),
+            );
         }
-        record("sync metadata database", self.db.flush_durable().map_err(Into::into));
-        record("sync stage database", self.stage.flush_durable().map_err(Into::into));
-        if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+        record(
+            "sync metadata database",
+            self.db.flush_durable().map_err(Into::into),
+        );
+        record(
+            "sync stage database",
+            self.stage.flush_durable().map_err(Into::into),
+        );
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
     }
 }
 
@@ -318,12 +510,13 @@ impl State {
         init_io: Option<SlabIoRuntime>,
         limiter: Arc<HubWriteLimiter>,
         flight: Arc<IoFlightRecorder>,
-        lock: File,
+        locks: PoolLocks,
         options: V6OpenOptions,
     ) -> Result<Self> {
         let V6OpenOptions {
             read_only,
             auto_backup_snapshot,
+            ..
         } = options;
         let (pool_id, local_gen, tx_seq, json, raid) = db.connection().query_row(
             "SELECT pool_id,pool_gen,last_tx_seq,config_json,raid_mode FROM pool_state WHERE id=1",
@@ -413,7 +606,7 @@ impl State {
             .collect();
         let io = match init_io {
             Some(io) => io,
-            None => io_runtime(&roots, Arc::clone(&limiter), Arc::clone(&flight))?,
+            None => io_runtime(&roots, Arc::clone(&limiter), Arc::clone(&flight), read_only)?,
         };
         flight.set_member_labels(
             expected
@@ -444,7 +637,7 @@ impl State {
         let mut state = Self {
             summary: Arc::default(),
             scheduler,
-            wb_rows: BTreeMap::new(),
+            wb_rows: WbRows::default(),
             wb_extents: BTreeMap::new(),
             wb_epochs: 0..0,
             wb_reserved: BTreeMap::new(),
@@ -460,9 +653,26 @@ impl State {
             conservative_small_writable: None,
             timings,
             db,
+            compression: config.compression,
+            decoder_reserved: config.compression != CompressionCodec::None,
+            compress_jobs: HashMap::new(),
+            next_compress_job: 0,
             config,
             cache_mode,
             ram_cache_bytes,
+            ram_budget: Arc::new(RamBudgetCondvar {
+                ledger: Mutex::default(),
+                changed: Condvar::new(),
+                zstd_decoders: ZstdDecoderPool::new(decoder_slots(ram_cache_bytes)),
+                shutting_down: AtomicBool::new(false),
+            }),
+            file_content_gen: HashMap::new(),
+            pool_format_gen: 0,
+            cu_mapping_gen: 0,
+            cu_cache: CuReadCache::new(),
+            space_reclaim_gen: 0,
+            compaction_failed_slabs: HashMap::new(),
+            large_stream_rows: BTreeMap::new(),
             assembly_reserved_bytes: 0,
             reserve_percent,
             reservations: Arc::default(),
@@ -472,9 +682,10 @@ impl State {
             open_files: BTreeMap::new(),
             nodes: RefCell::default(),
             extent_free_files: HashSet::new(),
-            hub_assignments: nearby.iter().filter_map(|(&id, member)| {
-                member.hub_id.map(|hub| (id, hub))
-            }).collect(),
+            hub_assignments: nearby
+                .iter()
+                .filter_map(|(&id, member)| member.hub_id.map(|hub| (id, hub)))
+                .collect(),
             hub_policy_applied: false,
             roots,
             nearby,
@@ -487,12 +698,13 @@ impl State {
             unflushed_files: BTreeSet::new(),
             flight,
             limiter,
-            _lock: Arc::new(lock),
+            locks: Arc::new(locks),
             generation,
             pool_id,
             tx_seq,
             next_seq: tx_seq,
             redo_in_flight: false,
+            active_cow_batch: false,
             read_only,
             pending: false,
             fault: None,
@@ -536,6 +748,7 @@ impl State {
                 .collect::<rusqlite::Result<BTreeMap<u32, u64>>>()?;
             state.io.seed_member_write_speeds(&persisted);
         }
+        state.decoder_reserved |= state.has_any_compressed_extents()?;
         state.reload_stage_cleanup()?;
         state.load_recovery_targets()?;
         if !state.read_only {
@@ -624,10 +837,13 @@ impl State {
         if let Some(evidence) = self.newer_usb_evidence(epoch, active)?.or(active) {
             self.stale.insert(evidence.missing_member_id);
         }
-        let mut stmt = self
-            .db
-            .connection()
-            .prepare("SELECT DISTINCT member_id FROM write_intent_bitmap WHERE expected_epoch=0")?;
+        let conn = self.db.connection();
+        let sql = if meta_db::has_intent_epoch(conn)? {
+            "SELECT DISTINCT member_id FROM write_intent_bitmap WHERE expected_epoch=0"
+        } else {
+            "SELECT DISTINCT member_id FROM write_intent_bitmap"
+        };
+        let mut stmt = conn.prepare(sql)?;
         let dirty = stmt
             .query_map([], |row| row.get::<_, u32>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -661,7 +877,9 @@ impl State {
         })
     }
 
-    pub(super) fn persist_degraded_evidence(&mut self) -> Result<Option<meta_db::DegradedEvidence>> {
+    pub(super) fn persist_degraded_evidence(
+        &mut self,
+    ) -> Result<Option<meta_db::DegradedEvidence>> {
         if self.config.raid_mode != RaidMode::Raid5 {
             return Ok(None);
         }
@@ -883,6 +1101,44 @@ impl State {
         Ok(())
     }
 
+    fn apply_mount_compression(&mut self, override_codec: Option<CompressionCodec>) -> Result<()> {
+        let codec = override_codec.unwrap_or(self.compression);
+        self.decoder_reserved |= codec != CompressionCodec::None;
+        let value = serde_json::to_value(codec)?;
+        if codec != self.compression {
+            self.db.commit_full(self.tx_seq, |tx| {
+                let raw: String =
+                    tx.query_row("SELECT config_json FROM pool_state WHERE id=1", [], |row| {
+                        row.get(0)
+                    })?;
+                let mut config: serde_json::Value = serde_json::from_str(&raw)?;
+                config["compression"] = value.clone();
+                tx.execute(
+                    "UPDATE pool_state SET config_json=?1 WHERE id=1",
+                    [config.to_string()],
+                )?;
+                Ok(())
+            })?;
+            self.compression = codec;
+            self.backed_up_tx = None;
+        }
+
+        // The generation update publishes these blocks, including any member
+        // left with an old policy after an interrupted open.
+        for id in self.roots.keys() {
+            let block = self.blocks.get_mut(id).unwrap();
+            let mut config: serde_json::Value = serde_json::from_str(&block.config_json)?;
+            let saved: CompressionCodec =
+                serde_json::from_value(config["compression"].clone()).unwrap_or_default();
+            if saved != codec {
+                config["compression"] = value.clone();
+                block.config_json = config.to_string();
+                self.backed_up_tx = None;
+            }
+        }
+        Ok(())
+    }
+
     fn advance_generation(&mut self) -> Result<()> {
         self.writable()?;
         let generation = self
@@ -940,14 +1196,24 @@ impl State {
                 ));
             }
         }
+        for id in blocks.keys() {
+            self.locks
+                .acquire_writable(&nearby[id].location.root, true)?;
+        }
         self.validate_replacement_devices(&blocks)?;
         let roots = nearby
             .iter()
             .filter(|(id, _)| blocks.contains_key(id))
             .map(|(&id, m)| (id, m.clone()))
             .collect();
-        let io = io_runtime(&roots, Arc::clone(&self.limiter), Arc::clone(&self.flight))?;
+        let io = io_runtime(
+            &roots,
+            Arc::clone(&self.limiter),
+            Arc::clone(&self.flight),
+            self.read_only,
+        )?;
         io.seed_member_write_speeds(&self.io.member_write_speeds());
+        self.clear_cu_cache();
         self.roots = roots;
         self.resolved_identities.get_mut().clear();
         self.invalidate_capacity();
@@ -981,6 +1247,8 @@ impl V6Pool {
     pub(super) fn stop_workers(&self) {
         *self.stop.0.lock().unwrap() = true;
         self.stop.1.notify_all();
+        self.inner.compress_queue.0.lock().unwrap().take();
+        self.inner.compress_queue.1.notify_all();
         self.inner.scheduler.wb_wake.stop();
         self.inner.wake_drain();
     }
@@ -1017,7 +1285,10 @@ impl V6Pool {
                 "invalid v6 pool name or member count".into(),
             ));
         }
-        let lock = open_lock(meta_dir)?;
+        let locks = PoolLocks {
+            _meta: Some(open_lock(meta_dir)?),
+            ..Default::default()
+        };
         if meta_dir.join(META_DB_FILE).try_exists()? {
             return Err(PoolError::AlreadyExists);
         }
@@ -1025,7 +1296,12 @@ impl V6Pool {
         let limiter = Arc::new(HubWriteLimiter::default());
         for member in roots.values() {
             let root = &member.location;
-            for name in [SUPERBLOCK_FILE, META_SNAPSHOT_FILE] {
+            for name in [
+                SUPERBLOCK_FILE,
+                META_SNAPSHOT_FILE,
+                SuperblockV6::snapshot_slot_file_name(0),
+                SuperblockV6::snapshot_slot_file_name(1),
+            ] {
                 if root
                     .root
                     .join(name)
@@ -1036,7 +1312,16 @@ impl V6Pool {
                 }
             }
         }
-        let io = io_runtime(&roots, Arc::clone(&limiter), Arc::clone(&flight))?;
+        for member in roots.values() {
+            fs::create_dir_all(&member.location.root)?;
+            locks.acquire_writable(&member.location.root, false)?;
+        }
+        for member in roots.values() {
+            if member.location.root.join(SUPERBLOCK_FILE).try_exists()? {
+                return Err(PoolError::AlreadyExists);
+            }
+        }
+        let io = io_runtime(&roots, Arc::clone(&limiter), Arc::clone(&flight), false)?;
         let ids: Vec<_> = roots
             .keys()
             .map(|&id| (id, *uuid::Uuid::new_v4().as_bytes()))
@@ -1107,7 +1392,7 @@ impl V6Pool {
             Some(io),
             limiter,
             flight,
-            lock,
+            locks,
             V6OpenOptions::default(),
         )?;
         state.snapshot()?;
@@ -1145,9 +1430,35 @@ impl V6Pool {
         limiter: Arc<HubWriteLimiter>,
     ) -> Result<Self> {
         let nearby = supplied_members(members, meta_dir)?;
-        let lock = open_lock(meta_dir)?;
+        if options.read_only {
+            return Self::open_read_only_isolated(
+                nearby,
+                meta_dir,
+                options,
+                device_identities,
+                limiter,
+            );
+        }
+        let locks = PoolLocks {
+            _meta: Some(open_lock(meta_dir)?),
+            ..Default::default()
+        };
         let flight = Arc::new(IoFlightRecorder::default());
         let blocks = scan(&nearby, &flight, &limiter)?;
+        for id in blocks.keys() {
+            locks.acquire_writable(&nearby[id].location.root, true)?;
+        }
+        let blocks = scan(&nearby, &flight, &limiter)?;
+        if blocks.keys().any(|id| {
+            !locks
+                .members
+                .lock()
+                .unwrap()
+                .contains_key(&nearby[id].location.root)
+        }) {
+            return Err(PoolError::Busy);
+        }
+        resolve_restore_manifest(meta_dir)?;
         let latest = blocks
             .values()
             .max_by_key(|b| b.pool_gen)
@@ -1216,7 +1527,7 @@ impl V6Pool {
         };
         db.ensure_extension_schema()?;
         let mut state = State::assemble(
-            db, meta_dir, nearby, blocks, None, limiter, flight, lock, options,
+            db, meta_dir, nearby, blocks, None, limiter, flight, locks, options,
         )?;
         state.device_identities = device_identities;
         if state.pool_id != latest.pool_id {
@@ -1224,30 +1535,172 @@ impl V6Pool {
                 "snapshot pool ID differs from the member superblocks",
             ));
         }
-        if matched && options.read_only {
-            let pending = state.redo.replay_pending(state.pool_id, state.generation)?;
-            if !pending.is_empty() {
-                return Err(PoolError::PoolFaulted(
-                    "pending Redo requires a writable open".into(),
-                ));
-            }
-        } else if matched {
+        if matched {
             state.replay_member_spill(meta_dir)?;
             state.replay()?;
             state.recover_wb_intents()?;
         }
-        if !options.read_only {
-            state.scheduler.discard_old_segments()?;
-            state.purge_orphan_stage()?;
-            if matched {
-                state.restore_staged_sizes()?;
-            }
-            state.advance_generation()?;
-            state
-                .stage
-                .set_sync_full(state.cache_mode == CacheMode::WriteThrough)?;
+        state.scheduler.discard_old_segments()?;
+        state.purge_orphan_stage()?;
+        if matched {
+            state.restore_staged_sizes()?;
         }
+        state.apply_mount_compression(options.compression_override)?;
+        state.advance_generation()?;
+        state
+            .stage
+            .set_sync_full(state.cache_mode == CacheMode::WriteThrough)?;
         Self::start(state, meta_dir)
+    }
+
+    fn open_read_only_isolated(
+        nearby: BTreeMap<u32, SlabMember>,
+        meta_dir: &Path,
+        options: V6OpenOptions,
+        device_identities: BTreeMap<PathBuf, crate::MemberDeviceIdentity>,
+        limiter: Arc<HubWriteLimiter>,
+    ) -> Result<Self> {
+        if meta_dir.join(RESTORE_MANIFEST).try_exists()? {
+            return Err(PoolError::PoolFaulted(
+                "incomplete metadata restore requires writable recovery".into(),
+            ));
+        }
+        let flight = Arc::new(IoFlightRecorder::default());
+        let scanned = scan(&nearby, &flight, &limiter)?;
+        let mut locks = PoolLocks::default();
+        for id in scanned.keys() {
+            locks
+                ._superblocks
+                .push(protect_superblock(&nearby[id].location.root)?);
+        }
+        for id in scanned.keys() {
+            let root = &nearby[id].location.root;
+            if let Some(file) = shared_lock(&root.join(MEMBER_LOCK))? {
+                locks.members.get_mut().unwrap().insert(root.clone(), file);
+            } else if !cfg!(windows) {
+                return Err(PoolError::Busy);
+            }
+        }
+        let roots = scanned
+            .keys()
+            .map(|&id| (id, nearby[&id].clone()))
+            .collect();
+        let io = io_runtime(&roots, Arc::clone(&limiter), Arc::clone(&flight), true)?;
+        locks._meta = shared_lock(&meta_dir.join(META_LOCK))?;
+        if meta_dir.join(RESTORE_MANIFEST).try_exists()? {
+            return Err(PoolError::PoolFaulted(
+                "incomplete metadata restore requires writable recovery".into(),
+            ));
+        }
+        let blocks = scan(&roots, &flight, &limiter)?;
+        let latest = blocks
+            .values()
+            .max_by_key(|b| b.pool_gen)
+            .ok_or(PoolError::NotFound)?;
+        let pool_id = latest.pool_id;
+        let generation = latest.pool_gen;
+        let temp = TempDirGuard::new()?;
+        let isolated = temp.0.clone();
+        let path = isolated.join(META_DB_FILE);
+        let mut local = None;
+        if meta_dir.join(META_DB_FILE).try_exists()? {
+            copy_inspection_files(meta_dir, &isolated)?;
+            let db = MetaDb::open_isolated(&path)?;
+            let (id, local_gen) = db.connection().query_row(
+                "SELECT pool_id,pool_gen FROM pool_state WHERE id=1",
+                [],
+                |r| Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, u64>(1)?)),
+            )?;
+            if id != pool_id {
+                return Err(PoolError::MemberMismatch(
+                    "local metadata belongs to another pool".into(),
+                ));
+            }
+            if local_gen > generation
+                || (local_gen < generation && blocks.values().all(|b| b.meta_snapshot_gen == 0))
+            {
+                return Err(PoolError::FencingMismatch {
+                    local_gen,
+                    usb_gen: generation,
+                });
+            }
+            if local_gen == generation {
+                local = Some(db);
+            }
+        }
+        let mut db = if let Some(db) = local {
+            db
+        } else {
+            let missing: Vec<_> = latest
+                .member_ids()
+                .into_iter()
+                .filter(|id| !blocks.contains_key(id))
+                .collect();
+            restore_snapshot(
+                &isolated,
+                &nearby,
+                &blocks,
+                &missing,
+                &crate::RebuildOptions {
+                    force: true,
+                    dry_run: false,
+                },
+                Arc::clone(&limiter),
+                Arc::clone(&flight),
+            )?;
+            MetaDb::open_isolated(&path)?
+        };
+        db.ensure_extension_schema()?;
+        db.seal_isolated_copy()?;
+        locks._temp = Some(temp);
+        let mut state = State::assemble(
+            db,
+            &isolated,
+            nearby,
+            blocks,
+            Some(io),
+            limiter,
+            flight,
+            locks,
+            options,
+        )?;
+        // Assembly validates the storage layout using the isolated copy.
+        if !state
+            .redo
+            .replay_pending(pool_id, generation)
+            .map_err(|error| {
+                PoolError::PoolFaulted(format!("pending Redo requires a writable open: {error}"))
+            })?
+            .is_empty()
+        {
+            return Err(PoolError::PoolFaulted(
+                "pending Redo requires a writable open".into(),
+            ));
+        }
+        for table in ["v6_pending_row", "v6_pending_batch"] {
+            let exists: bool = state.db.connection().query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+                [table],
+                |row| row.get(0),
+            )?;
+            if exists
+                && state.db.connection().query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Err(PoolError::PoolFaulted(
+                    "pending Redo requires a writable open".into(),
+                ));
+            }
+        }
+        state.device_identities = device_identities;
+        Self::start(state, meta_dir)
+    }
+
+    pub fn compression(&self) -> CompressionCodec {
+        self.with(|state| Ok(state.compression)).unwrap_or_default()
     }
 
     fn start(mut state: State, meta_dir: &Path) -> Result<Self> {
@@ -1255,6 +1708,7 @@ impl V6Pool {
         let pool_id = uuid::Uuid::from_bytes(state.pool_id).to_string();
         let flight = Arc::clone(&state.flight);
         let read_only = state.read_only;
+        let compression = state.compression;
         let is_write_through = state.cache_mode == CacheMode::WriteThrough;
         let members = state.expected.keys().copied().collect::<Vec<_>>();
         if !read_only {
@@ -1264,9 +1718,15 @@ impl V6Pool {
                 }
             }
         }
-        state.cached_row_tolerance_exceeded.set(state.row_tolerance_exceeded().unwrap_or(true));
+        state
+            .cached_row_tolerance_exceeded
+            .set(state.row_tolerance_exceeded().unwrap_or(true));
         *state.summary.write().unwrap() = CachedEngineSummary::from_state(&state);
-        let canonical_meta_dir = canonicalize(meta_dir)?;
+        let canonical_meta_dir = if read_only {
+            crate::common::durable_fs::prospective_canonical_path(meta_dir)?
+        } else {
+            canonicalize(meta_dir)?
+        };
         let pool = Self {
             inner: Arc::new_cyclic(|inner| {
                 state.quarantine_owner = inner.clone();
@@ -1282,6 +1742,8 @@ impl V6Pool {
                     has_quarantine: AtomicBool::new(state.has_quarantine()),
                     io_cancel: AtomicBool::new(false),
                     meta_dir: canonical_meta_dir,
+                    ram_budget: Arc::clone(&state.ram_budget),
+                    compress_queue: (Mutex::new(Some(VecDeque::new())), Condvar::new()),
                     state: Mutex::new(Some(state)),
                     drain_lock: TimedLock::default(),
                     drain_done: Condvar::new(),
@@ -1297,6 +1759,15 @@ impl V6Pool {
             shutdown: Mutex::default(),
         };
         if !read_only {
+            if compression != CompressionCodec::None {
+                for worker_id in 0..compression_workers() {
+                    let inner = Arc::clone(&pool.inner);
+                    let worker = thread::Builder::new()
+                        .name(format!("v6-compress-{worker_id}"))
+                        .spawn(move || inner.compress_worker())?;
+                    pool.threads.lock().unwrap().push(worker);
+                }
+            }
             for id in members {
                 let inner = Arc::clone(&pool.inner);
                 let worker = thread::Builder::new()
@@ -1430,6 +1901,7 @@ impl V6Pool {
         // Serialize with the predicate check so the wake cannot be lost.
         let _quiesce = self.inner.wb_quiesce.0.lock().unwrap();
         self.inner.io_cancel.store(true, Ordering::Release);
+        self.inner.ram_budget.notify_all();
         self.inner.drain_lock.notify_all();
         self.inner.runtime_swap_lock.notify_all();
         self.inner.wb_quiesce.1.notify_all();
@@ -1443,7 +1915,7 @@ impl V6Pool {
             return 0;
         };
         let dir = &self.inner.meta_dir;
-        let lock = Arc::clone(&state._lock);
+        let lock = Arc::clone(&state.locks);
         let mut detached = 0;
         for worker in threads {
             let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
@@ -1511,22 +1983,40 @@ impl V6Pool {
             return Ok(ShutdownReport {
                 detached_workers,
                 local_synced: detached_workers == 0,
-                local_sync_error: (detached_workers != 0).then(|| "Local synchronization is pending in a detached worker".into()),
+                local_sync_error: (detached_workers != 0)
+                    .then(|| "Local synchronization is pending in a detached worker".into()),
                 ..report
             });
         }
+        // Wake foreground COW before waiting for its drain guard.
+        self.inner
+            .ram_budget
+            .shutting_down
+            .store(true, Ordering::Release);
+        self.inner.ram_budget.notify_all();
+        let _reset_ram_shutdown = ScopeGuard(Some(|| {
+            self.inner
+                .ram_budget
+                .shutting_down
+                .store(false, Ordering::Release);
+            self.inner.ram_budget.notify_all();
+        }));
         let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
         let _drain = if drain {
             self.inner.lock_drain("shutdown")
         } else {
             self.cancel_shutdown_io();
             // Fast shutdown has already cancelled I/O and still needs the drain guard.
-            let Ok(guard) = self.inner.drain_lock.lock_until(deadline, &AtomicBool::new(false)) else {
+            let Ok(guard) = self
+                .inner
+                .drain_lock
+                .lock_until(deadline, &AtomicBool::new(false))
+            else {
                 return Ok(self.defer_shutdown());
             };
             guard
         };
-        let guard = if drain {
+        let mut guard = if drain {
             self.inner.state.lock().unwrap()
         } else {
             let Some(guard) = try_lock_until(&self.inner.state, deadline) else {
@@ -1535,6 +2025,10 @@ impl V6Pool {
             };
             guard
         };
+
+        if let Some(state) = guard.as_mut() {
+            state.clear_cu_cache();
+        }
 
         // A rejected drain leaves the live pool available for a subsequent fast shutdown.
         if drain {
@@ -1916,6 +2410,7 @@ impl V6Pool {
             }
         }
         self.with(|s| {
+            s.clear_cu_cache();
             let unavailable: BTreeSet<_> = s
                 .missing_ids()
                 .into_iter()
@@ -2043,12 +2538,14 @@ impl V6Pool {
             block.meta_snapshot_sha256 = [0; 32];
             let token = *uuid::Uuid::new_v4().as_bytes();
             set_block_setting(&mut block, REPLACEMENT_KEY, token)?;
+            s.locks.acquire_writable(&member.location.root, false)?;
             let mut roots = s.roots.clone();
             roots.insert(id, member.clone());
-            let io = io_runtime(&roots, Arc::clone(&s.limiter), Arc::clone(&s.flight))?;
+            let io = io_runtime(&roots, Arc::clone(&s.limiter), Arc::clone(&s.flight), false)?;
             io.seed_member_write_speeds(&s.io.member_write_speeds());
             s.observe(block.write_gated(&member, &s.limiter, &s.flight, &AtomicBool::new(false)))?;
             s.initialize_rebuild(id, token)?;
+            s.clear_cu_cache();
             s.roots = roots;
             s.invalidate_capacity();
             s.disk_free_cache = None;
@@ -2068,7 +2565,9 @@ impl V6Pool {
         hubs: BTreeMap<u32, u32>,
         limits: BTreeMap<u32, usize>,
     ) -> Result<()> {
-        self.update_hub_runtime(hubs, |current| Arc::new(current.with_updated_limits(limits)))
+        self.update_hub_runtime(hubs, |current| {
+            Arc::new(current.with_updated_limits(limits))
+        })
     }
 
     pub(crate) fn set_hub_policy(
@@ -2101,7 +2600,12 @@ impl V6Pool {
                 root.hub_id = hubs.get(&id).copied();
             }
             let limiter = limiter(&s.limiter);
-            let io = io_runtime(&roots, Arc::clone(&limiter), Arc::clone(&s.flight))?;
+            let io = io_runtime(
+                &roots,
+                Arc::clone(&limiter),
+                Arc::clone(&s.flight),
+                s.read_only,
+            )?;
             io.seed_member_write_speeds(&s.io.member_write_speeds());
             time_remaining(deadline, &self.inner.io_cancel, "preparing the hub policy")?;
             s.limiter = Arc::clone(&limiter);

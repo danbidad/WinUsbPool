@@ -14,12 +14,16 @@ pub const DEFAULT_RAM_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 
 pub const DEFAULT_MAX_CACHE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const DEFAULT_RESERVE_PERCENT: u8 = 15;
-/// P2 extension point: compression of individual 256 KiB compression units.
+/// Compression policy for units of up to 256 KiB.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CompressionCodec {
     #[default]
     None,
+    Lz4,
+    #[serde(rename = "zstd_fast")]
+    ZstdFast,
+    Zstd,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

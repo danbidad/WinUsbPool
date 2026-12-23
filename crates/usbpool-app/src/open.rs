@@ -34,7 +34,7 @@ pub fn cache_mb_to_bytes(mb: u64) -> Result<u64> {
 pub fn open_options_for_registered_pool(pool: &RegisteredPool) -> Result<PoolOpenOptions> {
     Ok(PoolOpenOptions {
         meta_dir_override: Some(pool.meta_dir.clone()),
-        compression_override: Some(pool.compression),
+        compression_override: pool.pending_compression,
         cache_mode_override: Some(pool.cache_mode),
         reserve_percent_override: pool.reserve_percent,
         ram_cache_bytes_override: (pool.ram_cache_mb > 0)
@@ -569,6 +569,60 @@ mod tests {
             .iter()
             .any(|event| event.member_id == 0 && event.hub_id.is_some()));
         engine.shutdown().unwrap();
+    }
+
+    #[test]
+    fn compression_mount_preserves_db_policy_and_persists_writable_override() {
+        use usbpool_core::CompressionCodec as Codec;
+        let temp = tempfile::tempdir().unwrap();
+        let roots = [temp.path().join("member")];
+        let meta_dir = temp.path().join("meta");
+        PoolEngine::init(&roots, PoolInitOptions {
+            meta_dir: Some(meta_dir.clone()),
+            compression: Codec::Lz4,
+            ..Default::default()
+        }).unwrap();
+        let mut pool: RegisteredPool = serde_json::from_value(serde_json::json!({
+            "pool_id": "test", "name": "test", "meta_dir": meta_dir,
+            "mount_point": "Z:", "auto_mount": false, "cache_mode": "write-through",
+            "compression": "none"
+        })).unwrap();
+        let sb_path = roots[0].join(SUPERBLOCK_FILE);
+        let mut block = SuperblockV6::read_member_root(&roots[0]).unwrap();
+        let mut settings: serde_json::Value = serde_json::from_str(&block.config_json).unwrap();
+        settings["compression"] = "none".into();
+        block.config_json = settings.to_string();
+        fs::write(&sb_path, block.encode().unwrap()).unwrap();
+
+        let mount = |pool: &RegisteredPool, read_only| {
+            PoolEngine::open_with_options(&roots,
+                open_options_for_registered_pool(pool).unwrap().with_read_only(read_only)).unwrap()
+        };
+        assert_eq!(open_options_for_registered_pool(&pool).unwrap().compression_override, None);
+        let engine = mount(&pool, false);
+        assert_eq!(engine.metadata().compression, Codec::Lz4);
+        engine.shutdown().unwrap();
+        drop(engine);
+
+        pool.pending_compression = Some(Codec::ZstdFast);
+        let before = fs::read(&sb_path).unwrap();
+        let engine = mount(&pool, true);
+        assert_eq!(engine.metadata().compression, Codec::Lz4);
+        engine.shutdown_with_mode(false).unwrap();
+        drop(engine);
+        assert_eq!(fs::read(&sb_path).unwrap(), before);
+
+        let engine = mount(&pool, false);
+        assert_eq!(engine.metadata().compression, Codec::ZstdFast);
+        engine.shutdown().unwrap();
+        drop(engine);
+        let block = SuperblockV6::read_member_root(&roots[0]).unwrap();
+        let settings: serde_json::Value = serde_json::from_str(&block.config_json).unwrap();
+        assert_eq!(settings["compression"], "zstd_fast");
+        pool.pending_compression = None;
+        let engine = mount(&pool, true);
+        assert_eq!(engine.metadata().compression, Codec::ZstdFast);
+        engine.shutdown_with_mode(false).unwrap();
     }
 
     #[test]

@@ -28,6 +28,7 @@ pub(crate) fn info(disks: Vec<PathBuf>, meta: Option<PathBuf>) -> Result<()> {
         info.physical_usb_bytes,
         info.logical_usb_bytes,
     );
+    println!("{}", crate::format::compression_stats(info.compression));
     for member in &info.members {
         if member.root.as_os_str().is_empty() {
             println!("{}: missing", unknown_member(member.member_id));

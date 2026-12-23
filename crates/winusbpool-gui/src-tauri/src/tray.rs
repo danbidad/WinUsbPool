@@ -474,6 +474,7 @@ mod tests {
             ram_cache_mb: default_ram_cache_mb(),
             cache_mb: default_cache_mb(),
             compression: CompressionCodec::None,
+            pending_compression: None,
         }
     }
 

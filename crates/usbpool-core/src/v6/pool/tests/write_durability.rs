@@ -482,9 +482,9 @@ fn assert_idle_barrier_restores_capacity(max_cache_bytes: Option<u64>) {
     pool.drain_all().unwrap();
     pool.override_cache(None, None, max_cache_bytes).unwrap();
     let before = pool.volume_space().unwrap();
+    pool.set_file_size(small, CLUSTER).unwrap();
     let start = {
         let _drain = pool.inner.lock_drain("t2_idle_barrier_setup");
-        pool.set_file_size(small, CLUSTER).unwrap();
         pool.delete_path("large").unwrap();
         let last_activity = pool
             .with(|state| {

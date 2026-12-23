@@ -1,6 +1,9 @@
 //! Metadata snapshot backup, validation, and restoration.
 
-use crate::v6::slab_io::{member_op_gated, write_atomic_gated, HubOpKind};
+use crate::{
+    common::durable_fs::write_atomic,
+    v6::slab_io::{member_op_gated, HubOpKind},
+};
 
 use super::{
     lifecycle::{
@@ -10,6 +13,20 @@ use super::{
     space::{decode_slab, StoredLayout},
     *,
 };
+
+const RESTORE_SIDECARS: [&str; 8] = [
+    "meta_core.db-wal",
+    "meta_core.db-shm",
+    "meta_core.db-journal",
+    STAGE_FILE,
+    "stage_v6.db-wal",
+    "stage_v6.db-shm",
+    "stage_v6.db-journal",
+    REDO_FILE,
+];
+const RESTORE_SPILL: &str = "spill";
+pub(super) const RESTORE_MANIFEST: &str = "restore_manifest.json";
+const RESTORE_STAGED: &str = "meta_core.db.restore";
 
 /// Stage and validate a USB snapshot before publishing it over local state.
 pub(crate) fn restore_snapshot(
@@ -21,20 +38,10 @@ pub(crate) fn restore_snapshot(
     limiter: Arc<HubWriteLimiter>,
     flight: Arc<IoFlightRecorder>,
 ) -> Result<crate::RebuildReport> {
-    let sidecars = [
-        "meta_core.db-wal",
-        "meta_core.db-shm",
-        "meta_core.db-journal",
-        STAGE_FILE,
-        "stage_v6.db-wal",
-        "stage_v6.db-shm",
-        "stage_v6.db-journal",
-        REDO_FILE,
-    ];
     let target = dir.join(META_DB_FILE);
     if !options.dry_run && !options.force {
-        for path in
-            std::iter::once(target.clone()).chain(sidecars.iter().map(|name| dir.join(name)))
+        for path in std::iter::once(target.clone())
+            .chain(RESTORE_SIDECARS.iter().map(|name| dir.join(name)))
         {
             if path.try_exists()? {
                 return Err(PoolError::AlreadyExists);
@@ -66,9 +73,10 @@ pub(crate) fn restore_snapshot(
         for block in candidates {
             let member = &nearby[&block.member_id];
             let root = &member.location;
-            let snapshot = root.root.join(META_SNAPSHOT_FILE);
+            let snapshot = root.root.join(block.snapshot_file_name());
             let result = (|| {
-                let db = member_op_gated(
+                let expected_len = block_setting(block, "meta_snapshot_uncompressed_bytes")?;
+                member_op_gated(
                     &limiter,
                     &flight,
                     member,
@@ -76,8 +84,23 @@ pub(crate) fn restore_snapshot(
                     0,
                     "snapshot",
                     &AtomicBool::new(false),
-                    || MetaDb::restore_from_zst(&snapshot, &staged, block.meta_snapshot_sha256),
+                    || {
+                        MetaDb::stage_snapshot(
+                            &snapshot,
+                            &staged,
+                            block.meta_snapshot_sha256,
+                            expected_len,
+                        )
+                    },
                 )?;
+                {
+                    let original = meta_db::open_read_only(&staged)?;
+                    if !meta_db::has_extent_columns(&original)? {
+                        validate_snapshot(&original, block, usb_gen, blocks)?;
+                    }
+                }
+                let mut db = MetaDb::open(&staged)?;
+                db.ensure_extension_schema()?;
                 validate_snapshot(db.connection(), block, usb_gen, blocks)?;
                 Ok(db)
             })();
@@ -103,13 +126,34 @@ pub(crate) fn restore_snapshot(
                 Arc::clone(&limiter),
                 Arc::clone(&flight),
             )?;
+            db.run_tx(SyncMode::Full, |tx| {
+                tx.execute(
+                    "INSERT INTO v6_restore_identity VALUES (1,?1)
+                     ON CONFLICT(id) DO UPDATE SET token=excluded.token",
+                    [uuid::Uuid::new_v4().as_bytes()],
+                )?;
+                Ok(())
+            })?;
+            let busy: bool =
+                db.connection()
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+            if busy {
+                return Err(PoolError::Busy);
+            }
+            let journal: String =
+                db.connection()
+                    .query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
+            if !journal.eq_ignore_ascii_case("delete") {
+                return Err(invalid("could not close restored metadata WAL"));
+            }
             drop(db);
+            OpenOptions::new().write(true).open(&staged)?.sync_all()?;
             report.estimated_meta_bytes = fs::metadata(&staged)?.len();
             report.dry_run = options.dry_run;
             warnings.append(&mut report.warnings);
             report.warnings = warnings;
             if !options.dry_run {
-                publish_rebuilt_metadata(&staged, &target, &sidecars, options.force)?;
+                publish_rebuilt_metadata(&staged, &target)?;
             }
             return Ok(report);
         }
@@ -245,7 +289,7 @@ fn verify_snapshot_mirrors(
         .filter(|(id, _)| blocks.contains_key(id))
         .map(|(&id, member)| (id, member.clone()))
         .collect();
-    let io = io_runtime(&roots, limiter, flight)?;
+    let io = io_runtime(&roots, limiter, flight, true)?;
     let mut stmt = db.prepare(
         "SELECT slab_id,kind,k,members_blob,state,stripe_idx
          FROM slabs JOIN stripe_alloc USING (slab_id) WHERE kind=1 AND live_clusters>0",
@@ -492,45 +536,104 @@ fn validate_snapshot(
     Ok(())
 }
 
-fn publish_rebuilt_metadata(
-    staged: &Path,
-    target: &Path,
-    sidecars: &[&str],
-    force: bool,
-) -> Result<()> {
-    let parent = target.parent().unwrap();
-    let staging = staged.parent().unwrap();
-    let mut moved = Vec::new();
-    let result = (|| {
-        for name in sidecars {
-            let source = parent.join(name);
-            if source.try_exists()? {
-                if !force {
-                    return Err(PoolError::AlreadyExists);
-                }
-                let backup = staging.join(format!("old-{name}"));
-                rename_durable(&source, &backup, false)?;
-                moved.push((source, backup));
-            }
-        }
-        if force {
-            rename_durable(staged, target, true)?;
-        } else {
-            fs::hard_link(staged, target)?;
-        }
-        Ok(())
-    })();
-    if let Err(error) = result {
-        for (source, backup) in moved.into_iter().rev() {
-            rename_durable(&backup, &source, false)?;
-        }
-        return Err(error);
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct DbIdentity {
+    sha256: [u8; 32],
+    size: u64,
+}
+
+impl DbIdentity {
+    fn read(path: &Path) -> Result<Option<Self>> {
+        let mut file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let size = file.metadata()?.len();
+        Ok(Some(Self {
+            sha256: meta_db::file_digest(&mut file)?,
+            size,
+        }))
     }
-    for (_, backup) in moved {
-        crate::common::model::remove_if_present(&backup)?;
-    }
-    sync_parent(target)?;
+}
+
+#[derive(Serialize, Deserialize)]
+struct RestoreManifest {
+    old_db: Option<DbIdentity>,
+    new_db: DbIdentity,
+    sidecars: Vec<String>,
+    spill: String,
+}
+
+fn remove_restore_file(path: &Path) -> Result<()> {
+    remove_if_present(path)?;
+    sync_parent(path)?;
     Ok(())
+}
+
+fn complete_restore(dir: &Path) -> Result<()> {
+    for name in RESTORE_SIDECARS {
+        remove_restore_file(&dir.join(name))?;
+    }
+    let spill = dir.join(RESTORE_SPILL);
+    match fs::remove_dir_all(&spill) {
+        Ok(()) => sync_parent(&spill)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    remove_restore_file(&dir.join(RESTORE_STAGED))?;
+    remove_restore_file(&dir.join(RESTORE_MANIFEST))
+}
+
+pub(crate) fn resolve_restore_manifest(dir: &Path) -> Result<()> {
+    let path = dir.join(RESTORE_MANIFEST);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let manifest: RestoreManifest = serde_json::from_slice(&bytes)
+        .map_err(|_| PoolError::PoolFaulted("invalid metadata restore manifest".into()))?;
+    if manifest.sidecars != RESTORE_SIDECARS || manifest.spill != RESTORE_SPILL {
+        return Err(PoolError::PoolFaulted(
+            "invalid metadata restore cleanup paths".into(),
+        ));
+    }
+    let current = DbIdentity::read(&dir.join(META_DB_FILE))?;
+    if current.as_ref() == Some(&manifest.new_db) {
+        complete_restore(dir)
+    } else if current == manifest.old_db {
+        remove_restore_file(&dir.join(RESTORE_STAGED))?;
+        remove_restore_file(&path)
+    } else {
+        Err(PoolError::PoolFaulted(
+            "metadata does not match either restore identity".into(),
+        ))
+    }
+}
+
+fn publish_rebuilt_metadata(staged: &Path, target: &Path) -> Result<()> {
+    let dir = target.parent().unwrap();
+    let manifest = RestoreManifest {
+        old_db: DbIdentity::read(target)?,
+        new_db: DbIdentity::read(staged)?.ok_or(PoolError::NotFound)?,
+        sidecars: RESTORE_SIDECARS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect(),
+        spill: RESTORE_SPILL.to_owned(),
+    };
+    let durable_stage = dir.join(RESTORE_STAGED);
+    rename_durable(staged, &durable_stage, true)?;
+    sync_parent(&durable_stage)?;
+    write_atomic(
+        &dir.join(RESTORE_MANIFEST),
+        &serde_json::to_vec(&manifest)?,
+        true,
+    )?;
+    rename_durable(&durable_stage, target, true)?;
+    sync_parent(target)?;
+    complete_restore(dir)
 }
 
 pub(super) fn validate_storage_layout(
@@ -606,48 +709,52 @@ pub(super) fn validate_storage_layout(
             )));
         }
     }
-    validate_extent_mappings(db, &allocation.masks)?;
+    verify_meta_db_extents(db, &allocation.masks, &row_layouts)?;
     Ok(allocation)
 }
 
-fn validate_extent_mappings(
+fn verify_meta_db_extents(
     db: &rusqlite::Connection,
     masks: &BTreeMap<(u32, u8), u128>,
+    row_layouts: &BTreeMap<u32, (u128, usize)>,
 ) -> Result<()> {
     let mut remaining = masks.clone();
-    let mut stmt = db.prepare(
-        "SELECT e.file_id,e.logical_cluster,e.cluster_len,e.slab_id,e.slab_slot_start,n.kind
-         FROM file_extents e LEFT JOIN nodes n USING(file_id)
+    let columns = meta_db::extent_columns(db)?;
+    let mut stmt = db.prepare(&format!(
+        "SELECT {columns},e.file_id,n.kind FROM file_extents e LEFT JOIN nodes n USING(file_id)
          ORDER BY e.file_id,e.logical_cluster",
-    )?;
+    ))?;
     let mut rows = stmt.query([])?;
     let mut previous = None;
     while let Some(row) = rows.next()? {
-        let file: u64 = row.get(0)?;
-        let logical: u64 = row.get(1)?;
-        let len: u32 = row.get(2)?;
-        let slab: u32 = row.get(3)?;
-        let mut start: u32 = row.get(4)?;
-        let file_kind: Option<u8> = row.get(5)?;
-        let logical_end = logical + u64::from(len);
-        if len == 0
-            || logical_end > SQLITE_END.div_ceil(CLUSTER)
-            || start
-                .checked_add(len)
-                .is_none_or(|end| end > SLAB_STRIPES as u32 * SLOTS_PER_ROW)
-            || file_kind != Some(0)
-            || previous.is_some_and(|(id, end)| file == id && logical < end)
-        {
+        let file: u64 = row.get(8)?;
+        let file_kind: Option<u8> = row.get(9)?;
+        let run = ExtentRun::from_row(file, row)?;
+        let logical = run.logical_cluster;
+        let slab = run.slab_id;
+        let width = row_layouts
+            .get(&slab)
+            .ok_or_else(|| invalid(format!("extent references unknown slab {slab}")))?
+            .0
+            .count_ones();
+        meta_db::validate_extent(&run, width)?;
+        if file_kind != Some(0) || previous.is_some_and(|(id, end)| file == id && logical < end) {
             return Err(invalid(format!(
                 "invalid extent range for file {file}, cluster {logical}"
             )));
         }
-        previous = Some((file, logical_end));
-        let end = start + len;
+        previous = Some((file, run.end()?));
+        let mut start = run.slab_slot_start;
+        let end = start + run.physical_len;
         while start < end {
             let row = (start / SLOTS_PER_ROW) as u8;
             let slot = start % SLOTS_PER_ROW;
             let count = (end - start).min(SLOTS_PER_ROW - slot);
+            if slot + count > width {
+                return Err(invalid(format!(
+                    "extent exceeds slab {slab} row {row} width"
+                )));
+            }
             let bits = (u128::MAX >> (SLOTS_PER_ROW - count)) << slot;
             let Some(mask) = remaining
                 .get_mut(&(slab, row))
@@ -693,7 +800,7 @@ impl State {
         self.flush_range_cleanup(None, SyncMode::Full)?;
         self.clear_wb_reservations()?;
         self.flush_write_back_databases()?;
-        let (snapshot_gen, sha, compressed) = self.db.prepare_snapshot()?;
+        let snapshot = self.db.prepare_snapshot()?;
         let raw: String = self.db.connection().query_row(
             "SELECT config_json FROM pool_state WHERE id=1",
             [],
@@ -701,23 +808,40 @@ impl State {
         )?;
         let settings: serde_json::Value = serde_json::from_str(&raw)?;
         for root in roots {
-            // Publish the matching superblock before replacing another member's snapshot.
-            let result = write_atomic_gated(
+            let mut block = self.blocks[&root.member_id].clone();
+            let slot = if block.snapshot_slot() == Some(0) {
+                1
+            } else {
+                0
+            };
+            let member = &self.roots[&root.member_id];
+            let target = root.root.join(SuperblockV6::snapshot_slot_file_name(slot));
+            let result = member_op_gated(
                 &self.limiter,
                 &self.flight,
-                &self.roots[&root.member_id],
-                &root.root.join(META_SNAPSHOT_FILE),
-                &compressed,
+                member,
+                HubOpKind::MetaWrite,
+                snapshot.compressed_bytes as usize,
                 "snapshot",
                 &AtomicBool::new(false),
+                || {
+                    snapshot
+                        .publish(&target)
+                        .map_err(|error| root.error(MemberOp::Write, error))
+                },
             );
             self.observe(result)?;
-            let mut block = self.blocks[&root.member_id].clone();
             let mut config: serde_json::Value = serde_json::from_str(&block.config_json)?;
             config["reserve_percent"] = settings["reserve_percent"].clone();
+            config["compression"] = settings
+                .get("compression")
+                .cloned()
+                .unwrap_or(serde_json::to_value(crate::config::CompressionCodec::None)?);
+            config["meta_snapshot_slot"] = slot.into();
+            config["meta_snapshot_uncompressed_bytes"] = snapshot.uncompressed_bytes.into();
             block.config_json = config.to_string();
-            block.meta_snapshot_gen = snapshot_gen;
-            block.meta_snapshot_sha256 = sha;
+            block.meta_snapshot_gen = snapshot.generation;
+            block.meta_snapshot_sha256 = snapshot.sha256;
             let result = block.write_gated(
                 &self.roots[&root.member_id],
                 &self.limiter,
@@ -746,5 +870,59 @@ impl V6Pool {
         self.inner.wait_wb_usb()?;
         self.inner.drain_locked(None, "backup")?;
         self.with(|s| s.snapshot())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_manifest_finishes_or_rolls_back_each_power_loss_boundary() {
+        for overwrite in [false, true] {
+            for replaced in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let dir = temp.path();
+                let target = dir.join(META_DB_FILE);
+                if overwrite {
+                    fs::write(&target, b"old database").unwrap();
+                }
+                let stage = dir.join(RESTORE_STAGED);
+                fs::write(&stage, b"validated replacement").unwrap();
+                fs::write(dir.join(REDO_FILE), b"old redo").unwrap();
+                fs::create_dir(dir.join(RESTORE_SPILL)).unwrap();
+                fs::write(dir.join(RESTORE_SPILL).join("segment"), b"old spill").unwrap();
+                let manifest = RestoreManifest {
+                    old_db: DbIdentity::read(&target).unwrap(),
+                    new_db: DbIdentity::read(&stage).unwrap().unwrap(),
+                    sidecars: RESTORE_SIDECARS
+                        .iter()
+                        .map(|name| (*name).to_owned())
+                        .collect(),
+                    spill: RESTORE_SPILL.into(),
+                };
+                write_atomic(
+                    &dir.join(RESTORE_MANIFEST),
+                    &serde_json::to_vec(&manifest).unwrap(),
+                    true,
+                )
+                .unwrap();
+                if replaced {
+                    rename_durable(&stage, &target, true).unwrap();
+                }
+                resolve_restore_manifest(dir).unwrap();
+                assert!(!dir.join(RESTORE_MANIFEST).exists());
+                assert!(!stage.exists());
+                assert_eq!(dir.join(REDO_FILE).exists(), !replaced);
+                assert_eq!(dir.join(RESTORE_SPILL).exists(), !replaced);
+                if replaced {
+                    assert_eq!(fs::read(&target).unwrap(), b"validated replacement");
+                } else if overwrite {
+                    assert_eq!(fs::read(&target).unwrap(), b"old database");
+                } else {
+                    assert!(!target.exists());
+                }
+            }
+        }
     }
 }

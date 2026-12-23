@@ -101,6 +101,12 @@ pub(in crate::commands) fn save_pool_cache(
                 || cache_mb != current.cache_mb
                 || cache_mode.is_some_and(|mode| mode != current.cache_mode)
                 || mount_mode.is_some_and(|mode| mode != current.mount_mode);
+            if compression.is_some_and(|codec| codec != current.pending_compression.unwrap_or(current.compression)) {
+                return Err(t(
+                    "압축 설정을 바꾸려면 먼저 풀을 안전 언마운트해 주세요.",
+                    "Safely unmount the pool before changing compression.",
+                ).into_owned());
+            }
             if cache_or_mode_changed {
                 return Err(t(
                     "마운트 모드와 캐시 설정을 바꾸려면 먼저 풀을 안전 언마운트해 주세요.",
@@ -127,7 +133,9 @@ pub(in crate::commands) fn save_pool_cache(
         pool.cache_mb = cache_mb;
         pool.auto_mount = auto_mount.unwrap_or(pool.auto_mount);
         pool.mount_mode = mount_mode.unwrap_or(pool.mount_mode);
-        pool.compression = compression.unwrap_or(pool.compression);
+        if let Some(codec) = compression.filter(|_| !runtime_locked) {
+            pool.pending_compression = (codec != pool.compression).then_some(codec);
+        }
         pool.cache_mode = cache_mode.unwrap_or(pool.cache_mode);
         if let Some(percent) = reserve_percent {
             pool.reserve_percent = Some(percent);

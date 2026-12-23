@@ -25,6 +25,7 @@ fn config_with_saved_paths(root: &Path, label: &str) -> GuiConfig {
         // v6.1 contract: the only codec is `none`, and the USB speed limit /
         // auto-tier / batch-delete settings are gone from RegisteredPool.
         compression: CompressionCodec::None,
+        pending_compression: None,
     });
     let volume = config.record("volume-guid", Some('R'), "Archive");
     volume.managed_mount_path = Some(root.join(format!("{label}-managed-mount")));
@@ -221,6 +222,7 @@ fn legacy_pool_fields_are_ignored_and_compression_defaults_to_none() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("gui-config.json");
     let mut legacy = serde_json::to_value(config_with_saved_paths(temp.path(), "legacy")).unwrap();
+    legacy.as_object_mut().unwrap().remove("config_version");
     let pool = legacy["pools"][0].as_object_mut().unwrap();
     pool.remove("compression");
     pool.insert("destage_limit_mbps".into(), serde_json::json!(480));

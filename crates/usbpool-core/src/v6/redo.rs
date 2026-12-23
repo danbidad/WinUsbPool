@@ -15,6 +15,7 @@ pub const REDO_HEADER_BYTES: usize = 52;
 pub const REDO_FILE: &str = "redo_v6.log";
 /// A mirror record for an explicit Scrub repair of one member.
 pub const REDO_FLAG_MIRROR_SCRUB_REPAIR: u8 = 1 << 0;
+pub const REDO_FLAG_BATCH_MEMBER: u8 = 1 << 1;
 const SIGNATURE: &[u8; 10] = b"WUP6REDO\x01\x00";
 const PREFIX_BYTES: usize = REDO_HEADER_BYTES + 4;
 const MEMBER_BYTES: usize = 70;
@@ -250,6 +251,9 @@ impl RedoJournal {
             }
             if prefix_len < PREFIX_BYTES {
                 break;
+            }
+            if prefix[11] & !(REDO_FLAG_MIRROR_SCRUB_REPAIR | REDO_FLAG_BATCH_MEMBER) != 0 {
+                return Err(invalid("unknown Redo flags"));
             }
             let count = usize::from(prefix[49]);
             if prefix[10] > RedoKind::DegradedReconstruct as u8

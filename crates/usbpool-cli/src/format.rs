@@ -288,7 +288,39 @@ pub(crate) fn print_metadata(metadata: &PoolMetadata) {
 pub(crate) fn compression_label(codec: CompressionCodec) -> &'static str {
     match codec {
         CompressionCodec::None => "none",
+        CompressionCodec::Lz4 => "lz4",
+        CompressionCodec::ZstdFast => "zstd-fast",
+        CompressionCodec::Zstd => "zstd",
     }
+}
+
+pub(crate) fn compression_stats(stats: usbpool_core::stats::CompressionStats) -> String {
+    let logical = stats.compressed_logical_bytes;
+    let stored = stats.compressed_stored_bytes;
+    let payload = stats.compressed_payload_bytes;
+    let saved = logical.saturating_sub(stored);
+    let ratio = if payload == 0 {
+        "N/A".into()
+    } else {
+        format!("{:.2}x", logical as f64 / payload as f64)
+    };
+    let savings = if logical == 0 {
+        "N/A".into()
+    } else {
+        format!("{:.1}%", 100.0 * saved as f64 / logical as f64)
+    };
+    format!(
+        "Compressed data: {} logical / {} in slots / {} encoded\nData slot savings: {} ({savings})\nPayload compression ratio (including 20 B frame headers): {ratio}",
+        human_size(logical), human_size(stored), human_size(payload), human_size(saved),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn compression_stats_reports_undefined_ratios() {
+    let output = compression_stats(Default::default());
+    assert!(output.contains("Data slot savings: 0.00 B (N/A)"), "{output}");
+    assert!(output.ends_with(": N/A"), "{output}");
 }
 
 pub(crate) const MIB: u64 = 1024 * 1024;
@@ -298,6 +330,7 @@ pub(crate) fn print_stats(
     current: &usbpool_core::PoolStatsSnapshot,
     previous: Option<(&usbpool_core::PoolStatsSnapshot, std::time::Duration)>,
 ) {
+    println!("{}", compression_stats(current.compression));
     for disk in &current.disks {
         let id = disk.member_id;
         let read = disk.bytes_read as f64 / MIB as f64;

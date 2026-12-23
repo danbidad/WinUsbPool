@@ -3,6 +3,8 @@ use crate::v6::{slab_bin_name, slab_crc_name, DATA_DIR_NAME};
 use sha2::{Digest, Sha256};
 use std::io::{Seek, SeekFrom, Write};
 
+mod compression_crash;
+#[cfg(test)] mod compression_bench_probe;
 mod concurrency;
 mod metadata;
 mod mirror;
@@ -356,6 +358,60 @@ fn mirror_crash_child() {
         }
         "move-before-publish" | "move-published" | "reclaim-member" => {
             pool.compact_slabs(30).unwrap();
+        }
+        // W6 C16: drive a real COW batch through zero_range on the seeded
+        // compressed CU so the cow-* crash hooks fire inside
+        // commit_cow_clusters / replay_cow_batch. The seed file "moving"
+        // holds one compressed CU (0x62); zeroing a middle byte range
+        // leaves survivors, so commit_cow_clusters takes the S1->S5 path
+        // and crashes at cow-before-publish after S3. Recovery replay then
+        // either republishes (full batch present) or aborts (tail missing).
+        "cow-before-publish" | "cow-abort-before-truncate"
+        | "cow-abort-after-truncate" => {
+            let file = pool.stat_path("moving").unwrap().id;
+            pool.zero_range(file, 20 * 1024, 200 * 1024).unwrap();
+        }
+        // W6 C16 (second crash): the first cow-before-publish child left a
+        // full batch in redo + v6_pending_batch(state=0). Reopening replays
+        // it; plant a tail-missing batch first so replay converts it to
+        // Aborting and crashes at cow-abort-before-truncate, then a second
+        // child crashes at cow-abort-after-truncate after the redo cut.
+        "cow-replay-abort" => {
+            let file = pool.stat_path("moving").unwrap().id;
+            pool.with(|s| {
+                let batch_seq = s.alloc_seq()?;
+                let missing_seq = s.alloc_seq()?;
+                s.db.commit_full(s.tx_seq, |tx| {
+                    tx.execute(
+                        "INSERT INTO v6_pending_batch VALUES (?1,0,?2,?3,?1)",
+                        params![
+                            batch_seq,
+                            serde_json::to_string(&[batch_seq, missing_seq])?,
+                            serde_json::to_string(&Publish::default())?,
+                        ],
+                    )?;
+                    Ok(())
+                })?;
+                // One batch-member redo record only: the second seq is a
+                // missing tail, which replay_cow_batch turns into Aborting.
+                let record = RedoRecord {
+                    kind: RedoKind::Rmw,
+                    flags: REDO_FLAG_BATCH_MEMBER,
+                    tx_seq: batch_seq,
+                    pool_id: s.pool_id,
+                    pool_gen: s.generation,
+                    slab_id: 1,
+                    stripe_idx: 0,
+                    member_writes: Vec::new(),
+                };
+                s.redo.append_batch_and_sync(&[&record])?;
+                let _ = file;
+                Ok(())
+            })
+            .unwrap();
+            // Exit without destructors like wt_cleanup_crash_child: the
+            // planted batch must survive exactly as written to redo + DB.
+            std::process::exit(86);
         }
         _ => {
             let file = pool.stat_path("crash-data").unwrap().id;

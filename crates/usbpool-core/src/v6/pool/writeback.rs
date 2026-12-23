@@ -1,16 +1,19 @@
 //! Write-back scheduling, spill recovery, and USB durability tracking.
 
-use super::*;
-use crate::v6::{member_spill::FlushBatch, slab_io::FlushOutcome};
 use super::write_drain::update_size;
+use super::*;
 use crate::v6::{degraded::RowPreparation, STRIPE_CLUSTERS};
+use crate::v6::{member_spill::FlushBatch, slab_io::FlushOutcome};
 
 struct WbTransitionGuard<'a>(Option<&'a Inner>);
 
 impl Drop for WbTransitionGuard<'_> {
     fn drop(&mut self) {
         if let Some(inner) = self.0 {
-            let mut guard = inner.state.lock().unwrap_or_else(|error| error.into_inner());
+            let mut guard = inner
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             if let Some(state) = guard.as_mut() {
                 state.wb_transitioning = false;
             }
@@ -47,7 +50,8 @@ impl Inner {
         while let Some(seen_gen) = wake.generation() {
             let mut flush_age = WB_FLUSH_IDLE;
             let result = (|| {
-                while let Some((key, epoch, written_gen, started, completion)) = writes.front_mut() {
+                while let Some((key, epoch, written_gen, started, completion)) = writes.front_mut()
+                {
                     let Some(result) = completion.try_wait() else {
                         if started.elapsed() >= WB_IO_TIMEOUT && !self.scheduler.is_stale(id) {
                             return Err(self.with(|state| {
@@ -65,11 +69,23 @@ impl Inner {
                     if let Err(error) = result {
                         return self.with(|state| {
                             state.invalidate_capacity();
-                            self.scheduler.complete_inflight_with_generation(id, key, epoch, false, written_gen)?;
+                            self.scheduler.complete_inflight_with_generation(
+                                id,
+                                key,
+                                epoch,
+                                false,
+                                written_gen,
+                            )?;
                             Err(error)
                         });
                     }
-                    self.scheduler.complete_inflight_with_generation(id, key, epoch, true, written_gen)?;
+                    self.scheduler.complete_inflight_with_generation(
+                        id,
+                        key,
+                        epoch,
+                        true,
+                        written_gen,
+                    )?;
                     if self.has_quarantine.load(Ordering::Acquire) {
                         self.with(|state| {
                             state.release_quarantine(false);
@@ -81,12 +97,16 @@ impl Inner {
                     if let Some(result) = completion.try_wait() {
                         let (rows, _, _) = flush.take().unwrap();
                         match result {
-                            Ok(outcome) => self.with(|state| state.finish_wb_flush_batch(id, &rows, outcome))?,
-                            Err(error) => return self.with(|state| {
-                                state.invalidate_capacity();
-                                self.scheduler.complete_flush(id, &rows.epochs, false)?;
-                                Err(error)
-                            }),
+                            Ok(outcome) => {
+                                self.with(|state| state.finish_wb_flush_batch(id, &rows, outcome))?
+                            }
+                            Err(error) => {
+                                return self.with(|state| {
+                                    state.invalidate_capacity();
+                                    self.scheduler.complete_flush(id, &rows.epochs, false)?;
+                                    Err(error)
+                                })
+                            }
                         }
                     } else if started.elapsed() >= WB_IO_TIMEOUT && !self.scheduler.is_stale(id) {
                         return Err(self.with(|state| {
@@ -161,13 +181,23 @@ impl Inner {
                             )
                         });
                     match submitted {
-                        Ok(completion) => {
-                            writes.push_back((key, epoch, io.generation(), Instant::now(), completion))
-                        }
+                        Ok(completion) => writes.push_back((
+                            key,
+                            epoch,
+                            io.generation(),
+                            Instant::now(),
+                            completion,
+                        )),
                         Err(error) => {
                             return self.with(|state| {
                                 state.invalidate_capacity();
-                                self.scheduler.complete_inflight_with_generation(id, key, epoch, false, io.generation())?;
+                                self.scheduler.complete_inflight_with_generation(
+                                    id,
+                                    key,
+                                    epoch,
+                                    false,
+                                    io.generation(),
+                                )?;
                                 Err(error)
                             });
                         }
@@ -205,7 +235,9 @@ impl Inner {
                     flush
                         .as_ref()
                         .map(|(_, started, _)| *started + WB_IO_TIMEOUT),
-                    (!paused).then(|| self.scheduler.flush_deadline(id, WB_FLUSH_BYTES, flush_age)).flatten(),
+                    (!paused)
+                        .then(|| self.scheduler.flush_deadline(id, WB_FLUSH_BYTES, flush_age))
+                        .flatten(),
                 ]
                 .into_iter()
                 .flatten()
@@ -293,9 +325,13 @@ impl State {
     }
 
     pub(super) fn locate_wb(&self, file: u64, logical: u64) -> Option<Address> {
+        self.locate_wb_run(file, logical)
+            .map(|run| Address::from_run(run, logical))
+    }
+
+    pub(super) fn locate_wb_run(&self, file: u64, logical: u64) -> Option<ExtentRun> {
         let (_, run) = self.wb_extents.get(&file)?.range(..=logical).next_back()?;
-        (logical - run.logical_cluster < u64::from(run.cluster_len))
-            .then(|| Address::from_run(*run, logical))
+        (logical - run.logical_cluster < u64::from(run.cluster_len)).then_some(*run)
     }
 
     pub(super) fn clear_wb_reservations(&mut self) -> Result<()> {
@@ -410,6 +446,7 @@ impl State {
         let mut window = Vec::with_capacity(rows.len());
         let queued = (|| {
             for (slab_id, stripe_idx, kind, writes, publish) in rows {
+                self.decoder_reserved |= publish.mappings.iter().any(|mapping| mapping.codec != 0);
                 let slab = self.slab(slab_id)?;
                 let key = RowKey {
                     slab_id,
@@ -444,7 +481,7 @@ impl State {
                 let files = publish
                     .mappings
                     .iter()
-                    .map(|&(file, ..)| file)
+                    .map(|mapping| mapping.file_id)
                     .chain(publish.all_extends().map(|(file, ..)| file))
                     .collect();
                 let tx_seq = self.alloc_seq()?;
@@ -532,12 +569,14 @@ impl State {
             }
             return Err(error);
         }
+        self.cu_mapping_gen = self.cu_mapping_gen.wrapping_add(1);
         for (key, row, _) in window {
-            for &(file, logical, addr, len) in &row.prepared.as_ref().unwrap().publish.mappings {
+            for mapping in &row.prepared.as_ref().unwrap().publish.mappings {
+                self.cu_cache.invalidate_file(mapping.file_id);
                 self.wb_extents
-                    .entry(file)
+                    .entry(mapping.file_id)
                     .or_default()
-                    .insert(logical, addr.run(file, logical, len));
+                    .insert(mapping.logical_cluster, mapping.to_extent_run());
             }
             self.wb_reserved.remove(&key);
             self.admitting_rows.remove(&key);
@@ -592,7 +631,12 @@ impl State {
                 return Err(error);
             }
             for row in rows {
-                for (file, logical, _, _) in row.publish.mappings {
+                for ExtentMapping {
+                    file_id: file,
+                    logical_cluster: logical,
+                    ..
+                } in row.publish.mappings
+                {
                     if let Some(extents) = self.wb_extents.get_mut(&file) {
                         extents.remove(&logical);
                         if extents.is_empty() {
@@ -617,6 +661,7 @@ impl State {
         }
         self.wb_rows
             .retain(|_, row| row.prepared.is_some() || row.usb_durable.len() < row.members.len());
+        self.ram_budget.notify_all();
         Ok(())
     }
 
@@ -633,13 +678,20 @@ impl State {
             return Err(self.member_failure(
                 member,
                 MemberOp::Sync,
-                format!("flush from runtime {} cannot cover unsynced member writes", outcome.runtime_gen),
+                format!(
+                    "flush from runtime {} cannot cover unsynced member writes",
+                    outcome.runtime_gen
+                ),
             ));
         }
         self.finish_wb_member_flush(member, &batch.epochs)
     }
 
-    pub(super) fn finish_wb_member_flush(&mut self, member: u32, rows: &BTreeMap<RowKey, u64>) -> Result<()> {
+    pub(super) fn finish_wb_member_flush(
+        &mut self,
+        member: u32,
+        rows: &BTreeMap<RowKey, u64>,
+    ) -> Result<()> {
         let current: Vec<_> = rows
             .iter()
             .filter_map(|(&key, epoch)| {
@@ -820,6 +872,7 @@ impl State {
             }
         }
         if changed {
+            self.invalidate_cu_file(file);
             self.scheduler.wb_wake.notify();
         }
         failure.map_or(Ok(()), Err)
@@ -1082,16 +1135,19 @@ impl State {
     }
 
     pub(super) fn wb_ram_used(&self) -> u64 {
-        self.streams.buffered_bytes() as u64
-            + self.scheduler.ram_usage()
-            + self.assembly_reserved_bytes
+        self.ram_base()
     }
 
     pub(super) fn make_wb_headroom(&mut self, exclude: Option<u64>) -> Result<()> {
+        let threshold = u128::from(self.ram_limit_for_background()?) * 85;
+        let base_limit = (threshold.saturating_sub(1) / 100) as u64;
+        self.cu_cache
+            .shrink_to(base_limit.saturating_sub(self.ram_base_without_cache()));
+        self.evict_cu_cache_for_background(WB_ASSEMBLY_HEADROOM)?;
         while self.streams.non_empty_count() != 0 {
             let used = self.wb_ram_used();
-            if u128::from(used) * 100 < u128::from(self.ram_cache_bytes) * 85
-                && used.saturating_add(WB_ASSEMBLY_HEADROOM) < self.ram_cache_bytes
+            if u128::from(used) * 100 < threshold
+                && self.background_ram_available()? >= WB_ASSEMBLY_HEADROOM
             {
                 break;
             }
@@ -1099,9 +1155,18 @@ impl State {
                 .streams
                 .ids()
                 .into_iter()
-                .filter(|id| Some(*id) != exclude && self.open_files.contains_key(id))
+                .filter(|id| {
+                    Some(*id) != exclude
+                        && self.open_files.contains_key(id)
+                        && !self.large_stream_rows.values().any(|owner| owner == id)
+                })
                 .max_by_key(|&id| self.streams.get(id).unwrap().bytes.len())
-                .or_else(|| self.streams.closed_files().find(|&id| Some(id) != exclude));
+                .or_else(|| {
+                    self.streams.closed_files().find(|&id| {
+                        Some(id) != exclude
+                            && !self.large_stream_rows.values().any(|&owner| owner == id)
+                    })
+                });
             let Some(candidate) = candidate else { break };
             self.spill_stream(candidate)?;
         }
@@ -1124,7 +1189,8 @@ impl State {
                 }),
         };
         if self.streams.closed_clusters() >= width as u64
-            || u128::from(self.wb_ram_used()) * 100 >= u128::from(self.ram_cache_bytes) * 70
+            || u128::from(self.ram_base_without_cache()) * 100
+                >= u128::from(self.ram_cache_bytes) * 70
         {
             Some(Duration::ZERO)
         } else {
@@ -1132,10 +1198,10 @@ impl State {
         }
     }
 
-    pub(super) fn assemble_wb_small_row(&mut self) -> Result<()> {
+    pub(super) fn assemble_wb_small_row(&mut self) -> Result<Option<u64>> {
         self.make_wb_headroom(None)?;
         if self.streams.oldest_closed_at().is_none() {
-            return Ok(());
+            return Ok(None);
         }
 
         // Leading sparse-only streams need neither a slab nor a scheduler entry.
@@ -1174,7 +1240,7 @@ impl State {
                 self.streams.forget(file);
                 self.nodes.get_mut().remove(file);
             }
-            return Ok(());
+            return Ok(None);
         }
 
         let key = match self.allocate_wb_fresh_row(SlabKind::Small) {
@@ -1184,7 +1250,8 @@ impl State {
                     self.sync_meta_wal_and_release_quarantine()?;
                 }
                 let file = self.streams.closed_files().next().unwrap();
-                return self.spill_stream(file);
+                self.spill_stream(file)?;
+                return Ok((self.compression != CompressionCodec::None).then_some(file));
             }
             Err(error) => return Err(error),
         };
@@ -1196,37 +1263,69 @@ impl State {
             1
         };
         let headroom = (width * copies * CLUSTER_SIZE) as u64;
-        if self.wb_ram_used().saturating_add(headroom) > self.ram_cache_bytes {
+        self.evict_cu_cache_for_background(headroom)?;
+        if self.background_ram_available()? < headroom {
             let file = self.streams.closed_files().next().unwrap();
-            return self.spill_stream(file);
+            self.spill_stream(file)?;
+            return Ok(None);
         }
         self.assembly_reserved_bytes += headroom;
         let result = self.submit_wb_small_row(key, &slab, width, None);
         self.assembly_reserved_bytes -= headroom;
-        result
+        result.map(|()| None)
     }
 
-    pub(super) fn admit_wb_file_for_flush(&mut self, file: u64) -> Result<()> {
-        if self.config.raid_mode == RaidMode::Raid0 && self.expected.len() > 1 {
-            return Ok(());
+    pub(super) fn admit_compressed_small_tail(&mut self, file: u64) -> Result<()> {
+        let key = match self.allocate_wb_fresh_row(SlabKind::Small) {
+            Ok(key) => key,
+            Err(PoolError::OutOfSpace(_) | PoolError::MissingMembers { .. }) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let slab = self.slab(key.slab_id)?;
+        let width = slab.row_clusters(self.config.raid_mode);
+        let headroom = (width * CLUSTER_SIZE * 2) as u64;
+        self.evict_cu_cache_for_background(headroom)?;
+        if self.background_ram_available()? >= headroom {
+            self.assembly_reserved_bytes += headroom;
+            let result = self.submit_wb_small_row(key, &slab, width, Some(file));
+            self.assembly_reserved_bytes -= headroom;
+            result?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn admit_wb_file_for_flush(&mut self, file: u64) -> Result<bool> {
+        if self.compression == CompressionCodec::None
+            && self.config.raid_mode == RaidMode::Raid0
+            && self.expected.len() > 1
+        {
+            return Ok(false);
         }
         while let Some(stream) = self.streams.get(file) {
             if stream.bytes.is_empty()
                 || stream.staged_until > stream.offset
                 || stream.bytes.iter().all(|&byte| byte == 0)
-                || self.wb_ram_used().saturating_add(WB_ASSEMBLY_HEADROOM) > self.ram_cache_bytes
             {
+                break;
+            }
+            self.evict_cu_cache_for_background(WB_ASSEMBLY_HEADROOM)?;
+            if self.background_ram_available()? < WB_ASSEMBLY_HEADROOM {
                 break;
             }
             let key = match self.allocate_wb_fresh_row(SlabKind::Small) {
                 Ok(key) => key,
+                Err(PoolError::OutOfSpace(_)) if self.compression != CompressionCodec::None => {
+                    self.spill_stream(file)?;
+                    return Ok(true);
+                }
                 Err(PoolError::OutOfSpace(_) | PoolError::MissingMembers { .. }) => break,
                 Err(error) => return Err(error),
             };
             let slab = self.slab(key.slab_id)?;
             let width = slab.row_clusters(self.config.raid_mode);
             let headroom = (width * CLUSTER_SIZE * 2) as u64;
-            if self.wb_ram_used().saturating_add(headroom) > self.ram_cache_bytes {
+            self.evict_cu_cache_for_background(headroom)?;
+            if self.background_ram_available()? < headroom {
                 break;
             }
             self.assembly_reserved_bytes += headroom;
@@ -1234,7 +1333,7 @@ impl State {
             self.assembly_reserved_bytes -= headroom;
             result?;
         }
-        Ok(())
+        Ok(false)
     }
 
     fn submit_wb_small_row(
@@ -1246,6 +1345,7 @@ impl State {
     ) -> Result<()> {
         let mut changes = Vec::new();
         let mut consumed = Vec::new();
+        let mut adopted = Vec::new();
         let mut publish = Publish::default();
         let generation = self.stage.generation();
         for file in file
@@ -1257,17 +1357,50 @@ impl State {
             if remaining == 0 || consumed.len() == width {
                 break;
             }
-            let len = stream.bytes.len().min(remaining * CLUSTER_SIZE);
             let logical = stream.offset / CLUSTER;
-            for (index, bytes) in stream.bytes[..len].chunks(CLUSTER_SIZE).enumerate() {
+            let mut len = 0;
+            while len < stream.bytes.len() && changes.len() < width {
+                let start = stream.offset + len as u64;
+                let index = len / CLUSTER_SIZE;
+                let slot = changes.len() as u8;
+                if let Some(cu) = stream.prepared_cus.get(&start) {
+                    if let Some((meta, bytes)) = &cu.encoded {
+                        if changes.len() + meta.physical_len as usize <= width {
+                            publish.mappings.push(ExtentMapping {
+                                file_id: file,
+                                logical_cluster: start / CLUSTER,
+                                address: Address {
+                                    slab: key.slab_id,
+                                    row: key.stripe_idx,
+                                    slot,
+                                },
+                                cluster_len: meta.cluster_len,
+                                physical_len: meta.physical_len,
+                                codec: meta.codec,
+                                compressed_bytes: meta.compressed_bytes,
+                            });
+                            changes.extend(
+                                bytes
+                                    .chunks_exact(CLUSTER_SIZE)
+                                    .enumerate()
+                                    .map(|(i, bytes)| (slot + i as u8, bytes.to_vec())),
+                            );
+                            len += cu.actual_len;
+                            adopted.push((file, start));
+                            continue;
+                        }
+                    }
+                }
+                let end = (len + CLUSTER_SIZE).min(stream.bytes.len());
+                let bytes = &stream.bytes[len..end];
+                len = end;
                 if bytes.iter().all(|&byte| byte == 0) {
                     continue;
                 }
-                let slot = changes.len() as u8;
                 let mut data = vec![0; CLUSTER_SIZE];
                 data[..bytes.len()].copy_from_slice(bytes);
                 changes.push((slot, data));
-                publish.mappings.push((
+                publish.mappings.push(ExtentMapping::raw(
                     file,
                     logical + index as u64,
                     Address {
@@ -1295,7 +1428,7 @@ impl State {
             .iter()
             .all(|&id| writes.iter().any(|write| write.member_id == id));
         let row = (key.slab_id, key.stripe_idx, kind, writes, publish);
-        if all_members {
+        if all_members && self.wb_enabled() {
             self.queue_wb_rows(vec![row])?;
         } else {
             // This row may carry a WB reservation from an earlier admission.
@@ -1310,15 +1443,26 @@ impl State {
             }
             self.commit_drain_rows(vec![row])?;
         }
+        for (file, start) in adopted {
+            self.streams.adopt_cus(file, [start]);
+        }
         for (file, len, done) in consumed {
+            self.cancel_compress_jobs(Some(file));
             if done {
                 self.streams.forget(file);
             } else {
                 self.streams.consume(file, len);
             }
         }
+        self.ram_budget.notify_all();
         Ok(())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_DECODER_RESIZE: RefCell<Option<Box<dyn FnOnce(&ZstdDecoderPool)>>> =
+        RefCell::new(None);
 }
 
 impl V6Pool {
@@ -1328,9 +1472,37 @@ impl V6Pool {
         ram_bytes: Option<u64>,
         max_bytes: Option<u64>,
     ) -> Result<()> {
+        let check_budget = |s: &State| {
+            if let Some(bytes) = ram_bytes.filter(|&bytes| bytes != 0) {
+                let ledger = s.ram_budget.lock_ledger();
+                let conservative_codec = s.codec_context_bytes();
+                let non_evictable =
+                    s.ram_base_without_cache() + conservative_codec + ledger.read + ledger.compress;
+                drop(ledger);
+                if non_evictable > bytes {
+                    return Err(PoolError::Busy);
+                }
+            }
+            Ok(())
+        };
         let apply_budgets = |s: &mut State| {
             if let Some(bytes) = ram_bytes {
+                #[cfg(test)]
+                BEFORE_DECODER_RESIZE.with(|hook| {
+                    if let Some(hook) = hook.take() {
+                        hook(&s.ram_budget.zstd_decoders);
+                    }
+                });
                 s.ram_cache_bytes = bytes;
+                s.ram_budget.zstd_decoders.resize(decoder_slots(bytes));
+                let ledger = s.ram_budget.lock_ledger();
+                let non_evictable = s.ram_base_without_cache()
+                    + s.codec_context_bytes()
+                    + ledger.read
+                    + ledger.compress;
+                drop(ledger);
+                s.cu_cache
+                    .shrink_to(s.cu_cache_cap().min(bytes.saturating_sub(non_evictable)));
             }
             if let Some(bytes) = max_bytes {
                 s.config.max_cache_bytes = bytes;
@@ -1338,24 +1510,29 @@ impl V6Pool {
             }
             s.scheduler
                 .set_budgets(s.ram_cache_bytes, s.config.max_cache_bytes);
+            s.ram_budget.notify_all();
         };
         let _drain = mode.map(|_| self.inner.lock_drain("override_cache"));
         if mode == Some(CacheMode::WriteThrough) {
             self.with(|s| {
+                check_budget(s)?;
                 s.wb_transitioning = true;
                 Ok(())
             })?;
             let mut transition = WbTransitionGuard(Some(&self.inner));
             loop {
                 let done = self.with(|s| {
+                    check_budget(s)?;
+                    if !s.wb_rows.is_empty()
+                        || s.quarantine_rows
+                            .keys()
+                            .any(|&key| s.scheduler.has_pending_row(key))
+                    {
+                        return Ok(false);
+                    }
                     for id in s.streams.ids() {
                         s.stage_stream_tail(id, false, SyncMode::Full)?;
                         s.streams.forget(id);
-                    }
-                    if !s.wb_rows.is_empty()
-                        || s.quarantine_rows.keys().any(|&key| s.scheduler.has_pending_row(key))
-                    {
-                        return Ok(false);
                     }
                     s.clear_wb_reservations()?;
                     s.sync_meta_wal_and_release_quarantine()?;
@@ -1376,6 +1553,7 @@ impl V6Pool {
             }
         }
         self.with(|s| {
+            check_budget(s)?;
             if let Some(CacheMode::WriteBack) = mode {
                 s.stage.set_sync_full(false)?;
                 s.cache_mode = CacheMode::WriteBack;
@@ -1394,14 +1572,20 @@ mod runtime_swap_tests {
     #[test]
     fn fallback_flush_requires_old_runtime_sync_before_acknowledging_rows() {
         let dir = tempfile::tempdir().unwrap();
-        let members = (0..3).map(|id| {
-            let root = dir.path().join(format!("member-{id}"));
-            fs::create_dir(&root).unwrap();
-            SlabMember {
-                hub_id: None,
-                location: MemberRoot { member_id: id, label: format!("member-{id}"), root },
-            }
-        }).collect::<Vec<_>>();
+        let members = (0..3)
+            .map(|id| {
+                let root = dir.path().join(format!("member-{id}"));
+                fs::create_dir(&root).unwrap();
+                SlabMember {
+                    hub_id: None,
+                    location: MemberRoot {
+                        member_id: id,
+                        label: format!("member-{id}"),
+                        root,
+                    },
+                }
+            })
+            .collect::<Vec<_>>();
         let pool = V6Pool::init(
             members.clone(),
             &dir.path().join("meta"),
@@ -1410,22 +1594,27 @@ mod runtime_swap_tests {
                 member_quota_bytes: Some(4 * SLAB_DISK_BYTES),
                 ..Default::default()
             },
-        ).unwrap();
+        )
+        .unwrap();
         pool.with(|state| {
             for member in &members {
                 let root = member.location.root.clone();
                 let label = root.to_string_lossy().into_owned();
-                state.device_identities.insert(root, crate::MemberDeviceIdentity {
-                    volume_id: Some(label.clone()),
-                    physical_disk_id: Some(member.location.member_id),
-                    transport: crate::device_id::StorageTransport::Usb {
-                        device_id: label,
-                        hub_id: "test-hub".into(),
+                state.device_identities.insert(
+                    root,
+                    crate::MemberDeviceIdentity {
+                        volume_id: Some(label.clone()),
+                        physical_disk_id: Some(member.location.member_id),
+                        transport: crate::device_id::StorageTransport::Usb {
+                            device_id: label,
+                            hub_id: "test-hub".into(),
+                        },
                     },
-                });
+                );
             }
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         pool.stop_workers();
         for worker in std::mem::take(&mut *pool.threads.lock().unwrap()) {
             worker.join().unwrap();
@@ -1433,22 +1622,31 @@ mod runtime_swap_tests {
         let file = pool.create_file("row", 0).unwrap().id;
         let data = vec![0x67; 2 * crate::v6::STRIPE_SIZE];
         pool.write_at(file, 0, &data).unwrap();
-        let (old_io, key, epoch) = pool.with(|state| {
-            let (&key, row) = state.wb_rows.first_key_value().unwrap();
-            Ok((Arc::clone(&state.io), key, row.epoch))
-        }).unwrap();
+        let (old_io, key, epoch) = pool
+            .with(|state| {
+                let (&key, row) = state.wb_rows.first_key_value().unwrap();
+                Ok((Arc::clone(&state.io), key, row.epoch))
+            })
+            .unwrap();
 
         // Complete the writes under the same entry the production worker uses.
         let writer = pool.inner.enter_wb_writer().unwrap();
         let scheduler = &pool.inner.scheduler;
         let id = 1;
         let piece = scheduler.pop_next_submittable(id).unwrap();
-        old_io.apply_redo(key.slab_id, key.stripe_idx, IoPriority::FastWrite, RedoMemberWrite {
-            member_id: id,
-            cluster_mask: piece.cluster_mask,
-            row_crcs: piece.row_crcs,
-            data_bytes: Arc::unwrap_or_clone(scheduler.piece_payload(id, &piece).unwrap()),
-        }).unwrap();
+        old_io
+            .apply_redo(
+                key.slab_id,
+                key.stripe_idx,
+                IoPriority::FastWrite,
+                RedoMemberWrite {
+                    member_id: id,
+                    cluster_mask: piece.cluster_mask,
+                    row_crcs: piece.row_crcs,
+                    data_bytes: Arc::unwrap_or_clone(scheduler.piece_payload(id, &piece).unwrap()),
+                },
+            )
+            .unwrap();
 
         assert!(old_io.has_dirty_handles_for_test(id).unwrap());
         thread::scope(|scope| {
@@ -1460,19 +1658,32 @@ mod runtime_swap_tests {
             }
             pool.with(|state| {
                 assert_eq!(state.io.generation(), old_io.generation());
-                scheduler.complete_inflight_with_generation(id, key, epoch, true, old_io.generation())
-            }).unwrap();
+                scheduler.complete_inflight_with_generation(
+                    id,
+                    key,
+                    epoch,
+                    true,
+                    old_io.generation(),
+                )
+            })
+            .unwrap();
             drop(writer);
             swap.join().unwrap().unwrap();
         });
 
         assert!(!old_io.has_dirty_handles_for_test(id).unwrap());
-        let io = pool.with(|state| {
-            assert_eq!(state.synced_runtime_gen[&id], old_io.generation());
-            Ok(Arc::clone(&state.io))
-        }).unwrap();
+        let io = pool
+            .with(|state| {
+                assert_eq!(state.synced_runtime_gen[&id], old_io.generation());
+                Ok(Arc::clone(&state.io))
+            })
+            .unwrap();
         io.force_flush_volume_fallback();
-        let outcome = io.enqueue_flush_member_outcome(id, IoPriority::FastWrite).unwrap().wait().unwrap();
+        let outcome = io
+            .enqueue_flush_member_outcome(id, IoPriority::FastWrite)
+            .unwrap()
+            .wait()
+            .unwrap();
         assert!(!outcome.volume_synced);
         assert_eq!(outcome.runtime_gen, io.generation());
         assert_ne!(outcome.runtime_gen, old_io.generation());
@@ -1481,17 +1692,28 @@ mod runtime_swap_tests {
         pool.with(|state| {
             // Simulate a replacement without evidence of a sync of the old runtime.
             let synced = state.synced_runtime_gen.remove(&id).unwrap();
-            let err = state.finish_wb_flush_batch(id, &batch, outcome).unwrap_err();
-            assert!(matches!(err, PoolError::MemberIo { op: MemberOp::Sync, .. }));
-            assert!(meta_db::write_intents(state.db.connection(), id)?.contains(&(key.slab_id, key.stripe_idx)));
+            let err = state
+                .finish_wb_flush_batch(id, &batch, outcome)
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                PoolError::MemberIo {
+                    op: MemberOp::Sync,
+                    ..
+                }
+            ));
+            assert!(meta_db::write_intents(state.db.connection(), id)?
+                .contains(&(key.slab_id, key.stripe_idx)));
             assert!(!state.wb_rows[&key].usb_durable.contains(&id));
 
             state.synced_runtime_gen.insert(id, synced);
             state.finish_wb_flush_batch(id, &batch, outcome)?;
-            assert!(!meta_db::write_intents(state.db.connection(), id)?.contains(&(key.slab_id, key.stripe_idx)));
+            assert!(!meta_db::write_intents(state.db.connection(), id)?
+                .contains(&(key.slab_id, key.stripe_idx)));
             assert!(state.wb_rows[&key].usb_durable.contains(&id));
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         let mut read = vec![0; data.len()];
         assert_eq!(pool.read_at(file, 0, &mut read).unwrap(), data.len());
         assert_eq!(read, data);

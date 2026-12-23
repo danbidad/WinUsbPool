@@ -134,7 +134,7 @@ pub(super) fn release_runs(
 ) -> Result<()> {
     for run in runs {
         let mut first = run.slab_slot_start;
-        let mut len = run.cluster_len;
+        let mut len = run.physical_len;
         while len != 0 {
             let row = (first / SLOTS_PER_ROW) as u8;
             let slot = first % SLOTS_PER_ROW;
@@ -200,25 +200,49 @@ const USED_STATS: &str =
     COALESCE(sum(CASE WHEN s.kind=1 THEN sa.live_clusters ELSE 0 END),0)*?1
     FROM stripe_alloc sa JOIN slabs s ON s.slab_id=sa.slab_id WHERE s.state<>2";
 const LOGICAL_STATS: &str = "SELECT COALESCE(sum(cluster_len),0)*?1 FROM file_extents";
-const INTENT_STATS: &str = "SELECT count(*) FROM
+const COMPRESSION_STATS: &str = "SELECT
+    COALESCE(sum(CASE WHEN codec<>0 THEN cluster_len ELSE 0 END),0)*?1,
+    COALESCE(sum(CASE WHEN codec<>0 THEN physical_len ELSE 0 END),0)*?1,
+    COALESCE(sum(CASE WHEN codec<>0 THEN compressed_bytes ELSE 0 END),0)
+    FROM file_extents";
+
+fn intent_stats(db: &rusqlite::Connection) -> Result<&'static str> {
+    Ok(if meta_db::has_intent_epoch(db)? {
+        "SELECT count(*) FROM
     (SELECT DISTINCT slab_id,stripe_idx FROM write_intent_bitmap AS i
      WHERE expected_epoch=0 OR EXISTS (SELECT 1 FROM stripe_alloc AS s
-     WHERE s.slab_id=i.slab_id AND s.stripe_idx=i.stripe_idx AND s.live_clusters>0))";
+     WHERE s.slab_id=i.slab_id AND s.stripe_idx=i.stripe_idx AND s.live_clusters>0))"
+    } else {
+        "SELECT count(*) FROM (SELECT DISTINCT slab_id,stripe_idx FROM write_intent_bitmap)"
+    })
+}
+
+fn compression_stats(
+    row: &rusqlite::Row<'_>,
+    start: usize,
+) -> rusqlite::Result<crate::stats::CompressionStats> {
+    Ok(crate::stats::CompressionStats {
+        compressed_logical_bytes: row.get(start)?,
+        compressed_stored_bytes: row.get(start + 1)?,
+        compressed_payload_bytes: row.get(start + 2)?,
+    })
+}
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct DbStats {
+pub(in crate::v6) struct DbStats {
     slabs_large: u64,
     slabs_small: u64,
     physical_usb_bytes: u64,
     large_used_bytes: u64,
     small_used_bytes: u64,
     logical_usb_bytes: u64,
+    compression: crate::stats::CompressionStats,
     dirty_write_intent_rows: u64,
 }
 
 impl DbStats {
     #[cfg(test)]
-    pub(super) fn oracle(db: &rusqlite::Connection) -> Result<Self> {
+    pub(in crate::v6) fn oracle(db: &rusqlite::Connection) -> Result<Self> {
         let (slabs_large, slabs_small, physical_usb_bytes) =
             db.query_row(SLAB_STATS, [SLAB_DISK_BYTES], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -232,11 +256,16 @@ impl DbStats {
             large_used_bytes,
             small_used_bytes,
             logical_usb_bytes: db.query_row(LOGICAL_STATS, [CLUSTER], |r| r.get(0))?,
-            dirty_write_intent_rows: db.query_row(INTENT_STATS, [], |r| r.get(0))?,
+            compression: if meta_db::has_extent_columns(db)? {
+                db.query_row(COMPRESSION_STATS, [CLUSTER], |r| compression_stats(r, 0))?
+            } else {
+                Default::default()
+            },
+            dirty_write_intent_rows: db.query_row(intent_stats(db)?, [], |r| r.get(0))?,
         })
     }
 
-    pub(super) fn cached(db: &rusqlite::Connection) -> Result<Self> {
+    pub(in crate::v6) fn cached(db: &rusqlite::Connection) -> Result<Self> {
         let (slabs_dirty, intents_dirty) = db
             .prepare_cached("SELECT slabs_dirty,intents_dirty FROM temp.v6_stats")?
             .query_row([], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)))?;
@@ -247,23 +276,26 @@ impl DbStats {
             ))?.execute([1])?;
         }
         if intents_dirty {
+            let intents = intent_stats(db)?;
             db.prepare_cached(&format!(
-                "UPDATE temp.v6_stats SET intents_dirty=0,intents=({INTENT_STATS})"
+                "UPDATE temp.v6_stats SET intents_dirty=0,intents=({intents})"
             ))?
             .execute([])?;
         }
         Ok(db.prepare_cached(
-            "SELECT slabs_large,slabs_small,physical*?1,large_used*?2,small_used*?2,logical*?2,intents
+            "SELECT slabs_large,slabs_small,physical*?1,large_used*?2,small_used*?2,logical*?2,intents,
+                    comp_logical*?2,comp_stored*?2,comp_payload
              FROM temp.v6_stats"
         )?.query_row(params![SLAB_DISK_BYTES, CLUSTER], |r| Ok(Self {
             slabs_large: r.get(0)?, slabs_small: r.get(1)?, physical_usb_bytes: r.get(2)?,
             large_used_bytes: r.get(3)?, small_used_bytes: r.get(4)?, logical_usb_bytes: r.get(5)?,
             dirty_write_intent_rows: r.get(6)?,
+            compression: compression_stats(r, 7)?,
         }))?)
     }
 }
 
-pub(super) fn install_stats_cache(db: &MetaDb) -> Result<()> {
+pub(in crate::v6) fn install_stats_cache(db: &MetaDb) -> Result<()> {
     // TEMP triggers share the metadata transaction and its rollback semantics.
     // The cache is local to this connection and never goes into a snapshot.
     let tx = db.connection().unchecked_transaction()?;
@@ -272,7 +304,9 @@ pub(super) fn install_stats_cache(db: &MetaDb) -> Result<()> {
              slabs_dirty INTEGER DEFAULT 1, intents_dirty INTEGER DEFAULT 1,
              slabs_large INTEGER DEFAULT 0, slabs_small INTEGER DEFAULT 0, physical INTEGER DEFAULT 0,
              large_used INTEGER DEFAULT 0, small_used INTEGER DEFAULT 0,
-             logical INTEGER DEFAULT 0, intents INTEGER DEFAULT 0
+             logical INTEGER DEFAULT 0, intents INTEGER DEFAULT 0,
+             comp_logical INTEGER DEFAULT 0, comp_stored INTEGER DEFAULT 0,
+             comp_payload INTEGER DEFAULT 0
          );
          INSERT INTO temp.v6_stats DEFAULT VALUES;"
     )?;
@@ -280,6 +314,13 @@ pub(super) fn install_stats_cache(db: &MetaDb) -> Result<()> {
         &format!("UPDATE temp.v6_stats SET logical=({LOGICAL_STATS})"),
         [1],
     )?;
+    let v8 = meta_db::has_extent_columns(&tx)?;
+    if v8 {
+        tx.execute(
+            &format!("UPDATE temp.v6_stats SET (comp_logical,comp_stored,comp_payload)=({COMPRESSION_STATS})"),
+            [1],
+        )?;
+    }
     for (event, old, new) in [
         ("insert", false, true),
         ("update", true, true),
@@ -291,6 +332,16 @@ pub(super) fn install_stats_cache(db: &MetaDb) -> Result<()> {
             format!("{after}-{before}")
         };
         let logical = delta(&|row| format!("{row}.cluster_len"));
+        let compressed = |field| {
+            if v8 {
+                delta(&|row| format!("CASE WHEN {row}.codec<>0 THEN {row}.{field} ELSE 0 END"))
+            } else {
+                "0".into()
+            }
+        };
+        let comp_logical = compressed("cluster_len");
+        let comp_stored = compressed("physical_len");
+        let comp_payload = compressed("compressed_bytes");
         let live = |kind| {
             delta(&|row| {
                 format!(
@@ -314,7 +365,9 @@ pub(super) fn install_stats_cache(db: &MetaDb) -> Result<()> {
                  UPDATE v6_stats SET slabs_dirty=1 WHERE slabs_dirty=0;
              END;
              CREATE TEMP TRIGGER v6_stats_extents_{event} AFTER {event} ON main.file_extents BEGIN
-                 UPDATE v6_stats SET logical=logical+{logical};
+                 UPDATE v6_stats SET logical=logical+{logical},
+                     comp_logical=comp_logical+{comp_logical},comp_stored=comp_stored+{comp_stored},
+                     comp_payload=comp_payload+{comp_payload};
              END;
              CREATE TEMP TRIGGER v6_stats_stripes_{event} AFTER {event} ON main.stripe_alloc BEGIN
                  UPDATE v6_stats SET large_used=large_used+{large},small_used=small_used+{small}
@@ -331,7 +384,6 @@ pub(super) fn install_stats_cache(db: &MetaDb) -> Result<()> {
 }
 
 impl State {
-
     pub(super) fn stats_summary(&self) -> Result<PoolStatsSnapshot> {
         self.stats_summary_with_scheduler(self.scheduler.stats())
     }
@@ -347,6 +399,7 @@ impl State {
             large_used_bytes,
             small_used_bytes,
             logical_usb_bytes,
+            compression,
             dirty_write_intent_rows,
         } = DbStats::cached(self.db.connection())?;
         Ok(PoolStatsSnapshot {
@@ -363,6 +416,7 @@ impl State {
             compacted_slabs: self.compacted_slabs,
             logical_usb_bytes,
             physical_usb_bytes,
+            compression,
             disks: self.flight.disk_stats(self.expected.keys().copied()),
             ..Default::default()
         })
@@ -413,6 +467,9 @@ impl State {
     }
 
     pub(super) fn apply_mask_changes(&mut self, changes: MaskChanges) {
+        if changes.0.iter().any(|&(_, old, new)| old & !new != 0) {
+            self.space_reclaim_gen += 1;
+        }
         // The FIFO uses slab and row order to break ties within one commit.
         let mut freed = BTreeSet::new();
         let mut removed = BTreeSet::new();
@@ -921,6 +978,7 @@ impl State {
         })?;
         self.invalidate_capacity();
         self.slab_cache.get_mut(&slab.slab_id).unwrap().state = SlabState::Active;
+        self.space_reclaim_gen += 1;
         self.free_rows_fifo
             .extend((0..SLAB_STRIPES as u8).map(|row| (slab.slab_id, row)));
         Ok(())
@@ -975,7 +1033,10 @@ impl State {
     fn free_wb_row(&self, kind: SlabKind, eligible: &BTreeSet<u32>) -> Option<RowKey> {
         self.free_rows_fifo
             .iter()
-            .map(|&(slab_id, stripe_idx)| RowKey { slab_id, stripe_idx })
+            .map(|&(slab_id, stripe_idx)| RowKey {
+                slab_id,
+                stripe_idx,
+            })
             .find(|&key| !self.general_busy_row(key) && self.row_placeable(key, kind, eligible))
     }
 
@@ -1036,7 +1097,7 @@ impl State {
         }
     }
 
-    fn pending_write_bytes(
+    pub(super) fn pending_write_bytes(
         &self,
         except: Option<u64>,
         requested: Option<(Option<u64>, &[Range<u64>])>,
@@ -1082,37 +1143,76 @@ impl State {
             add(file, ranges);
         }
         let mut clusters = anonymous;
+        let mut charged_compressed_cus = HashSet::new();
         for (file, mut ranges) in pending {
-            let extent_free = self.extent_free_files.contains(&file);
+            let extent_free =
+                self.extent_free_files.contains(&file) && !self.wb_extents.contains_key(&file);
             if !extent_free
                 && !self.nodes.borrow().by_id.contains_key(&file)
                 && meta_db::get_node(self.db.connection(), file)?.is_none()
             {
                 continue;
             }
+            ranges.retain(|range| range.start < range.end);
             ranges.sort_unstable_by_key(|range| range.start);
-            let runs = if extent_free {
-                Vec::new()
-            } else {
-                meta_db::extents(self.db.connection(), file)?
-            };
-            let mut mapped = runs.iter().peekable();
-            let mut previous_end = 0;
+            let mut normalized: Vec<Range<u64>> = Vec::new();
             for range in ranges {
-                let mut first = range.start.max(previous_end);
-                previous_end = previous_end.max(range.end);
-                while first < range.end {
-                    let Some(run) = mapped.peek().filter(|run| run.logical_cluster < range.end)
-                    else {
-                        clusters = clusters.saturating_add(range.end - first);
-                        break;
-                    };
-                    clusters = clusters.saturating_add(run.logical_cluster.saturating_sub(first));
-                    first = first.max(run.logical_cluster + u64::from(run.cluster_len));
-                    if first <= range.end {
-                        mapped.next();
-                    }
+                if let Some(last) = normalized.last_mut().filter(|last| range.start <= last.end) {
+                    last.end = last.end.max(range.end);
+                } else {
+                    normalized.push(range);
                 }
+            }
+            let mut remaining = normalized.as_slice();
+            while let Some(first) = remaining.first() {
+                let mut count = 1;
+                let mut span_end = first.end;
+                while let Some(next) = remaining
+                    .get(count)
+                    .filter(|next| next.start - span_end <= 64)
+                {
+                    span_end = next.end;
+                    count += 1;
+                }
+                let mut runs = if extent_free {
+                    Vec::new()
+                } else {
+                    meta_db::extents_overlapping(self.db.connection(), file, first.start, span_end)?
+                };
+                if let Some(buffered) = self.wb_extents.get(&file) {
+                    runs.extend(
+                        buffered
+                            .range(..first.start)
+                            .next_back()
+                            .map(|(_, &run)| run),
+                    );
+                    runs.extend(buffered.range(first.start..span_end).map(|(_, &run)| run));
+                }
+                runs.sort_unstable_by_key(|run| run.logical_cluster);
+                for range in &remaining[..count] {
+                    let mut first = range.start;
+                    for run in &runs {
+                        if run.logical_cluster >= range.end {
+                            break;
+                        }
+                        let run_end = run.end()?;
+                        if run_end <= range.start {
+                            continue;
+                        }
+                        if run.is_compressed()
+                            && charged_compressed_cus.insert((file, run.logical_cluster))
+                        {
+                            clusters = clusters.saturating_add(u64::from(run.cluster_len));
+                        }
+                        if run_end > first {
+                            clusters =
+                                clusters.saturating_add(run.logical_cluster.saturating_sub(first));
+                            first = run_end;
+                        }
+                    }
+                    clusters = clusters.saturating_add(range.end.saturating_sub(first));
+                }
+                remaining = &remaining[count..];
             }
         }
         Ok(clusters.saturating_mul(CLUSTER))
@@ -1153,6 +1253,17 @@ impl State {
         Ok(bytes)
     }
 
+    pub(super) fn has_any_compressed_extents(&self) -> Result<bool> {
+        if self.wb_rows.has_compressed() {
+            return Ok(true);
+        }
+        Ok(self
+            .db
+            .connection()
+            .prepare_cached("SELECT comp_logical>0 FROM temp.v6_stats")?
+            .query_row([], |row| row.get(0))?)
+    }
+
     pub(super) fn ensure_write_space(
         &mut self,
         file: Option<u64>,
@@ -1160,7 +1271,7 @@ impl State {
         ranges: &[Range<u64>],
     ) -> Result<()> {
         let _timer = diagnostics::time(&self.timings, "v6.space.ensure_write_space", None);
-        let upper = self.stage.used_bytes()?.saturating_add(
+        let upper_raw = self.stage.used_bytes()?.saturating_add(
             self.streams
                 .unstaged_clusters_upper_bound()
                 .saturating_add(
@@ -1174,11 +1285,20 @@ impl State {
                 }))
                 .saturating_mul(CLUSTER),
         );
-        let writable = self.small_writable_cached(upper)?;
-        if upper <= writable {
-            return Ok(());
+        // The mount reservation also covers any compressed mappings that might
+        // inflate pending COW ranges. It lets us bound them without querying SQL.
+        let fast_upper = if self.decoder_reserved {
+            upper_raw.checked_mul(super::super::STRIPE_CLUSTERS as u64)
+        } else {
+            Some(upper_raw)
+        };
+        if let Some(upper) = fast_upper {
+            if upper <= self.small_writable_cached(upper)? {
+                return Ok(());
+            }
         }
         let requested = self.pending_write_bytes(except, Some((file, ranges)))?;
+        let writable = self.small_writable_cached(requested)?;
         if requested <= writable || requested <= self.pending_write_bytes(except, None)? {
             return Ok(());
         }
@@ -1330,13 +1450,13 @@ impl V6Pool {
         let Some(wb) = state.scheduler.try_stats() else {
             return;
         };
-        let snapshot = state.stats_summary_with_scheduler(wb).unwrap_or_else(|error| {
-            PoolStatsSnapshot {
+        let snapshot = state
+            .stats_summary_with_scheduler(wb)
+            .unwrap_or_else(|error| PoolStatsSnapshot {
                 stats_incomplete: true,
                 last_stats_error: Some(error.to_string()),
                 ..Default::default()
-            }
-        });
+            });
         self.inner.summary.write().unwrap().stats_snapshot = snapshot;
     }
 

@@ -173,6 +173,9 @@ enum Command {
         /// Mount as a WinFsp network drive.
         #[arg(long)]
         network_mode: bool,
+        /// Set the pool compression policy on this writable mount.
+        #[arg(long, value_enum)]
+        compression: Option<CompressionArg>,
         #[arg(long, value_enum)]
         cache_mode: Option<CacheModeArg>,
         /// Override the RAM L1 cache capacity in MiB.
@@ -360,11 +363,19 @@ struct CompressionOptions {
 #[derive(Clone, Copy, ValueEnum)]
 enum CompressionArg {
     None,
+    Lz4,
+    ZstdFast,
+    Zstd,
 }
 
 impl From<CompressionArg> for CompressionCodec {
-    fn from(CompressionArg::None: CompressionArg) -> Self {
-        Self::None
+    fn from(value: CompressionArg) -> Self {
+        match value {
+            CompressionArg::None => Self::None,
+            CompressionArg::Lz4 => Self::Lz4,
+            CompressionArg::ZstdFast => Self::ZstdFast,
+            CompressionArg::Zstd => Self::Zstd,
+        }
     }
 }
 
@@ -495,6 +506,7 @@ fn run(cli: Cli) -> Result<()> {
             meta,
             label,
             network_mode,
+            compression,
             cache_mode,
             ram_cache_mb,
             cache_mb,
@@ -515,6 +527,7 @@ fn run(cli: Cli) -> Result<()> {
             let open_options = PoolOpenOptions {
                 auto_backup_snapshot: auto_backup_metadata,
                 meta_dir_override: meta,
+                compression_override: compression.map(Into::into),
                 cache_mode_override: cache_mode.map(Into::into),
                 ram_cache_bytes_override: ram_cache_mb.map(mib).transpose()?,
                 max_cache_bytes_override: cache_mb.map(mib_allow_zero).transpose()?,
@@ -627,6 +640,25 @@ mod tests {
     const REPLACED: u32 = 1;
     const CAPTURE_CHILD: &str = "USBPOOL_REPLACE_MEMBER_TEST_CAPTURE_CHILD";
     const DATA: [u8; CLUSTER_SIZE] = [0x67; CLUSTER_SIZE];
+
+    #[test]
+    fn compression_mount_distinguishes_omitted_off_and_codec() {
+        use usbpool_core::CompressionCodec as Codec;
+        for (argument, expected) in [
+            (None, None),
+            (Some("none"), Some(Codec::None)),
+            (Some("zstd-fast"), Some(Codec::ZstdFast)),
+        ] {
+            let mut args = vec!["usbpool", "mount", "--drive", "Z:"];
+            if let Some(argument) = argument {
+                args.extend(["--compression", argument]);
+            }
+            let Command::Mount { compression, .. } = Cli::try_parse_from(args).unwrap().command else {
+                panic!("expected mount command");
+            };
+            assert_eq!(compression.map(Codec::from), expected);
+        }
+    }
 
     #[test]
     fn daemon_shared_device_flag_is_opt_in() {

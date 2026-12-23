@@ -543,6 +543,7 @@ fn format_pool_members(
     for path in files.iter().filter(|path| path.ends_with("pool_v6.lock")) {
         fallible(fs::remove_file(path))?;
     }
+    let compression = pool.pending_compression.unwrap_or(pool.compression);
     let roots: Vec<_> = members.iter().map(|m| m.folder.join(".usbpool")).collect();
     fallible(PoolEngine::init(
         &roots,
@@ -554,12 +555,16 @@ fn format_pool_members(
             cache_mode: pool.cache_mode,
             ram_cache_bytes,
             max_cache_bytes,
-            compression: pool.compression,
+            compression,
             reserve_percent,
             ..PoolInitOptions::default()
         },
     ))?;
     state.update_config(|cfg| {
+        if let Some(pool) = cfg.pools.iter_mut().find(|pool| pool.pool_id == *pool_id) {
+            pool.compression = compression;
+            pool.pending_compression = None;
+        }
         for (member, mount) in members.iter().zip(&mounts) {
             let letter = cfg
                 .volume_record(&member.guid)

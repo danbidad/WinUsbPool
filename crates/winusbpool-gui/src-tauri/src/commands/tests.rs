@@ -350,9 +350,8 @@ fn auto_mount_pool(pool_id: &str, auto_mount: bool) -> RegisteredPool {
         raid_mode: None,
         reserve_percent: None,
         cache_mode: CacheMode::WriteBack,
-        // v6.1 contract: only codec `none` exists and the removed settings
-        // (USB speed limit / auto-tier / batch deletes) are not fields.
         compression: CompressionCodec::None,
+        pending_compression: None,
         ram_cache_mb: crate::config::default_ram_cache_mb(),
         cache_mb: crate::config::default_cache_mb(),
     }
@@ -847,6 +846,61 @@ fn saving_cache_updates_auto_mount_only_when_requested_for_the_target_pool() {
         assert_eq!(reloaded.pools[1].auto_mount, expected);
         assert!(reloaded.pools[0].auto_mount);
     }
+}
+
+#[test]
+fn compression_settings_lock_then_persist_and_report_mount_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut pool = auto_mount_pool("media", false);
+    pool.meta_dir = temp.path().join("meta");
+    let roots = [temp.path().join("member")];
+    PoolEngine::init(&roots, PoolInitOptions {
+        meta_dir: Some(pool.meta_dir.clone()),
+        cache_mode: pool.cache_mode,
+        ..Default::default()
+    }).unwrap();
+    let state = auto_mount_state(temp.path(), vec![pool.clone()]);
+    let reserve_codec = || save_pool_cache(
+        &state, "media", pool.ram_cache_mb, pool.cache_mb, None,
+        Some(CompressionCodec::Lz4), None, None, None, None,
+    );
+    let mounting = state.begin_mounting("media");
+    assert!(reserve_codec().is_err());
+    assert_eq!(state.pool("media").unwrap().pending_compression, None);
+    drop(mounting);
+
+    reserve_codec().unwrap();
+    let path = temp.path().join("gui-config.json");
+    let saved = GuiConfig::load(&path).unwrap();
+    assert_eq!(saved.pools[0].compression, CompressionCodec::None);
+    assert_eq!(saved.pools[0].pending_compression, Some(CompressionCodec::Lz4));
+
+    let options = usbpool_app::open::open_options_for_registered_pool(&saved.pools[0]).unwrap();
+    let engine = PoolEngine::open_with_options(&roots, options).unwrap();
+    super::mount::persist_mounted_compression(&state, "media", &engine).unwrap();
+    let saved = GuiConfig::load(&path).unwrap();
+    assert_eq!(saved.pools[0].compression, CompressionCodec::Lz4);
+    assert_eq!(saved.pools[0].pending_compression, None);
+
+    let file = engine.create_file("compressible-data", 0).unwrap();
+    engine.write_at(file.id, 0, &vec![0x69; 24 * 256 * 1024]).unwrap();
+    engine.flush_all().unwrap();
+    engine.shutdown().unwrap();
+    drop(engine);
+
+    // Reopening initializes the summary from committed extents before the
+    // nonblocking GUI detail reader samples it.
+    let options = usbpool_app::open::open_options_for_registered_pool(&saved.pools[0]).unwrap();
+    let engine = PoolEngine::open_with_options(&roots, options.with_read_only(true)).unwrap();
+    let mut detail = json!({});
+    super::maintenance::update_engine_detail(&mut detail, &engine, None);
+    assert_eq!(detail["compression"], "lz4");
+    let logical = detail["compressed_logical_bytes"].as_u64().unwrap();
+    let stored = detail["compressed_stored_bytes"].as_u64().unwrap();
+    let payload = detail["compressed_payload_bytes"].as_u64().unwrap();
+    assert!(logical > stored && stored >= payload && payload > 20, "{detail}");
+    assert_eq!(detail["data_slot_savings_bytes"], logical - stored);
+    engine.shutdown().unwrap();
 }
 
 #[test]
@@ -1560,8 +1614,9 @@ fn maintenance_operations_drive_v6_engine_on_registered_pool() {
     // backup_pool_metadata -> engine.backup_metadata_snapshot
     engine.backup_metadata_snapshot().unwrap();
     for root in &roots {
+        let block = usbpool_core::v6::superblock::SuperblockV6::read_member_root(root).unwrap();
         assert!(
-            root.join("meta_core.db.zst").is_file(),
+            root.join(block.snapshot_file_name()).is_file(),
             "snapshot must land on every member: {}",
             root.display()
         );

@@ -17,7 +17,7 @@ use crate::v6::{
     superblock::MemberRoot, V6OpenOptions, V6Pool, V6PoolConfig, SLAB_STRIPES,
 };
 use crate::{
-    CompressionCodec, DeviceFaultDomainReport, FileEntry, IoFlightSnapshot, MemberDeviceIdentity,
+    DeviceFaultDomainReport, FileEntry, IoFlightSnapshot, MemberDeviceIdentity,
     MemberOp, NodeKind, PoolError, PoolFaultInfo, PoolInfo, PoolInitOptions, PoolIoCounters,
     PoolMetadata, PoolOpenAccess, PoolOpenOptions, PoolStatsSnapshot, RaidMode, RebuildOptions,
     RebuildReport, Result, ScrubOptions, ScrubReport, ShutdownOptions, ShutdownReport,
@@ -187,7 +187,7 @@ fn metadata(
             .max_cache_bytes_override
             .unwrap_or(config.max_cache_bytes),
         reserve_percent: json["reserve_percent"].as_u64().unwrap_or(0).min(50) as u8,
-        compression: CompressionCodec::None,
+        compression: config.compression,
         member_quota_bytes: config.member_quota_bytes,
     })
 }
@@ -257,6 +257,7 @@ impl PoolEngine {
                 member_quota_bytes: opts.member_quota_bytes,
                 member_quotas_bytes: opts.member_quotas_bytes,
                 max_cache_bytes: opts.max_cache_bytes,
+                compression: opts.compression,
             },
             *id.as_bytes(),
             opts.cache_mode,
@@ -358,10 +359,12 @@ impl PoolEngine {
             V6OpenOptions {
                 read_only: access.read_only,
                 auto_backup_snapshot: opts.auto_backup_snapshot,
+                compression_override: opts.compression_override,
             },
             opts.device_identity_overrides.clone(),
             limiter,
         )?);
+        metadata.compression = pool.compression();
         pool.override_cache(
             opts.cache_mode_override,
             opts.ram_cache_bytes_override,
@@ -430,6 +433,7 @@ impl PoolEngine {
             ssd_stage_bytes: db_file_bytes(&meta_dir, STAGE_FILE)?,
             logical_usb_bytes: stats.logical_usb_bytes,
             physical_usb_bytes: stats.physical_usb_bytes,
+            compression: stats.compression,
             dirty_write_intent_rows: stats.dirty_write_intent_rows,
             reserved_usb_bytes: volume.reserved_total_bytes,
             meta_dir,
@@ -1000,6 +1004,9 @@ pub fn rebuild_meta_with_options(
     } else {
         Some(open_lock(&meta_dir)?)
     };
+    if !options.dry_run {
+        crate::v6::pool::resolve_restore_manifest(&meta_dir)?;
+    }
     let missing_members = missing_members(&members);
     let (roots, blocks): (BTreeMap<_, _>, BTreeMap<_, _>) = members
         .into_iter()
@@ -1350,9 +1357,9 @@ mod tests {
         let shutdown_options = ShutdownOptions::default();
         assert!(!open_options.auto_backup_snapshot);
         assert!(!shutdown_options.backup_snapshot);
-        let snapshot_path = roots[0].join(crate::v6::META_SNAPSHOT_FILE);
-        let snapshot = std::fs::read(&snapshot_path).unwrap();
         let block = SuperblockV6::read_member_root(&roots[0]).unwrap();
+        let snapshot_path = roots[0].join(block.snapshot_file_name());
+        let snapshot = std::fs::read(&snapshot_path).unwrap();
 
         let pool = PoolEngine::open_with_options(&roots, open_options).unwrap();
         let file = pool.create_file("changed", 0).unwrap();

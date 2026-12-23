@@ -1,6 +1,7 @@
 //! Version 6 on-disk formats and storage primitives.
 pub mod allocator;
 pub mod compaction;
+pub mod compression;
 pub mod crc32c;
 pub mod degraded;
 pub(crate) mod member_spill;

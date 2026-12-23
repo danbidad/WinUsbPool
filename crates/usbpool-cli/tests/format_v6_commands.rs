@@ -135,7 +135,7 @@ fn init_raid5(fixture: &TestDir) -> String {
     );
     assert!(
         init_stdout.contains("Compression: none"),
-        "v6.1 CLI only supports compression none: {init_stdout}"
+        "explicit compression none was not reported: {init_stdout}"
     );
     init_stdout
 }
@@ -408,8 +408,7 @@ fn removed_v5_commands_flags_and_values_are_rejected_with_exit_2() {
         (&["init", "--format-version", "4"], "4"),
         (&["init", "--format-version", "5"], "5"),
         (&["init", "--disks", "x", "--stripe-kb", "4"], "4"),
-        (&["init", "--disks", "x", "--compression", "zstd"], "zstd"),
-        (&["init", "--disks", "x", "--compression", "lz4"], "lz4"),
+        (&["init", "--disks", "x", "--compression", "unsupported"], "unsupported"),
         (&["init", "--disks", "x", "--no-mask"], "--no-mask"),
         (&["init", "--disks", "x", "--grace-sec", "1"], "--grace-sec"),
         (

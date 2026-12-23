@@ -1,10 +1,443 @@
 //! Foreground writes, stage cleanup, redo replay, and draining staged rows.
 
 use super::*;
+use crate::v6::{
+    compression::{
+        decode_cu_pooled, encode_cu_with, skip_compression_for_magic, skip_compression_for_path,
+        CU_HEADER_BYTES,
+    },
+    seq_writer::PreparedCu,
+};
+
+fn compress_ram_bytes(input_len: usize, codec: CompressionCodec) -> u64 {
+    let bound = if codec == CompressionCodec::Lz4 {
+        lz4_flex::block::get_maximum_output_size(input_len)
+    } else {
+        zstd::zstd_safe::compress_bound(input_len)
+    };
+    // shrink_to_fit can overlap the original output with the compact allocation.
+    (input_len + bound + CU_HEADER_BYTES + input_len - CLUSTER_SIZE) as u64
+}
+
+#[cfg(test)]
+pub(super) static BENCH_JOB_COUNTS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(test)]
+pub(super) static BENCH_WAIT_RAM: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) static BENCH_DISABLE_MULTI_ROW_DRAIN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) static BENCH_STAGE_TAIL_CALLS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static BENCH_STAGE_TAIL_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static BENCH_REDO_SYNC_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static BENCH_REDO_SYNC_NS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static BENCH_PROBE_WAIT_NS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static BENCH_BG_RAM_SHORT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static BENCH_BG_RAM_SHORT_NS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static BENCH_SPILL_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static BENCH_COMPRESS_REJECT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static BENCH_RAW_FALLBACK: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+#[cfg(test)]
+pub(crate) static BENCH_CTX_PEAK: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+impl Inner {
+    pub(super) fn compress_worker(&self) {
+        let mut encoder = None;
+        loop {
+            let mut queue = self.compress_queue.0.lock().unwrap();
+            queue = self
+                .compress_queue
+                .1
+                .wait_while(queue, |queue| {
+                    queue.as_ref().is_some_and(VecDeque::is_empty)
+                })
+                .unwrap();
+            let Some(job) = queue.as_mut().and_then(VecDeque::pop_front) else {
+                return;
+            };
+            drop(queue);
+            let key = (job.token.file, job.token.logical_start);
+            let _registration = CompressRegistration {
+                inner: self,
+                key,
+                job_id: job.token.job_id,
+            };
+            let CompressJob {
+                token,
+                input,
+                reservation,
+            } = job;
+            let prepared = if token.cancelled.load(Ordering::Acquire) {
+                #[cfg(test)]
+                BENCH_JOB_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                None
+            } else {
+                #[cfg(test)]
+                BENCH_JOB_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+                let encoded = encode_cu_with(token.codec, &input, &mut encoder)
+                    .unwrap_or_default()
+                    .map(|(meta, mut bytes)| {
+                        bytes.shrink_to_fit();
+                        (meta, bytes)
+                    });
+                Some(PreparedCu {
+                    actual_len: token.actual_len,
+                    encoded,
+                })
+            };
+            drop(input);
+            if let Ok(mut guard) = self.state() {
+                let state = guard.as_mut().unwrap();
+                #[cfg(test)]
+                let encoded = prepared.is_some();
+                let accepted = state
+                    .remove_compress_job(key, token.job_id)
+                    .filter(|entry| state.accepts_compress_job(&token, entry))
+                    .and(prepared);
+                #[cfg(test)]
+                if encoded && accepted.is_none() {
+                    BENCH_JOB_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                }
+                drop(reservation);
+                if let Some(cu) = accepted {
+                    let stream = state.streams.get_mut(token.file).unwrap();
+                    stream.probe.record_attempt(cu.encoded.is_some());
+                    state.streams.prepare(token.file, token.logical_start, cu);
+                }
+            } else {
+                drop(prepared);
+                drop(reservation);
+            }
+            self.wake_drain();
+        }
+    }
+}
+
+impl State {
+    pub(super) fn remove_compress_job(
+        &mut self,
+        key: (u64, u64),
+        job_id: u64,
+    ) -> Option<CompressJobEntry> {
+        if self
+            .compress_jobs
+            .get(&key)
+            .is_some_and(|entry| entry.job_id == job_id)
+        {
+            self.compress_jobs.remove(&key)
+        } else {
+            None
+        }
+    }
+
+    fn accepts_compress_job(&self, token: &CompressToken, entry: &CompressJobEntry) -> bool {
+        entry.job_id == token.job_id
+            && !entry.cancelled.load(Ordering::Acquire)
+            && !token.cancelled.load(Ordering::Acquire)
+            && entry.content_gen == token.content_gen
+            && entry.actual_len == token.actual_len
+            && token.pool_format_gen == self.pool_format_gen
+            && self
+                .require_file(token.file)
+                .is_ok_and(|file| file.created_ns == token.file_incarnation)
+            && self.streams.get(token.file).is_some_and(|stream| {
+                entry.matches_stream(stream, token.logical_start)
+                    && !stream.prepared_cus.contains_key(&token.logical_start)
+                    && (entry.is_full()
+                        || (stream.stream_gen == token.stream_gen
+                            && stream.end() == token.eof_offset))
+            })
+            && self.compression == token.codec
+    }
+
+    pub(super) fn cancel_compress_jobs(&mut self, file: Option<u64>) {
+        self.cancel_matching_compress_jobs(|owner, _, _| file.is_none_or(|file| file == owner));
+    }
+
+    pub(super) fn cancel_tail_compress_jobs(&mut self, file: u64) {
+        self.cancel_matching_compress_jobs(|owner, _, job| {
+            owner == file && job.actual_len < CU_BYTES
+        });
+    }
+
+    fn cancel_compress_jobs_before(&mut self, file: u64, consumed_end: u64) {
+        self.cancel_matching_compress_jobs(|owner, start, job| {
+            owner == file && (start < consumed_end || job.actual_len < CU_BYTES)
+        });
+    }
+
+    fn cancel_matching_compress_jobs(
+        &mut self,
+        mut matches: impl FnMut(u64, u64, &CompressJobEntry) -> bool,
+    ) {
+        self.compress_jobs.retain(|&(owner, start), entry| {
+            if matches(owner, start, entry) {
+                entry.cancelled.store(true, Ordering::Release);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn compression_stream(&mut self, file: u64) -> Result<bool> {
+        if self.compression == CompressionCodec::None {
+            return Ok(false);
+        }
+        let Some(stream) = self.streams.get_mut(file) else {
+            return Ok(false);
+        };
+        if stream.skip_compression {
+            return Ok(false);
+        }
+        if stream.offset == 0 && skip_compression_for_magic(&stream.bytes) {
+            stream.skip_compression = true;
+            return Ok(false);
+        }
+        let entry = self.require_file(file)?;
+        let skip = skip_compression_for_path(Path::new(&entry.name));
+        self.streams.get_mut(file).unwrap().skip_compression = skip;
+        Ok(!skip)
+    }
+
+    pub(super) fn schedule_compression(&mut self, file: u64, include_tail: bool) -> Result<()> {
+        if !self.compression_stream(file)? {
+            return Ok(());
+        }
+        let Some(inner) = self.quarantine_owner.upgrade() else {
+            return Ok(());
+        };
+        let entry = self.require_file(file)?;
+        let stream = self.streams.get(file).unwrap();
+        let cu = CU_BYTES as u64;
+        let first = stream.offset.max(stream.source_offset).div_ceil(cu) * cu;
+        let eof = stream.end();
+        let content_gen = stream.content_gen;
+        let stream_gen = stream.stream_gen;
+        #[cfg(test)]
+        BENCH_CTX_PEAK.fetch_max(self.codec_context_bytes(), Ordering::Relaxed);
+        self.evict_cu_cache_for_background(compress_ram_bytes(CU_BYTES, self.compression))?;
+        let available = self.background_ram_available()?;
+        let mut consumed = 0;
+        let mut queue = inner.compress_queue.0.lock().unwrap();
+        let Some(queue) = queue.as_mut() else {
+            return Ok(());
+        };
+        for logical_start in (first..eof).step_by(CU_BYTES) {
+            let stream = self.streams.get(file).unwrap();
+            let Some(actual_len) = stream.cu_len(logical_start, include_tail) else {
+                break;
+            };
+            let key = (file, logical_start);
+            if stream.prepared_cus.contains_key(&logical_start) {
+                continue;
+            }
+            if let Some(job) = self.compress_jobs.get(&key) {
+                if job.matches_stream(stream, logical_start) {
+                    continue;
+                }
+                job.cancelled.store(true, Ordering::Release);
+                self.compress_jobs.remove(&key);
+            }
+            if self.ram_budget.lock_ledger().compress_count >= compression_workers() {
+                #[cfg(test)]
+                BENCH_COMPRESS_REJECT.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+            let input_len = actual_len.div_ceil(CLUSTER_SIZE) * CLUSTER_SIZE;
+            let bytes = compress_ram_bytes(input_len, self.compression);
+            if consumed + bytes > available {
+                #[cfg(test)]
+                BENCH_COMPRESS_REJECT.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+            if !self.streams.get_mut(file).unwrap().probe.should_attempt() {
+                #[cfg(test)]
+                BENCH_RAW_FALLBACK[0].fetch_add(1, Ordering::Relaxed);
+                self.streams.prepare(
+                    file,
+                    logical_start,
+                    PreparedCu {
+                        actual_len,
+                        encoded: None,
+                    },
+                );
+                continue;
+            }
+            let stream = self.streams.get(file).unwrap();
+            let from = (logical_start - stream.offset) as usize;
+            let mut input = Vec::new();
+            input
+                .try_reserve_exact(input_len)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::OutOfMemory, error))?;
+            input.extend_from_slice(&stream.bytes[from..from + actual_len]);
+            input.resize(input_len, 0);
+            queue
+                .try_reserve(1)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::OutOfMemory, error))?;
+            self.compress_jobs
+                .try_reserve(1)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::OutOfMemory, error))?;
+            self.next_compress_job += 1;
+            let job_id = self.next_compress_job;
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let token = CompressToken {
+                job_id,
+                file,
+                logical_start,
+                actual_len,
+                eof_offset: eof,
+                content_gen,
+                stream_gen,
+                file_incarnation: entry.created_ns,
+                pool_format_gen: self.pool_format_gen,
+                codec: self.compression,
+                cancelled,
+            };
+            // With State locked, only reservation releases can race the worker-count check.
+            {
+                let mut ledger = self.ram_budget.lock_ledger();
+                ledger.compress += bytes;
+                ledger.compress_count += 1;
+            }
+            let reservation = RamReservationGuard {
+                budget: Arc::clone(&self.ram_budget),
+                work: RamWork::Compress,
+                bytes,
+                active: true,
+            };
+            consumed += bytes;
+            self.compress_jobs.insert(
+                key,
+                CompressJobEntry {
+                    job_id,
+                    cancelled: Arc::clone(&token.cancelled),
+                    content_gen,
+                    stream_gen,
+                    actual_len,
+                },
+            );
+            queue.push_back(CompressJob {
+                token,
+                input,
+                reservation,
+            });
+            inner.compress_queue.1.notify_one();
+        }
+        Ok(())
+    }
+}
+
+impl Inner {
+    pub(super) fn drain_compressed_streams(
+        &self,
+        file: Option<u64>,
+        force: bool,
+        shutdown_drain: bool,
+    ) -> Result<()> {
+        let ids = self.with(|state| {
+            Ok(
+                if state.compression == CompressionCodec::None || state.read_only {
+                    Vec::new()
+                } else {
+                    file.map_or_else(|| state.streams.ids(), |file| vec![file])
+                },
+            )
+        })?;
+        for file in ids {
+            loop {
+                self.flush_queued_rows_locked("compression")?;
+                let step = self.with(|state| {
+                    state.writable()?;
+                    state.schedule_compression(file, force)?;
+                    let step = state.compressed_large_row(file, force)?;
+                    if force
+                        && matches!(step, CompressedRowStep::Idle)
+                        && state.streams.get(file).is_some_and(|stream| {
+                            state.compress_jobs.iter().any(|(&(owner, start), job)| {
+                                file == owner && job.matches_stream(stream, start)
+                            })
+                        })
+                    {
+                        return Ok(CompressedRowStep::Wait(
+                            state.ram_budget.lock_ledger().generation,
+                        ));
+                    }
+                    if force
+                        && matches!(step, CompressedRowStep::Idle)
+                        && state.streams.get(file).is_some_and(|stream| {
+                            stream
+                                .prepared_cus
+                                .get(&stream.offset)
+                                .is_some_and(|cu| cu.encoded.is_some())
+                        })
+                    {
+                        state.admit_compressed_small_tail(file)?;
+                    }
+                    if matches!(step, CompressedRowStep::Create) {
+                        let mut allocator = state.allocator()?;
+                        return match state.create_slab(&mut allocator, SlabKind::Large) {
+                            Ok(_) => Ok(CompressedRowStep::Published),
+                            Err(PoolError::OutOfSpace(_)) => Ok(CompressedRowStep::Idle),
+                            Err(error) => Err(error),
+                        };
+                    }
+                    Ok(step)
+                })?;
+                match step {
+                    CompressedRowStep::Idle => break,
+                    CompressedRowStep::Wait(generation) if force => {
+                        #[cfg(test)]
+                        let wait_t0 = std::time::Instant::now();
+                        self.ram_budget.wait_for_change(
+                            generation,
+                            &self.io_cancel,
+                            shutdown_drain,
+                        )?;
+                        #[cfg(test)]
+                        BENCH_PROBE_WAIT_NS
+                            .fetch_add(wait_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    CompressedRowStep::Wait(_) => break,
+                    CompressedRowStep::Published => {}
+                    CompressedRowStep::Create => unreachable!(),
+                }
+            }
+        }
+        Ok(())
+    }
+}
 use crate::v6::{K_MAX, STRIPE_CLUSTERS, STRIPE_SIZE};
 
 impl BatchWriteResults {
-    pub(super) fn wait(io: &SlabIoRuntime, pending: Vec<(RowWriteOutcome, Result<Completion<()>>)>) -> Self {
+    pub(super) fn wait(
+        io: &SlabIoRuntime,
+        pending: Vec<(RowWriteOutcome, Result<Completion<()>>)>,
+    ) -> Self {
         let mut errors = Vec::new();
         let mut rows = Vec::with_capacity(pending.len());
         for (mut outcome, completion) in pending {
@@ -101,7 +534,8 @@ impl Inner {
     }
 
     pub(super) fn background_drain(&self) -> Result<()> {
-        self.with(|state| {
+        self.drain_compressed_streams(None, false, false)?;
+        let raw_fallback = self.with(|state| {
             state.writable()?;
             if state.wb_quarantine_wait(Instant::now()) == Some(Duration::ZERO) {
                 state.sync_meta_wal_and_release_quarantine()?;
@@ -110,10 +544,15 @@ impl Inner {
                 if state.wb_small_wait(Instant::now()) != Some(Duration::ZERO) {
                     break;
                 }
-                state.assemble_wb_small_row()?;
+                if let Some(file) = state.assemble_wb_small_row()? {
+                    return Ok(Some(file));
+                }
             }
-            Ok(())
+            Ok(None)
         })?;
+        if let Some(file) = raw_fallback {
+            self.drain_locked(Some(file), "wb_small_raw_fallback")?;
+        }
         let (idle, dirty, pressure, threshold, flush) = self.with(|state| {
             state.writable()?;
             let used = state.stage.used_bytes()?;
@@ -227,7 +666,7 @@ impl Inner {
             self.drain_done.notify_all();
             self.observe_completed_io(state, results)?;
             state.redo_in_flight = false;
-            state.truncate_redo_if_idle()
+            state.truncate_redo_if_idle().map(|_| ())
         })
     }
 
@@ -269,7 +708,10 @@ impl Inner {
             return Ok(());
         }
         loop {
+            let shutdown_drain = reason == "shutdown";
+            self.drain_compressed_streams(file, !threshold, shutdown_drain)?;
             self.flush_queued_rows_locked(reason)?;
+            let mut ram_wait = None;
             let Some((io, mut rows, pending, batch, batch_timer)) = self.with(|state| {
                 // Foreground rows can arrive during the flush. Flush them before reading
                 // any published rows to prepare staged changes.
@@ -300,7 +742,8 @@ impl Inner {
                     DrainSelection::All
                 };
                 state.can_write()?;
-                let Some(mut batch) = state.prepare_drain_batch(file, selection)? else {
+                let Some(mut batch) = state.prepare_drain_batch(file, selection, &mut ram_wait)?
+                else {
                     return Ok(None);
                 };
                 let mut batch_timer = diagnostics::time(
@@ -347,7 +790,7 @@ impl Inner {
                 if state.config.raid_mode == RaidMode::Raid5 {
                     let mut query = state.db.connection().prepare_cached(
                         "SELECT DISTINCT file_id FROM file_extents WHERE slab_id=?1
-                         AND slab_slot_start<?3 AND slab_slot_start+cluster_len>?2",
+                         AND slab_slot_start<?3 AND slab_slot_start+physical_len>?2",
                     )?;
                     for &(slab, row, _, _, _) in &batch.rows {
                         let start = u32::from(row) * SLOTS_PER_ROW;
@@ -383,6 +826,11 @@ impl Inner {
                 )))
             })?
             else {
+                if let Some(generation) = ram_wait {
+                    self.ram_budget
+                        .wait_for_change(generation, &self.io_cancel, shutdown_drain)?;
+                    continue;
+                }
                 if self.with(|state| Ok(state.unflushed_rows == 0))? {
                     return Ok(());
                 }
@@ -593,7 +1041,12 @@ impl State {
     }
 }
 
-pub(super) fn update_size(tx: &Transaction<'_>, file: u64, size: u64, modified: Option<i64>) -> Result<()> {
+pub(super) fn update_size(
+    tx: &Transaction<'_>,
+    file: u64,
+    size: u64,
+    modified: Option<i64>,
+) -> Result<()> {
     tx.execute(
         "UPDATE nodes SET size=max(size,?1),modified_ns=COALESCE(?2,modified_ns) WHERE file_id=?3",
         params![size, modified, file],
@@ -917,79 +1370,95 @@ impl State {
         rows: &[PreparedRow],
         publish_stage_sizes: bool,
     ) -> Result<()> {
+        let publishes: Vec<_> = rows.iter().map(|row| &row.publish).collect();
+        self.commit_publication(&publishes, rows, publish_stage_sizes, None)
+    }
+
+    fn commit_publication(
+        &mut self,
+        publishes: &[&Publish],
+        rows: &[PreparedRow],
+        publish_stage_sizes: bool,
+        batch_id: Option<u64>,
+    ) -> Result<()> {
         self.stage.set_sync_full(true)?;
         let evidence = self.persist_degraded_evidence()?;
         let seq = self.alloc_seq()?;
-        let staged_sizes: BTreeMap<_, _> = rows
+        let mut staged_sizes: BTreeMap<_, _> = publishes
             .iter()
-            .flat_map(|row| {
-                row.publish
+            .flat_map(|publish| {
+                publish
                     .clear_stage
                     .iter()
                     .map(|&(file, _, _)| file)
-                    .chain(row.publish.all_extends().map(|(file, _, _)| file))
+                    .chain(publish.all_extends().map(|(file, _, _)| file))
             })
             .filter(|file| publish_stage_sizes && !self.pending_size_cleanup.contains(file))
             .filter_map(|file| self.stage.staged_size(file).map(|size| (file, size)))
             .collect();
-        // The stage index is updated under the state lock. A range with no staged
-        // clusters needs no recovery marker or separate cleanup transaction.
+        let mut exact_sizes = BTreeMap::new();
         let mut stage_cleanup = Vec::new();
-        for row in rows {
-            for (file, start, end, generation) in row.publish.stage_ranges()? {
+        for publish in publishes {
+            if let Some((file, size, modified)) = publish.set_size {
+                exact_sizes.insert(file, (size, modified));
+                if let Some(staged) = self.stage.staged_size(file) {
+                    staged_sizes.insert(file, staged);
+                }
+            }
+            for (file, start, end, generation) in publish.stage_ranges()? {
                 if self.stage.overlaps(file, start..end)? {
                     stage_cleanup.push((file, start, end, generation));
                 }
             }
         }
-        let extends = merge_file_extends(rows.iter().flat_map(|row| row.publish.all_extends()));
-        let mut changes = MaskChanges::default();
-        self.commit_meta_full(seq, |tx| {
-            if let Some(evidence) = evidence {
-                meta_db::record_degraded_evidence(tx, evidence)?;
-            }
-            for (&file, &(size, modified)) in &staged_sizes {
-                update_size(tx, file, size, modified)?;
-                queue_size_cleanup(tx, file)?;
-            }
-            for PreparedRow {
-                record,
-                publish,
-                missing,
-                ..
-            } in rows
-            {
-                for &(file, logical, addr, len) in &publish.mappings {
-                    let detached = meta_db::put_extent(tx, addr.run(file, logical, len))?;
-                    release_runs(tx, &mut changes, &detached, seq)?;
-                    let bits = (u128::MAX >> (128 - len)) << addr.slot;
-                    change_mask(tx, &mut changes, addr.slab, addr.row, bits, true, seq)?;
+        let extends =
+            merge_file_extends(publishes.iter().flat_map(|publish| publish.all_extends()));
+        let changes = self.commit_meta_full(seq, |tx| {
+            let changes = Self::apply_publish_in_tx(
+                tx,
+                seq,
+                publishes,
+                rows,
+                evidence,
+                &staged_sizes,
+                &extends,
+                &exact_sizes,
+                &stage_cleanup,
+            )?;
+            if let Some(id) = batch_id {
+                if tx.execute("DELETE FROM v6_pending_batch WHERE batch_id=?1", [id])? != 1 {
+                    return Err(invalid("COW batch vanished before publication"));
                 }
-                for &id in missing {
-                    meta_db::set_write_intent(tx, record.slab_id, record.stripe_idx, id, true)?;
-                }
-                tx.execute(
-                    "DELETE FROM v6_pending_row WHERE tx_seq=?1",
-                    [record.tx_seq],
-                )?;
             }
-            for (&file, &(size, modified)) in &extends {
-                update_size(tx, file, size, Some(modified))?;
-            }
-            queue_cleanup(tx, &stage_cleanup)?;
             #[cfg(test)]
             mirror_crash_hooks::fail_full_commit()?;
-            Ok(())
+            Ok(changes)
         })?;
         self.tx_seq = seq;
-        self.apply_mask_changes(changes);
-        let cache = self.nodes.get_mut();
-        for row in rows {
-            for &(file, _, _, _) in &row.publish.mappings {
-                self.extent_free_files.remove(&file);
+        self.cu_mapping_gen = self.cu_mapping_gen.wrapping_add(1);
+        for publish in publishes {
+            for file in publish
+                .mappings
+                .iter()
+                .map(|mapping| mapping.file_id)
+                .chain(publish.remove_ranges.iter().map(|&(file, _, _)| file))
+            {
+                self.cu_cache.invalidate_file(file);
             }
         }
-        for &file in staged_sizes.keys().chain(extends.keys()) {
+        self.apply_mask_changes(changes);
+        let cache = self.nodes.get_mut();
+        for publish in publishes {
+            for mapping in &publish.mappings {
+                self.decoder_reserved |= mapping.codec != 0;
+                self.extent_free_files.remove(&mapping.file_id);
+            }
+        }
+        for &file in staged_sizes
+            .keys()
+            .chain(extends.keys())
+            .chain(exact_sizes.keys())
+        {
             cache.remove(file);
         }
         self.pending_size_cleanup.extend(staged_sizes.into_keys());
@@ -997,6 +1466,73 @@ impl State {
         self.has_pending_stage_cleanup |=
             !self.pending_size_cleanup.is_empty() || self.has_pending_range_cleanup;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_publish_in_tx(
+        tx: &Transaction<'_>,
+        seq: u64,
+        publishes: &[&Publish],
+        rows: &[PreparedRow],
+        evidence: Option<meta_db::DegradedEvidence>,
+        staged_sizes: &BTreeMap<u64, (u64, Option<i64>)>,
+        extends: &BTreeMap<u64, (u64, i64)>,
+        exact_sizes: &BTreeMap<u64, (u64, i64)>,
+        stage_cleanup: &[StageRange],
+    ) -> Result<MaskChanges> {
+        if let Some(evidence) = evidence {
+            meta_db::record_degraded_evidence(tx, evidence)?;
+        }
+        let mut changes = MaskChanges::default();
+        for publish in publishes {
+            for &(file, start, end) in &publish.remove_ranges {
+                let len = end
+                    .checked_sub(start)
+                    .ok_or_else(|| invalid("reversed publication range"))?;
+                let detached = meta_db::remove_extent_range(tx, file, start, len)?;
+                release_runs(tx, &mut changes, &detached, seq)?;
+            }
+        }
+        for publish in publishes {
+            for mapping in &publish.mappings {
+                let addr = mapping.address;
+                let len = mapping.effective_physical_len();
+                let detached = meta_db::put_extent(tx, mapping.to_extent_run())?;
+                release_runs(tx, &mut changes, &detached, seq)?;
+                let bits = (u128::MAX >> (128 - len)) << addr.slot;
+                change_mask(tx, &mut changes, addr.slab, addr.row, bits, true, seq)?;
+            }
+        }
+        for row in rows {
+            for &id in &row.missing {
+                meta_db::set_write_intent(tx, row.record.slab_id, row.record.stripe_idx, id, true)?;
+            }
+            if row.record.flags & REDO_FLAG_BATCH_MEMBER == 0 {
+                tx.execute(
+                    "DELETE FROM v6_pending_row WHERE tx_seq=?1",
+                    [row.record.tx_seq],
+                )?;
+            }
+        }
+        for (&file, &(size, modified)) in staged_sizes {
+            if !exact_sizes.contains_key(&file) {
+                update_size(tx, file, size, modified)?;
+            }
+        }
+        for (&file, &(size, modified)) in extends {
+            update_size(tx, file, size, Some(modified))?;
+        }
+        for (&file, &(size, modified)) in exact_sizes {
+            tx.execute(
+                "UPDATE nodes SET size=?1, modified_ns=?2 WHERE file_id=?3",
+                params![size, modified, file],
+            )?;
+        }
+        for &file in staged_sizes.keys() {
+            queue_size_cleanup(tx, file)?;
+        }
+        queue_cleanup(tx, stage_cleanup)?;
+        Ok(changes)
     }
 
     fn enqueue_prepared_row(
@@ -1282,14 +1818,46 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn truncate_redo_if_idle(&mut self) -> Result<()> {
-        if !self.redo_in_flight && self.unflushed_rows == 0 && !self.pending {
-            if let Err(error) = self.redo.truncate_after_commit() {
-                self.pending = true;
-                return Err(error);
-            }
+    fn db_pending_batch_count(&self) -> Result<u64> {
+        Ok(self
+            .db
+            .connection()
+            .query_row("SELECT count(*) FROM v6_pending_batch", [], |row| {
+                row.get(0)
+            })?)
+    }
+
+    fn redo_is_idle(&self) -> bool {
+        !self.redo_in_flight && self.unflushed_rows == 0 && !self.pending
+    }
+
+    pub(super) fn truncate_redo_if_idle(&mut self) -> Result<bool> {
+        if !self.redo_is_idle() || self.active_cow_batch || self.db_pending_batch_count()? != 0 {
+            return Ok(false);
         }
-        Ok(())
+        if let Err(error) = self.redo.truncate_after_commit() {
+            self.pending = true;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    fn truncate_redo_for_aborting_batch(&mut self) -> Result<bool> {
+        if !self.redo_is_idle() {
+            return Ok(false);
+        }
+        let eligible = self.db.connection().query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM v6_pending_row)
+                AND (SELECT count(*) FROM v6_pending_batch) = 1
+                AND EXISTS(SELECT 1 FROM v6_pending_batch WHERE state=1)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !eligible {
+            return Ok(false);
+        }
+        self.redo.truncate_after_commit()?;
+        Ok(true)
     }
 
     pub(super) fn prepare_records(&mut self, rows: Vec<RowWork>) -> Result<Vec<PreparedRow>> {
@@ -1345,7 +1913,14 @@ impl State {
         self.pending = true;
         let redo_timer = diagnostics::time(&self.timings, "v6.write.redo_sync", None);
         let records: Vec<_> = rows.iter().map(|row| &row.record).collect();
+        #[cfg(test)]
+        let redo_t0 = std::time::Instant::now();
         self.redo.append_batch_and_sync(&records)?;
+        #[cfg(test)]
+        {
+            BENCH_REDO_SYNC_COUNT.fetch_add(1, Ordering::Relaxed);
+            BENCH_REDO_SYNC_NS.fetch_add(redo_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         drop(redo_timer);
         let publish_timer = diagnostics::time(&self.timings, "v6.write.publish", None);
         self.publish_rows(&rows)?;
@@ -1383,7 +1958,11 @@ impl State {
         self.clean_stage()
     }
 
-    pub(super) fn begin_drain_rows(&mut self, rows: Vec<RowWork>, flags: u8) -> Result<Vec<PreparedRow>> {
+    pub(super) fn begin_drain_rows(
+        &mut self,
+        rows: Vec<RowWork>,
+        flags: u8,
+    ) -> Result<Vec<PreparedRow>> {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
@@ -1403,7 +1982,14 @@ impl State {
         self.finish_merged_size_cleanup(deleted);
         self.pending = true;
         let records: Vec<_> = rows.iter().map(|row| &row.record).collect();
+        #[cfg(test)]
+        let redo_t0 = std::time::Instant::now();
         self.redo.append_batch_and_sync(&records)?;
+        #[cfg(test)]
+        {
+            BENCH_REDO_SYNC_COUNT.fetch_add(1, Ordering::Relaxed);
+            BENCH_REDO_SYNC_NS.fetch_add(redo_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
         self.pending = false;
         self.redo_in_flight = true;
         Ok(rows)
@@ -1432,6 +2018,338 @@ impl State {
         )
     }
 
+    pub(super) fn cow_cu_image(&mut self, cu: ExtentRun) -> Result<Vec<u8>> {
+        let meta = cu
+            .frame_meta()
+            .ok_or_else(|| invalid("expected a compressed CU"))?;
+        let stored = self.read_cu_slots(cu)?;
+        debug_assert_ne!(self.ram_budget.lock_ledger().read, 0);
+        let mut image = decode_cu_pooled(&self.ram_budget.zstd_decoders, meta, &stored)?;
+        for (index, cluster) in image.chunks_exact_mut(CLUSTER_SIZE).enumerate() {
+            if let Some(staged) = self
+                .stage
+                .read_staged_cluster(cu.file_id, cu.logical_cluster + index as u64)?
+            {
+                cluster.copy_from_slice(&staged);
+            }
+            if let Some((offset, stream)) =
+                self.stream_overlap(cu.file_id, cu.logical_cluster + index as u64)
+            {
+                cluster[offset..offset + stream.len()].copy_from_slice(stream);
+            }
+        }
+        Ok(image)
+    }
+
+    pub(super) fn compressed_write_extents(
+        &self,
+        file: u64,
+        offset: u64,
+        end: u64,
+    ) -> Result<Vec<ExtentRun>> {
+        if self.extent_free_files.contains(&file) || !self.has_any_compressed_extents()? {
+            return Ok(Vec::new());
+        }
+        Ok(meta_db::extents_overlapping(
+            self.db.connection(),
+            file,
+            offset / CLUSTER,
+            end.div_ceil(CLUSTER),
+        )?
+        .into_iter()
+        .filter(ExtentRun::is_compressed)
+        .collect())
+    }
+
+    fn write_covers_cu_with_zeros(
+        cu: ExtentRun,
+        offset: u64,
+        data: &[u8],
+        size: u64,
+    ) -> Result<bool> {
+        let first = cu
+            .logical_cluster
+            .checked_mul(CLUSTER)
+            .ok_or(PoolError::InvalidPath)?;
+        let last = size.min(
+            cu.end()?
+                .checked_mul(CLUSTER)
+                .ok_or(PoolError::InvalidPath)?,
+        );
+        let end = offset + data.len() as u64;
+        Ok(offset <= first
+            && first < last
+            && last <= end
+            && data[(first - offset) as usize..(last - offset) as usize]
+                .iter()
+                .all(|&byte| byte == 0))
+    }
+
+    /// The private allocator owns all destination reservations until S4 publishes them.
+    pub(super) fn commit_cow_clusters(
+        &mut self,
+        file: u64,
+        mut publish: Publish,
+        survivors: Vec<(u64, Vec<u8>)>,
+    ) -> Result<()> {
+        self.flush_pending_usb_batch()?;
+        if self.active_cow_batch || self.db_pending_batch_count()? != 0 {
+            return Err(PoolError::PoolFaulted(
+                "another COW batch is pending".into(),
+            ));
+        }
+        if survivors.is_empty() {
+            self.commit_publication(&[&publish], &[], true, None)?;
+            return self.clean_stage();
+        }
+
+        let mut allocator = self.allocator()?;
+        let mut destinations = BTreeMap::<_, Vec<_>>::new();
+        for (logical, data) in survivors {
+            let addr = self.allocate_small(&mut allocator, true)?;
+            publish
+                .mappings
+                .push(ExtentMapping::raw(file, logical, addr, 1));
+            destinations
+                .entry((addr.slab, addr.row))
+                .or_default()
+                .push((addr.slot, data));
+        }
+        let mut work = Vec::with_capacity(destinations.len());
+        for ((id, row), changes) in destinations {
+            use crate::v6::degraded::RowPreparation;
+            let slab = self.slab(id)?;
+            let preparation = if self.stripe_masks_cache.contains_key(&(id, row)) {
+                RowPreparation::Read
+            } else {
+                RowPreparation::FreshZero
+            };
+            let (kind, writes) =
+                self.prepare_row_with(&slab, row, &changes, preparation, RedoKind::Rmw)?;
+            work.push((id, row, kind, writes, Publish::default()));
+        }
+        let mut rows = self.prepare_records_flagged(work, REDO_FLAG_BATCH_MEMBER)?;
+        let records: Vec<_> = rows.iter().map(|row| &row.record).collect();
+        let seqs: Vec<_> = records.iter().map(|record| record.tx_seq).collect();
+        let batch_id = seqs[0];
+        self.validate_cow_records(&publish, &records)?;
+        // COW destinations are new mappings, so the ordinary mirrored-write
+        // completion rule must require both copies before S4.
+        Self::mark_cow_row_mappings(&publish, &mut rows);
+        let seqs_json = serde_json::to_string(&seqs)?;
+        let publish_json = serde_json::to_string(&publish)?;
+        self.persist_degraded_evidence()?;
+        self.db.commit_full(self.tx_seq, |tx| {
+            tx.execute(
+                "INSERT INTO v6_pending_batch VALUES (?1,0,?2,?3,?1)",
+                params![batch_id, seqs_json, publish_json],
+            )?;
+            Ok(())
+        })?;
+        self.active_cow_batch = true;
+        self.pending = true;
+        let records: Vec<_> = rows.iter().map(|row| &row.record).collect();
+        #[cfg(test)]
+        let redo_t0 = std::time::Instant::now();
+        self.redo.append_batch_and_sync(&records)?;
+        #[cfg(test)]
+        {
+            BENCH_REDO_SYNC_COUNT.fetch_add(1, Ordering::Relaxed);
+            BENCH_REDO_SYNC_NS.fetch_add(redo_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        self.write_prepared_rows(&mut rows)?;
+        #[cfg(test)]
+        mirror_crash_hooks::crash("cow-before-publish");
+        self.commit_publication(&[&publish], &rows, true, Some(batch_id))?;
+        self.active_cow_batch = false;
+        self.pending = false;
+        self.truncate_redo_if_idle()?;
+        self.clean_stage()
+    }
+
+    fn mark_cow_row_mappings(publish: &Publish, rows: &mut [PreparedRow]) {
+        for row in rows {
+            row.publish.mappings.extend(
+                publish
+                    .mappings
+                    .iter()
+                    .filter(|mapping| {
+                        (mapping.address.slab, mapping.address.row)
+                            == (row.record.slab_id, row.record.stripe_idx)
+                    })
+                    .cloned(),
+            );
+        }
+    }
+
+    fn validate_cow_records(&self, publish: &Publish, records: &[&RedoRecord]) -> Result<()> {
+        use crate::v6::degraded::{data_member, parity};
+
+        let mut masks = BTreeMap::<_, u128>::new();
+        for mapping in &publish.mappings {
+            let addr = mapping.address;
+            let slab = self.slab(addr.slab)?;
+            let width = slab_row_mask(self.config.raid_mode, &slab)?;
+            let len = mapping.effective_physical_len();
+            meta_db::validate_extent(&mapping.to_extent_run(), width.count_ones())?;
+            if len == 0 || u32::from(addr.slot) + len > 128 {
+                return Err(invalid("COW destination exceeds its row"));
+            }
+            let bits = (u128::MAX >> (128 - len)) << addr.slot;
+            let key = (addr.slab, addr.row);
+            let mask = masks.entry(key).or_default();
+            let occupied = self
+                .stripe_masks_cache
+                .get(&key)
+                .copied()
+                .unwrap_or_default();
+            if bits & (!width | *mask | occupied) != 0 {
+                return Err(invalid(
+                    "COW destination is occupied, duplicated or outside the slab",
+                ));
+            }
+            *mask |= bits;
+        }
+        for record in records {
+            let key = (record.slab_id, record.stripe_idx);
+            let bits = masks
+                .remove(&key)
+                .ok_or_else(|| invalid("unexpected or duplicate COW row"))?;
+            let slab = self.slab(record.slab_id)?;
+            let mode = self.config.raid_mode;
+            let mut expected = BTreeMap::<u32, u16>::new();
+            if layout(mode, slab.kind) == SlabLayout::Mirror2 {
+                record.validate_mirror_writes([slab.members[0], slab.members[1]])?;
+                for &id in &slab.members {
+                    expected.insert(id, bits as u16);
+                }
+            } else {
+                let mut parity_mask = 0;
+                let mut remaining = bits;
+                while remaining != 0 {
+                    let slot = remaining.trailing_zeros() as usize;
+                    remaining &= remaining - 1;
+                    let bit = 1 << (slot % STRIPE_CLUSTERS);
+                    let member = data_member(mode, &slab, record.stripe_idx, slot);
+                    *expected.entry(member).or_default() |= bit;
+                    parity_mask |= bit;
+                }
+                if let Some(id) = parity(mode, &slab, record.stripe_idx) {
+                    expected.insert(id, parity_mask);
+                }
+            }
+            if record.flags != REDO_FLAG_BATCH_MEMBER
+                || record.member_writes.len() != expected.len()
+                || record
+                    .member_writes
+                    .iter()
+                    .any(|write| expected.remove(&write.member_id) != Some(write.cluster_mask))
+            {
+                return Err(invalid(
+                    "COW Redo mask differs from its publication destinations",
+                ));
+            }
+        }
+        if !masks.is_empty() {
+            return Err(invalid("COW publication is missing a destination row"));
+        }
+        Ok(())
+    }
+
+    fn finish_aborting_batch(&mut self, batch_id: u64) -> Result<()> {
+        if !self.truncate_redo_for_aborting_batch()? {
+            return Err(PoolError::PoolFaulted(
+                "COW batch cannot be safely truncated".into(),
+            ));
+        }
+        #[cfg(test)]
+        mirror_crash_hooks::crash("cow-abort-after-truncate");
+        self.db.commit_full(self.tx_seq, |tx| {
+            tx.execute("DELETE FROM v6_pending_batch WHERE batch_id=?1", [batch_id])?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn replay_cow_batch(&mut self, records: Vec<RedoRecord>) -> Result<()> {
+        if self.db_pending_batch_count()? > 1 {
+            return Err(PoolError::PoolFaulted(
+                "multiple pending COW batches".into(),
+            ));
+        }
+        let pending = self
+            .db
+            .connection()
+            .query_row(
+                "SELECT batch_id, state, tx_seqs_json, publish_json FROM v6_pending_batch",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, u64>(0)?,
+                        row.get::<_, u8>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((batch_id, state, seqs_json, publish_json)) = pending else {
+            self.truncate_redo_if_idle()?;
+            return Ok(());
+        };
+        self.next_seq = self.next_seq.max(batch_id);
+        if state == 1 {
+            return self.finish_aborting_batch(batch_id);
+        }
+        let seqs: Vec<u64> = serde_json::from_str(&seqs_json)?;
+        if state != 0
+            || seqs.is_empty()
+            || seqs[0] == 0
+            || seqs.last().is_some_and(|&seq| seq >= SQLITE_END)
+            || seqs.windows(2).any(|pair| pair[0] >= pair[1])
+            || records.len() > seqs.len()
+            || records
+                .iter()
+                .zip(&seqs)
+                .any(|(record, &seq)| record.tx_seq != seq)
+        {
+            return Err(PoolError::PoolFaulted(
+                "invalid COW batch transaction sequence".into(),
+            ));
+        }
+        self.next_seq = self.next_seq.max(*seqs.last().unwrap());
+        if records.len() < seqs.len() {
+            self.db.commit_full(self.tx_seq, |tx| {
+                tx.execute(
+                    "UPDATE v6_pending_batch SET state=1 WHERE batch_id=?1",
+                    [batch_id],
+                )?;
+                Ok(())
+            })?;
+            #[cfg(test)]
+            mirror_crash_hooks::crash("cow-abort-before-truncate");
+            return self.finish_aborting_batch(batch_id);
+        }
+        let publish: Publish = serde_json::from_str(&publish_json)?;
+        self.validate_cow_records(&publish, &records.iter().collect::<Vec<_>>())?;
+        let mut rows = Vec::with_capacity(records.len());
+        for record in records {
+            let slab = self.slab(record.slab_id)?;
+            let missing = self.redo_missing_members(&slab, &record)?;
+            rows.push(PreparedRow {
+                record,
+                missing,
+                publish: Publish::default(),
+                mirror: layout(self.config.raid_mode, slab.kind) == SlabLayout::Mirror2,
+            });
+        }
+        Self::mark_cow_row_mappings(&publish, &mut rows);
+        self.write_prepared_rows(&mut rows)?;
+        self.commit_publication(&[&publish], &rows, true, Some(batch_id))?;
+        self.truncate_redo_if_idle()?;
+        self.clean_stage()
+    }
+
     pub(super) fn replay(&mut self) -> Result<()> {
         // Publishing one recovery record must not change how later records are classified.
         let committed_tx_seq = self.tx_seq;
@@ -1439,7 +2357,22 @@ impl State {
         self.next_seq = self
             .next_seq
             .max(records.iter().map(|r| r.tx_seq).max().unwrap_or(0));
-        for record in records {
+        let (batch_records, normal_records): (Vec<_>, Vec<_>) = records
+            .into_iter()
+            .partition(|record| record.flags & REDO_FLAG_BATCH_MEMBER != 0);
+        let normal_rows: HashSet<_> = normal_records
+            .iter()
+            .map(|record| (record.slab_id, record.stripe_idx))
+            .collect();
+        if batch_records
+            .iter()
+            .any(|record| normal_rows.contains(&(record.slab_id, record.stripe_idx)))
+        {
+            return Err(PoolError::PoolFaulted(
+                "normal and COW Redo target the same row".into(),
+            ));
+        }
+        for record in normal_records {
             let is_pending = self.db.connection().query_row(
                 "SELECT EXISTS(SELECT 1 FROM v6_pending_row WHERE tx_seq=?1)",
                 [record.tx_seq],
@@ -1466,7 +2399,7 @@ impl State {
             tx.execute("DELETE FROM v6_pending_row", [])?;
             Ok(())
         })?;
-        self.truncate_redo_if_idle()?;
+        self.replay_cow_batch(batch_records)?;
         let creating: Vec<u32> = {
             let mut stmt = self
                 .db
@@ -1573,23 +2506,55 @@ impl State {
         wake_quarantine: Option<&mut bool>,
     ) -> Result<()> {
         let _timer = diagnostics::time(&self.timings, "v6.write.stage", None);
+        let end = offset + data.len() as u64;
+        let compressed = self.compressed_write_extents(file, offset, end)?;
+        let covered_size = if compressed.is_empty() {
+            end
+        } else {
+            end.max(self.require_file(file)?.size)
+        };
         let mut write = Vec::new();
         let mut zero = Vec::new();
+        let mut decoded = None;
         let mut cursor = 0;
         while cursor < data.len() {
             let position = offset + cursor as u64;
             let logical = position / CLUSTER;
             let first = (position % CLUSTER) as usize;
             let count = (CLUSTER_SIZE - first).min(data.len() - cursor);
+            let cu = compressed.iter().copied().find(|cu| {
+                logical >= cu.logical_cluster
+                    && logical - cu.logical_cluster < u64::from(cu.cluster_len)
+            });
+            if let Some(cu) = cu {
+                if Self::write_covers_cu_with_zeros(cu, offset, data, covered_size)? {
+                    let last = cu.end()?;
+                    zero.push((cu.logical_cluster, last));
+                    cursor = ((last * CLUSTER).min(end) - offset) as usize;
+                    continue;
+                }
+            }
             let bytes = &data[cursor..cursor + count];
             let cluster = if count == CLUSTER_SIZE {
                 bytes.to_vec()
             } else {
-                let mut old = self.cluster(file, logical)?;
+                let mut old = if let Some(cu) = cu {
+                    if decoded
+                        .as_ref()
+                        .is_none_or(|(start, _)| *start != cu.logical_cluster)
+                    {
+                        drop(decoded.take());
+                        decoded = Some((cu.logical_cluster, self.cow_cu_image(cu)?));
+                    }
+                    let start = (logical - cu.logical_cluster) as usize * CLUSTER_SIZE;
+                    decoded.as_ref().unwrap().1[start..start + CLUSTER_SIZE].to_vec()
+                } else {
+                    self.cluster(file, logical)?
+                };
                 old[first..first + count].copy_from_slice(bytes);
                 old
             };
-            if cluster.iter().all(|&b| b == 0) {
+            if cu.is_none() && cluster.iter().all(|&b| b == 0) {
                 zero.push((logical, logical + 1));
             } else {
                 write.push((logical, cluster));
@@ -1597,7 +2562,6 @@ impl State {
             cursor += count;
         }
         let seq = self.next_tx()?;
-        let end = offset + data.len() as u64;
         if zero.is_empty() {
             if write.is_empty() {
                 return Ok(());
@@ -1667,6 +2631,9 @@ impl State {
             }
             Ok(())
         })?;
+        if !zero.is_empty() {
+            self.invalidate_cu_file(file);
+        }
         self.nodes.get_mut().remove(file);
         if zero_mode == SyncMode::Normal && self.cache_mode == CacheMode::WriteBack {
             if let Some(wake) = wake_quarantine {
@@ -1693,16 +2660,31 @@ impl State {
     }
 
     pub(super) fn spill_stream(&mut self, file: u64) -> Result<()> {
+        #[cfg(test)]
+        if let Some(stream) = self.streams.get(file) {
+            BENCH_SPILL_BYTES.fetch_add(stream.bytes.len() as u64, Ordering::Relaxed);
+        }
         self.stage_stream_tail(file, false, self.foreground_sync())?;
+        self.cancel_compress_jobs(Some(file));
         self.streams.forget(file);
+        self.ram_budget.notify_all();
         Ok(())
     }
 
-    pub(super) fn stage_stream_tail(&mut self, file: u64, _touch_mtime: bool, mode: SyncMode) -> Result<()> {
+    pub(super) fn stage_stream_tail(
+        &mut self,
+        file: u64,
+        _touch_mtime: bool,
+        mode: SyncMode,
+    ) -> Result<()> {
+        #[cfg(test)]
+        BENCH_STAGE_TAIL_CALLS.fetch_add(1, Ordering::Relaxed);
         if let Some(stream) = self.streams.get(file) {
             if stream.staged_until < stream.offset + stream.bytes.len() as u64 {
                 let start = stream.staged_until / CLUSTER * CLUSTER;
                 let data = stream.bytes[(start - stream.offset) as usize..].to_vec();
+                #[cfg(test)]
+                BENCH_STAGE_TAIL_BYTES.fetch_add(data.len() as u64, Ordering::Relaxed);
                 let end = stream.offset + stream.bytes.len() as u64;
                 let modified = stream.last_write_ns;
                 self.stage_bytes_with_sync(file, start, &data, Some(modified), mode, None)?;
@@ -1715,10 +2697,19 @@ impl State {
     fn free_large_rows<'a>(
         &'a self,
         eligible: &'a BTreeSet<u32>,
+        file: Option<u64>,
     ) -> impl Iterator<Item = (&'a Slab, u8)> + 'a {
-        self.free_rows_fifo.iter().filter_map(|&(id, row)| {
+        self.free_rows_fifo.iter().filter_map(move |&(id, row)| {
             let slab = &self.slab_cache[&id];
+            let key = RowKey {
+                slab_id: id,
+                stripe_idx: row,
+            };
             (slab.kind == SlabKind::Large
+                && self
+                    .large_stream_rows
+                    .get(&key)
+                    .is_none_or(|&owner| Some(owner) == file)
                 && (!self.general_busy_row(RowKey {
                     slab_id: id,
                     stripe_idx: row,
@@ -1742,10 +2733,14 @@ impl State {
 
     fn full_row_chunks(bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
         bytes
-            .chunks_exact(CLUSTER_SIZE)
+            .chunks(CLUSTER_SIZE)
             .enumerate()
             .filter(|(_, buf)| buf.iter().any(|&byte| byte != 0))
-            .map(|(slot, buf)| (slot as u8, buf.to_vec()))
+            .map(|(slot, buf)| {
+                let mut data = vec![0; CLUSTER_SIZE];
+                data[..buf.len()].copy_from_slice(buf);
+                (slot as u8, data)
+            })
             .collect()
     }
 
@@ -1760,15 +2755,16 @@ impl State {
     ) -> Result<RowWork> {
         let width = slab.row_clusters(self.config.raid_mode) as u64;
         let logical = offset / CLUSTER;
-        let mut mappings = Vec::<(u64, u64, Address, u32)>::new();
+        let mut mappings = Vec::<ExtentMapping>::new();
         for &(slot, _) in chunks {
-            if let Some((_, _, last, len)) = mappings.last_mut() {
-                if u32::from(last.slot) + *len == u32::from(slot) {
-                    *len += 1;
+            if let Some(last) = mappings.last_mut() {
+                if u32::from(last.address.slot) + last.cluster_len == u32::from(slot) {
+                    last.cluster_len += 1;
+                    last.physical_len += 1;
                     continue;
                 }
             }
-            mappings.push((
+            mappings.push(ExtentMapping::raw(
                 file,
                 logical + u64::from(slot),
                 Address {
@@ -1795,8 +2791,242 @@ impl State {
         ))
     }
 
+    fn compressed_large_row(&mut self, file: u64, force: bool) -> Result<CompressedRowStep> {
+        let has_claims = self.large_stream_rows.values().any(|&owner| owner == file);
+        let force = force || has_claims;
+        if (!has_claims && !self.compression_stream(file)?) || self.row_write_pressure() {
+            return Ok(CompressedRowStep::Idle);
+        }
+        let eligible = self.placement_members();
+        let row = self
+            .free_large_rows(&eligible, Some(file))
+            .find(|(slab, row)| {
+                !has_claims
+                    || self.large_stream_rows.contains_key(&RowKey {
+                        slab_id: slab.slab_id,
+                        stripe_idx: *row,
+                    })
+            })
+            .map(|(slab, row)| (slab.clone(), row));
+        let width = match &row {
+            Some((slab, _)) => slab.row_clusters(self.config.raid_mode),
+            None => self.allocator()?.new_row_clusters(),
+        };
+        let stream = self.streams.get(file).unwrap();
+        let available = stream.bytes.len();
+        let width_bytes = width * CLUSTER_SIZE;
+        if width == 0
+            || available <= width_bytes && force && !has_claims
+            || available < width_bytes && !has_claims
+        {
+            return Ok(CompressedRowStep::Idle);
+        }
+        let first_cu = stream
+            .offset
+            .max(stream.source_offset)
+            .div_ceil(CU_BYTES as u64)
+            * CU_BYTES as u64;
+        let prefix = (first_cu - stream.offset) as usize;
+        self.schedule_compression(file, force)?;
+        let compress_charge = compress_ram_bytes(CU_BYTES, self.compression);
+        self.evict_cu_cache_for_background(compress_charge)?;
+        let stream = self.streams.get(file).unwrap();
+        let mut packed = Vec::new();
+        let mut used = 0;
+        let mut logical = 0;
+        let mut sealed = prefix != 0;
+        if prefix == 0 {
+            for start in (stream.offset..stream.end()).step_by(CU_BYTES) {
+                let Some(actual_len) = stream.cu_len(start, force) else {
+                    break;
+                };
+                let Some(prepared) = stream.prepared_cus.get(&start) else {
+                    break;
+                };
+                let slots = prepared
+                    .encoded
+                    .as_ref()
+                    .map_or(actual_len.div_ceil(CLUSTER_SIZE), |(meta, _)| {
+                        meta.physical_len as usize
+                    });
+                if used + slots > width {
+                    sealed = true;
+                    break;
+                }
+                packed.push((start, used as u8));
+                used += slots;
+                logical += actual_len;
+                if used == width || logical.div_ceil(CLUSTER_SIZE) >= 4 * width {
+                    sealed = true;
+                    break;
+                }
+                if actual_len < CU_BYTES {
+                    break;
+                }
+            }
+        }
+        let next = (file, stream.offset + logical as u64);
+        let pending = self
+            .compress_jobs
+            .get(&next)
+            .is_some_and(|entry| entry.matches_stream(stream, next.1));
+        let pressure = self.background_ram_available()? < compress_charge;
+        if !sealed && pending {
+            if force || pressure || available >= 4 * width_bytes {
+                return Ok(CompressedRowStep::Wait(
+                    self.ram_budget.lock_ledger().generation,
+                ));
+            }
+            return Ok(CompressedRowStep::Idle);
+        }
+        if !sealed && !force && !pressure && available < 4 * width_bytes {
+            return Ok(CompressedRowStep::Idle);
+        }
+        if !sealed
+            && !force
+            && !pressure
+            && available >= 4 * width_bytes
+            && logical < 4 * width_bytes
+        {
+            // If another worker owns the reservation, wait for it to make room.
+            let ledger = self.ram_budget.lock_ledger();
+            if ledger.compress_count != 0 {
+                return Ok(CompressedRowStep::Wait(ledger.generation));
+            }
+        }
+        let Some((slab, row)) = row else {
+            return Ok(CompressedRowStep::Create);
+        };
+        let start = stream.offset;
+        let modified = stream.last_write_ns;
+        // Budget the row's full physical images before handing bytes to the WB scheduler.
+        let row_charge = (slab.members.len() * STRIPE_SIZE) as u64;
+        if self.wb_enabled() {
+            self.evict_cu_cache_for_background(row_charge)?;
+        }
+        if self.wb_enabled() && self.background_ram_available()? < row_charge {
+            if has_claims {
+                return Ok(CompressedRowStep::Wait(
+                    self.ram_budget.lock_ledger().generation,
+                ));
+            }
+            return Ok(CompressedRowStep::Idle);
+        }
+        let compressed = logical.div_ceil(CLUSTER_SIZE) > width;
+        let consumed = if compressed {
+            logical
+        } else if prefix != 0 {
+            prefix.min(width_bytes).min(available)
+        } else {
+            width_bytes.min(available)
+        };
+        let stream = self.streams.get(file).unwrap();
+        let prepared = if compressed {
+            let mut publish = Publish::default();
+            let mut chunks = Vec::with_capacity(used);
+            for (cu_start, slot) in packed {
+                let prepared = &stream.prepared_cus[&cu_start];
+                if let Some((meta, bytes)) = &prepared.encoded {
+                    publish.mappings.push(ExtentMapping {
+                        file_id: file,
+                        logical_cluster: cu_start / CLUSTER,
+                        address: Address {
+                            slab: slab.slab_id,
+                            row,
+                            slot,
+                        },
+                        cluster_len: meta.cluster_len,
+                        physical_len: meta.physical_len,
+                        codec: meta.codec,
+                        compressed_bytes: meta.compressed_bytes,
+                    });
+                    chunks.extend(
+                        bytes
+                            .chunks_exact(CLUSTER_SIZE)
+                            .enumerate()
+                            .map(|(i, bytes)| (slot + i as u8, bytes.to_vec())),
+                    );
+                } else {
+                    let offset = (cu_start - start) as usize;
+                    for (index, data) in
+                        Self::full_row_chunks(&stream.bytes[offset..offset + prepared.actual_len])
+                    {
+                        publish.mappings.push(ExtentMapping::raw(
+                            file,
+                            cu_start / CLUSTER + u64::from(index),
+                            Address {
+                                slab: slab.slab_id,
+                                row,
+                                slot: slot + index,
+                            },
+                            1,
+                        ));
+                        chunks.push((slot + index, data));
+                    }
+                }
+            }
+            let (kind, writes) =
+                self.prepare_row(&slab, row, &chunks, true, RedoKind::FullStripe)?;
+            (slab.slab_id, row, kind, writes, publish)
+        } else {
+            let chunks = Self::full_row_chunks(&stream.bytes[..consumed]);
+            self.prepare_full_row(file, &slab, row, start, &chunks, modified)?
+        };
+        let mut prepared = prepared;
+        let end = start + consumed as u64;
+        prepared.4.clear_stage.clear();
+        prepared.4.clear_stage_max_seq.clear();
+        prepared.4.clear_range(
+            file,
+            start / CLUSTER,
+            end.div_ceil(CLUSTER),
+            self.stage.generation(),
+        );
+        prepared.4.extend = Some((file, end, modified));
+        self.commit_full_rows(vec![prepared])?;
+        if compressed {
+            self.streams.adopt_cus(file, (start..end).step_by(CU_BYTES));
+        }
+        self.cancel_compress_jobs_before(file, end);
+        self.streams.consume(file, consumed);
+        self.large_stream_rows.remove(&RowKey {
+            slab_id: slab.slab_id,
+            stripe_idx: row,
+        });
+        if self.streams.get(file).unwrap().bytes.is_empty() {
+            self.large_stream_rows.retain(|_, &mut owner| owner != file);
+        }
+        self.ram_budget.notify_all();
+        Ok(CompressedRowStep::Published)
+    }
+
     // Returns true when the stream needs a new large slab to make progress.
     fn full_rows(&mut self, file: u64) -> Result<bool> {
+        if self.compression_stream(file)? {
+            #[cfg(test)]
+            if BENCH_DISABLE_MULTI_ROW_DRAIN.load(Ordering::Relaxed) {
+                return Ok(matches!(
+                    self.compressed_large_row(file, false)?,
+                    CompressedRowStep::Create
+                ));
+            }
+            let limit = if self.wb_enabled() {
+                WB_ADMISSION_ROWS
+            } else {
+                FLUSH_BATCH_ROWS
+            };
+            for _ in 0..limit {
+                if self.row_write_pressure() {
+                    break;
+                }
+                match self.compressed_large_row(file, false)? {
+                    CompressedRowStep::Published => {}
+                    CompressedRowStep::Create => return Ok(true),
+                    CompressedRowStep::Idle | CompressedRowStep::Wait(_) => break,
+                }
+            }
+            return Ok(false);
+        }
         if !self.streams.active(file) {
             return Ok(false);
         }
@@ -1812,9 +3042,10 @@ impl State {
             let mut reserved = BTreeSet::new();
             let mut consumed = 0;
             let mut sparse = None;
+            let mut wb_reserved = 0;
             while rows.len() < if wb { room } else { FLUSH_BATCH_ROWS.min(room) } {
                 let next = self
-                    .free_large_rows(&eligible)
+                    .free_large_rows(&eligible, None)
                     .find(|&(slab, row)| !reserved.contains(&(slab.slab_id, row)))
                     .map(|(slab, row)| (slab.clone(), row));
                 let Some((slab, row)) = next else {
@@ -1823,7 +3054,7 @@ impl State {
                     }
                     if self.has_placeable_quarantined_row(SlabKind::Large, &eligible) {
                         self.sync_meta_wal_and_release_quarantine()?;
-                        if self.free_large_rows(&eligible).next().is_some() {
+                        if self.free_large_rows(&eligible, None).next().is_some() {
                             continue;
                         }
                     }
@@ -1847,6 +3078,14 @@ impl State {
                     return Ok(true);
                 };
                 let bytes = slab.row_clusters(self.config.raid_mode) * CLUSTER_SIZE;
+                let row_charge = (slab.members.len() * STRIPE_SIZE) as u64;
+                if wb {
+                    self.evict_cu_cache_for_background(wb_reserved + row_charge)?;
+                    if self.background_ram_available()? < wb_reserved + row_charge {
+                        break;
+                    }
+                    wb_reserved += row_charge;
+                }
                 let stream = self.streams.get(file).unwrap();
                 if stream.bytes.len() - consumed < bytes {
                     break;
@@ -1924,17 +3163,39 @@ impl State {
         if offset % CLUSTER != 0 || self.ram_cache_bytes == 0 {
             return Ok(None);
         }
+        if self.compression != CompressionCodec::None
+            && !skip_compression_for_path(Path::new(&self.require_file(file)?.name))
+            && !self
+                .streams
+                .get(file)
+                .is_some_and(|stream| stream.skip_compression)
+            && !(offset == 0 && skip_compression_for_magic(data))
+        {
+            return self.buffer_existing_large_rows(file, offset, data, requested, contiguous);
+        }
+        let wb = self.wb_enabled();
+        let prefix_len = self
+            .streams
+            .get(file)
+            .filter(|_| contiguous)
+            .map_or(0, |s| s.bytes.len());
+        self.evict_cu_cache_for_background(prefix_len as u64 + STRIPE_SIZE as u64)?;
+        let mut budget = self
+            .background_ram_available_without_cache()?
+            .saturating_sub(prefix_len as u64);
         let stream = self.streams.get(file);
+        if self
+            .background_ram_available()?
+            .saturating_sub(prefix_len as u64)
+            < STRIPE_SIZE as u64
+        {
+            return Ok(None);
+        }
         let prefix = stream
             .filter(|_| contiguous)
             .map_or_else(Vec::new, |s| s.bytes.clone());
         let preserve_mtime = stream.is_some_and(|s| contiguous && s.preserve_mtime);
         let start = offset - prefix.len() as u64;
-        let other_buffered = self.streams.buffered_bytes() - stream.map_or(0, |s| s.bytes.len());
-        let budget = self.ram_cache_bytes.saturating_sub(other_buffered as u64);
-        if budget < STRIPE_SIZE as u64 {
-            return Ok(None);
-        }
         let row_bytes = |range: Range<usize>| -> Cow<'_, [u8]> {
             if range.start >= prefix.len() {
                 Cow::Borrowed(&data[range.start - prefix.len()..range.end - prefix.len()])
@@ -1946,15 +3207,14 @@ impl State {
         };
 
         // The caller holds the state lock through selection, S admission and publication.
-        // Rows skipped at backpressure and plans rejected by S admission stay in the FIFO.
-        let wb = self.wb_enabled();
+        // Plan coverage for the entire request before limiting the submission to one window.
         let room = if wb {
             WB_ADMISSION_ROWS
         } else {
             MAX_UNFLUSHED_ROWS - self.unflushed_rows.max(self.inflight_rows.len())
         };
         let eligible = self.placement_members();
-        let mut free = self.free_large_rows(&eligible).peekable();
+        let mut free = self.free_large_rows(&eligible, None).peekable();
         let mut planned = Vec::new();
         let mut position = 0;
         let mut covered = 0;
@@ -1968,7 +3228,8 @@ impl State {
                 break;
             };
             let width = slab.row_clusters(self.config.raid_mode) * CLUSTER_SIZE;
-            if width as u64 > budget || width > prefix.len() + data.len() - position {
+            let row_charge = (slab.members.len() * STRIPE_SIZE) as u64;
+            if row_charge > budget || width > prefix.len() + data.len() - position {
                 free.next();
                 continue;
             }
@@ -2003,8 +3264,27 @@ impl State {
         if !contiguous {
             self.spill_stream(file)?;
         }
+        let mut admitted = planned.len().min(room);
+        if wb {
+            admitted = planned[..admitted]
+                .iter()
+                .take_while(|(slab, ..)| {
+                    let charge = (slab.members.len() * STRIPE_SIZE) as u64;
+                    if charge > budget {
+                        return false;
+                    }
+                    budget -= charge;
+                    true
+                })
+                .count();
+        }
         let mut consumed = 0;
-        for batch in planned[..planned.len().min(room)].chunks(batch_rows) {
+        for batch in planned[..admitted].chunks(batch_rows) {
+            let row_bytes_needed = batch
+                .iter()
+                .map(|(slab, ..)| (slab.members.len() * STRIPE_SIZE) as u64)
+                .sum::<u64>();
+            self.evict_cu_cache_for_background(prefix_len as u64 + row_bytes_needed)?;
             let mut rows = Vec::with_capacity(batch.len());
             for (slab, row, range, previous_end) in batch {
                 let chunks = Self::full_row_chunks(&row_bytes(range.clone()));
@@ -2043,6 +3323,73 @@ impl State {
         Ok(Some(consumed.saturating_sub(prefix.len())))
     }
 
+    fn buffer_existing_large_rows(
+        &mut self,
+        file: u64,
+        offset: u64,
+        data: &[u8],
+        requested: Vec<Range<u64>>,
+        contiguous: bool,
+    ) -> Result<Option<usize>> {
+        let stream = self.streams.get(file).filter(|_| contiguous);
+        let prefix = stream.map_or(0, |stream| stream.bytes.len());
+        let start = offset - prefix as u64;
+        let source_start = stream.map_or(start, |stream| stream.source_offset.max(start));
+        let first_cu = source_start.div_ceil(CU_BYTES as u64) * CU_BYTES as u64;
+        let row_headroom = ((K_MAX + 1) * STRIPE_SIZE) as u64;
+        self.evict_cu_cache_for_background(row_headroom + data.len() as u64)?;
+        let budget = self
+            .background_ram_available()?
+            .saturating_sub(row_headroom) as usize;
+        let limit = data.len().min(budget) + prefix;
+        let eligible = self.placement_members();
+        let mut covered = 0;
+        let mut claimed = Vec::new();
+        for (slab, row) in self.free_large_rows(&eligible, Some(file)).take(4) {
+            let width = slab.row_clusters(self.config.raid_mode) * CLUSTER_SIZE;
+            let raw_prefix = first_cu.saturating_sub(start + covered as u64) as usize;
+            let len = if raw_prefix == 0 {
+                width
+            } else {
+                raw_prefix.min(width)
+            };
+            if covered + len > limit {
+                break;
+            }
+            covered += len;
+            claimed.push(RowKey {
+                slab_id: slab.slab_id,
+                stripe_idx: row,
+            });
+        }
+        if covered <= prefix {
+            return Ok(None);
+        }
+        let end = start + covered as u64;
+        let tail = requested
+            .into_iter()
+            .filter_map(|range| {
+                let tail = range.start.max(end / CLUSTER)..range.end;
+                (!tail.is_empty()).then_some(tail)
+            })
+            .collect::<Vec<_>>();
+        if !tail.is_empty() {
+            self.ensure_write_space(Some(file), None, &tail)?;
+        }
+        if contiguous {
+            self.cancel_tail_compress_jobs(file);
+        } else {
+            self.spill_stream(file)?;
+        }
+        let accepted = covered - prefix;
+        self.streams
+            .append(file, offset, &data[..accepted], now_ns());
+        self.large_stream_rows
+            .extend(claimed.into_iter().map(|key| (key, file)));
+        self.schedule_compression(file, false)?;
+        Ok(Some(accepted))
+    }
+
     fn resync_overlapping_write(
         &self,
         file: u64,
@@ -2066,8 +3413,10 @@ impl State {
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM file_extents
              WHERE file_id=?1 AND slab_id=?2
-             AND max(logical_cluster,?3,logical_cluster+?5-slab_slot_start)
-               < min(logical_cluster+cluster_len,?4,logical_cluster+?6-slab_slot_start))",
+             AND ((codec=0 AND max(logical_cluster,?3,logical_cluster+?5-slab_slot_start)
+               < min(logical_cluster+cluster_len,?4,logical_cluster+?6-slab_slot_start))
+               OR (codec<>0 AND logical_cluster<?4 AND logical_cluster+cluster_len>?3
+                   AND slab_slot_start<?6 AND slab_slot_start+physical_len>?5)))",
             )?
             .query_row(
                 params![
@@ -2160,6 +3509,14 @@ impl State {
             remaining = &remaining[len..];
             position += len as u64;
         }
+        if mapped {
+            let size = end.max(self.require_file(file)?.size);
+            for cu in self.compressed_write_extents(file, offset, end)? {
+                if !Self::write_covers_cu_with_zeros(cu, offset, data, size)? {
+                    requested.push(cu.logical_cluster..cu.end()?);
+                }
+            }
+        }
         let mut cursor = 0;
         if !requested.is_empty() {
             match self.ensure_write_space(Some(file), None, &requested) {
@@ -2170,6 +3527,7 @@ impl State {
                     if cursor == data.len()
                         || self.row_write_pressure()
                         || (cursor != 0 && self.cache_mode == CacheMode::WriteBack)
+                        || self.large_stream_rows.values().any(|&owner| owner == file)
                     {
                         return Ok(WriteStep::Progress {
                             len: cursor,
@@ -2186,23 +3544,44 @@ impl State {
             }
             if !contiguous && offset % CLUSTER != 0 {
                 let prefix = (offset % CLUSTER) as usize;
+                self.evict_cu_cache_for_background(prefix as u64 + 1)?;
+                if self.compression != CompressionCodec::None
+                    && self.background_ram_available()? <= prefix as u64
+                {
+                    self.stage_bytes(file, offset, data, true, wake_quarantine)?;
+                    self.consume_reservation(file, offset, data.len());
+                    return Ok(WriteStep::Progress {
+                        len: data.len(),
+                        create_large_slab: false,
+                    });
+                }
                 self.streams
                     .append(file, offset - prefix as u64, &vec![0; prefix], modified);
+                self.streams.get_mut(file).unwrap().source_offset = offset;
             }
             while cursor < data.len() && !self.row_write_pressure() {
                 let fragment_offset = offset + cursor as u64;
                 let wb = self.wb_enabled();
-                let budget = if wb {
+                let compress = self.compression != CompressionCodec::None;
+                if wb {
                     self.make_wb_headroom(Some(file))?;
-                    self.ram_cache_bytes
-                        .saturating_sub(self.wb_ram_used() + WB_ASSEMBLY_HEADROOM)
+                }
+                let row_headroom = if compress || wb {
+                    ((K_MAX + 1) * STRIPE_SIZE) as u64
                 } else {
-                    self.ram_cache_bytes
-                        .saturating_sub(self.streams.buffered_bytes() as u64)
+                    0
                 };
-                let max_batch = if wb {
+                let max_batch = if compress {
+                    (4 * K_MAX * STRIPE_SIZE)
+                        .saturating_sub(
+                            self.streams
+                                .get(file)
+                                .map_or(0, |stream| stream.bytes.len()),
+                        )
+                        .max(CLUSTER_SIZE)
+                } else if wb {
                     let row_clusters = self
-                        .free_large_rows(&self.placement_members())
+                        .free_large_rows(&self.placement_members(), Some(file))
                         .next()
                         .map_or(STRIPE_CLUSTERS, |(slab, _)| {
                             slab.row_clusters(self.config.raid_mode)
@@ -2217,7 +3596,12 @@ impl State {
                 } else {
                     FLUSH_BATCH_ROWS * K_MAX * STRIPE_SIZE
                 };
-                let len = (data.len() - cursor).min(max_batch).min(budget as usize);
+                let needed = (data.len() - cursor).min(max_batch) as u64;
+                self.evict_cu_cache_for_background(row_headroom + needed)?;
+                let budget = self
+                    .background_ram_available()?
+                    .saturating_sub(row_headroom);
+                let len = (needed as usize).min(budget as usize);
                 if len == 0 {
                     self.spill_stream(file)?;
                     self.stage_bytes(
@@ -2250,6 +3634,7 @@ impl State {
                         Some(wake_quarantine),
                     )?;
                 }
+                self.cancel_tail_compress_jobs(file);
                 self.streams.append(file, fragment_offset, bytes, modified);
                 if probation {
                     self.streams.mark_staged(file, fragment_offset + len as u64);
@@ -2269,6 +3654,7 @@ impl State {
                     .streams
                     .get(file)
                     .is_some_and(|s| s.bytes.len() >= K_MAX * STRIPE_SIZE)
+                    && !self.compression_stream(file)?
                 {
                     self.spill_stream(file)?;
                     self.stage_bytes(
@@ -2281,7 +3667,7 @@ impl State {
                     cursor = data.len();
                     break;
                 }
-                if wb {
+                if wb || compress {
                     break;
                 }
             }
@@ -2305,6 +3691,7 @@ impl State {
         &mut self,
         file: Option<u64>,
         selection: DrainSelection,
+        ram_wait: &mut Option<u64>,
     ) -> Result<Option<DrainBatch>> {
         let open_files = (selection != DrainSelection::All).then_some(&self.open_files);
         let closed_only = selection == DrainSelection::ClosedOnly;
@@ -2376,6 +3763,52 @@ impl State {
         }
         if clusters.is_empty() {
             return Ok(None);
+        }
+        let mut cow = BTreeMap::new();
+        if self.has_any_compressed_extents()? {
+            for &(id, logical) in clusters.keys() {
+                for cu in
+                    self.compressed_write_extents(id, logical * CLUSTER, (logical + 1) * CLUSTER)?
+                {
+                    cow.insert((id, cu.logical_cluster), cu);
+                }
+            }
+        }
+        for ((id, start), cu) in cow {
+            let _cow_ram = match self.reserve_cow([cu])? {
+                CowRam::Ready(reservation) => reservation,
+                CowRam::Wait(generation) => {
+                    *ram_wait = Some(generation);
+                    return Ok(None);
+                }
+            };
+            let end = cu.end()?;
+            if self.wb_extents.contains_key(&id) {
+                self.sync_wb_locally(Some(id))?;
+            }
+            let image = self.cow_cu_image(cu)?;
+            let mut publish = Publish::default();
+            publish.remove_ranges.push((id, start, end));
+            publish.clear_range(id, start, end, self.stage.generation());
+            let survivors = image
+                .chunks_exact(CLUSTER_SIZE)
+                .enumerate()
+                .filter(|(_, data)| data.iter().any(|&byte| byte != 0))
+                .map(|(index, data)| (start + index as u64, data.to_vec()))
+                .collect();
+            self.commit_cow_clusters(id, publish, survivors)?;
+            for logical in start..end {
+                clusters.remove(&(id, logical));
+            }
+        }
+        if clusters.is_empty() {
+            // Return an empty batch so the caller can continue draining beyond these CUs.
+            return Ok(Some(DrainBatch {
+                rows: Vec::new(),
+                sparse: Vec::new(),
+                consumed,
+                allocation_error: None,
+            }));
         }
         let mut by_extent = BTreeMap::new();
         for &(id, _) in clusters.keys() {
@@ -2478,7 +3911,9 @@ impl State {
             let mut changes = Vec::new();
             for (addr, dirty, new, extend) in items {
                 if new {
-                    publish.mappings.push((dirty.file, dirty.logical, addr, 1));
+                    publish
+                        .mappings
+                        .push(ExtentMapping::raw(dirty.file, dirty.logical, addr, 1));
                 }
                 if let Some((_, size, _)) = extend {
                     if publish
@@ -2501,9 +3936,7 @@ impl State {
                 slab.members.len() - usize::from(self.config.raid_mode == RaidMode::Raid5);
             let preparation = match self.stripe_masks_cache.get(&(id, row)) {
                 None => RowPreparation::FreshZero,
-                Some(0) if changes.len() == data_columns * STRIPE_CLUSTERS => {
-                    RowPreparation::Full
-                }
+                Some(0) if changes.len() == data_columns * STRIPE_CLUSTERS => RowPreparation::Full,
                 Some(_) => RowPreparation::Read,
             };
             let (kind, writes) =
@@ -2757,7 +4190,7 @@ impl V6Pool {
                 }
                 let eligible = s.placement_members();
                 let members = s
-                    .free_large_rows(&eligible)
+                    .free_large_rows(&eligible, Some(file))
                     .next()
                     .map_or_else(Vec::new, |(slab, _)| slab.members.clone());
                 Ok(Some(members))
@@ -2814,6 +4247,21 @@ impl V6Pool {
                     }
                     resume_rows = false;
                 }
+                if s.large_stream_rows.values().any(|&owner| owner == file) {
+                    return match s.compressed_large_row(file, true)? {
+                        CompressedRowStep::Wait(generation) => Ok(WriteStep::WaitRam(generation)),
+                        CompressedRowStep::Published => Ok(WriteStep::Progress {
+                            len: 0,
+                            create_large_slab: false,
+                        }),
+                        CompressedRowStep::Idle if s.row_write_pressure() => {
+                            Ok(WriteStep::FlushQueued)
+                        }
+                        _ => Err(PoolError::OutOfSpace(
+                            "reserved large row unavailable".into(),
+                        )),
+                    };
+                }
                 if remaining.is_empty() {
                     let action = if written == 0 {
                         s.write(file, position, remaining, &mut wake_quarantine)?;
@@ -2829,7 +4277,52 @@ impl V6Pool {
                 if s.row_write_pressure() {
                     return Ok(WriteStep::FlushQueued);
                 }
+                let end = position
+                    .checked_add(remaining.len() as u64)
+                    .filter(|&end| end <= SQLITE_END)
+                    .ok_or(PoolError::InvalidPath)?;
+                let mut cows = s.compressed_write_extents(file, position, end)?;
+                if let Some(wb) = s.wb_extents.get(&file) {
+                    cows.extend(
+                        wb.range(..end.div_ceil(CLUSTER))
+                            .map(|(_, run)| *run)
+                            .filter(|run| {
+                                run.is_compressed()
+                                    && run.logical_cluster + u64::from(run.cluster_len)
+                                        > position / CLUSTER
+                            }),
+                    );
+                }
+                cows.retain(|run| {
+                    let start = run.logical_cluster;
+                    let stop = start + u64::from(run.cluster_len);
+                    start <= position / CLUSTER
+                        && position / CLUSTER < stop
+                        && position % CLUSTER != 0
+                        || start <= end / CLUSTER && end / CLUSTER < stop && end % CLUSTER != 0
+                });
+                let _cow_ram = match s.reserve_cow(cows)? {
+                    CowRam::Ready(reservation) => reservation,
+                    CowRam::Wait(generation) => return Ok(WriteStep::WaitRam(generation)),
+                };
+                if s.compression_stream(file)? {
+                    match s.compressed_large_row(file, false)? {
+                        CompressedRowStep::Wait(generation) => {
+                            return Ok(WriteStep::WaitRam(generation))
+                        }
+                        CompressedRowStep::Create => {
+                            return Ok(WriteStep::Progress {
+                                len: 0,
+                                create_large_slab: true,
+                            })
+                        }
+                        CompressedRowStep::Published | CompressedRowStep::Idle => {}
+                    }
+                }
                 let step = s.write(file, position, remaining, &mut wake_quarantine)?;
+                if matches!(step, WriteStep::Progress { len, .. } if len != 0) {
+                    s.bump_content_gen(file);
+                }
                 if !wake_quarantine && s.unflushed_rows >= FLUSH_BATCH_ROWS {
                     self.inner.wake_drain();
                 }
@@ -2838,7 +4331,9 @@ impl V6Pool {
                     create_large_slab: false,
                 } = step
                 {
-                    if len == remaining.len() {
+                    if len == remaining.len()
+                        && !s.large_stream_rows.values().any(|&owner| owner == file)
+                    {
                         written += len;
                         return Ok(WriteStep::Done(s.stat_id(file)?, s.after_write(file)?));
                     }
@@ -2850,6 +4345,15 @@ impl V6Pool {
                 self.inner.wake_drain();
             }
             match step? {
+                WriteStep::WaitRam(generation) => {
+                    #[cfg(test)]
+                    BENCH_WAIT_RAM.fetch_add(1, Ordering::Relaxed);
+                    self.inner.ram_budget.wait_for_change(
+                        generation,
+                        &self.inner.io_cancel,
+                        false,
+                    )?
+                }
                 WriteStep::WaitResync(key) => self.inner.wait_resync_row(key)?,
                 WriteStep::Progress {
                     len,
@@ -2874,15 +4378,18 @@ impl V6Pool {
     pub fn flush_file(&self, file: u64) -> Result<()> {
         self.stat_id(file)?;
         let _drain = self.inner.lock_drain("flush_file");
+        self.inner
+            .drain_compressed_streams(Some(file), true, false)?;
         if self.with(|s| {
             Ok(s.cache_mode == CacheMode::WriteBack
                 && !s.read_only
                 && s.config.max_cache_bytes != 0)
         })? {
-            return self.with(|s| {
-                s.admit_wb_file_for_flush(file)?;
-                s.sync_wb_locally(Some(file))
-            });
+            if self.with(|s| s.admit_wb_file_for_flush(file))? {
+                self.inner
+                    .drain_locked(Some(file), "wb_small_raw_fallback")?;
+            }
+            return self.with(|s| s.sync_wb_locally(Some(file)));
         }
         self.inner.drain_locked(Some(file), "flush_file")?;
         self.finish_durable_flush()
@@ -2940,4 +4447,1385 @@ impl V6Pool {
         self.inner.drain_locked(None, "drain_all")?;
         self.finish_durable_flush()
     }
+}
+
+#[cfg(test)]
+pub(super) mod cow_tests {
+    use super::*;
+    use crate::{config::CompressionCodec, v6::compression::encode_cu};
+
+    const CU: usize = 16 * CLUSTER_SIZE;
+
+    pub(in crate::v6::pool) struct CowFixture {
+        dir: tempfile::TempDir,
+        members: Vec<SlabMember>,
+    }
+
+    impl CowFixture {
+        pub(in crate::v6::pool) fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("usb");
+            fs::create_dir(&root).unwrap();
+            let members = vec![SlabMember {
+                location: MemberRoot {
+                    member_id: 0,
+                    label: "test".into(),
+                    root,
+                },
+                hub_id: None,
+            }];
+            Self { dir, members }
+        }
+
+        pub(in crate::v6::pool) fn init(&self) -> V6Pool {
+            let pool = V6Pool::init_registered(
+                self.members.clone(),
+                &self.dir.path().join("meta"),
+                V6PoolConfig {
+                    raid_mode: RaidMode::Raid0,
+                    member_quota_bytes: Some(4 * SLAB_DISK_BYTES),
+                    ..V6PoolConfig::default()
+                },
+                *uuid::Uuid::new_v4().as_bytes(),
+                CacheMode::WriteThrough,
+                crate::DEFAULT_RAM_CACHE_BYTES,
+                0,
+            )
+            .unwrap();
+            pool.stop_workers();
+            pool
+        }
+
+        fn open(&self) -> Result<V6Pool> {
+            V6Pool::open(
+                self.members.clone(),
+                &self.dir.path().join("meta"),
+                V6OpenOptions::default(),
+            )
+        }
+
+        fn redo_len(&self) -> u64 {
+            fs::metadata(self.dir.path().join("meta").join(REDO_FILE))
+                .unwrap()
+                .len()
+        }
+    }
+
+    pub(in crate::v6::pool) fn seed_cu(pool: &V6Pool, file: u64, start: u64, data: &[u8]) {
+        seed_cu_with_slots(pool, file, start, data, 1);
+    }
+
+    pub(in crate::v6::pool) fn seed_cu_with_slots(
+        pool: &V6Pool,
+        file: u64,
+        start: u64,
+        data: &[u8],
+        slots: u32,
+    ) {
+        seed_cu_with_codec(pool, file, start, data, slots, CompressionCodec::Lz4);
+    }
+
+    fn seed_cu_with_codec(
+        pool: &V6Pool,
+        file: u64,
+        start: u64,
+        data: &[u8],
+        slots: u32,
+        codec: CompressionCodec,
+    ) {
+        let (meta, stored) = encode_cu(codec, data).unwrap().unwrap();
+        pool.with(|state| {
+            let mut allocator = state.allocator()?;
+            let slot = match allocator.allocate_clusters(SlabKind::Small, slots as usize) {
+                Ok(slot) => slot,
+                Err(PoolError::OutOfSpace(_)) => {
+                    state.create_slab(&mut allocator, SlabKind::Small)?;
+                    allocator.allocate_clusters(SlabKind::Small, slots as usize)?
+                }
+                Err(error) => return Err(error),
+            };
+            let address = Address {
+                slab: slot.slab_id,
+                row: slot.stripe_idx,
+                slot: slot.cluster_mask.trailing_zeros() as u8,
+            };
+            assert_eq!(meta.physical_len, slots);
+            let slab = state.slab(address.slab)?;
+            let changes = stored
+                .chunks_exact(CLUSTER_SIZE)
+                .enumerate()
+                .map(|(index, data)| (address.slot + index as u8, data.to_vec()))
+                .collect::<Vec<_>>();
+            let (kind, writes) = state.prepare_row_with(
+                &slab,
+                address.row,
+                &changes,
+                crate::v6::degraded::RowPreparation::Read,
+                RedoKind::Rmw,
+            )?;
+            let mut publish = Publish::default();
+            publish.mappings.push(ExtentMapping {
+                file_id: file,
+                logical_cluster: start,
+                address,
+                cluster_len: meta.cluster_len,
+                physical_len: meta.physical_len,
+                codec: meta.codec,
+                compressed_bytes: meta.compressed_bytes,
+            });
+            publish.extend = Some((file, start * CLUSTER + data.len() as u64, now_ns()));
+            state.commit_row(address.slab, address.row, kind, writes, publish)
+        })
+        .unwrap();
+    }
+
+    fn read_file(pool: &V6Pool, file: u64) -> Vec<u8> {
+        let mut data = vec![0; pool.stat_id(file).unwrap().size as usize];
+        assert_eq!(pool.read_at(file, 0, &mut data).unwrap(), data.len());
+        data
+    }
+
+    #[test]
+    fn w4_four_codecs_reopen_and_reduce_large_rows() {
+        let mut baseline = 0;
+        for codec in [
+            CompressionCodec::None,
+            CompressionCodec::Lz4,
+            CompressionCodec::ZstdFast,
+            CompressionCodec::Zstd,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let members: Vec<_> = (0..3)
+                .map(|id| {
+                    let root = dir.path().join(format!("member-{id}"));
+                    fs::create_dir(&root).unwrap();
+                    SlabMember {
+                        location: MemberRoot {
+                            member_id: id,
+                            label: id.to_string(),
+                            root,
+                        },
+                        hub_id: None,
+                    }
+                })
+                .collect();
+            let path = dir.path().join("metadata");
+            let roots: Vec<_> = members
+                .iter()
+                .map(|member| member.location.root.clone())
+                .collect();
+            crate::PoolEngine::init(
+                &roots,
+                crate::PoolInitOptions {
+                    meta_dir: Some(path.clone()),
+                    raid_mode: RaidMode::Raid0,
+                    compression: codec,
+                    cache_mode: CacheMode::WriteBack,
+                    ram_cache_bytes: 32 * MIB,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let pool = V6Pool::open(members.clone(), &path, V6OpenOptions::default()).unwrap();
+            let file = pool.create_file("data", 0).unwrap().id;
+            let data: Vec<_> = (0..24 * CU).map(|index| (1 + index / CU) as u8).collect();
+            assert_eq!(pool.write_at(file, 0, &data).unwrap(), data.len());
+            pool.flush_all().unwrap();
+            pool.with(|state| {
+                let conn = state.db.connection();
+                let large: u64 = conn.query_row(
+                    "SELECT count(*) FROM stripe_alloc JOIN slabs USING(slab_id)
+                     WHERE slabs.kind=0 AND live_clusters>0",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let runs = meta_db::extents(conn, file)?;
+                assert!(state
+                    .slabs()?
+                    .iter()
+                    .any(|slab| slab.kind == SlabKind::Large && slab.members.len() == 3));
+                if codec == CompressionCodec::None {
+                    baseline = large;
+                } else {
+                    assert!(
+                        large < baseline && large != 0,
+                        "codec {codec:?}, {large}/{baseline}"
+                    );
+                    assert!(runs
+                        .iter()
+                        .any(|run| run.is_compressed() && run.physical_len == 1));
+                }
+                Ok(())
+            })
+            .unwrap();
+            pool.shutdown(false).unwrap();
+            let pool = V6Pool::open(members, &path, V6OpenOptions::default()).unwrap();
+            pool.with(|state| {
+                assert_eq!(state.compression, codec);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(read_file(&pool, file), data);
+            assert!(pool.verify_logical_extents().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn w4_non_aligned_stream_starts_compressing_at_cluster_sixteen() {
+        let fixture = CowFixture::new();
+        let pool = V6Pool::init_registered(
+            fixture.members.clone(),
+            &fixture.dir.path().join("meta"),
+            V6PoolConfig {
+                raid_mode: RaidMode::Raid0,
+                compression: CompressionCodec::Lz4,
+                ..Default::default()
+            },
+            *uuid::Uuid::new_v4().as_bytes(),
+            CacheMode::WriteBack,
+            16 * MIB,
+            0,
+        )
+        .unwrap();
+        let file = pool.create_file("misaligned", 0).unwrap().id;
+        let start = 4096;
+        let data = vec![42; 5 * CU - start];
+        assert_eq!(
+            pool.write_at(file, start as u64, &data).unwrap(),
+            data.len()
+        );
+        pool.flush_all().unwrap();
+        pool.with(|state| {
+            let runs = meta_db::extents(state.db.connection(), file)?;
+            assert_eq!(
+                runs.iter()
+                    .find(|run| run.is_compressed())
+                    .map(|run| run.logical_cluster),
+                Some(16)
+            );
+            Ok(())
+        })
+        .unwrap();
+        let mut expected = vec![0; start];
+        expected.extend(data);
+        assert_eq!(read_file(&pool, file), expected);
+    }
+
+    #[test]
+    fn w4_existing_large_rows_compress_when_no_small_slab_fits() {
+        let fixture = CowFixture::new();
+        let pool = V6Pool::init_registered(
+            fixture.members.clone(),
+            &fixture.dir.path().join("meta"),
+            V6PoolConfig {
+                raid_mode: RaidMode::Raid0,
+                compression: CompressionCodec::Lz4,
+                member_quota_bytes: Some(SLAB_DISK_BYTES),
+                ..Default::default()
+            },
+            *uuid::Uuid::new_v4().as_bytes(),
+            CacheMode::WriteBack,
+            16 * MIB,
+            0,
+        )
+        .unwrap();
+        pool.with(|state| {
+            let mut allocator = state.allocator()?;
+            state.create_slab(&mut allocator, SlabKind::Large)?;
+            Ok(())
+        })
+        .unwrap();
+        let file = pool.create_file("large-only", 0).unwrap().id;
+        let bytes = vec![31; 4 * CU];
+        assert_eq!(pool.write_at(file, 0, &bytes).unwrap(), bytes.len());
+        pool.flush_all().unwrap();
+        pool.with(|state| {
+            assert!(state.large_stream_rows.is_empty());
+            let runs = meta_db::extents(state.db.connection(), file)?;
+            assert_eq!(runs.len(), 4);
+            assert!(runs
+                .iter()
+                .all(|run| run.is_compressed() && run.physical_len == 1));
+            Ok(())
+        })
+        .unwrap();
+        assert!(read_file(&pool, file) == bytes);
+    }
+
+    fn register_test_compress_job(
+        state: &mut State,
+        file: u64,
+        logical_start: u64,
+    ) -> CompressToken {
+        let stream = state.streams.get(file).unwrap();
+        state.next_compress_job += 1;
+        let token = CompressToken {
+            job_id: state.next_compress_job,
+            file,
+            logical_start,
+            actual_len: stream.cu_len(logical_start, true).unwrap(),
+            eof_offset: stream.end(),
+            content_gen: stream.content_gen,
+            stream_gen: stream.stream_gen,
+            file_incarnation: state.require_file(file).unwrap().created_ns,
+            pool_format_gen: state.pool_format_gen,
+            codec: state.compression,
+            cancelled: Arc::default(),
+        };
+        state.compress_jobs.insert(
+            (file, logical_start),
+            CompressJobEntry {
+                job_id: token.job_id,
+                cancelled: Arc::clone(&token.cancelled),
+                content_gen: token.content_gen,
+                stream_gen: token.stream_gen,
+                actual_len: token.actual_len,
+            },
+        );
+        token
+    }
+
+    #[test]
+    fn p2_t8_full_jobs_survive_append_reopen_and_earlier_consume() {
+        let fixture = CowFixture::new();
+        let pool = fixture.init();
+        let file = pool.create_file("data", 0).unwrap().id;
+        let (full, tail) = pool
+            .with(|state| {
+                state.compression = CompressionCodec::Lz4;
+                let len = 2 * CU + 2 * CLUSTER_SIZE;
+                state.streams.append(file, 0, &vec![9; len], 0);
+                let full = register_test_compress_job(state, file, CU as u64);
+                let tail = register_test_compress_job(state, file, (2 * CU) as u64);
+                let tail_key = (file, tail.logical_start);
+                let full_key = (file, full.logical_start);
+                assert!(state.accepts_compress_job(&tail, &state.compress_jobs[&tail_key]));
+                state.cancel_tail_compress_jobs(file);
+                state
+                    .streams
+                    .append(file, len as u64, &[9; CLUSTER_SIZE], 0);
+                assert!(state.accepts_compress_job(&full, &state.compress_jobs[&full_key]));
+                assert!(tail.cancelled.load(Ordering::Acquire));
+                assert!(state.remove_compress_job(tail_key, tail.job_id).is_none());
+                let tail = register_test_compress_job(state, file, tail.logical_start);
+                assert!(state.streams.close(file, Instant::now()));
+                Ok((full, tail))
+            })
+            .unwrap();
+        assert_eq!(pool.stat_path_opened("data").unwrap().id, file);
+        pool.with(|state| {
+            let key = (file, full.logical_start);
+            assert!(tail.cancelled.load(Ordering::Acquire));
+            assert!(state.accepts_compress_job(&full, &state.compress_jobs[&key]));
+            state.cancel_compress_jobs_before(file, CU as u64);
+            state.streams.consume(file, CU);
+            assert!(state.accepts_compress_job(&full, &state.compress_jobs[&key]));
+            state.streams.consume(file, CLUSTER_SIZE);
+            assert!(!state.accepts_compress_job(&full, &state.compress_jobs[&key]));
+            state.cancel_compress_jobs_before(file, (CU + CLUSTER_SIZE) as u64);
+            assert!(full.cancelled.load(Ordering::Acquire));
+            assert!(state.remove_compress_job(key, full.job_id).is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn p2_t8_full_jobs_reject_stream_replacement_and_reverse_completion() {
+        let fixture = CowFixture::new();
+        let pool = fixture.init();
+        let file = pool.create_file("data", 0).unwrap().id;
+        pool.with(|state| {
+            state.compression = CompressionCodec::Lz4;
+            let key = (file, 0);
+            state.streams.append(file, 0, &vec![9; CU], 0);
+            let spilled = register_test_compress_job(state, file, 0);
+            state.spill_stream(file)?;
+            assert!(spilled.cancelled.load(Ordering::Acquire));
+            assert!(!state.compress_jobs.contains_key(&key));
+            state.streams.append(file, 0, &vec![8; CU], 0);
+            let old = register_test_compress_job(state, file, 0);
+            assert!(old.content_gen > spilled.content_gen);
+            // Isolate content identity by leaving an uncancelled stale registration.
+            assert!(state.streams.forget(file).is_some());
+            state.streams.append(file, 0, &vec![7; CU], 0);
+            assert!(!state.accepts_compress_job(&old, &state.compress_jobs[&key]));
+            let new = register_test_compress_job(state, file, 0);
+            assert!(new.content_gen > old.content_gen);
+            assert!(state.remove_compress_job(key, old.job_id).is_none());
+            let entry = state.remove_compress_job(key, new.job_id).unwrap();
+            assert!(state.accepts_compress_job(&new, &entry));
+            assert!(state.remove_compress_job(key, old.job_id).is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn p2_t8_full_jobs_are_cancelled_by_delete_and_format() {
+        let fixture = CowFixture::new();
+        let pool = fixture.init();
+        let deleted = pool.create_file("deleted", 0).unwrap().id;
+        let formatted = pool.create_file("formatted", 0).unwrap().id;
+        let (delete_job, format_job) = pool
+            .with(|state| {
+                state.compression = CompressionCodec::Lz4;
+                state.streams.append(deleted, 0, &vec![9; CU], 0);
+                state.streams.append(formatted, 0, &vec![9; CU], 0);
+                Ok((
+                    register_test_compress_job(state, deleted, 0),
+                    register_test_compress_job(state, formatted, 0),
+                ))
+            })
+            .unwrap();
+        pool.delete_path("deleted").unwrap();
+        pool.with(|state| {
+            assert!(delete_job.cancelled.load(Ordering::Acquire));
+            assert!(state
+                .remove_compress_job((deleted, 0), delete_job.job_id)
+                .is_none());
+            assert!(state.accepts_compress_job(&format_job, &state.compress_jobs[&(formatted, 0)]));
+            Ok(())
+        })
+        .unwrap();
+        pool.format_contents().unwrap();
+        pool.with(|state| {
+            assert!(format_job.cancelled.load(Ordering::Acquire));
+            assert!(state
+                .remove_compress_job((formatted, 0), format_job.job_id)
+                .is_none());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn w4_job_tokens_reject_late_completions_and_format_reuse() {
+        let fixture = CowFixture::new();
+        let pool = fixture.init();
+        let file = pool.create_file("file", 0).unwrap().id;
+        let token = pool
+            .with(|state| {
+                state.compression = CompressionCodec::Lz4;
+                state
+                    .streams
+                    .append(file, 0, &vec![0x61; 4 * CLUSTER_SIZE], 0);
+                state.streams.close(file, Instant::now());
+                let stream = state.streams.get(file).unwrap();
+                let token = CompressToken {
+                    job_id: 1,
+                    file,
+                    logical_start: 0,
+                    actual_len: stream.bytes.len(),
+                    eof_offset: stream.end(),
+                    content_gen: stream.content_gen,
+                    stream_gen: stream.stream_gen,
+                    file_incarnation: state.require_file(file)?.created_ns,
+                    pool_format_gen: state.pool_format_gen,
+                    codec: state.compression,
+                    cancelled: Arc::default(),
+                };
+                let old = CompressJobEntry {
+                    job_id: 1,
+                    content_gen: token.content_gen,
+                    stream_gen: token.stream_gen,
+                    actual_len: token.actual_len,
+                    cancelled: Arc::clone(&token.cancelled),
+                };
+                assert!(state.accepts_compress_job(&token, &old));
+                state.compress_jobs.insert((file, 0), old);
+                state.cancel_compress_jobs(Some(file));
+                assert!(state.streams.reopen(file).is_some());
+                state
+                    .streams
+                    .append(file, token.eof_offset, &[0x62; 2048], 0);
+                let new = CompressJobEntry {
+                    job_id: 2,
+                    content_gen: token.content_gen,
+                    stream_gen: state.streams.get(file).unwrap().stream_gen,
+                    actual_len: token.actual_len + 2048,
+                    cancelled: Arc::default(),
+                };
+                state.compress_jobs.insert((file, 0), new);
+                assert!(state.remove_compress_job((file, 0), 1).is_none());
+                assert_eq!(state.compress_jobs[&(file, 0)].job_id, 2);
+                Ok(token)
+            })
+            .unwrap();
+        pool.format_contents().unwrap();
+        // Force ID reuse so the test isolates the format generation from the file ID counter.
+        pool.with(|state| {
+            state.commit(|tx| {
+                tx.execute("UPDATE pool_state SET next_file_id=?1 WHERE id=1", [file])?;
+                Ok(())
+            })
+        })
+        .unwrap();
+        let reused = pool.create_file("file", 0).unwrap().id;
+        assert_eq!(reused, file);
+        pool.with(|state| {
+            state
+                .streams
+                .append(reused, 0, &vec![0x61; token.actual_len], 0);
+            let mut token = token;
+            token.content_gen = state.streams.get(file).unwrap().content_gen;
+            token.stream_gen = state.streams.get(file).unwrap().stream_gen;
+            token.file_incarnation = state.require_file(file)?.created_ns;
+            token.cancelled = Arc::default();
+            let old = CompressJobEntry {
+                job_id: 1,
+                content_gen: token.content_gen,
+                stream_gen: token.stream_gen,
+                actual_len: token.actual_len,
+                cancelled: Arc::default(),
+            };
+            assert!(!state.accepts_compress_job(&token, &old));
+            token.pool_format_gen = state.pool_format_gen;
+            assert!(state.accepts_compress_job(&token, &old));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn w4_budget_wait_releases_state_and_wakes_on_cancel() {
+        use std::sync::mpsc;
+        let fixture = CowFixture::new();
+        let pool = fixture.init();
+        let file = pool.create_file("data", 0).unwrap().id;
+        seed_cu(&pool, file, 0, &vec![9; CU]);
+        let reservation = pool
+            .with(|state| {
+                state.ram_cache_bytes = 16 * MIB;
+                let mut ledger = state.ram_budget.lock_ledger();
+                let bytes = state.read_ram_available(&ledger)?;
+                ledger.read += bytes;
+                drop(ledger);
+                Ok(RamReservationGuard {
+                    budget: Arc::clone(&state.ram_budget),
+                    work: RamWork::Read,
+                    bytes,
+                    active: true,
+                })
+            })
+            .unwrap();
+        thread::scope(|scope| {
+            let (done, rx) = mpsc::channel();
+            let read = done.clone();
+            let pool = &pool;
+            scope.spawn(move || {
+                read.send(pool.read_at(file, 0, &mut [0])).unwrap();
+            });
+            scope.spawn(move || {
+                done.send(pool.zero_range(file, 1, 2).map(|()| 0)).unwrap();
+            });
+            assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+            assert!(pool.inner.state.try_lock().is_ok());
+            pool.shutdown(true).unwrap();
+            for _ in 0..2 {
+                assert!(matches!(
+                    rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    Err(PoolError::NotWritable)
+                ));
+            }
+        });
+        drop(reservation);
+    }
+
+    #[test]
+    fn w4_dense_overlay_and_sixteen_fifteen_slot_cus_fit_the_ram_budget() {
+        let fixture = CowFixture::new();
+        let pool = fixture.init();
+        let file = pool.create_file("dense-overlay", 0).unwrap().id;
+        let mut raw = vec![0; CU];
+        let mut seed = 17u32;
+        for byte in &mut raw[..14 * CLUSTER_SIZE + 512] {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *byte = (seed >> 16) as u8;
+        }
+        for cu in 0..16 {
+            seed_cu_with_slots(&pool, file, cu * 16, &raw, 15);
+        }
+        let mut expected = raw.repeat(16);
+        let backlog: Vec<_> = (0..44)
+            .map(|stripe_idx| RowKey {
+                slab_id: u32::MAX,
+                stripe_idx,
+            })
+            .collect();
+        pool.with(|state| {
+            state.ram_cache_bytes = 16 * MIB;
+            let sequence = state.next_tx()?;
+            let mut dirty = Vec::new();
+            for logical in 0..256 {
+                if logical % 16 != 15 {
+                    dirty.push((logical, vec![3; CLUSTER_SIZE]));
+                    let start = logical as usize * CLUSTER_SIZE;
+                    expected[start..start + CLUSTER_SIZE].fill(3);
+                }
+            }
+            state.stage.stage_write(file, sequence, &dirty)?;
+            state
+                .scheduler
+                .set_budgets(16 * MIB, state.config.max_cache_bytes);
+            for &key in &backlog {
+                assert!(state.scheduler.enqueue_piece(
+                    0,
+                    PendingPiece {
+                        key,
+                        epoch: 1,
+                        cluster_mask: u16::MAX,
+                        row_crcs: [0; STRIPE_CLUSTERS],
+                        storage: PieceStorage::Ram(Arc::new(vec![3; STRIPE_SIZE])),
+                        durable: false,
+                    },
+                    1
+                )?);
+            }
+            assert_eq!(state.scheduler.ram_usage(), 11 * MIB);
+            Ok(())
+        })
+        .unwrap();
+        let budget_pool = &pool;
+        super::super::read::READ_CHUNK_DONE.with(|hook| {
+            // The chunk has transferred its read reservation to the cache.
+            let budget = Arc::clone(&budget_pool.inner);
+            hook.replace(Some(Box::new(move || {
+                budget
+                    .with(|state| {
+                        let ledger = state.ram_budget.lock_ledger();
+                        assert_eq!(ledger.read, 0);
+                        assert!(state.cu_cache.bytes() != 0);
+                        assert!(
+                            state.ram_base()
+                                + state.codec_context_bytes()
+                                + ledger.read
+                                + ledger.compress
+                                <= 16 * MIB
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+            })));
+        });
+        assert_eq!(read_file(&pool, file), expected);
+        pool.with(|state| {
+            for key in backlog {
+                state.scheduler.cancel_row(key)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn w4_read_shortens_after_truncate_or_rename_replacement_between_chunks() {
+        use std::sync::mpsc;
+        let fixture = CowFixture::new();
+        let pool = fixture.init();
+        let bytes = vec![0x11; 4 * MIB as usize + 1];
+        for replace in [false, true] {
+            let path = if replace { "replaced" } else { "truncated" };
+            let file = pool.create_file(path, 0).unwrap().id;
+            pool.write_at(file, 0, &bytes).unwrap();
+            pool.flush_all().unwrap();
+            thread::scope(|scope| {
+                let (first, ready) = mpsc::channel();
+                let (resume, changed) = mpsc::channel();
+                let reader = scope.spawn(|| {
+                    super::super::read::READ_CHUNK_DONE.with(|hook| {
+                        hook.replace(Some(Box::new(move || {
+                            first.send(()).unwrap();
+                            changed.recv().unwrap();
+                        })));
+                    });
+                    let mut output = vec![0; bytes.len()];
+                    let count = pool.read_at(file, 0, &mut output).unwrap();
+                    assert_eq!(output[..count], bytes[..count]);
+                    count
+                });
+                ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                if replace {
+                    pool.create_file("new", 0).unwrap();
+                    pool.rename("new", path, true).unwrap();
+                } else {
+                    pool.set_file_size(file, 11).unwrap();
+                }
+                resume.send(()).unwrap();
+                assert_eq!(reader.join().unwrap(), 8 * CU);
+            });
+        }
+    }
+
+    #[test]
+    fn w4_unpublished_wb_cu_is_read_as_logical_clusters() {
+        let fixture = CowFixture::new();
+        let pool = fixture.init();
+        let file = pool.create_file("pending", 0).unwrap().id;
+        let data: Vec<_> = (0..CU).map(|i| 1 + (i / CLUSTER_SIZE) as u8).collect();
+        let (meta, encoded) = encode_cu(CompressionCodec::Lz4, &data).unwrap().unwrap();
+        pool.with(|state| {
+            state.cache_mode = CacheMode::WriteBack;
+            let mut allocator = state.allocator()?;
+            let address = state.allocate_small(&mut allocator, true)?;
+            let slab = state.slab(address.slab)?;
+            let (kind, writes) = state.prepare_row_with(
+                &slab,
+                address.row,
+                &[(address.slot, encoded)],
+                crate::v6::degraded::RowPreparation::FreshZero,
+                RedoKind::Rmw,
+            )?;
+            let publish = Publish {
+                mappings: vec![ExtentMapping {
+                    file_id: file,
+                    logical_cluster: 0,
+                    address,
+                    cluster_len: meta.cluster_len,
+                    physical_len: meta.physical_len,
+                    codec: meta.codec,
+                    compressed_bytes: meta.compressed_bytes,
+                }],
+                extend: Some((file, CU as u64, now_ns())),
+                ..Default::default()
+            };
+            state.queue_wb_rows(vec![(address.slab, address.row, kind, writes, publish)])?;
+            assert!(meta_db::extents(state.db.connection(), file)?.is_empty());
+            assert_eq!(state.locate_wb(file, 7), Some(address));
+            assert_eq!(
+                state.cluster(file, 7)?,
+                &data[7 * CLUSTER_SIZE..8 * CLUSTER_SIZE]
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            read_file(&pool, file) == data,
+            "public read must decode the unpublished frame"
+        );
+    }
+
+    #[test]
+    fn w4_compaction_moves_cu_and_tracks_space_changes_and_lost_eof() {
+        let fixture = CowFixture::new();
+        let pool = fixture.init();
+        let file = pool.create_file("data", 0).unwrap().id;
+        let expected = vec![7; 2 * CU];
+        seed_cu(&pool, file, 0, &expected[..CU]);
+        seed_cu(&pool, file, 16, &expected[CU..]);
+        pool.with(|state| {
+            let generation = state.space_reclaim_gen;
+            let runs = meta_db::extents(state.db.connection(), file)?;
+            let slab = runs[0].slab_id;
+            assert!(runs
+                .iter()
+                .all(|run| run.slab_id == slab && run.physical_len == 1));
+            assert_eq!(state.compact_small_batch(slab, 100)?, (0, false));
+            assert_eq!(state.compaction_failed_slabs.get(&slab), Some(&generation));
+            state.commit(|_| Ok(()))?;
+            assert_eq!(state.space_reclaim_gen, generation);
+            let mut allocator = state.allocator()?;
+            state.create_slab(&mut allocator, SlabKind::Small)?;
+            assert!(state.space_reclaim_gen > generation);
+            assert_eq!(state.compact_small_batch(slab, 100)?, (1, false));
+            let conn = state.db.connection();
+            let moved = meta_db::extents(conn, file)?;
+            for (old, new) in runs.iter().zip(&moved) {
+                assert_ne!(old.slab_id, new.slab_id);
+                assert_eq!(old.frame_meta(), new.frame_meta());
+            }
+            let first = Address::from_run(moved[0], 0);
+            let second = Address::from_run(moved[1], 16);
+            assert_eq!((first.slab, first.row), (second.slab, second.row));
+            state.commit(|tx| update_size(tx, file, (2 * CU) as u64, None))?;
+            state.commit(|tx| {
+                tx.execute(
+                    "UPDATE nodes SET size=?1 WHERE file_id=?2",
+                    params![2 * CU - 7, file],
+                )?;
+                Ok(())
+            })?;
+            let conn = state.db.connection();
+            let mask = (1u128 << first.slot) | (1u128 << second.slot);
+            assert_eq!(
+                meta_db::stripe_mask(conn, first.slab, first.row)?,
+                Some(mask)
+            );
+            assert_eq!(space::DbStats::cached(conn)?, space::DbStats::oracle(conn)?);
+            let lost = state.row_lost_ranges(first.slab, first.row, mask)?;
+            assert_eq!(lost.len(), 1);
+            assert_eq!(
+                (lost[0].file_id, lost[0].offset, lost[0].len),
+                (file, 0, (2 * CU - 7) as u64)
+            );
+            state.clear_lookup_caches();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(read_file(&pool, file), &expected[..expected.len() - 7]);
+    }
+
+    #[test]
+    fn cow_zero_byte_boundaries_and_dirty_overlay() {
+        let fixture = CowFixture::new();
+        let pool = fixture.init();
+        for (index, (start, end)) in [(1, CU - 1), (4096, CU)].into_iter().enumerate() {
+            let file = pool.create_file(&format!("/f{index}"), 0).unwrap().id;
+            seed_cu(&pool, file, 0, &vec![9; CU]);
+            pool.with(|state| {
+                let seq = state.next_tx()?;
+                state
+                    .stage
+                    .stage_write(file, seq, &[(1, vec![7; CLUSTER_SIZE])])
+            })
+            .unwrap();
+            pool.zero_range(file, start as u64, end as u64).unwrap();
+            let mut expected = vec![9; CU];
+            expected[start..end].fill(0);
+            assert_eq!(read_file(&pool, file), expected);
+            pool.with(|state| {
+                assert!(!state.stage.has_file(file));
+                assert_eq!(state.db_pending_batch_count()?, 0);
+                Ok(())
+            })
+            .unwrap();
+        }
+        let file = pool.create_file("/empty-survivors", 0).unwrap().id;
+        let mut data = vec![0; CU];
+        data[1..CU - 1].fill(3);
+        seed_cu(&pool, file, 0, &data);
+        pool.with(|state| {
+            state.db.connection().execute_batch(
+                "CREATE TEMP TRIGGER no_batch BEFORE INSERT ON v6_pending_batch
+                 BEGIN SELECT RAISE(ABORT, 'zero writes must not create a batch'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        pool.zero_range(file, 1, (CU - 1) as u64).unwrap();
+        assert_eq!(read_file(&pool, file), vec![0; CU]);
+        assert_eq!(fixture.redo_len(), 0);
+    }
+
+    #[test]
+    fn cow_replay_after_s3_preserves_exact_eof_and_staged_size_cleanup() {
+        let retained = 20 * 1024;
+        for shrinking in [false, true] {
+            let fixture = CowFixture::new();
+            let pool = fixture.init();
+            let file = pool.create_file("/file", 0).unwrap().id;
+            seed_cu(&pool, file, 0, &vec![9; CU]);
+            pool.with(|state| {
+                let seq = state.next_tx()?;
+                state
+                    .stage
+                    .stage_write_with_size_and_clear(file, seq, &[], CU as u64, None, &[])
+            })
+            .unwrap();
+            mirror_crash_hooks::FAULT.set(Some(mirror_crash_hooks::Fault::FullCommit));
+            let result = if shrinking {
+                pool.set_file_size(file, retained as u64).map(|_| ())
+            } else {
+                pool.zero_range(file, retained as u64, CU as u64)
+            };
+            mirror_crash_hooks::FAULT.set(None);
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("injected FULL commit failure"));
+            assert_ne!(fixture.redo_len(), 0);
+            drop(pool);
+            let reopened = fixture.open().unwrap();
+            let mut expected = vec![9; retained];
+            if !shrinking {
+                expected.resize(CU, 0);
+            }
+            assert_eq!(read_file(&reopened, file), expected);
+            reopened
+                .with(|state| {
+                    assert_eq!(state.db_pending_batch_count()?, 0);
+                    if shrinking {
+                        assert!(state.stage.staged_size(file).is_none());
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(fixture.redo_len(), 0);
+        }
+    }
+
+    fn queued_raw_row(state: &mut State, file: u64, data: u8) -> Result<Address> {
+        let mut allocator = state.allocator()?;
+        let address = state.allocate_small(&mut allocator, true)?;
+        let slab = state.slab(address.slab)?;
+        let (kind, writes) = state.prepare_row_with(
+            &slab,
+            address.row,
+            &[(address.slot, vec![data; CLUSTER_SIZE])],
+            crate::v6::degraded::RowPreparation::Read,
+            RedoKind::FullStripe,
+        )?;
+        let publish = Publish {
+            mappings: vec![ExtentMapping::raw(file, 0, address, 1)],
+            extend: Some((file, CLUSTER, now_ns())),
+            ..Publish::default()
+        };
+        state.commit_full_rows(vec![(address.slab, address.row, kind, writes, publish)])?;
+        Ok(address)
+    }
+
+    #[test]
+    fn cow_zero_and_resize_flush_queued_wt_within_five_seconds() {
+        for shrinking in [false, true] {
+            let fixture = CowFixture::new();
+            let pool = fixture.init();
+            let file = pool.create_file("/file", 0).unwrap().id;
+            pool.with(|state| {
+                queued_raw_row(state, file, 23)?;
+                assert!(state.unflushed_files.contains(&file));
+                Ok(())
+            })
+            .unwrap();
+            let (send, receive) = std::sync::mpsc::channel();
+            let worker = thread::spawn(move || {
+                let result = if shrinking {
+                    pool.set_file_size(file, 20).map(|_| ())
+                } else {
+                    pool.zero_range(file, 20, CLUSTER)
+                };
+                send.send((pool, result)).unwrap();
+            });
+            let (pool, result) = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+            worker.join().unwrap();
+            result.unwrap();
+            let mut expected = vec![23; 20];
+            if !shrinking {
+                expected.resize(CLUSTER_SIZE, 0);
+            }
+            assert_eq!(read_file(&pool, file), expected);
+        }
+    }
+
+    fn seed_pending_batch(state: &mut State, tx_seqs: &[u64], status: u8) -> Result<()> {
+        state.db.commit_full(state.tx_seq, |tx| {
+            tx.execute(
+                "INSERT INTO v6_pending_batch VALUES (?1,?2,?3,?4,?1)",
+                params![
+                    tx_seqs[0],
+                    status,
+                    serde_json::to_string(tx_seqs)?,
+                    serde_json::to_string(&Publish::default())?,
+                ],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn cow_aborting_batch_truncates_after_committed_normal_redo_and_survives_reopen() {
+        for truncated_before_reopen in [false, true] {
+            let fixture = CowFixture::new();
+            let pool = fixture.init();
+            let file = pool.create_file("/normal", 0).unwrap().id;
+            pool.with(|state| {
+                let address = queued_raw_row(state, file, 11)?;
+                let normal = state
+                    .redo
+                    .replay_pending(state.pool_id, state.generation)?
+                    .pop()
+                    .unwrap();
+                state.flush_pending_usb_batch()?;
+                let mut replay = normal.clone();
+                let slab = state.slab(address.slab)?;
+                replay.member_writes = state
+                    .prepare_row_with(
+                        &slab,
+                        address.row,
+                        &[(address.slot, vec![22; CLUSTER_SIZE])],
+                        crate::v6::degraded::RowPreparation::Read,
+                        RedoKind::FullStripe,
+                    )?
+                    .1;
+                let batch_seq = state.alloc_seq()?;
+                let missing_seq = state.alloc_seq()?;
+                seed_pending_batch(
+                    state,
+                    &[batch_seq, missing_seq],
+                    u8::from(truncated_before_reopen),
+                )?;
+                let batch = RedoRecord {
+                    flags: REDO_FLAG_BATCH_MEMBER,
+                    tx_seq: batch_seq,
+                    stripe_idx: address.row + 1,
+                    member_writes: Vec::new(),
+                    ..normal
+                };
+                state.redo.append_batch_and_sync(&[&replay, &batch])?;
+                assert!(!state.truncate_redo_if_idle()?);
+                if truncated_before_reopen {
+                    state.replay_committed_row(&replay)?;
+                    assert!(state.truncate_redo_for_aborting_batch()?);
+                    assert_eq!(state.db_pending_batch_count()?, 1);
+                } else {
+                    assert!(!state.truncate_redo_for_aborting_batch()?);
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(fixture.redo_len() == 0, truncated_before_reopen);
+            drop(pool);
+            let reopened = fixture.open().unwrap();
+            assert_eq!(fixture.redo_len(), 0);
+            assert_eq!(read_file(&reopened, file), vec![22; CLUSTER_SIZE]);
+            assert_eq!(
+                reopened
+                    .with(|state| state.db_pending_batch_count())
+                    .unwrap(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn cow_replay_rejects_a_gap_or_duplicate_in_the_batch() {
+        for duplicate in [false, true] {
+            let fixture = CowFixture::new();
+            let pool = fixture.init();
+            pool.with(|state| {
+                let a = state.alloc_seq()?;
+                let b = state.alloc_seq()?;
+                let c = state.alloc_seq()?;
+                seed_pending_batch(state, &[a, b, c], 0)?;
+                let first = RedoRecord {
+                    kind: RedoKind::Rmw,
+                    flags: REDO_FLAG_BATCH_MEMBER,
+                    tx_seq: a,
+                    pool_id: state.pool_id,
+                    pool_gen: state.generation,
+                    slab_id: 1,
+                    stripe_idx: 0,
+                    member_writes: Vec::new(),
+                };
+                let last = RedoRecord {
+                    tx_seq: if duplicate { a } else { c },
+                    ..first.clone()
+                };
+                state.redo.append_batch_and_sync(&[&first, &last])
+            })
+            .unwrap();
+            drop(pool);
+            assert!(
+                matches!(fixture.open(), Err(PoolError::PoolFaulted(message))
+                             if message.contains("transaction sequence"))
+            );
+            assert_ne!(fixture.redo_len(), 0);
+        }
+    }
+
+    #[test]
+    fn cow_write_at_partial_zero_keeps_old_mapping_until_drain() {
+        let fixture = CowFixture::new();
+        let pool = fixture.init();
+        let file = pool.create_file("/file", 0).unwrap().id;
+        seed_cu(&pool, file, 0, &vec![5; CU]);
+        assert_eq!(
+            pool.write_at(file, CLUSTER, &vec![0; CLUSTER_SIZE])
+                .unwrap(),
+            CLUSTER_SIZE
+        );
+        pool.with(|state| {
+            assert!(meta_db::extents(state.db.connection(), file)?[0].is_compressed());
+            assert_eq!(
+                state.stage.read_staged_cluster(file, 1)?,
+                Some(vec![0; CLUSTER_SIZE])
+            );
+            Ok(())
+        })
+        .unwrap();
+        pool.drain_all().unwrap();
+        let mut expected = vec![5; CU];
+        expected[CLUSTER_SIZE..2 * CLUSTER_SIZE].fill(0);
+        assert_eq!(read_file(&pool, file), expected);
+    }
+
+    #[test]
+    fn decoder_ram_stays_reserved_after_last_zstd_file_is_deleted() {
+        let fixture = CowFixture::new();
+        let pool = fixture.init();
+        let file = pool.create_file("/zstd", 0).unwrap().id;
+        let raw = vec![23; CU];
+        seed_cu_with_codec(&pool, file, 0, &raw, 1, CompressionCodec::Zstd);
+        pool.shutdown(false).unwrap();
+
+        let pool = fixture.open().unwrap();
+        let (meta, stored, budget, bytes) = pool
+            .with(|state| {
+                assert_eq!(state.compression, CompressionCodec::None);
+                assert!(state.decoder_reserved);
+                let run = meta_db::extents(state.db.connection(), file)?[0];
+                Ok((
+                    run.frame_meta().unwrap(),
+                    state.read_cu_slots(run)?,
+                    Arc::clone(&state.ram_budget),
+                    state.codec_context_bytes(),
+                ))
+            })
+            .unwrap();
+        let start = std::sync::Barrier::new(3);
+        thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..8 {
+                        assert_eq!(
+                            decode_cu_pooled(&budget.zstd_decoders, meta, &stored).unwrap(),
+                            raw
+                        );
+                    }
+                });
+            }
+            start.wait();
+            pool.delete_path("/zstd").unwrap();
+            pool.with(|state| {
+                assert!(!state.has_any_compressed_extents()?);
+                assert!(state.decoder_reserved);
+                assert!(bytes > 0);
+                assert_eq!(state.codec_context_bytes(), bytes);
+                Ok(())
+            })
+            .unwrap();
+        });
+        assert_eq!(budget.zstd_decoders.active_slots(), 0);
+        pool.shutdown(false).unwrap();
+    }
+
+    #[test]
+    fn write_space_bounds_avoid_exact_scan_until_capacity_boundary() {
+        let fixture = CowFixture::new();
+        let pool = fixture.init();
+        let file = pool.create_file("/compressed", 0).unwrap().id;
+        seed_cu(&pool, file, 0, &vec![7; CU]);
+        let fresh = pool.create_file("/fresh", 0).unwrap().id;
+        pool.with(|state| {
+            let timings = Arc::new(Timings::default());
+            state.timings = Some(Arc::clone(&timings));
+            state.ensure_write_space(Some(fresh), None, &[0..1])?;
+            state.ensure_write_space(Some(file), None, &[0..1])?;
+            let exact_scans = || {
+                timings
+                    .snapshot()
+                    .iter()
+                    .filter(|row| row.operation == "v6.space.pending_write_bytes")
+                    .map(|row| row.count)
+                    .sum::<u64>()
+            };
+            assert_eq!(exact_scans(), 0);
+
+            // Repeated overlapping reservations inflate the bound, while
+            // exact accounting charges the existing CU just once.
+            let overlapping = vec![0..1; 4096];
+            assert!(
+                (overlapping.len() as u64) * CU as u64 > state.small_writable_cached(u64::MAX)?
+            );
+            state.ensure_write_space(Some(file), None, &overlapping)?;
+            assert_eq!(exact_scans(), 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn cow_space_accounts_only_requested_cus_once_and_notices_unpublished_wb() {
+        let fixture = CowFixture::new();
+        let pool = fixture.init();
+        let file = pool.create_file("/file", 0).unwrap().id;
+        pool.with(|state| {
+            assert!(!state.has_any_compressed_extents()?);
+            let record = RedoRecord {
+                kind: RedoKind::Rmw,
+                flags: 0,
+                tx_seq: state.next_tx()?,
+                pool_id: state.pool_id,
+                pool_gen: state.generation,
+                slab_id: 1,
+                stripe_idx: 0,
+                member_writes: Vec::new(),
+            };
+            let key = RowKey {
+                slab_id: 1,
+                stripe_idx: 0,
+            };
+            let mapping = ExtentMapping {
+                file_id: file,
+                logical_cluster: 0,
+                address: Address {
+                    slab: 1,
+                    row: 0,
+                    slot: 0,
+                },
+                cluster_len: 16,
+                physical_len: 1,
+                codec: 1,
+                compressed_bytes: 120,
+            };
+            state
+                .wb_extents
+                .entry(file)
+                .or_default()
+                .insert(0, mapping.to_extent_run());
+            state.wb_rows.insert(
+                key,
+                WbRow {
+                    tx_seq: record.tx_seq,
+                    epoch: 1,
+                    files: BTreeSet::from([file]),
+                    members: vec![0],
+                    usb_durable: BTreeSet::new(),
+                    required: 1,
+                    prepared: Some(PreparedRow {
+                        record,
+                        publish: Publish {
+                            mappings: vec![mapping],
+                            ..Publish::default()
+                        },
+                        missing: BTreeSet::new(),
+                        mirror: false,
+                    }),
+                },
+            );
+            assert!(state.has_any_compressed_extents()?);
+            assert_eq!(
+                state.pending_write_bytes(None, Some((Some(file), &[1..2])))?,
+                16 * CLUSTER
+            );
+            state.wb_rows.remove(&key);
+            state.wb_extents.remove(&file);
+            assert!(!state.has_any_compressed_extents()?);
+            Ok(())
+        })
+        .unwrap();
+        seed_cu(&pool, file, 0, &vec![5; CU]);
+        seed_cu(&pool, file, 32, &vec![8; CU]);
+        pool.with(|state| {
+            assert!(meta_db::extents_overlapping(state.db.connection(), file, 16, 17)?.is_empty());
+            assert_eq!(
+                state.pending_write_bytes(None, Some((Some(file), &[17..18, 48..49])))?,
+                2 * CLUSTER
+            );
+            let seq = state.next_tx()?;
+            state
+                .stage
+                .stage_write(file, seq, &[(1, vec![0; CLUSTER_SIZE])])?;
+            for id in [1, 2] {
+                state.reservations.lock().unwrap().insert(
+                    id,
+                    SpaceReservation {
+                        file: Some(file),
+                        ranges: vec![3..4],
+                    },
+                );
+            }
+            assert_eq!(
+                state.pending_write_bytes(None, Some((Some(file), &[8..9])))?,
+                16 * CLUSTER
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    fn warm(pool: &V6Pool, file: u64, offset: u64, value: u8) {
+        let mut out = [0; 1];
+        assert_eq!(pool.read_at(file, offset, &mut out).unwrap(), 1);
+        assert_eq!(out, [value]);
+    }
+
+    fn cache_bytes(pool: &V6Pool) -> u64 {
+        pool.with(|state| Ok(state.cu_cache.bytes())).unwrap()
+    }
+
+    // P2-T2 remaining invalidation coverage (plan §4.1 #2): publish/coW and
+    // WB registration paths that the read.rs matrix covered only indirectly
+    // (finish_cancel_wb_file/compact_small_batch). Here the public WT drain
+    // (commit_publication) and queue_wb_rows registration are driven so the
+    // warmed CU must be gone immediately after each event.
+    #[test]
+    fn p2_t2_cow_and_wb_registration_invalidate_cached_cu() {
+        let fixture = CowFixture::new();
+        let pool = fixture.init();
+        let file = pool.create_file("cowfile", 0).unwrap().id;
+        seed_cu(&pool, file, 0, &vec![1; CU]);
+        warm(&pool, file, 0, 1);
+        assert_eq!(cache_bytes(&pool), CU as u64);
+        // Partial overwrite of the compressed CU forces COW + publication.
+        pool.write_at(file, 0, &vec![2; CLUSTER_SIZE]).unwrap();
+        assert_eq!(cache_bytes(&pool), 0, "COW publication must invalidate");
+        warm(&pool, file, 0, 2);
+        // WB registration: reuse the warm cache, then register a WB intent.
+        let expected = cache_bytes(&pool);
+        assert!(expected > 0);
+        pool.with(|state| {
+            // Drive the real WB registration path: prepare a fresh row whose
+            // publish carries this file's mapping, then queue it. The
+            // queue_wb_rows tail invalidates the file's cached CUs
+            // (writeback.rs:572-580); inserting wb_extents by hand would
+            // bypass that contract, which is exactly what this test guards.
+            let run = meta_db::extents_overlapping(state.db.connection(), file, 0, 1)?.into_iter().next().unwrap();
+            let mut allocator = state.allocator()?;
+            let slot = match allocator.allocate_clusters(SlabKind::Small, 1) {
+                Ok(slot) => slot,
+                Err(PoolError::OutOfSpace(_)) => {
+                    state.create_slab(&mut allocator, SlabKind::Small)?;
+                    allocator.allocate_clusters(SlabKind::Small, 1)?
+                }
+                Err(error) => return Err(error),
+            };
+            let slab = state.slab(slot.slab_id)?;
+            let chunks = vec![(slot.cluster_mask.trailing_zeros() as u8, vec![9; CLUSTER_SIZE])];
+            let (kind, writes) = state.prepare_row(&slab, slot.stripe_idx, &chunks, true, RedoKind::FullStripe)?;
+            let mut publish = Publish::default();
+            publish.mappings.push(ExtentMapping {
+                file_id: file,
+                logical_cluster: 0,
+                address: Address { slab: slot.slab_id, row: slot.stripe_idx, slot: slot.cluster_mask.trailing_zeros() as u8 },
+                cluster_len: run.cluster_len,
+                physical_len: run.physical_len,
+                codec: run.codec,
+                compressed_bytes: run.compressed_bytes,
+            });
+            state.queue_wb_rows(vec![(slot.slab_id, slot.stripe_idx, kind, writes, publish)])?;
+            assert_eq!(state.cu_cache.bytes(), 0, "WB registration must invalidate");
+            Ok(())
+        }).unwrap();
+    }
+
+    // P2-T9 SQL-count contract (plan §4.1 #9): the O(1) fast path taken by
+    // write_space_bounds_avoid_exact_scan_until_capacity_boundary must also
+    // issue zero overlapping-extent SQL queries, for both a brand-new
+    // extent-free file and an existing compressed file.
+    #[test]
+    fn p2_t9_fast_space_path_issues_zero_overlap_sql() {
+        let fixture = CowFixture::new();
+        let pool = fixture.init();
+        let file = pool.create_file("/compressed", 0).unwrap().id;
+        seed_cu(&pool, file, 0, &vec![7; CU]);
+        let fresh = pool.create_file("/fresh", 0).unwrap().id;
+        pool.with(|state| {
+            // Fresh extent-free file: no SQL at all inside ensure_write_space.
+            let _ = meta_db::bench_reset_overlap_counts();
+            state.ensure_write_space(Some(fresh), None, &[0..1])?;
+            let (fresh_q, _) = meta_db::bench_reset_overlap_counts();
+            assert_eq!(fresh_q, 0, "fresh file fast path must not query SQL");
+            // Existing compressed file under the same ample-space condition:
+            // the pending_write_bytes scan is skipped, so no overlap query.
+            state.ensure_write_space(Some(file), None, &[0..1])?;
+            let (file_q, _) = meta_db::bench_reset_overlap_counts();
+            assert_eq!(file_q, 0, "compressed file fast path must not query SQL");
+            Ok(())
+        }).unwrap();
+    }
+
 }

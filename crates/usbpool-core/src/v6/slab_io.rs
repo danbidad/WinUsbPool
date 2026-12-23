@@ -627,6 +627,7 @@ struct CachedFile {
 }
 
 struct MemberFiles {
+    read_only: bool,
     dir: PathBuf,
     volume: PathBuf,
     handles: LruCache<(u32, bool), CachedFile>,
@@ -649,10 +650,21 @@ impl MemberFiles {
             .peek(&key)
             .is_none_or(|entry| writing && !entry.writable)
         {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(writing)
-                .open(self.paths(slab, crc))?;
+            if writing && self.read_only {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "read-only slab runtime",
+                ));
+            }
+            let mut options = OpenOptions::new();
+            options.read(true).write(writing);
+            #[cfg(windows)]
+            if self.read_only {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+                options.share_mode(FILE_SHARE_READ);
+            }
+            let file = options.open(self.paths(slab, crc))?;
             let length = if crc { SLAB_CRC_BYTES } else { SLAB_BYTES };
             if file.metadata()?.len() != length {
                 return Err(bad_data("wrong slab file length"));
@@ -995,6 +1007,7 @@ pub(crate) struct FlushOutcome {
 static NEXT_RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 pub struct SlabIoRuntime {
+    read_only: bool,
     generation: u64,
     #[cfg(test)]
     force_flush_volume_fallback: AtomicBool,
@@ -1027,7 +1040,7 @@ impl SlabIoRuntime {
         handle_cache: NonZeroUsize,
         limiter: Arc<HubWriteLimiter>,
     ) -> Result<Self> {
-        Self::with_recorder(members, handle_cache, limiter, Arc::default())
+        Self::with_recorder(members, handle_cache, limiter, Arc::default(), false)
     }
 
     pub(crate) fn with_recorder(
@@ -1035,6 +1048,7 @@ impl SlabIoRuntime {
         handle_cache: NonZeroUsize,
         limiter: Arc<HubWriteLimiter>,
         flight: Arc<IoFlightRecorder>,
+        read_only: bool,
     ) -> Result<Self> {
         let mut workers = BTreeMap::new();
         let mut labels = BTreeMap::new();
@@ -1051,7 +1065,7 @@ impl SlabIoRuntime {
             validate_filesystem(location, &label, &filesystem)?;
             let dir = location.root.join(DATA_DIR_NAME);
             let cancel = Arc::new(AtomicBool::new(false));
-            if !dir.is_dir() {
+            if !dir.is_dir() && !read_only {
                 let mut permit = limiter
                     .acquire_member_op(member.hub_id, id, HubPriority::FastWrite, HubOpKind::Create, &cancel)
                     .ok_or(PoolError::Cancelled)?;
@@ -1061,8 +1075,11 @@ impl SlabIoRuntime {
                 permit.finish(HubOpKind::Create, started.elapsed(), false);
                 result.map_err(|e| location.error(MemberOp::Directory, e))?;
             }
-            let data_volume =
-                platform::volume_root(&dir).map_err(|e| location.error(MemberOp::Probe, e))?;
+            let data_volume = if read_only && !dir.try_exists()? {
+                volume.clone()
+            } else {
+                platform::volume_root(&dir).map_err(|e| location.error(MemberOp::Probe, e))?
+            };
             if data_volume != volume {
                 return Err(location.error(
                     MemberOp::Directory,
@@ -1070,6 +1087,7 @@ impl SlabIoRuntime {
                 ));
             }
             let mut files = MemberFiles {
+                read_only,
                 dir,
                 volume,
                 handles: LruCache::new(handle_cache),
@@ -1168,6 +1186,7 @@ impl SlabIoRuntime {
         }
         flight.set_member_labels(labels);
         Ok(Self {
+            read_only,
             generation: NEXT_RUNTIME_GENERATION.fetch_add(1, Ordering::Relaxed),
             #[cfg(test)]
             force_flush_volume_fallback: AtomicBool::new(false),
@@ -1193,7 +1212,7 @@ impl SlabIoRuntime {
         &self,
         timeout: Duration,
         meta_dir: &Path,
-        lock_file: Arc<File>,
+        lock_file: Arc<impl Send + Sync + 'static>,
     ) -> usize {
         self.cancel_pending();
         let mut threads: Vec<_> = self
@@ -1649,6 +1668,9 @@ impl SlabIoRuntime {
         bytes: usize,
         apply: impl FnOnce(&mut MemberFiles) -> io::Result<T> + Send + 'static,
     ) -> Result<Completion<T>> {
+        if self.read_only && kind != HubOpKind::Read {
+            return Err(PoolError::NotWritable);
+        }
         let worker = self
             .workers
             .get(&id)
@@ -1735,6 +1757,7 @@ impl SlabIoRuntime {
             receive,
             location: member.location.clone(),
             op,
+            read_only: self.read_only,
         })
     }
 }
@@ -1743,12 +1766,22 @@ pub(crate) struct Completion<T> {
     receive: mpsc::Receiver<io::Result<T>>,
     location: MemberRoot,
     op: MemberOp,
+    read_only: bool,
 }
 
 impl<T> Completion<T> {
+    fn io_result(&self, result: io::Result<T>) -> Result<T> {
+        result.map_err(|error| {
+            if self.read_only && error.raw_os_error() == Some(32) {
+                PoolError::Busy
+            } else {
+                self.location.error(self.op, error)
+            }
+        })
+    }
     pub(crate) fn try_wait(&mut self) -> Option<Result<T>> {
         match self.receive.try_recv() {
-            Ok(result) => Some(result.map_err(|error| self.location.error(self.op, error))),
+            Ok(result) => Some(self.io_result(result)),
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => Some(Err(self
                 .location
@@ -1758,7 +1791,7 @@ impl<T> Completion<T> {
 
     pub(crate) fn wait_timeout(&self, timeout: Duration) -> Option<Result<T>> {
         match self.receive.recv_timeout(timeout) {
-            Ok(result) => Some(result.map_err(|error| self.location.error(self.op, error))),
+            Ok(result) => Some(self.io_result(result)),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => Some(Err(self
                 .location
@@ -1767,13 +1800,11 @@ impl<T> Completion<T> {
     }
 
     pub(crate) fn wait(self) -> Result<T> {
-        self.receive
-            .recv()
-            .map_err(|_| {
-                self.location
-                    .error(self.op, io::Error::other("slab worker stopped"))
-            })?
-            .map_err(|error| self.location.error(self.op, error))
+        let result = self.receive.recv().map_err(|_| {
+            self.location
+                .error(self.op, io::Error::other("slab worker stopped"))
+        })?;
+        self.io_result(result)
     }
 }
 
@@ -2087,6 +2118,7 @@ mod tests {
     #[test]
     fn flush_fallback_syncs_dirty_handles() {
         let mut files = MemberFiles {
+            read_only: false,
             dir: PathBuf::new(),
             volume: PathBuf::new(),
             handles: LruCache::new(NonZeroUsize::new(1).unwrap()),
@@ -2499,6 +2531,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let mut files = MemberFiles {
+            read_only: false,
             dir: dir.path().into(),
             volume: PathBuf::new(),
             handles: LruCache::new(NonZeroUsize::new(2).unwrap()),

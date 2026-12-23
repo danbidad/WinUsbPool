@@ -184,7 +184,8 @@ fn rebuild_without_usb_snapshot_fails_with_exit_1() {
     // success; it cannot turn this hard failure into success.)
     let fixture = TestDir::new();
     let (members, _) = create_pool(&fixture);
-    let snapshot = members[0].join("meta_core.db.zst");
+    let block = usbpool_core::v6::superblock::SuperblockV6::read_member_root(&members[0]).unwrap();
+    let snapshot = members[0].join(block.snapshot_file_name());
     assert!(snapshot.is_file(), "shutdown must publish a USB snapshot");
     fs::remove_file(&snapshot).unwrap();
 
@@ -200,7 +201,7 @@ fn rebuild_without_usb_snapshot_fails_with_exit_1() {
         // Actual failure shape: the member I/O error names the member by its
         // 1-based label + ID, the missing snapshot path, and the OS error.
         assert!(
-            text.contains("Member 1 (ID 0") && text.contains("meta_core.db.zst"),
+            text.contains("Member 1 (ID 0") && text.contains(block.snapshot_file_name()),
             "flags={flags:?} must name the member and the missing snapshot: {text}"
         );
         assert!(

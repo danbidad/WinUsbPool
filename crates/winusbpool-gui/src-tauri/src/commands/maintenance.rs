@@ -204,6 +204,9 @@ fn detail_base(
     };
     let safety = state.pool_safety(pool_id, active);
     let mut detail = json!({
+        "compression": pool.compression, "pending_compression": pool.pending_compression,
+        "compressed_logical_bytes": null, "compressed_stored_bytes": null,
+        "compressed_payload_bytes": null, "data_slot_savings_bytes": null,
         "pool": pool, "status": status, "space": null, "format_version": FORMAT_VERSION_V6,
         "degraded_resync_needed": safety.degraded_resync_needed, "host_lost": safety.host_lost,
         "tainted": safety.tainted, "tainted_reason": safety.tainted_reason, "recovering": safety.recovering,
@@ -335,9 +338,16 @@ pub(super) fn pool_detail_for_state(state: &AppState, pool_id: &str) -> Result<V
     Ok(detail)
 }
 
-fn update_engine_detail(detail: &mut Value, engine: &PoolEngine, reserve_override: Option<u8>) {
+pub(super) fn update_engine_detail(detail: &mut Value, engine: &PoolEngine, reserve_override: Option<u8>) {
     let metadata = engine.metadata();
     let stats = engine.stats_nonblocking();
+    let compression = stats.compression;
+    detail["compression"] = json!(metadata.compression);
+    detail["compressed_logical_bytes"] = json!(compression.compressed_logical_bytes);
+    detail["compressed_stored_bytes"] = json!(compression.compressed_stored_bytes);
+    detail["compressed_payload_bytes"] = json!(compression.compressed_payload_bytes);
+    detail["data_slot_savings_bytes"] = json!(compression.compressed_logical_bytes
+        .saturating_sub(compression.compressed_stored_bytes));
     detail["member_ids"] = json!(metadata.member_ids);
     detail["missing_member_ids"] = json!(engine.missing_members_nonblocking());
     let member_statuses = engine.member_statuses_nonblocking();
