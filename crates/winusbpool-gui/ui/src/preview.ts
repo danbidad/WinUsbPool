@@ -92,6 +92,7 @@ export const previewConfig: Config = {
   language: 'auto',
   close_action: 'ask',
   launch_on_startup: false,
+  trace_fs_timing: false,
   backup_metadata_on_unmount: false,
   auto_backup_metadata_while_mounted: false,
   pools: [pool, archive, media],

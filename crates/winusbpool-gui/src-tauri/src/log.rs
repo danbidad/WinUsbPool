@@ -79,13 +79,14 @@ fn push(buffer: &mut VecDeque<LogEntry>, entry: LogEntry) {
     buffer.push_back(entry);
 }
 
-pub fn dump_io_flight_log(_app: &AppHandle, pool_name: &str, content: &str) -> Option<PathBuf> {
-    let config = GuiConfig::path().ok()?;
+pub fn dump_io_flight_log(pool_name: &str, content: &str) -> io::Result<PathBuf> {
+    let config = GuiConfig::path().map_err(io::Error::other)?;
+    let directory = config.parent().ok_or_else(|| io::Error::other("Missing log directory"))?;
     let ts_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    write_io_flight_log(config.parent()?, ts_ms, pool_name, content).ok()
+    write_io_flight_log(directory, ts_ms, pool_name, content)
 }
 
 fn write_io_flight_log(

@@ -15,7 +15,7 @@ use usbpool_core::{
         layout as layout_mode,
         meta_db::{extents, META_DB_FILE},
         redo::RedoMemberWrite,
-        slab_bin_name, slab_crc_name, DATA_DIR_NAME, SLAB_BYTES, SLAB_CRC_BYTES,
+        local_slab_crc_path, slab_bin_name, DATA_DIR_NAME, SLAB_BYTES, SLAB_CRC_BYTES,
         SLAB_CRC_ROW_BYTES, SLAB_DISK_BYTES, STRIPE_CLUSTERS, STRIPE_SIZE,
     },
     CacheMode, MemberDeviceIdentity, PoolEngine, PoolInitOptions, PoolOpenOptions, RaidMode,
@@ -260,7 +260,7 @@ impl Fixture {
 
     pub fn paths(&self, member: u32, slab: u32) -> (PathBuf, PathBuf) {
         let dir = self.roots[member as usize].join(DATA_DIR_NAME);
-        (dir.join(slab_bin_name(slab)), dir.join(slab_crc_name(slab)))
+        (dir.join(slab_bin_name(slab)), local_slab_crc_path(&self.meta, member, slab))
     }
 
     pub fn assert_removed(&self, slab: u32) {

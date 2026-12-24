@@ -149,6 +149,7 @@ impl MountedPool {
     pub fn timing_snapshot(&self) -> Vec<usbpool_core::v6::pool::diagnostics::TimingRow> {
         self.timing
             .as_ref()
+            .filter(|_| usbpool_core::v6::pool::diagnostics::enabled())
             .map_or_else(Vec::new, |timing| timing.snapshot())
     }
 
@@ -219,7 +220,7 @@ fn stop_host(mut host: FileSystemHost<UsbPoolFs>, timing: Option<Arc<FsTiming>>)
     host.stop();
     host.unmount();
     drop(host);
-    if let Some(timing) = timing {
+    if let Some(timing) = timing.filter(|_| usbpool_core::v6::pool::diagnostics::enabled()) {
         timing.report();
     }
 }

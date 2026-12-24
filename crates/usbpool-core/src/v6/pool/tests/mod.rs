@@ -119,11 +119,16 @@ impl Fixture {
             .join(slab_bin_name(slab))
     }
 
+    fn crc(&self, id: u32, slab: u32) -> PathBuf {
+        crate::v6::local_slab_crc_path(&self.dir.path().join("local"), id, slab)
+    }
+
     fn assert_removed(&self, slab: u32) {
         for member in &self.members {
             let data = member.location.root.join(DATA_DIR_NAME);
             assert!(!data.join(slab_bin_name(slab)).exists());
             assert!(!data.join(slab_crc_name(slab)).exists());
+            assert!(!self.crc(member.location.member_id, slab).exists());
         }
     }
 }

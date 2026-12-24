@@ -1,7 +1,7 @@
 import { desktop, call } from './api';
 import { state, telemetry, histories, drains, diagnosticsDialog, browserVolumes, benchmarkResults, storageActionsInFlight, storageActionKey } from './state';
 import { t, setLocale } from './i18n';
-import { badge, errorText, element, toast, protectionIssues, poolStatus } from './components';
+import { badge, html, errorText, element, toast, protectionIssues, poolStatus } from './components';
 import type { CompanionHubs, Config, PoolDetail, Volume, VolumeBenchmarkResult, VolumeBenchmarkProgress, VolumeBenchmarkRun, Protection, ChkdskBatchSummary, Settings } from './types';
 import { applyTheme, render, renderDiagnostics, syncProtectionBanner, selectRegisteredPool, snapshot } from './render';
 import { benchmarkable, hubWriteLimit, setCompanionHubInspection, volumeName } from './views/catalog';
@@ -340,6 +340,31 @@ export async function action(name: string, key: string): Promise<void> {
       element('diagnosticsClose').focus();
       await refreshProtection();
       break;
+    case 'dump-io-flight': {
+      if (!desktop || state.dumpingIoFlight) break;
+      state.dumpingIoFlight = true;
+      render();
+      try {
+        const results = await call<{ pool_name: string; path: string | null; error: string | null }[]>(
+          'dump_io_flight', undefined, 60_000);
+        const saved = results.filter(result => result.path !== null).length;
+        const title = saved === results.length ? t('I/O 기록 저장 완료', 'I/O logs saved')
+          : saved ? t('일부 I/O 기록 저장 실패', 'Some I/O logs could not be saved')
+            : t('I/O 기록 저장 실패', 'Could not save I/O logs');
+        info(title, `<ul>${results.map(({ pool_name, path, error }) => {
+          const filename = path?.split(/[\\/]/).pop();
+          return `<li><strong>${html(pool_name)}${filename ? ` · ${html(filename)}` : ''}</strong>
+            <div class="path">${html(path ?? error ?? '')}</div></li>`;
+        }).join('')}</ul>`);
+      } catch (error) {
+        showResultDialog(t('I/O 기록 저장 실패', 'Could not save I/O logs'),
+          errorText(error), { tone: 'error' });
+      } finally {
+        state.dumpingIoFlight = false;
+        render();
+      }
+      break;
+    }
     case 'toggle-empty': state.showEmpty = !state.showEmpty; await refreshVolumes(); break;
     case 'toggle-hub-power': {
       const current = Boolean(state.config.hub_external_power?.[key]);

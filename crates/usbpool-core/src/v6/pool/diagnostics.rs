@@ -2,17 +2,19 @@
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
-    ffi::OsStr,
-    sync::{Arc, Mutex},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-pub fn enabled() -> bool {
-    enabled_for(std::env::var_os("WINUSBPOOL_TRACE_FS_TIMING").as_deref())
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Enable timing collection for existing and future mounts in this process.
+pub fn set_enabled(enabled: bool) {
+    ENABLED.store(enabled, Ordering::Relaxed);
 }
 
-fn enabled_for(value: Option<&OsStr>) -> bool {
-    value == Some(OsStr::new("1"))
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
 }
 
 pub fn capture_unix_ms() -> u64 {
@@ -122,11 +124,22 @@ pub(in crate::v6) struct BatchSize {
 type Key = (&'static str, Option<&'static str>);
 
 #[derive(Default)]
-pub(in crate::v6) struct Timings(Mutex<BTreeMap<Key, (Histogram, BatchSize)>>);
+pub(in crate::v6) struct Timings {
+    samples: Mutex<BTreeMap<Key, (Histogram, BatchSize)>>,
+    follow_process_setting: bool,
+}
 
 impl Timings {
+    pub fn for_mount() -> Self {
+        Self { follow_process_setting: true, ..Self::default() }
+    }
+
+    pub fn collecting(&self) -> bool {
+        !self.follow_process_setting || enabled()
+    }
+
     pub fn snapshot(&self) -> Vec<TimingRow> {
-        self.0
+        self.samples
             .lock()
             .unwrap()
             .iter()
@@ -156,7 +169,7 @@ pub(in crate::v6) struct Timer {
 impl Drop for Timer {
     fn drop(&mut self) {
         let elapsed = self.start.elapsed();
-        let mut timings = self.timings.0.lock().unwrap();
+        let mut timings = self.timings.samples.lock().unwrap();
         let (histogram, batch) = timings.entry(self.key).or_default();
         histogram.record(elapsed);
         batch.files += self.batch.files;
@@ -174,8 +187,8 @@ pub(in crate::v6) fn event(
     operation: &'static str,
     reason: Option<&'static str>,
 ) {
-    if let Some(timings) = timings {
-        let mut rows = timings.0.lock().unwrap();
+    if let Some(timings) = timings.as_ref().filter(|timings| timings.collecting()) {
+        let mut rows = timings.samples.lock().unwrap();
         rows.entry((operation, reason))
             .or_default()
             .0
@@ -188,7 +201,7 @@ pub(in crate::v6) fn time(
     operation: &'static str,
     reason: Option<&'static str>,
 ) -> Option<Timer> {
-    timings.as_ref().map(|timings| Timer {
+    timings.as_ref().filter(|timings| timings.collecting()).map(|timings| Timer {
         timings: Arc::clone(timings),
         key: (operation, reason),
         start: Instant::now(),
@@ -231,14 +244,30 @@ mod tests {
     }
 
     #[test]
+    fn mounted_timing_follows_live_setting() {
+        let timings = Some(Arc::new(Timings::for_mount()));
+        let previous = enabled();
+        set_enabled(false);
+        let before = time(&timings, "write", None);
+        set_enabled(true);
+        drop(time(&timings, "write", None));
+        set_enabled(false);
+        event(&timings, "disabled", None);
+        let after = time(&timings, "write", None);
+        set_enabled(previous);
+
+        assert!(before.is_none());
+        assert!(after.is_none());
+        let rows = timings.unwrap().snapshot();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].count, 1);
+    }
+
+    #[test]
     fn timing_is_opt_in_and_accumulates_batches_by_reason() {
-        assert!(!enabled_for(None));
-        for value in ["", "0", "true"] {
-            assert!(!enabled_for(Some(OsStr::new(value))));
-        }
         assert!(time(&None, "batch", Some("foreground")).is_none());
 
-        let timings = enabled_for(Some(OsStr::new("1"))).then(Arc::<Timings>::default);
+        let timings = Some(Arc::<Timings>::default());
         assert!(timings.as_ref().unwrap().snapshot().is_empty());
         for files in [2, 3] {
             let mut timer = time(&timings, "batch", Some("foreground")).unwrap();

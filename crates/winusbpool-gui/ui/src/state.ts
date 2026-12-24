@@ -17,7 +17,7 @@ export const browserVolumes = emptyPreview ? previewVolumes.map(removeMembership
 
 const initial: Config = {
   pool_root: '', mount_root: '', backup_root: '', theme: 'system', language: 'auto', close_action: 'ask',
-  launch_on_startup: false, backup_metadata_on_unmount: false, auto_backup_metadata_while_mounted: false,
+  launch_on_startup: false, trace_fs_timing: false, backup_metadata_on_unmount: false, auto_backup_metadata_while_mounted: false,
   pools: [], volume_registry: {},
 };
 
@@ -80,6 +80,7 @@ export const state = {
   volumeRequest: 0,
   refreshTimer: undefined as number | undefined,
   savingSettings: false,
+  dumpingIoFlight: false,
 };
 
 export const media = matchMedia('(prefers-color-scheme: dark)');

@@ -92,7 +92,12 @@ fn safe_removal_restores_snapshot_and_supports_offline_rebuild() {
     assert!(dry.dry_run);
     assert_eq!(dry.recovered_files, 3);
     assert!(!rebuilt.join(META_DB_FILE).exists());
+    // A successful snapshot restore must discard any CRCs from the old local metadata.
+    let old_crc_dir = rebuilt.join(usbpool_core::v6::CRC_DIR_NAME);
+    fs::create_dir_all(&old_crc_dir).unwrap();
+    fs::write(old_crc_dir.join("stale"), b"old checksums").unwrap();
     let report = rebuild_meta_with_options(&fx.roots, &rebuilt, RebuildOptions::default()).unwrap();
+    assert!(!old_crc_dir.exists());
     assert_eq!((report.recovered_files, report.lost_bytes), (3, 0));
 
     for location in ["restored", "rebuilt"] {

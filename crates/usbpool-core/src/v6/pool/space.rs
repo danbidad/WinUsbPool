@@ -151,11 +151,7 @@ pub(super) fn release_runs(
 fn placement_disk_space(root: &Path, commitments: Option<&[PathBuf]>) -> io::Result<(u64, u64)> {
     let mut unallocated = 0u64;
     for path in commitments.into_iter().flatten() {
-        let expected = if path.extension().is_some_and(|ext| ext == "crc") {
-            super::super::SLAB_CRC_BYTES
-        } else {
-            super::super::SLAB_BYTES
-        };
+        let expected = super::super::SLAB_BYTES;
         let allocated = match allocated_file_bytes(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
@@ -537,7 +533,6 @@ impl State {
                     let files: &mut Vec<PathBuf> = paths.entry(root.clone()).or_default();
                     let data = root.join(super::super::DATA_DIR_NAME);
                     files.push(data.join(super::super::slab_bin_name(slab.slab_id)));
-                    files.push(data.join(super::super::slab_crc_name(slab.slab_id)));
                 }
             }
         }
@@ -789,27 +784,22 @@ impl State {
                 ));
             };
             let data_dir = member.location.root.join(super::super::DATA_DIR_NAME);
-            for file_name in [
-                super::super::slab_bin_name(slab.slab_id),
-                super::super::slab_crc_name(slab.slab_id),
-            ] {
-                let path = data_dir.join(file_name);
-                match path.try_exists() {
-                    Ok(true) => {
-                        return Err(member.location.format_error(
-                            MemberOp::Write,
-                            PoolError::Io(io::Error::new(
-                                io::ErrorKind::AlreadyExists,
-                                format!("slab file already exists: {}", path.display()),
-                            )),
-                        ));
-                    }
-                    Ok(false) => {}
-                    Err(error) => {
-                        return Err(member
-                            .location
-                            .format_error(MemberOp::Probe, PoolError::Io(error)));
-                    }
+            let path = data_dir.join(super::super::slab_bin_name(slab.slab_id));
+            match path.try_exists() {
+                Ok(true) => {
+                    return Err(member.location.format_error(
+                        MemberOp::Write,
+                        PoolError::Io(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            format!("slab file already exists: {}", path.display()),
+                        )),
+                    ));
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    return Err(member
+                        .location
+                        .format_error(MemberOp::Probe, PoolError::Io(error)));
                 }
             }
         }

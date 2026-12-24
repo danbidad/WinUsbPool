@@ -80,7 +80,7 @@ fn packed_cluster(mask: u16, cluster: usize) -> std::ops::Range<usize> {
     start..start + CLUSTER_SIZE
 }
 
-fn cluster_crc(cluster: &[u8]) -> u32 {
+pub(crate) fn cluster_crc(cluster: &[u8]) -> u32 {
     if cluster.iter().any(|&b| b != 0) {
         nonzero_crc32c(cluster)
     } else {

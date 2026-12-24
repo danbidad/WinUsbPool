@@ -617,6 +617,7 @@ fn settings_for(config: &GuiConfig, theme: &str, language: &str, close_action: &
         language: language.into(),
         close_action: close_action.into(),
         launch_on_startup: config.launch_on_startup,
+        trace_fs_timing: config.trace_fs_timing,
         backup_metadata_on_unmount: config.backup_metadata_on_unmount,
         auto_backup_metadata_while_mounted: config.auto_backup_metadata_while_mounted,
     }
@@ -640,6 +641,7 @@ fn save_config_updates_preferences_while_busy_and_rejects_path_changes() {
     let mut settings = settings_for(&config, "dark", "ko", "tray");
     settings.backup_metadata_on_unmount = true;
     settings.auto_backup_metadata_while_mounted = true;
+    settings.trace_fs_timing = true;
     let saved = save_config_inner(&state, settings)
         .expect("preference-only config updates must not need the operation lock");
     assert_eq!(saved.theme, "dark");
@@ -653,6 +655,13 @@ fn save_config_updates_preferences_while_busy_and_rejects_path_changes() {
     assert_eq!(persisted.close_action, "tray");
     assert!(persisted.backup_metadata_on_unmount);
     assert!(persisted.auto_backup_metadata_while_mounted);
+    assert!(persisted.trace_fs_timing);
+    assert!(usbpool_core::v6::pool::diagnostics::enabled());
+
+    let mut disabled = settings_for(&saved, "dark", "ko", "tray");
+    disabled.trace_fs_timing = false;
+    assert!(!save_config_inner(&state, disabled).unwrap().trace_fs_timing);
+    assert!(!usbpool_core::v6::pool::diagnostics::enabled());
 
     let mut changed_paths = settings_for(&saved, "light", "en", "exit");
     changed_paths.pool_root = temp.path().join("changed-pools");

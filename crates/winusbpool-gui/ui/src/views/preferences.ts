@@ -96,6 +96,12 @@ export function settingsView(cfg: Config, preview: boolean): string {
           ${toggle(t('안전 언마운트 시 USB에 메타 DB 백업', 'Back up metadata DB to USB on safe unmount'), 'backup_metadata_on_unmount', cfg.backup_metadata_on_unmount)}
           ${toggle(t('마운트 중 유휴 시 USB에 메타 DB 자동 백업', 'Auto-back up metadata DB to USB while idle'), 'auto_backup_metadata_while_mounted', cfg.auto_backup_metadata_while_mounted)}
           <p class="small muted field-hint">${t('자동 백업은 변경 사항이 있고 마지막 백업 후 15분이 지났을 때 유휴 상태에서 실행됩니다.', 'Runs when idle if changes exist and 15 minutes have passed since the last backup.')}</p>`)}
+        ${panel(t('I/O 진단', 'I/O diagnostics'), `
+          ${toggle(t('파일 시스템 타이밍 수집', 'Collect file system timings'), 'trace_fs_timing', cfg.trace_fs_timing)}
+          <p class="small muted field-hint">${t('설정을 저장하면 마운트된 풀에 즉시 적용돼요. 수집한 타이밍은 I/O 기록에 포함돼요.',
+            'Saving settings applies this to mounted pools immediately. Collected timings are included in the I/O log.')}</p>
+          ${button(state.dumpingIoFlight ? t('I/O 기록 저장 중…', 'Saving I/O logs…') : t('I/O 기록 덤프 저장', 'Save I/O log dump'),
+            'dump-io-flight', '', 'mini', preview || state.dumpingIoFlight)}`)}
         ${panel(t('표시', 'Display'), `
           ${field(t('테마', 'Theme'), `<select name="theme" id="settingsTheme">${themeOptions(cfg.theme)}</select>`)}
           ${field(t('표시 언어', 'Display language'), `<select name="language" id="settingsLanguage">${languageOptions(cfg.language)}</select>`)}`)}

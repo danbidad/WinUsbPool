@@ -29,7 +29,8 @@ impl PoolFaultInfo {
 }
 
 pub const UNPOWERED_HUB_MAX_CONCURRENT_WRITES: usize = 1;
-pub const DEFAULT_IO_FLIGHT_CAPACITY: usize = 65_536;
+pub const DEFAULT_IO_FLIGHT_CAPACITY: usize = 262_144;
+const INITIAL_IO_FLIGHT_CAPACITY: usize = 65_536;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IoTracePhase {
@@ -405,7 +406,7 @@ impl IoFlightRecorder {
         Self {
             capacity,
             state: Mutex::new(IoFlightState {
-                events: VecDeque::with_capacity(capacity),
+                events: VecDeque::with_capacity(capacity.min(INITIAL_IO_FLIGHT_CAPACITY)),
                 in_flight: BTreeMap::new(),
                 frozen: None,
                 diagnostic_pending: false,

@@ -25,12 +25,14 @@ const RESTORE_SIDECARS: [&str; 8] = [
     REDO_FILE,
 ];
 const RESTORE_SPILL: &str = "spill";
+const RESTORE_CRC: &str = super::super::CRC_DIR_NAME;
 pub(super) const RESTORE_MANIFEST: &str = "restore_manifest.json";
 const RESTORE_STAGED: &str = "meta_core.db.restore";
 
 /// Stage and validate a USB snapshot before publishing it over local state.
 pub(crate) fn restore_snapshot(
     dir: &Path,
+    crc_meta_dir: &Path,
     nearby: &BTreeMap<u32, SlabMember>,
     blocks: &BTreeMap<u32, SuperblockV6>,
     missing_members: &[u32],
@@ -119,6 +121,7 @@ pub(crate) fn restore_snapshot(
                 snapshot_recovery_report(db.connection(), block.raid_mode, &unavailable)?;
             verify_snapshot_mirrors(
                 db.connection(),
+                crc_meta_dir,
                 nearby,
                 blocks,
                 &unavailable,
@@ -271,6 +274,7 @@ fn restore_degraded_evidence(
 
 fn verify_snapshot_mirrors(
     db: &rusqlite::Connection,
+    crc_meta_dir: &Path,
     nearby: &BTreeMap<u32, SlabMember>,
     blocks: &BTreeMap<u32, SuperblockV6>,
     unavailable: &[u32],
@@ -289,7 +293,7 @@ fn verify_snapshot_mirrors(
         .filter(|(id, _)| blocks.contains_key(id))
         .map(|(&id, member)| (id, member.clone()))
         .collect();
-    let io = io_runtime(&roots, limiter, flight, true)?;
+    let io = io_runtime(&roots, crc_meta_dir, limiter, flight, true)?;
     let mut stmt = db.prepare(
         "SELECT slab_id,kind,k,members_blob,state,stripe_idx
          FROM slabs JOIN stripe_alloc USING (slab_id) WHERE kind=1 AND live_clusters>0",
@@ -575,11 +579,13 @@ fn complete_restore(dir: &Path) -> Result<()> {
     for name in RESTORE_SIDECARS {
         remove_restore_file(&dir.join(name))?;
     }
-    let spill = dir.join(RESTORE_SPILL);
-    match fs::remove_dir_all(&spill) {
-        Ok(()) => sync_parent(&spill)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    for name in [RESTORE_SPILL, RESTORE_CRC] {
+        let path = dir.join(name);
+        match fs::remove_dir_all(&path) {
+            Ok(()) => sync_parent(&path)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
     }
     remove_restore_file(&dir.join(RESTORE_STAGED))?;
     remove_restore_file(&dir.join(RESTORE_MANIFEST))
@@ -892,6 +898,9 @@ mod tests {
                 fs::write(dir.join(REDO_FILE), b"old redo").unwrap();
                 fs::create_dir(dir.join(RESTORE_SPILL)).unwrap();
                 fs::write(dir.join(RESTORE_SPILL).join("segment"), b"old spill").unwrap();
+                // CRCs belong to the old metadata until the database swap commits.
+                fs::create_dir(dir.join(RESTORE_CRC)).unwrap();
+                fs::write(dir.join(RESTORE_CRC).join("old-crc"), b"old checksums").unwrap();
                 let manifest = RestoreManifest {
                     old_db: DbIdentity::read(&target).unwrap(),
                     new_db: DbIdentity::read(&stage).unwrap().unwrap(),
@@ -915,6 +924,7 @@ mod tests {
                 assert!(!stage.exists());
                 assert_eq!(dir.join(REDO_FILE).exists(), !replaced);
                 assert_eq!(dir.join(RESTORE_SPILL).exists(), !replaced);
+                assert_eq!(dir.join(RESTORE_CRC).exists(), !replaced);
                 if replaced {
                     assert_eq!(fs::read(&target).unwrap(), b"validated replacement");
                 } else if overwrite {

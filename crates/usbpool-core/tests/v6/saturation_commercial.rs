@@ -173,11 +173,8 @@ fn saturation(root: &Path, divisor: u64) {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(
-            width,
-            if divisor == 240 { 4 } else { 5 },
-            "initial L slab width"
-        );
+        // At divisor 240, each 64 MiB member now reserves two 32 MiB slabs.
+        assert_eq!(width, 5, "initial L slab width");
 
         drop(db);
         // Retained files exercise sequential L placement. Fill to the target

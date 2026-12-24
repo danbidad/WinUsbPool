@@ -24,11 +24,7 @@ fn mirror_crash_copy(fx: &Fixture, id: u32, addr: Address, byte: u8) {
     let mut bytes = vec![0; CLUSTER_SIZE];
     bin.read_exact(&mut bytes).unwrap();
     assert_eq!(bytes, vec![byte; CLUSTER_SIZE]);
-    let mut crc = File::open(
-        fx.bin(id, addr.slab)
-            .with_file_name(slab_crc_name(addr.slab)),
-    )
-    .unwrap();
+    let mut crc = File::open(fx.crc(id, addr.slab)).unwrap();
     crc.seek(SeekFrom::Start(
         addr.row as u64 * SLAB_CRC_ROW_BYTES as u64 + addr.slot as u64 * 4,
     ))
@@ -783,4 +779,39 @@ fn accepted_mirror_write_preserves_the_last_pair_against_large_slab_creation() {
     .unwrap();
     assert_eq!(read(&pool, small), bytes);
     assert_eq!(read(&pool, large), row);
+}
+
+#[test]
+fn missing_local_crcs_allow_read_only_open_and_scrub_establishes_a_baseline() {
+    // A move to another PC loses the local checksums. Inspection must still read
+    // the data without persisting a CRC, then writable scrub must build a baseline.
+    let (fx, file, addr) = mirror_crash_seed(2, 1);
+    let meta = fx.dir.path().join("local");
+    let crc_dir = meta.join(crate::v6::CRC_DIR_NAME);
+    fs::remove_dir_all(&crc_dir).unwrap();
+    let readonly = V6Pool::open(
+        fx.members.clone(),
+        &meta,
+        V6OpenOptions { read_only: true, ..Default::default() },
+    ).unwrap();
+    assert_eq!(read(&readonly, file), vec![0x51; CLUSTER_SIZE]);
+    assert_eq!(readonly.scrub(false, &AtomicBool::new(false)).unwrap().damaged_rows, 0);
+    readonly.shutdown(false).unwrap();
+    assert!(!crc_dir.exists());
+
+    let writable = fx.open("local", None);
+    assert_eq!(read(&writable, file), vec![0x51; CLUSTER_SIZE]);
+    assert!(!crc_dir.exists());
+    assert_eq!(writable.scrub(false, &AtomicBool::new(false)).unwrap().damaged_rows, 0);
+    for member in 0..2 {
+        assert_eq!(fs::metadata(fx.crc(member, addr.slab)).unwrap().len(), crate::v6::SLAB_CRC_BYTES);
+    }
+    writable.shutdown(false).unwrap();
+
+    // Once scrub persists the baseline, a later byte flip must be detected.
+    corrupt(&fx, 0, addr);
+    let writable = fx.open("local", None);
+    let report = writable.scrub(false, &AtomicBool::new(false)).unwrap();
+    assert_eq!(report.mirror_corrupt, 1);
+    writable.shutdown(false).unwrap();
 }

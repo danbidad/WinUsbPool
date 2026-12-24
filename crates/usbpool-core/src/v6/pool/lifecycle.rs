@@ -312,12 +312,14 @@ pub(crate) fn remove_db(dir: &Path, name: &str) -> Result<()> {
 
 pub(super) fn io_runtime(
     roots: &BTreeMap<u32, SlabMember>,
+    meta_dir: &Path,
     limiter: Arc<HubWriteLimiter>,
     flight: Arc<IoFlightRecorder>,
     read_only: bool,
 ) -> Result<SlabIoRuntime> {
     SlabIoRuntime::with_recorder(
         roots.values().cloned().collect(),
+        meta_dir,
         NonZeroUsize::new(DEFAULT_HANDLE_CACHE).unwrap(),
         limiter,
         flight,
@@ -606,7 +608,7 @@ impl State {
             .collect();
         let io = match init_io {
             Some(io) => io,
-            None => io_runtime(&roots, Arc::clone(&limiter), Arc::clone(&flight), read_only)?,
+            None => io_runtime(&roots, dir, Arc::clone(&limiter), Arc::clone(&flight), read_only)?,
         };
         flight.set_member_labels(
             expected
@@ -621,7 +623,7 @@ impl State {
                 })
                 .collect(),
         );
-        let timings = diagnostics::enabled().then(Arc::default);
+        let timings = Some(Arc::new(Timings::for_mount()));
         let mut db = db;
         db.timings = timings.clone();
         super::space::install_stats_cache(&db)?;
@@ -1208,6 +1210,7 @@ impl State {
             .collect();
         let io = io_runtime(
             &roots,
+            &inner.meta_dir,
             Arc::clone(&self.limiter),
             Arc::clone(&self.flight),
             self.read_only,
@@ -1321,7 +1324,7 @@ impl V6Pool {
                 return Err(PoolError::AlreadyExists);
             }
         }
-        let io = io_runtime(&roots, Arc::clone(&limiter), Arc::clone(&flight), false)?;
+        let io = io_runtime(&roots, meta_dir, Arc::clone(&limiter), Arc::clone(&flight), false)?;
         let ids: Vec<_> = roots
             .keys()
             .map(|&id| (id, *uuid::Uuid::new_v4().as_bytes()))
@@ -1513,6 +1516,7 @@ impl V6Pool {
                 .collect();
             restore_snapshot(
                 meta_dir,
+                meta_dir,
                 &nearby,
                 &blocks,
                 &missing_members,
@@ -1585,7 +1589,7 @@ impl V6Pool {
             .keys()
             .map(|&id| (id, nearby[&id].clone()))
             .collect();
-        let io = io_runtime(&roots, Arc::clone(&limiter), Arc::clone(&flight), true)?;
+        let io = io_runtime(&roots, meta_dir, Arc::clone(&limiter), Arc::clone(&flight), true)?;
         locks._meta = shared_lock(&meta_dir.join(META_LOCK))?;
         if meta_dir.join(RESTORE_MANIFEST).try_exists()? {
             return Err(PoolError::PoolFaulted(
@@ -1638,6 +1642,7 @@ impl V6Pool {
                 .collect();
             restore_snapshot(
                 &isolated,
+                meta_dir,
                 &nearby,
                 &blocks,
                 &missing,
@@ -1862,7 +1867,7 @@ impl V6Pool {
                 pool.threads.lock().unwrap().push(worker);
             }
         }
-        if pool.inner.timings.is_some() {
+        {
             let mut mounts = DIAGNOSTIC_MOUNTS.lock().unwrap();
             mounts.retain(|_, inner| inner.strong_count() != 0);
             mounts.insert(
@@ -2541,7 +2546,7 @@ impl V6Pool {
             s.locks.acquire_writable(&member.location.root, false)?;
             let mut roots = s.roots.clone();
             roots.insert(id, member.clone());
-            let io = io_runtime(&roots, Arc::clone(&s.limiter), Arc::clone(&s.flight), false)?;
+            let io = io_runtime(&roots, &self.inner.meta_dir, Arc::clone(&s.limiter), Arc::clone(&s.flight), false)?;
             io.seed_member_write_speeds(&s.io.member_write_speeds());
             s.observe(block.write_gated(&member, &s.limiter, &s.flight, &AtomicBool::new(false)))?;
             s.initialize_rebuild(id, token)?;
@@ -2602,6 +2607,7 @@ impl V6Pool {
             let limiter = limiter(&s.limiter);
             let io = io_runtime(
                 &roots,
+                &self.inner.meta_dir,
                 Arc::clone(&limiter),
                 Arc::clone(&s.flight),
                 s.read_only,

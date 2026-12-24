@@ -531,6 +531,8 @@ function Damage-PoolSlab([string]$Root) {
 
 
 function Move-LostPoolMetadata($Pool) {
+    $crc = Join-Path $Pool.Meta 'crc'
+    if ([IO.Directory]::Exists($crc)) { [IO.Directory]::Move($crc, "$crc.lost") }
     foreach ($name in @('meta_core.db','stage_v6.db','redo_v6.log','meta_core.db-wal','meta_core.db-shm','stage_v6.db-wal','stage_v6.db-shm')) {
         $path = Join-Path $Pool.Meta $name
         if ([IO.File]::Exists($path)) { [IO.File]::Move($path,"$path.lost") }

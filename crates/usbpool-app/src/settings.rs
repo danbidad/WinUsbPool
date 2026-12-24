@@ -93,6 +93,7 @@ pub struct AppConfig {
     #[serde(default, skip_serializing)]
     minimize_to_tray: Option<bool>,
     pub launch_on_startup: bool,
+    pub trace_fs_timing: bool,
     pub pools: Vec<RegisteredPool>,
     pub volume_registry: BTreeMap<String, ManagedVolumeRecord>,
     #[serde(default)]
@@ -142,6 +143,7 @@ impl Default for AppConfig {
             auto_backup_metadata_while_mounted: false,
             minimize_to_tray: None,
             launch_on_startup: false,
+            trace_fs_timing: false,
             pools: Vec::new(),
             volume_registry: BTreeMap::new(),
             hub_external_power: BTreeMap::new(),

@@ -1014,6 +1014,7 @@ pub fn rebuild_meta_with_options(
         .unzip();
     crate::v6::pool::restore_snapshot(
         &meta_dir,
+        &meta_dir,
         &roots,
         &blocks,
         &missing_members,

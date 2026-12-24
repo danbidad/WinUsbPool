@@ -10,8 +10,11 @@ fn full_large_slab_reuses_rows_in_fifo_order_and_is_removed_once_empty() {
     let fx = Fixture::new(3, 64 * 1024 * 1024);
     let pool = fx.open();
     let data = vec![0x73; 32 * ROW];
-    let ids = ["a", "b", "c", "d"].map(|name| make(&pool, name, &data));
-    pool.drain_all().unwrap();
+    let ids = ["a", "b", "c", "d"].map(|name| {
+        let id = make(&pool, name, &data);
+        pool.drain_all().unwrap();
+        id
+    });
     let (slab, first, _) = fx.address(ids[0], 0);
     let (_, second, _) = fx.address(ids[1], 0);
     assert_eq!((first, second), (0, 32));
@@ -19,6 +22,7 @@ fn full_large_slab_reuses_rows_in_fifo_order_and_is_removed_once_empty() {
     pool.delete_path("b").unwrap();
     pool.delete_path("a").unwrap();
     let reused_early = make(&pool, "reused-early", &vec![0x63; ROW]);
+    pool.drain_all().unwrap();
     let reused_late = make(&pool, "reused-late", &vec![0x51; 32 * ROW]);
     pool.drain_all().unwrap();
     assert_eq!(fx.address(reused_early, 0), (slab, second, 0));

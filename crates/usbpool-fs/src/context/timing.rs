@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 use std::time::Instant;
 
-use usbpool_core::v6::pool::diagnostics::{Histogram, TimingRow};
+use usbpool_core::v6::pool::diagnostics::{self, Histogram, TimingRow};
 use usbpool_core::FsBackend;
 
 use super::UsbPoolFs;
@@ -108,7 +108,7 @@ impl Drop for CallbackTimer<'_> {
 impl<B: FsBackend> UsbPoolFs<B> {
     #[inline]
     pub(super) fn time(&self, callback: TimedCallback) -> Option<CallbackTimer<'_>> {
-        self.timing.as_ref().map(|timing| CallbackTimer {
+        self.timing.as_ref().filter(|_| diagnostics::enabled()).map(|timing| CallbackTimer {
             samples: &timing.samples[callback as usize],
             start: Instant::now(),
         })

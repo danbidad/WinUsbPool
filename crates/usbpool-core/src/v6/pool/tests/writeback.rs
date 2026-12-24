@@ -271,6 +271,7 @@ fn wb_io_completion_before_wait_advances_generation_even_after_receiver_drop() {
     let limiter = Arc::new(HubWriteLimiter::new(NonZeroUsize::new(1).unwrap()));
     let io = SlabIoRuntime::with_options(
         fx.members.clone(),
+        &fx.dir.path().join("local"),
         NonZeroUsize::new(DEFAULT_HANDLE_CACHE).unwrap(),
         Arc::clone(&limiter),
     )

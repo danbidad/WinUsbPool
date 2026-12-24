@@ -32,6 +32,11 @@ pub fn get_app_info(app: AppHandle) -> Value {
     })
 }
 
+#[tauri::command]
+pub async fn dump_io_flight(app: AppHandle) -> Result<Vec<crate::state::IoFlightDumpResult>> {
+    background("dump_io_flight", move || crate::state::dump_io_flight(&app)).await
+}
+
 #[derive(Deserialize)]
 pub struct Settings {
     pub(super) pool_root: PathBuf,
@@ -45,6 +50,8 @@ pub struct Settings {
     pub(super) backup_metadata_on_unmount: bool,
     #[serde(default)]
     pub(super) auto_backup_metadata_while_mounted: bool,
+    #[serde(default)]
+    pub(super) trace_fs_timing: bool,
 }
 
 fn directory(path: &Path) -> Result<PathBuf> {
@@ -340,6 +347,7 @@ pub(super) fn save_config_inner(state: &AppState, settings: Settings) -> Result<
             config.close_action = settings.close_action;
             config.backup_metadata_on_unmount = settings.backup_metadata_on_unmount;
             config.auto_backup_metadata_while_mounted = settings.auto_backup_metadata_while_mounted;
+        config.trace_fs_timing = settings.trace_fs_timing;
         });
     }
 
@@ -368,6 +376,7 @@ pub(super) fn save_config_inner(state: &AppState, settings: Settings) -> Result<
         config.close_action = settings.close_action;
         config.backup_metadata_on_unmount = settings.backup_metadata_on_unmount;
         config.auto_backup_metadata_while_mounted = settings.auto_backup_metadata_while_mounted;
+        config.trace_fs_timing = settings.trace_fs_timing;
         config.launch_on_startup = settings.launch_on_startup;
     });
     if startup_changed && saved.is_err() {

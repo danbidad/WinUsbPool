@@ -190,8 +190,10 @@ fn mount_and_remount_a_real_drive() {
     );
     let (mounted, pool) = mount(&members, &drive);
     assert_eq!(fs::read(root.join("Fast.bin")).unwrap(), fast_data);
-    if std::env::var_os("USBPOOL_TEST_MOUNT_BENCH").as_deref() == Some("1".as_ref()) {
-        let trace = diagnostics::enabled();
+    let bench_mode = std::env::var("USBPOOL_TEST_MOUNT_BENCH");
+    if matches!(bench_mode.as_deref(), Ok("1" | "timing")) {
+        let trace = bench_mode.as_deref() == Ok("timing");
+        diagnostics::set_enabled(trace);
         let before_fs = mounted.timing_snapshot();
         let before_core = core_timings(&pool);
         let rate = measure_mounted_write(&root, trace);
@@ -199,6 +201,7 @@ fn mount_and_remount_a_real_drive() {
             print_timings("WinFsp", &before_fs, mounted.timing_snapshot());
             print_timings("mounted Core", &before_core, core_timings(&pool));
             measure_core_write(&pool);
+            diagnostics::set_enabled(false);
         }
         verify_mounted_write(&root);
         assert!(rate >= 150.0, "WinFsp write throughput below 150 MiB/s");

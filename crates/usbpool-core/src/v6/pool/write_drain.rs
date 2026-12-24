@@ -1694,7 +1694,7 @@ impl State {
             members,
         });
         self.unflushed_rows += 1;
-        if self.timings.is_some() {
+        if self.timings.as_ref().is_some_and(|timings| timings.collecting()) {
             self.diagnostic_unflushed_clusters += row
                 .publish
                 .clear_stage

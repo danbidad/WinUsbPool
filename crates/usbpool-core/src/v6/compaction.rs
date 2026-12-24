@@ -338,6 +338,13 @@ impl State {
             return Ok(());
         }
         let slab = self.slab(slab_id)?;
+        if self.writable().is_ok() {
+            for &id in &slab.members {
+                if self.roots.contains_key(&id) && !self.stale.contains(&id) {
+                    self.io.backfill_slab_crcs(id, slab_id)?;
+                }
+            }
+        }
         report.rows_checked += 1;
         if layout(self.config.raid_mode, slab.kind) == SlabLayout::Mirror2 {
             report.mirror_checked += 1;

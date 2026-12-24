@@ -1,7 +1,7 @@
 use super::support::Fixture;
 use std::fs;
 use usbpool_core::{
-    v6::{meta_db::META_DB_FILE, DATA_DIR_NAME, SLAB_BYTES, SLAB_CRC_BYTES, SUPERBLOCK_FILE},
+    v6::{local_slab_crc_path, meta_db::META_DB_FILE, DATA_DIR_NAME, SLAB_BYTES, SLAB_CRC_BYTES, SUPERBLOCK_FILE},
     CacheMode, PoolEngine, PoolOpenOptions, RaidMode, CLUSTER_SIZE, DEFAULT_STRIPE_SIZE,
     FORMAT_VERSION_V6,
 };
@@ -43,23 +43,17 @@ fn write_through_publishes_fixed_size_slabs_and_reopens() {
     );
     assert!(after.usb_written_bytes - before.usb_written_bytes >= expected.len() as u64);
     assert_eq!(pool.stats().staged_bytes, 0);
-    let mut slab_files = fs::read_dir(fx.roots[0].join(DATA_DIR_NAME))
-        .unwrap()
-        .map(|entry| entry.unwrap())
-        .collect::<Vec<_>>();
-    slab_files.sort_by_key(|entry| entry.file_name());
-    assert_eq!(slab_files.len(), 2);
-    for (entry, suffix, size) in slab_files
-        .iter()
-        .zip([".bin", ".crc"])
-        .zip([SLAB_BYTES, SLAB_CRC_BYTES])
-        .map(|((entry, suffix), size)| (entry, suffix, size))
-    {
-        let name = entry.file_name();
-        let name = name.to_str().unwrap();
-        assert!(name.starts_with("s-") && name.ends_with(suffix));
-        assert_eq!(entry.metadata().unwrap().len(), size);
-    }
+    // The USB slab owns only data. Its checksum file is stored under local metadata.
+    let mut slab_files = fs::read_dir(fx.roots[0].join(DATA_DIR_NAME)).unwrap();
+    let entry = slab_files.next().unwrap().unwrap();
+    assert!(slab_files.next().is_none());
+    let name = entry.file_name();
+    let slab = name.to_str().unwrap().strip_prefix("s-").unwrap().strip_suffix(".bin").unwrap();
+    let slab = u32::from_str_radix(slab, 16).unwrap();
+    assert_eq!(entry.metadata().unwrap().len(), SLAB_BYTES);
+    let crc = fs::read(local_slab_crc_path(&fx.meta, 0, slab)).unwrap();
+    assert_eq!(crc.len() as u64, SLAB_CRC_BYTES);
+    assert!(crc.iter().any(|&byte| byte != 0));
     pool.shutdown().unwrap();
     drop(pool);
     let reopened = fx.open();

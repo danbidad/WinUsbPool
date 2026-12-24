@@ -1,6 +1,6 @@
 use super::{
     crc32c::{decode_crc_row, encode_crc_row, verify_cluster_crc, verify_mirror_patch, CrcRow},
-    slab_bin_name, slab_crc_name,
+    degraded::cluster_crc, member_crc_dir, slab_bin_name, slab_crc_name,
     superblock::MemberRoot,
     CLUSTER_SIZE, DATA_DIR_NAME, SLAB_BYTES, SLAB_CRC_BYTES, SLAB_CRC_ROW_BYTES, SLAB_STRIPES,
     STRIPE_CLUSTERS, STRIPE_SIZE,
@@ -630,24 +630,26 @@ struct MemberFiles {
     read_only: bool,
     dir: PathBuf,
     volume: PathBuf,
-    handles: LruCache<(u32, bool), CachedFile>,
+    crc_dir: PathBuf,
+    bin_handles: LruCache<u32, CachedFile>,
+    crc_handles: LruCache<u32, CachedFile>,
     evicted_dirty: bool,
 }
 
 impl MemberFiles {
     fn paths(&self, slab: u32, crc: bool) -> PathBuf {
-        self.dir.join(if crc {
-            slab_crc_name(slab)
+        if crc {
+            self.crc_dir.join(slab_crc_name(slab))
         } else {
-            slab_bin_name(slab)
-        })
+            self.dir.join(slab_bin_name(slab))
+        }
     }
 
     fn get(&mut self, slab: u32, crc: bool, writing: bool) -> io::Result<&mut File> {
-        let key = (slab, crc);
-        if self
-            .handles
-            .peek(&key)
+        let path = self.paths(slab, crc);
+        let handles = if crc { &mut self.crc_handles } else { &mut self.bin_handles };
+        if handles
+            .peek(&slab)
             .is_none_or(|entry| writing && !entry.writable)
         {
             if writing && self.read_only {
@@ -664,22 +666,22 @@ impl MemberFiles {
                 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
                 options.share_mode(FILE_SHARE_READ);
             }
-            let file = options.open(self.paths(slab, crc))?;
+            let file = options.open(path)?;
             let length = if crc { SLAB_CRC_BYTES } else { SLAB_BYTES };
             if file.metadata()?.len() != length {
                 return Err(bad_data("wrong slab file length"));
             }
-            if !self.handles.contains(&key) && self.handles.len() == self.handles.cap().get() {
-                if let Some((_, entry)) = self.handles.peek_lru() {
+            if !handles.contains(&slab) && handles.len() == handles.cap().get() {
+                if let Some((_, entry)) = handles.peek_lru() {
                     if entry.dirty {
-                        self.evicted_dirty = true;
+                        self.evicted_dirty |= !crc;
                         entry.file.sync_all()?;
                     }
                 }
-                self.handles.pop_lru();
+                handles.pop_lru();
             }
-            self.handles.put(
-                key,
+            handles.put(
+                slab,
                 CachedFile {
                     file,
                     dirty: false,
@@ -687,7 +689,7 @@ impl MemberFiles {
                 },
             );
         }
-        let entry = self.handles.get_mut(&key).unwrap();
+        let entry = handles.get_mut(&slab).unwrap();
         entry.dirty |= writing;
         Ok(&mut entry.file)
     }
@@ -695,15 +697,34 @@ impl MemberFiles {
     fn create(&mut self, slab: u32) -> io::Result<()> {
         let bin = self.paths(slab, false);
         let crc = self.paths(slab, true);
-        if bin.try_exists()? || crc.try_exists()? {
-            return Err(io::ErrorKind::AlreadyExists.into());
-        }
         create_sized_file(&bin, SLAB_BYTES, true)?;
-        if let Err(error) = create_sized_file(&crc, SLAB_CRC_BYTES, false) {
+        self.crc_handles.pop(&slab);
+        if let Err(error) = crate::common::durable_fs::write_atomic(
+            &crc,
+            &[0; SLAB_CRC_BYTES as usize],
+            true,
+        ) {
             let _ = fs::remove_file(bin);
             return Err(error);
         }
-        crate::common::durable_fs::sync_parent(&crc)
+        crate::common::durable_fs::sync_parent(&bin)
+    }
+
+    fn ensure_local_crc_backfilled(&mut self, slab: u32) -> io::Result<()> {
+        debug_assert!(!self.read_only);
+        let path = self.paths(slab, true);
+        if self.crc_handles.contains(&slab) || path.try_exists()? {
+            return Ok(());
+        }
+        let bin = self.get(slab, false, false)?;
+        bin.seek(SeekFrom::Start(0))?;
+        let mut row = vec![0; STRIPE_SIZE];
+        let mut image = [0; SLAB_CRC_BYTES as usize];
+        for encoded in image.chunks_exact_mut(SLAB_CRC_ROW_BYTES) {
+            bin.read_exact(&mut row)?;
+            encoded.copy_from_slice(&encode_crc_row(&compute_crc_row(&row, u16::MAX)));
+        }
+        crate::common::durable_fs::write_atomic(&path, &image, false)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -717,16 +738,32 @@ impl MemberFiles {
     }
 
     fn flush_handles(&mut self, volume_synced: bool) -> io::Result<()> {
-        for (_, entry) in self.handles.iter_mut() {
-            if entry.dirty && !volume_synced {
-                entry.file.sync_all()?;
+        for (handles, already_synced) in [
+            (&mut self.bin_handles, volume_synced),
+            (&mut self.crc_handles, false),
+        ] {
+            for (_, entry) in handles.iter_mut() {
+                if entry.dirty && !already_synced {
+                    entry.file.sync_all()?;
+                }
+                entry.dirty = false;
             }
-            entry.dirty = false;
         }
         Ok(())
     }
 
     fn crc_row(&mut self, slab: u32, row: u8) -> io::Result<CrcRow> {
+        validate_row(row)?;
+        match self.stored_crc_row(slab, row) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let data = self.read_data_runs(slab, row, u16::MAX)?;
+                Ok(compute_crc_row(&data, u16::MAX))
+            }
+            result => result,
+        }
+    }
+
+    fn stored_crc_row(&mut self, slab: u32, row: u8) -> io::Result<CrcRow> {
         let file = self.get(slab, true, false)?;
         file.seek(SeekFrom::Start(u64::from(row) * SLAB_CRC_ROW_BYTES as u64))?;
         let mut bytes = [0; SLAB_CRC_ROW_BYTES];
@@ -740,7 +777,28 @@ impl MemberFiles {
 
     fn read_with_crcs(&mut self, slab: u32, row: u8, mask: u16) -> io::Result<(Vec<u8>, CrcRow)> {
         validate_row(row)?;
-        let crcs = self.crc_row(slab, row)?;
+        let stored = self.stored_crc_row(slab, row);
+        let crcs = match stored {
+            Ok(crcs) => Some(crcs),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let output = self.read_data_runs(slab, row, mask)?;
+        let Some(crcs) = crcs else {
+            let crcs = compute_crc_row(&output, mask);
+            return Ok((output, crcs));
+        };
+        for (cluster, buf) in mask_slots(mask).zip(output.chunks_exact(CLUSTER_SIZE)) {
+            if !verify_cluster_crc(buf, crcs[cluster]) {
+                return Err(bad_data(format!(
+                    "CRC32C mismatch at slab {slab}, row {row}, cluster {cluster}"
+                )));
+            }
+        }
+        Ok((output, crcs))
+    }
+
+    fn read_data_runs(&mut self, slab: u32, row: u8, mask: u16) -> io::Result<Vec<u8>> {
         let file = self.get(slab, false, false)?;
         let mut output = vec![0; mask.count_ones() as usize * CLUSTER_SIZE];
         let mut packed = output.as_mut_slice();
@@ -750,14 +808,7 @@ impl MemberFiles {
             file.read_exact(run)?;
             packed = rest;
         }
-        for (cluster, buf) in mask_slots(mask).zip(output.chunks_exact(CLUSTER_SIZE)) {
-            if !verify_cluster_crc(buf, crcs[cluster]) {
-                return Err(bad_data(format!(
-                    "CRC32C mismatch at slab {slab}, row {row}, cluster {cluster}"
-                )));
-            }
-        }
-        Ok((output, crcs))
+        Ok(output)
     }
 
     fn write(
@@ -784,6 +835,7 @@ impl MemberFiles {
         if data.len() != mask.count_ones() as usize * CLUSTER_SIZE {
             return Err(bad_data("write length does not match cluster mask"));
         }
+        self.ensure_local_crc_backfilled(slab)?;
         if (check_unchanged_crcs && mask != u16::MAX && {
             let old_crcs = self.crc_row(slab, row)?;
             (0..STRIPE_CLUSTERS).any(|i| mask & (1 << i) == 0 && old_crcs[i] != crcs[i])
@@ -816,6 +868,7 @@ impl MemberFiles {
             )));
         }
 
+        self.ensure_local_crc_backfilled(slab)?;
         self.write_data_runs(slab, row, mask, data)?;
 
         let crc_file = self.get(slab, true, true)?;
@@ -845,6 +898,14 @@ impl MemberFiles {
         }
         Ok(())
     }
+}
+
+fn compute_crc_row(data: &[u8], mask: u16) -> CrcRow {
+    let mut row = [0; STRIPE_CLUSTERS];
+    for (slot, cluster) in mask_slots(mask).zip(data.chunks_exact(CLUSTER_SIZE)) {
+        row[slot] = cluster_crc(cluster);
+    }
+    row
 }
 
 fn create_sized_file(path: &Path, size: u64, sparse: bool) -> io::Result<()> {
@@ -1027,9 +1088,10 @@ impl SlabIoRuntime {
         self.force_flush_volume_fallback.store(true, Ordering::Relaxed);
     }
 
-    pub fn open(members: Vec<SlabMember>) -> Result<Self> {
+    pub fn open(members: Vec<SlabMember>, meta_dir: &Path) -> Result<Self> {
         Self::with_options(
             members,
+            meta_dir,
             NonZeroUsize::new(DEFAULT_HANDLE_CACHE).unwrap(),
             Arc::default(),
         )
@@ -1037,14 +1099,16 @@ impl SlabIoRuntime {
 
     pub fn with_options(
         members: Vec<SlabMember>,
+        meta_dir: &Path,
         handle_cache: NonZeroUsize,
         limiter: Arc<HubWriteLimiter>,
     ) -> Result<Self> {
-        Self::with_recorder(members, handle_cache, limiter, Arc::default(), false)
+        Self::with_recorder(members, meta_dir, handle_cache, limiter, Arc::default(), false)
     }
 
     pub(crate) fn with_recorder(
         members: Vec<SlabMember>,
+        meta_dir: &Path,
         handle_cache: NonZeroUsize,
         limiter: Arc<HubWriteLimiter>,
         flight: Arc<IoFlightRecorder>,
@@ -1090,7 +1154,9 @@ impl SlabIoRuntime {
                 read_only,
                 dir,
                 volume,
-                handles: LruCache::new(handle_cache),
+                crc_dir: member_crc_dir(meta_dir, id),
+                bin_handles: LruCache::new(handle_cache),
+                crc_handles: LruCache::new(handle_cache),
                 evicted_dirty: false,
             };
             let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
@@ -1392,7 +1458,7 @@ impl SlabIoRuntime {
     #[cfg(all(test, windows))]
     pub(crate) fn has_dirty_handles_for_test(&self, member: u32) -> Result<bool> {
         self.enqueue(member, IoPriority::Meta, MemberOp::Read, 0, |files| {
-            Ok(files.handles.iter().any(|(_, entry)| entry.dirty))
+            Ok(files.bin_handles.iter().chain(files.crc_handles.iter()).any(|(_, entry)| entry.dirty))
         })?.wait()
     }
 
@@ -1546,6 +1612,15 @@ impl SlabIoRuntime {
         pending.into_iter().map(|pending| pending?.wait()).collect()
     }
 
+    pub(crate) fn backfill_slab_crcs(&self, member: u32, slab: u32) -> Result<()> {
+        self.enqueue_kind(member, IoPriority::Meta, MemberOp::Write, HubOpKind::Create, 0, move |files| {
+            if files.paths(slab, false).try_exists()? {
+                files.ensure_local_crc_backfilled(slab)?;
+            }
+            Ok(())
+        })?.wait()
+    }
+
     pub(crate) fn ensure_slab(&self, member: u32, slab: u32) -> Result<()> {
         self.enqueue_ensure_slab(member, slab, false)?.wait()
     }
@@ -1576,29 +1651,14 @@ impl SlabIoRuntime {
             HubOpKind::Create,
             0,
             move |files| {
-                let mut created = false;
-                let result = (|| {
-                    for (is_crc, size) in [(false, SLAB_BYTES), (true, SLAB_CRC_BYTES)] {
-                        let path = files.paths(slab, is_crc);
-                        let exists = path.try_exists()?;
-                        if create_new && exists {
-                            return Err(io::Error::new(
-                                io::ErrorKind::AlreadyExists,
-                                format!("slab file already exists: {}", path.display()),
-                            ));
-                        }
-                        if !exists {
-                            create_sized_file(&path, size, !is_crc)?;
-                            created = true;
-                        }
-                        files.get(slab, is_crc, false)?;
-                    }
-                    Ok(())
-                })();
-                if created {
-                    crate::common::durable_fs::sync_parent(&files.paths(slab, false))?;
+                if create_new || !files.paths(slab, false).try_exists()? {
+                    files.create(slab)?;
+                } else {
+                    files.ensure_local_crc_backfilled(slab)?;
                 }
-                result
+                files.get(slab, false, false)?;
+                files.get(slab, true, false)?;
+                Ok(())
             },
         )
     }
@@ -1618,11 +1678,18 @@ impl SlabIoRuntime {
                     HubOpKind::Delete,
                     0,
                     move |files| {
-                        for is_crc in [false, true] {
-                            files.handles.pop(&(slab, is_crc));
-                            let path = files.paths(slab, is_crc);
-                            crate::common::model::remove_if_present(&path)?;
-                            crate::common::durable_fs::sync_parent(&path)?;
+                        files.bin_handles.pop(&slab);
+                        files.crc_handles.pop(&slab);
+                        for path in [
+                            files.paths(slab, false),
+                            files.paths(slab, true),
+                            files.dir.join(slab_crc_name(slab)),
+                        ] {
+                            match fs::remove_file(&path) {
+                                Ok(()) => crate::common::durable_fs::sync_parent(&path)?,
+                                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                                Err(error) => return Err(error),
+                            }
                         }
                         Ok(())
                     },
@@ -2002,6 +2069,7 @@ mod tests {
                     root: dir.path().to_owned(),
                 },
             }],
+            dir.path(),
             NonZeroUsize::new(DEFAULT_HANDLE_CACHE).unwrap(),
             Arc::new(limiter),
         ).unwrap();
@@ -2121,13 +2189,15 @@ mod tests {
             read_only: false,
             dir: PathBuf::new(),
             volume: PathBuf::new(),
-            handles: LruCache::new(NonZeroUsize::new(1).unwrap()),
+            crc_dir: PathBuf::new(),
+            bin_handles: LruCache::new(NonZeroUsize::new(1).unwrap()),
+            crc_handles: LruCache::new(NonZeroUsize::new(1).unwrap()),
             evicted_dirty: false,
         };
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(b"dirty data").unwrap();
-        files.handles.put(
-            (1, false),
+        files.bin_handles.put(
+            1,
             CachedFile {
                 file,
                 dirty: true,
@@ -2135,7 +2205,7 @@ mod tests {
             },
         );
         files.flush_handles(false).unwrap();
-        assert!(!files.handles.peek(&(1, false)).unwrap().dirty);
+        assert!(!files.bin_handles.peek(&1).unwrap().dirty);
     }
 
     #[test]
@@ -2322,7 +2392,7 @@ mod tests {
                 label: "blocked".into(),
                 root: meta_dir.clone(),
             },
-        }])
+        }], dir.path())
         .unwrap();
         let (started, running) = mpsc::channel();
         let (release, blocked) = mpsc::channel();
@@ -2374,6 +2444,7 @@ mod tests {
                     root: dir.path().into(),
                 },
             }],
+            dir.path(),
             NonZeroUsize::new(2).unwrap(),
             Arc::clone(&limiter),
         )
@@ -2418,6 +2489,7 @@ mod tests {
                     root: dir.path().into(),
                 },
             }],
+            dir.path(),
             NonZeroUsize::new(2).unwrap(),
             Arc::clone(&limiter),
         )
@@ -2465,7 +2537,7 @@ mod tests {
         let runtime = SlabIoRuntime::open(vec![SlabMember {
             location,
             hub_id: Some(1),
-        }])
+        }], dir.path())
         .unwrap();
         runtime.create_slab(7, 1).unwrap();
         let data = dir.path().join(DATA_DIR_NAME);
@@ -2477,7 +2549,7 @@ mod tests {
             0
         );
         assert_eq!(
-            fs::metadata(data.join(slab_crc_name(1))).unwrap().len(),
+            fs::metadata(crate::v6::local_slab_crc_path(dir.path(), 7, 1)).unwrap().len(),
             SLAB_CRC_BYTES
         );
         assert_eq!(
@@ -2534,11 +2606,14 @@ mod tests {
             read_only: false,
             dir: dir.path().into(),
             volume: PathBuf::new(),
-            handles: LruCache::new(NonZeroUsize::new(2).unwrap()),
+            crc_dir: dir.path().join("crc"),
+            bin_handles: LruCache::new(NonZeroUsize::new(2).unwrap()),
+            crc_handles: LruCache::new(NonZeroUsize::new(2).unwrap()),
             evicted_dirty: false,
         };
         let slab = 1;
         let row = 3;
+        fs::create_dir_all(&files.crc_dir).unwrap();
         for (crc, size) in [(false, SLAB_BYTES), (true, SLAB_CRC_BYTES)] {
             File::create(files.paths(slab, crc))
                 .unwrap()
@@ -2592,4 +2667,42 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn partial_slab_write_backfills_all_existing_rows() {
+    // After local CRC loss, a partial write must preserve CRCs for both the
+    // untouched cluster in its own row and the contents of other rows.
+    let dir = tempfile::tempdir().unwrap();
+    let mut files = MemberFiles {
+        read_only: false,
+        dir: dir.path().into(),
+        volume: dir.path().into(),
+        crc_dir: dir.path().join("crc"),
+        bin_handles: LruCache::new(NonZeroUsize::new(1).unwrap()),
+        crc_handles: LruCache::new(NonZeroUsize::new(1).unwrap()),
+        evicted_dirty: false,
+    };
+    files.create(1).unwrap();
+    let initial = vec![0x35; CLUSTER_SIZE];
+    let mut crcs = [0; STRIPE_CLUSTERS];
+    crcs[1] = cluster_crc(&initial);
+    files.write(1, 0, 2, &initial, &crcs).unwrap();
+    files.write(1, 127, 2, &initial, &crcs).unwrap();
+    files.flush_handles(false).unwrap();
+    files.crc_handles.clear();
+    fs::remove_dir_all(&files.crc_dir).unwrap();
+
+    assert_eq!(files.read_with_crcs(1, 127, 2).unwrap(), (initial.clone(), crcs));
+    assert_eq!(files.crc_row(1, 0).unwrap(), crcs);
+    assert!(!files.crc_dir.exists());
+
+    let patch = vec![0x72; CLUSTER_SIZE];
+    crcs[0] = cluster_crc(&patch);
+    files.write(1, 0, 1, &patch, &crcs).unwrap();
+    assert_eq!(files.read(1, 0, 3).unwrap(), [patch, initial.clone()].concat());
+    assert_eq!(files.read(1, 127, 2).unwrap(), initial);
+    assert_eq!(files.crc_row(1, 127).unwrap()[1], crcs[1]);
+    assert_eq!(fs::metadata(files.paths(1, true)).unwrap().len(), SLAB_CRC_BYTES);
 }

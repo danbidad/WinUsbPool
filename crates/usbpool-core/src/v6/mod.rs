@@ -26,11 +26,12 @@ pub const SLAB_STRIPES: usize = 128;
 pub const SLAB_BYTES: u64 = (STRIPE_SIZE * SLAB_STRIPES) as u64;
 pub const SLAB_CRC_ROW_BYTES: usize = STRIPE_CLUSTERS * 4;
 pub const SLAB_CRC_BYTES: u64 = (SLAB_STRIPES * SLAB_CRC_ROW_BYTES) as u64;
-pub const SLAB_DISK_BYTES: u64 = SLAB_BYTES + SLAB_CRC_BYTES;
+pub const SLAB_DISK_BYTES: u64 = SLAB_BYTES;
 pub const K_MAX: usize = 8;
 pub const SUPERBLOCK_BYTES: usize = 4096;
 pub const SUPERBLOCK_FILE: &str = "superblock.bin";
 pub const META_SNAPSHOT_FILE: &str = "meta_core.db.zst";
+pub const CRC_DIR_NAME: &str = "crc";
 pub const DATA_DIR_NAME: &str = "data";
 pub const DEFAULT_NTFS_CLUSTER_BYTES: u32 = CLUSTER_SIZE as u32;
 
@@ -40,6 +41,14 @@ pub fn slab_bin_name(slab_id: u32) -> String {
 
 pub fn slab_crc_name(slab_id: u32) -> String {
     format!("s-{slab_id:04x}.crc")
+}
+
+pub(crate) fn member_crc_dir(meta_dir: &std::path::Path, member_id: u32) -> std::path::PathBuf {
+    meta_dir.join(CRC_DIR_NAME).join(format!("m-{member_id:04x}"))
+}
+
+pub fn local_slab_crc_path(meta_dir: &std::path::Path, member_id: u32, slab_id: u32) -> std::path::PathBuf {
+    member_crc_dir(meta_dir, member_id).join(slab_crc_name(slab_id))
 }
 
 pub(crate) fn parse_slab_file_id(name: &str) -> Option<u32> {

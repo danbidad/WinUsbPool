@@ -181,6 +181,7 @@ export function bindEvents(): void {
         backup_root: String(data.get('backup_root') ?? '').trim(),
         theme: state.config.theme, language: state.config.language, close_action: data.get('close_action') as Settings['close_action'],
         launch_on_startup: data.has('launch_on_startup'),
+        trace_fs_timing: data.has('trace_fs_timing'),
         backup_metadata_on_unmount: data.has('backup_metadata_on_unmount'),
         auto_backup_metadata_while_mounted: data.has('auto_backup_metadata_while_mounted'),
       }, false, {

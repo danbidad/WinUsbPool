@@ -11,6 +11,7 @@ export type Settings = {
   language: Language;
   close_action: 'ask' | 'tray' | 'exit';
   launch_on_startup: boolean;
+  trace_fs_timing: boolean;
   backup_metadata_on_unmount: boolean;
   auto_backup_metadata_while_mounted: boolean;
 };

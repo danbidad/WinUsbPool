@@ -67,101 +67,119 @@ pub struct ActiveMount {
     pub network_mode: bool,
 }
 
+#[derive(Serialize)]
+pub struct IoFlightDumpResult {
+    pool_name: String,
+    path: Option<PathBuf>,
+    error: Option<String>,
+}
+
 pub fn request_io_flight_dump(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let Some(state) = app.try_state::<AppState>() else {
-            return;
-        };
-        let mounts: Vec<_> = state
-            .mounts
-            .lock_recover()
-            .iter()
-            .map(|(id, active)| {
-                (
-                    id.clone(),
-                    Arc::clone(&active.engine),
-                    active.host.timing_snapshot(),
-                )
-            })
-            .collect();
-        if mounts.is_empty() {
-            crate::diagnostics::log(
-                "io_flight_dump",
-                format_args!("manual dump skipped: no mounted pools"),
-            );
-            log(
-                &app,
-                Level::Info,
-                t(
-                    "마운트된 풀이 없어 I/O 상세 로그를 덤프하지 않았어요.",
-                    "No mounted pools to dump I/O flight logs.",
-                ),
-            );
-            return;
-        }
-        for (pool_id, engine, fs_timings) in mounts {
-            let name = state
-                .pool(&pool_id)
-                .map_or_else(|_| pool_id.clone(), |p| p.name);
-            let flight = engine.io_flight_snapshot();
-            let mut snapshot = flight.format_text();
-            if diagnostics::enabled() {
-                let metadata = engine.metadata();
-                let (mut core, error) =
-                    match diagnostic_snapshot(&metadata.pool_id, &metadata.meta_dir) {
-                        Ok(Some(core)) => (Some(core), None),
-                        Ok(None) => (None, Some("pool diagnostics unavailable".into())),
-                        Err(error) => (None, Some(error.to_string())),
-                    };
-                let mut operations = core
-                    .as_mut()
-                    .map_or_else(Vec::new, |core| std::mem::take(&mut core.operations));
-                let core = core.as_ref();
-                operations.extend(fs_timings);
-                let diagnostics = serde_json::json!({
-                    "capture_unix_ms": diagnostics::capture_unix_ms(),
-                    "pool_id": metadata.pool_id,
-                    "cache_mode": core.map_or(metadata.cache_mode, |core| core.cache_mode),
-                    "file_written_bytes": engine.io_counters().file_written_bytes,
-                    "staged_bytes": core.map(|core| core.staged_bytes),
-                    "dirty_write_intent_rows": core.map(|core| core.dirty_write_intent_rows),
-                    "unflushed_rows": core.map(|core| core.unflushed_rows),
-                    "inflight_rows": core.map(|core| core.inflight_rows),
-                    "flushing_files": core.map(|core| core.flushing_files),
-                    "draining_files": core.map(|core| core.draining_files),
-                    "redo_in_flight": core.map(|core| core.redo_in_flight),
-                    "pending": core.map(|core| core.pending),
-                    "operations": operations,
-                    "error": error,
-                });
-                snapshot.push_str(concat!(
-                    "\n# Cumulative I/O diagnostics. Subtract bucket counts for interval percentiles.\n",
-                    "# Inclusive timings may contain USB waits and SQLite commits. ",
-                    "Drain lock wait precedes the drain body. File gate waits can overlap ",
-                    "USB waits and commits on the drain thread.\n",
-                ));
-                snapshot.push_str(&diagnostics.to_string());
-                snapshot.push('\n');
+        if let Err(error) = dump_io_flight(&app) {
+            crate::diagnostics::log("io_flight_dump", format_args!("{error}"));
+            if app.try_state::<AppState>().is_some() {
+                log(&app, Level::Warn, error);
             }
-            if let Some(path) = dump_io_flight_log(&app, &name, &snapshot) {
+        }
+    });
+}
+
+pub fn dump_io_flight(app: &AppHandle) -> Result<Vec<IoFlightDumpResult>> {
+    let state = app.try_state::<AppState>().ok_or_else(|| {
+        t("앱을 시작하는 중이에요.", "The app is starting.").into_owned()
+    })?;
+    let include_timings = diagnostics::enabled();
+    let mounts: Vec<_> = state
+        .mounts
+        .lock_recover()
+        .iter()
+        .map(|(id, active)| {
+            (
+                id.clone(),
+                Arc::clone(&active.engine),
+                active.host.timing_snapshot(),
+            )
+        })
+        .collect();
+    if mounts.is_empty() {
+        return Err(t(
+            "I/O 기록을 저장하려면 풀을 마운트해 주세요.",
+            "Mount a pool before saving an I/O log.",
+        ).into_owned());
+    }
+
+    let mut results = Vec::with_capacity(mounts.len());
+    for (pool_id, engine, fs_timings) in mounts {
+        let name = state
+            .pool(&pool_id)
+            .map_or_else(|_| pool_id.clone(), |p| p.name);
+        let flight = engine.io_flight_snapshot();
+        let mut snapshot = flight.format_text();
+        if include_timings {
+            let metadata = engine.metadata();
+            let (mut core, error) =
+                match diagnostic_snapshot(&metadata.pool_id, &metadata.meta_dir) {
+                    Ok(Some(core)) => (Some(core), None),
+                    Ok(None) => (None, Some("pool diagnostics unavailable".into())),
+                    Err(error) => (None, Some(error.to_string())),
+                };
+            let mut operations = core
+                .as_mut()
+                .map_or_else(Vec::new, |core| std::mem::take(&mut core.operations));
+            let core = core.as_ref();
+            operations.extend(fs_timings);
+            let diagnostics = serde_json::json!({
+                "capture_unix_ms": diagnostics::capture_unix_ms(),
+                "pool_id": metadata.pool_id,
+                "cache_mode": core.map_or(metadata.cache_mode, |core| core.cache_mode),
+                "file_written_bytes": engine.io_counters().file_written_bytes,
+                "staged_bytes": core.map(|core| core.staged_bytes),
+                "dirty_write_intent_rows": core.map(|core| core.dirty_write_intent_rows),
+                "unflushed_rows": core.map(|core| core.unflushed_rows),
+                "inflight_rows": core.map(|core| core.inflight_rows),
+                "flushing_files": core.map(|core| core.flushing_files),
+                "draining_files": core.map(|core| core.draining_files),
+                "redo_in_flight": core.map(|core| core.redo_in_flight),
+                "pending": core.map(|core| core.pending),
+                "operations": operations,
+                "error": error,
+            });
+            snapshot.push_str(concat!(
+                "\n# Cumulative I/O diagnostics. Subtract bucket counts for interval percentiles.\n",
+                "# Inclusive timings may contain USB waits and SQLite commits. ",
+                "Drain lock wait precedes the drain body. File gate waits can overlap ",
+                "USB waits and commits on the drain thread.\n",
+            ));
+            snapshot.push_str(&diagnostics.to_string());
+            snapshot.push('\n');
+        }
+        let (path, error) = match dump_io_flight_log(&name, &snapshot) {
+            Ok(path) => {
                 crate::diagnostics::log(
                     "io_flight_dump",
                     format_args!("pool={pool_id} path={}", path.display()),
                 );
                 log(
-                    &app,
+                    app,
                     Level::Info,
-                    format!("{name} · I/O 상세 로그 수동 저장: {}", path.display()),
+                    format!("{name} · {} {}", t("I/O 기록 저장", "I/O log saved"), path.display()),
                 );
-            } else {
+                (Some(path), None)
+            }
+            Err(error) => {
                 crate::diagnostics::log(
                     "io_flight_dump",
-                    format_args!("pool={pool_id} failed to write io-flight log"),
+                    format_args!("pool={pool_id} failed to write io-flight log: {error}"),
                 );
+                log(app, Level::Error, format!("{name} · {error}"));
+                (None, Some(error.to_string()))
             }
-        }
-    });
+        };
+        results.push(IoFlightDumpResult { pool_name: name, path, error });
+    }
+    Ok(results)
 }
 
 #[derive(Default)]
@@ -290,6 +308,7 @@ impl AppState {
         let config_path = fallible(GuiConfig::path())?;
         let mut config = fallible(GuiConfig::load(&config_path))?;
         config.launch_on_startup = fallible(usbpool_win::startup::read_startup())?.is_some();
+        diagnostics::set_enabled(config.trace_fs_timing);
         let mut state = Self::new(config, config_path);
         state.started_in_tray = AtomicBool::new(start_in_tray);
         state.suppress_auto_show = AtomicBool::new(start_in_tray);
@@ -407,6 +426,9 @@ impl AppState {
         let mut updated = config.clone();
         if update(&mut updated)? {
             fallible(updated.save(&self.config_path))?;
+            if config.trace_fs_timing != updated.trace_fs_timing {
+                diagnostics::set_enabled(updated.trace_fs_timing);
+            }
             *config = updated;
         }
         Ok(config.clone())
@@ -993,7 +1015,7 @@ fn sample(app: &AppHandle) {
             }
             if dump_flight {
                 let snapshot = engine.io_flight_snapshot().format_text();
-                if let Some(path) = dump_io_flight_log(app, &name, &snapshot) {
+                if let Ok(path) = dump_io_flight_log(&name, &snapshot) {
                     log(
                         app,
                         Level::Info,

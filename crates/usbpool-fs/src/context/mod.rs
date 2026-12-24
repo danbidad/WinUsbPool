@@ -3,7 +3,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use usbpool_core::v6::pool::diagnostics;
 use usbpool_core::{
     FileEntry, FsBackend, NodeKind, PoolEngine, PoolError, SpaceReservationGuard,
     MAX_NAME_UTF16_UNITS,
@@ -84,7 +83,7 @@ impl<B: FsBackend> UsbPoolFs<B> {
             pool,
             security: SecurityDescriptor::new()?,
             dentries: Mutex::new(DentryCache::default()),
-            timing: diagnostics::enabled().then(Arc::default),
+            timing: Some(Arc::default()),
         })
     }
 

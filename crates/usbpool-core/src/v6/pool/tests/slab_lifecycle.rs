@@ -259,7 +259,8 @@ fn ensure_slab_rejects_existing_on_create_new_and_leaves_no_creating_row() {
     let data0 = fx.members[0].location.root.join(crate::v6::DATA_DIR_NAME);
     fs::create_dir_all(&data0).unwrap();
     let bin9 = data0.join(slab_bin_name(9));
-    let crc9 = data0.join(slab_crc_name(9));
+    let crc9 = fx.crc(0, 9);
+    fs::create_dir_all(crc9.parent().unwrap()).unwrap();
     {
         let mut f = fs::File::create(&bin9).unwrap();
         f.set_len(crate::v6::SLAB_BYTES).unwrap();

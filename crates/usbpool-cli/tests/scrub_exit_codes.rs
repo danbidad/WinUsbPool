@@ -106,7 +106,7 @@ impl PoolFixture {
 
 /// Flip one payload byte in the first v6 slab found under `data/`.
 /// Contract: v6 slabs are fixed-size `s-*.bin` files (32 MiB payload) with a
-/// companion `.crc`; any single-byte flip must be caught by the 8 KiB CRC.
+/// 8 KiB checksum file under local metadata. A single-byte flip must be caught.
 fn damage_slab(fixture: &PoolFixture) {
     let path = fixture
         .roots
