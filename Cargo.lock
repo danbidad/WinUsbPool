@@ -4607,7 +4607,7 @@ dependencies = [
 
 [[package]]
 name = "usbpool-app"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -4619,7 +4619,7 @@ dependencies = [
 
 [[package]]
 name = "usbpool-cli"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "clap",
  "ctrlc",
@@ -4636,7 +4636,7 @@ dependencies = [
 
 [[package]]
 name = "usbpool-core"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "libc",
  "lru",
@@ -4654,7 +4654,7 @@ dependencies = [
 
 [[package]]
 name = "usbpool-fs"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "tempfile",
  "usbpool-core",
@@ -4664,7 +4664,7 @@ dependencies = [
 
 [[package]]
 name = "usbpool-win"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -5435,7 +5435,7 @@ dependencies = [
 
 [[package]]
 name = "winusbpool-gui"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "serde",
  "serde_json",
