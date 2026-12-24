@@ -13,7 +13,8 @@
 |---|---|---|
 | USB 멤버의 풀 디렉터리 | `superblock.bin` | 풀과 멤버의 ID, 구성 및 세대 정보를 보관합니다. |
 | USB 멤버의 풀 디렉터리 | `meta_core.db.zst` | 멤버에 저장한 압축 메타데이터 스냅샷입니다. |
-| USB 멤버의 `data/` | `s-XXXX.bin`, `s-XXXX.crc` | 32 MiB 슬랩의 데이터·패리티와 클러스터별 CRC32C를 각각 저장합니다. `XXXX`는 슬랩 ID의 16진수 표기입니다. |
+| USB 멤버의 `data/` | `s-XXXX.bin` | 32 MiB 슬랩의 데이터·패리티를 저장합니다. `XXXX`는 슬랩 ID의 16진수 표기입니다. |
+| 로컬 풀 디렉터리 | `crc/m-XXXX/s-YYYY.crc` | 멤버별 클러스터 CRC32C를 로컬 SSD에 보관합니다. `XXXX`는 멤버 ID, `YYYY`는 슬랩 ID의 16진수 표기입니다. |
 | 로컬 풀 디렉터리 | `meta_core.db` | 파일·디렉터리, 슬랩 배치, 할당 상태를 관리하는 SQLite DB입니다. |
 | 로컬 풀 디렉터리 | `stage_v6.db` | Write-Back에서 로컬 디스크에 스테이징한 쓰기를 보관합니다. |
 | 로컬 풀 디렉터리 | `redo_v6.log` | 중단된 슬랩 쓰기를 재생할 때 사용하는 redo 저널입니다. |
@@ -53,7 +54,7 @@ usbpool.exe mount --disks E:\USB-A\Pool,F:\USB-B\Pool --meta D:\WinUsbPool\WorkP
 usbpool.exe info --disks E:\USB-A\Pool,F:\USB-B\Pool --meta D:\WinUsbPool\WorkPool
 ```
 
-- `--format-version 6`, `--stripe-kb 256`, `--compression none`은 각각 기본값이자 유일하게 허용되는 값입니다. `init --force`는 v6에서 명시적으로 거부됩니다.
+- `--format-version 6`과 `--stripe-kb 256`은 기본값이자 유일하게 허용되는 값입니다. `--compression`은 `none`(기본값), `lz4`, `zstd-fast`, `zstd` 중 하나를 선택하며, `mount`와 `bench`도 같은 값을 받습니다. `init --force`는 v6에서 명시적으로 거부됩니다.
 - 초기화할 때 `--mode`를 생략하면 RAID 5가 적용됩니다. 멤버 한 개로 초기화하려면 `--mode raid0`을 지정하세요.
 - `init`에서 `--meta`를 생략하면 `%LOCALAPPDATA%\winusbpool\pools\<pool-id>`에 로컬 풀 디렉터리를 만듭니다. `mount`와 `info`에 `--meta`만 지정하면 Windows 볼륨에서 해당 풀의 멤버를 검색합니다.
 - 마운트 콘솔에서 Ctrl+C를 한 번 누르면 안전 언마운트를 시작합니다. 대기 쓰기가 USB에 반영될 때까지 기다리세요. 두 번째 Ctrl+C는 빠른 종료를 요청하는 비상 경로입니다.
@@ -70,7 +71,7 @@ usbpool.exe info --disks E:\USB-A\Pool,F:\USB-B\Pool --meta D:\WinUsbPool\WorkPo
 | `snapshot-meta` | 대기 쓰기를 반영한 뒤 USB 멤버에 메타데이터 스냅샷을 저장합니다. |
 | `replace-member` | RAID 5 풀에서 누락된 멤버의 ID를 유지하며 빈 NTFS 대상에 데이터를 복구합니다. |
 | `scrub` | 데이터·패리티·미러를 검사하고 중복 정보로 복구할 수 있는 손상을 수리합니다. 검사만 하려면 `--verify-only`를 지정하세요. |
-| `rebuild` | USB 멤버에 보관된 스냅샷을 바탕으로 로컬 메타데이터를 재구성합니다. `--dry-run`으로 결과를 미리 확인할 수 있습니다. |
+| `rebuild` | USB 멤버에 보관된 스냅샷으로 로컬 메타데이터를 재구성합니다. `--dry-run`으로 결과를 미리 확인할 수 있습니다. |
 | `volume` | Windows 볼륨 조회, 파일 검사, 마운트 경로 관리와 NTFS 포맷을 수행합니다. |
 | `protect` | 백엔드 폴더의 Defender·Windows Search 제외 및 NTFS 압축 설정을 확인하거나 적용합니다. |
 | `bench` | 풀 또는 마운트된 드라이브의 성능을 측정합니다. |
