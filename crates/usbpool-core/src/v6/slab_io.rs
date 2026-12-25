@@ -1638,7 +1638,7 @@ impl SlabIoRuntime {
         pending.into_iter().map(|job| job?.wait()).collect()
     }
 
-    fn enqueue_ensure_slab(
+    pub(crate) fn enqueue_ensure_slab(
         &self,
         member: u32,
         slab: u32,

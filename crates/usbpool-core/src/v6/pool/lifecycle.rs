@@ -723,6 +723,7 @@ impl State {
             diagnostic_unflushed_clusters: 0,
             committed_slabs: super::space::count_committed_slabs(&allocation.slabs),
             slab_cache: allocation.slabs,
+            abandoned_slab_creates: BTreeMap::new(),
             stripe_masks_cache: allocation.masks,
             free_rows_fifo: allocation.free_rows,
             disk_free_cache: None,

@@ -13,6 +13,7 @@ mod parity;
 mod replay;
 mod slab_lifecycle;
 mod space_cache;
+mod stall_repro;
 mod write_durability;
 mod writeback;
 

@@ -100,6 +100,7 @@ pub(crate) struct SpillStore {
     active: Option<(u64, File)>,
     segments: BTreeMap<u64, Segment>,
     total_bytes: u64,
+    revision: u64,
 }
 
 fn segment_path(dir: &Path, id: u64) -> PathBuf {
@@ -212,6 +213,7 @@ impl SpillStore {
             active: None,
             segments: BTreeMap::new(),
             total_bytes: existing_bytes,
+            revision: 0,
         })
     }
 
@@ -492,6 +494,8 @@ pub(crate) struct MemberLane {
     health: LaneHealth,
     straggler: bool,
     below_threshold_since: Option<Instant>,
+    last_progress: Instant,
+    admitting: HashSet<(RowKey, WriteEpoch)>,
     queue: VecDeque<PendingPiece>,
     in_flight: VecDeque<InflightPiece>,
     inflight_keys: HashSet<RowKey>,
@@ -503,11 +507,13 @@ pub(crate) struct MemberLane {
 }
 
 impl MemberLane {
-    fn new() -> Self {
+    fn new(now: Instant) -> Self {
         Self {
             health: LaneHealth::Active,
             straggler: false,
             below_threshold_since: None,
+            last_progress: now,
+            admitting: HashSet::new(),
             queue: VecDeque::new(),
             in_flight: VecDeque::new(),
             inflight_keys: HashSet::new(),
@@ -576,10 +582,17 @@ struct Hysteresis {
     min_hold: Duration,
 }
 
+type SpillCandidates = BTreeMap<(u32, RowKey, WriteEpoch), (LaneHealth, PendingPiece)>;
+
 struct SchedulerInner {
     lanes: BTreeMap<u32, MemberLane>,
     newly_straggling: BTreeSet<u32>,
-    store: SpillStore,
+    spill_revision: u64,
+    spill_bytes: u64,
+    segment_bytes: HashMap<u64, u64>,
+    active_segment_empty: bool,
+    pinned_segments: HashMap<u64, usize>,
+    deferred_releases: HashMap<u64, Vec<SpillRef>>,
     high_water: u64,
     low_water: u64,
     spill_budget: u64,
@@ -598,6 +611,10 @@ pub(crate) struct SchedulerStats {
 
 pub(crate) struct MemberWriteScheduler {
     inner: Mutex<SchedulerInner>,
+    // Never held together with inner. Read pins and release decisions live in inner.
+    spill_io: Mutex<SpillStore>,
+    #[cfg(all(test, windows))]
+    before_spill_sync: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     changed: Condvar,
     pub(crate) wb_wake: Arc<WbWake>,
     hysteresis: Hysteresis,
@@ -606,11 +623,20 @@ pub(crate) struct MemberWriteScheduler {
 
 impl MemberWriteScheduler {
     pub(crate) fn new(store: SpillStore, ram_budget: u64, spill_budget: u64) -> Self {
+        let spill_bytes = store.total_bytes();
         Self {
+            spill_io: Mutex::new(store),
+            #[cfg(all(test, windows))]
+            before_spill_sync: Mutex::new(None),
             inner: Mutex::new(SchedulerInner {
                 lanes: BTreeMap::new(),
                 newly_straggling: BTreeSet::new(),
-                store,
+                spill_revision: 0,
+                spill_bytes,
+                segment_bytes: HashMap::new(),
+                active_segment_empty: false,
+                pinned_segments: HashMap::new(),
+                deferred_releases: HashMap::new(),
                 high_water: (u128::from(ram_budget) * 80 / 100) as u64,
                 low_water: (u128::from(ram_budget) * 60 / 100) as u64,
                 spill_budget,
@@ -656,7 +682,10 @@ impl MemberWriteScheduler {
             let depth = lane.queue.len();
             if !lane.straggler {
                 lane.straggler = depth >= self.hysteresis.enter
-                    || (depth >= FAST_LANE_RAM_CAP && min_depth <= self.hysteresis.leave);
+                    || (depth >= FAST_LANE_RAM_CAP
+                        && (min_depth <= self.hysteresis.leave
+                            || now.saturating_duration_since(lane.last_progress)
+                                >= Duration::from_millis(250)));
                 if lane.straggler {
                     inner.newly_straggling.insert(id);
                 }
@@ -674,7 +703,10 @@ impl MemberWriteScheduler {
     pub(crate) fn register_members(&self, members: impl IntoIterator<Item = u32>) {
         let mut inner = self.lock();
         for id in members {
-            inner.lanes.entry(id).or_insert_with(MemberLane::new);
+            inner
+                .lanes
+                .entry(id)
+                .or_insert_with(|| MemberLane::new((self.clock)()));
         }
     }
 
@@ -697,6 +729,7 @@ impl MemberWriteScheduler {
             lane.health = LaneHealth::Active;
             lane.straggler = false;
             lane.below_threshold_since = None;
+            lane.last_progress = (self.clock)();
         }
         self.changed.notify_all();
         self.wb_wake.notify();
@@ -714,7 +747,10 @@ impl MemberWriteScheduler {
         max_ram_only_per_row: usize,
     ) -> Result<bool> {
         let mut inner = self.lock();
-        let lane = inner.lanes.entry(member_id).or_insert_with(MemberLane::new);
+        let lane = inner
+            .lanes
+            .entry(member_id)
+            .or_insert_with(|| MemberLane::new((self.clock)()));
         if lane.health == LaneHealth::Stale {
             return Ok(false);
         }
@@ -742,56 +778,110 @@ impl MemberWriteScheduler {
         }
         let (key, epoch) = (piece.key, piece.epoch);
         let lane = inner.lanes.get_mut(&member_id).unwrap();
+        if lane.queue.is_empty() {
+            lane.last_progress = (self.clock)();
+        }
         lane.index(piece.clone());
         lane.queue.push_back(piece);
         self.refresh_health(&mut inner);
-        let result = (|| {
-            // Entering straggler mode can change the allowance for rows already
-            // in the queue. Recheck those rows alongside the new admission.
-            let mut candidates = BTreeSet::from([key]);
-            for id in std::mem::take(&mut inner.newly_straggling) {
-                candidates.extend(inner.lanes[&id].latest_index.keys().copied());
-            }
-            let mut spills = BTreeMap::<u32, BTreeSet<RowKey>>::new();
-            for key in candidates {
-                let excess = inner
-                    .lanes
-                    .iter()
-                    .filter(|(_, lane)| {
-                        lane.straggler
-                            && lane.latest_index.get(&key).is_some_and(|versions| {
-                                versions.values().any(|piece| !piece.durable)
-                            })
-                    })
-                    .skip(max_ram_only_per_row);
-                for (&id, _) in excess {
-                    spills.entry(id).or_default().insert(key);
+        // Recheck older rows when a lane first enters straggler mode.
+        let newly_straggling = std::mem::take(&mut inner.newly_straggling);
+        let mut rows = BTreeSet::from([key]);
+        for id in &newly_straggling {
+            rows.extend(inner.lanes[id].latest_index.keys().copied());
+        }
+        let mut selected = BTreeMap::new();
+        for row in rows {
+            let excess = inner
+                .lanes
+                .iter()
+                .filter(|(_, lane)| {
+                    lane.straggler
+                        && lane
+                            .latest_index
+                            .get(&row)
+                            .is_some_and(|versions| versions.values().any(|piece| !piece.durable))
+                })
+                .skip(max_ram_only_per_row);
+            for (&id, lane) in excess {
+                for piece in lane.latest_index[&row]
+                    .values()
+                    .filter(|piece| !piece.durable)
+                {
+                    selected.insert((id, row, piece.epoch), (lane.health, piece.clone()));
                 }
             }
-            for (id, keys) in spills {
-                Self::spill_selected(&mut inner, id, |key| keys.contains(&key))?;
-            }
-            self.spill_queue_tails(&mut inner)
-        })();
-        let lane = inner.lanes.get_mut(&member_id).unwrap();
-        if let Err(err) = result {
-            lane.queue.pop_back();
-            let piece = lane.remove_index(key, epoch).unwrap();
-            let _ = Self::release_piece(&mut inner.store, piece);
-            self.changed.notify_all();
-            return Err(err);
         }
+        self.spill_queue_tails(&inner, &mut selected);
+        if selected.is_empty() {
+            self.changed.notify_all();
+            self.wb_wake.notify();
+            return Ok(true);
+        }
+        inner
+            .lanes
+            .get_mut(&member_id)
+            .unwrap()
+            .admitting
+            .insert((key, epoch));
+        drop(inner);
+        let result = self.persist_spills(selected);
+        let mut inner = self.lock();
+        let lane = inner.lanes.get_mut(&member_id).unwrap();
+        lane.admitting.remove(&(key, epoch));
+        let mut released = Vec::new();
+        if result.is_err() {
+            lane.queue
+                .retain(|piece| piece.key != key || piece.epoch != epoch);
+            released.extend(lane.remove_index(key, epoch));
+            inner.newly_straggling.extend(newly_straggling);
+        }
+        let admitted = inner.lanes[&member_id]
+            .latest_index
+            .get(&key)
+            .is_some_and(|versions| versions.contains_key(&epoch))
+            && inner.lanes[&member_id].health == LaneHealth::Active;
         self.refresh_health(&mut inner);
         self.changed.notify_all();
         self.wb_wake.notify();
-        Ok(true)
+        drop(inner);
+        self.release_pieces(released, false)?;
+        result.map(|()| admitted)
     }
 
-    fn release_piece(store: &mut SpillStore, piece: PendingPiece) -> Result<()> {
-        if let PieceStorage::Spilled(location) = piece.storage {
-            store.release(location)?;
+    // Publish in store revision order even if another thread completed its
+    // metadata publication first. The store lock is dropped before inner.
+    fn update_store<T>(&self, op: impl FnOnce(&mut SpillStore) -> Result<T>) -> Result<T> {
+        let (result, revision, bytes, segments, active_empty) = {
+            let mut store = self.spill_io.lock().unwrap();
+            let result = op(&mut store);
+            store.revision += 1;
+            let segments: HashMap<_, _> = store
+                .segments
+                .iter()
+                .map(|(&id, segment)| (id, segment.bytes))
+                .collect();
+            let active_empty = store
+                .active
+                .as_ref()
+                .is_some_and(|(id, _)| store.segments[id].live_count == 0);
+            (
+                result,
+                store.revision,
+                store.total_bytes(),
+                segments,
+                active_empty,
+            )
+        };
+        let mut inner = self.lock();
+        if revision > inner.spill_revision {
+            inner.spill_revision = revision;
+            inner.spill_bytes = bytes;
+            inner.segment_bytes = segments;
+            inner.active_segment_empty = active_empty;
         }
-        Ok(())
+        self.changed.notify_all();
+        result
     }
 
     pub(crate) fn ram_usage(&self) -> u64 {
@@ -814,10 +904,15 @@ impl MemberWriteScheduler {
             .sum()
     }
 
-    fn spill_queue_tails(&self, inner: &mut SchedulerInner) -> Result<()> {
-        let mut ram = Self::ram_bytes(inner);
+    fn spill_queue_tails(&self, inner: &SchedulerInner, selected: &mut SpillCandidates) {
+        let mut ram = Self::ram_bytes(inner).saturating_sub(
+            selected
+                .values()
+                .map(|(_, piece)| piece.ram_bytes())
+                .sum::<u64>(),
+        );
         if ram < inner.high_water {
-            return Ok(());
+            return;
         }
         let mut tails: BTreeMap<_, _> = inner
             .lanes
@@ -833,7 +928,6 @@ impl MemberWriteScheduler {
                 )
             })
             .collect();
-        let mut selected = Vec::new();
         while ram > inner.low_water {
             let Some((&id, (bytes, end))) = tails.iter_mut().max_by_key(|(_, (bytes, _))| *bytes)
             else {
@@ -850,50 +944,94 @@ impl MemberWriteScheduler {
                 .rposition(|piece| piece.ram_bytes() != 0)
                 .unwrap();
             let ram_bytes = lane.queue[idx].ram_bytes();
-            selected.push((id, idx));
-            ram -= ram_bytes;
+            let piece = &lane.queue[idx];
+            if selected
+                .insert((id, piece.key, piece.epoch), (lane.health, piece.clone()))
+                .is_none()
+            {
+                ram -= ram_bytes;
+            }
             *bytes -= ram_bytes;
             *end = idx;
         }
+    }
 
-        // Write stale lanes in isolated segments and use one sync per active
-        // segment for the other lanes. Publish references only after syncing.
-        selected.sort_by_key(|&(id, _)| (inner.lanes[&id].health == LaneHealth::Active, id));
-        let mut locations = Vec::with_capacity(selected.len());
-        let result = (|| {
-            let mut stale_lane = None;
-            for &(id, idx) in &selected {
-                let lane = &inner.lanes[&id];
-                let next_stale = (lane.health == LaneHealth::Stale).then_some(id);
-                if stale_lane != next_stale {
-                    inner.store.rotate_segment()?;
-                    stale_lane = next_stale;
-                }
-                locations.push(inner.store.append(id, &lane.queue[idx])?);
-            }
-            if stale_lane.is_some() {
-                inner.store.rotate_segment()
-            } else if !locations.is_empty() {
-                inner.store.sync_active()
-            } else {
-                Ok(())
-            }
-        })();
-        if let Err(err) = result {
-            for location in locations {
-                let _ = inner.store.release(location);
-            }
-            return Err(err);
+    fn persist_spills(&self, selected: SpillCandidates) -> Result<()> {
+        if selected.is_empty() {
+            return Ok(());
         }
-        for ((id, idx), location) in selected.into_iter().zip(locations) {
+        let mut selected: Vec<_> = selected.into_iter().collect();
+        selected.sort_by_key(|((id, ..), (health, _))| (*health == LaneHealth::Active, *id));
+        let locations = self.update_store(|store| {
+            let mut locations = Vec::with_capacity(selected.len());
+            let result = (|| {
+                let mut stale_lane = None;
+                for ((id, ..), (health, piece)) in &selected {
+                    let next_stale = (*health == LaneHealth::Stale).then_some(*id);
+                    if stale_lane != next_stale {
+                        store.rotate_segment()?;
+                        stale_lane = next_stale;
+                    }
+                    locations.push(store.append(*id, piece)?);
+                }
+                #[cfg(all(test, windows))]
+                if let Some(hook) = self.before_spill_sync.lock().unwrap().take() {
+                    hook();
+                }
+                if stale_lane.is_some() {
+                    store.rotate_segment()
+                } else {
+                    store.sync_active()
+                }
+            })();
+            if let Err(error) = result {
+                for location in locations {
+                    let _ = store.release(location);
+                }
+                return Err(error);
+            }
+            Ok(locations)
+        })?;
+
+        let mut inner = self.lock();
+        let mut released = Vec::new();
+        for (((id, key, epoch), (_, source)), location) in selected.into_iter().zip(locations) {
             let lane = inner.lanes.get_mut(&id).unwrap();
-            let piece = &mut lane.queue[idx];
+            let Some(piece) = lane
+                .latest_index
+                .get_mut(&key)
+                .and_then(|v| v.get_mut(&epoch))
+                .filter(|piece| {
+                    matches!((&piece.storage, &source.storage),
+                    (PieceStorage::Ram(current), PieceStorage::Ram(original))
+                        if Arc::ptr_eq(current, original))
+                })
+            else {
+                released.push(location);
+                continue;
+            };
+            lane.indexed_ram_bytes -= piece.ram_bytes();
             piece.storage = PieceStorage::Spilled(location);
             piece.durable = true;
-            let piece = piece.clone();
-            lane.index(piece);
+            if let Some(flight) = lane
+                .in_flight
+                .iter_mut()
+                .find(|flight| flight.piece.key == key && flight.piece.epoch == epoch)
+            {
+                flight.piece = piece.clone();
+            }
+            if let Some(queued) = lane
+                .queue
+                .iter_mut()
+                .find(|queued| queued.key == key && queued.epoch == epoch)
+            {
+                *queued = piece.clone();
+            }
         }
-        Ok(())
+        let released = Self::defer_pinned_releases(&mut inner, released);
+        self.changed.notify_all();
+        drop(inner);
+        self.release_locations(released, false)
     }
 
     pub(crate) fn pop_next_submittable(&self, member_id: u32) -> Option<PendingPiece> {
@@ -902,10 +1040,10 @@ impl MemberWriteScheduler {
         if lane.health == LaneHealth::Stale || lane.in_flight.len() >= LANE_INFLIGHT_LIMIT {
             return None;
         }
-        let index = lane
-            .queue
-            .iter()
-            .position(|piece| !lane.inflight_keys.contains(&piece.key))?;
+        let index = lane.queue.iter().position(|piece| {
+            !lane.inflight_keys.contains(&piece.key)
+                && !lane.admitting.iter().any(|(key, _)| *key == piece.key)
+        })?;
         let piece = lane.queue.remove(index).unwrap();
         lane.inflight_keys.insert(piece.key);
         lane.in_flight.push_back(InflightPiece {
@@ -954,10 +1092,14 @@ impl MemberWriteScheduler {
             self.wb_wake.notify();
         }
 
-        let released = if flight.cancelled {
-            Self::release_piece(&mut inner.store, flight.piece)
+        if ok {
+            lane.last_progress = (self.clock)();
+        }
+        let mut released = Vec::new();
+        if flight.cancelled {
+            released.push(flight.piece);
         } else if ok {
-            let now = (self.clock)();
+            let now = lane.last_progress;
             let row = lane.unflushed_rows.entry(key).or_insert(UnflushedRow {
                 written_gen,
                 epoch,
@@ -970,15 +1112,17 @@ impl MemberWriteScheduler {
                 row.since_after_flush.get_or_insert(now);
             }
             lane.unflushed_bytes += flight.piece.data_len() as u64;
-            Ok(())
         } else {
             lane.queue.push_front(flight.piece);
-            Ok(())
-        };
-        if !ok {
-            Self::mark_stale_locked(&mut inner, member_id)?;
         }
-        released
+        let rotate = !ok && Self::mark_lane_stale(lane);
+        let locations = Self::take_releases(&mut inner, released);
+        drop(inner);
+        self.release_locations(locations, false)?;
+        if rotate {
+            self.update_store(SpillStore::rotate_segment)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn flush_deadline(
@@ -1047,7 +1191,13 @@ impl MemberWriteScheduler {
         self.changed.notify_all();
         self.wb_wake.notify();
         if !ok {
-            return Self::mark_stale_locked(&mut inner, member_id);
+            let rotate = Self::mark_lane_stale(lane);
+            drop(inner);
+            return if rotate {
+                self.update_store(SpillStore::rotate_segment)
+            } else {
+                Ok(())
+            };
         }
 
         let mut released = Vec::new();
@@ -1075,26 +1225,99 @@ impl MemberWriteScheduler {
             }
         }
         lane.refresh_unflushed_bytes();
-        Self::release_pieces(&mut inner.store, released)?;
-        if inner
-            .store
-            .active
-            .as_ref()
-            .is_some_and(|(id, _)| inner.store.segments[id].live_count == 0)
-        {
-            inner.store.rotate_segment()?;
-        }
-        Ok(())
+        let locations = Self::take_releases(&mut inner, released);
+        let rotate_if_empty = inner.active_segment_empty || !locations.is_empty();
+        drop(inner);
+        self.release_locations(locations, rotate_if_empty)
     }
 
-    fn release_pieces(store: &mut SpillStore, pieces: Vec<PendingPiece>) -> Result<()> {
-        let mut result = Ok(());
-        for piece in pieces {
-            if let Err(err) = Self::release_piece(store, piece) {
-                result = Err(err);
+    fn take_releases(inner: &mut SchedulerInner, pieces: Vec<PendingPiece>) -> Vec<SpillRef> {
+        Self::defer_pinned_releases(
+            inner,
+            pieces.into_iter().filter_map(|piece| match piece.storage {
+                PieceStorage::Spilled(location) => Some(location),
+                PieceStorage::Ram(_) => None,
+            }),
+        )
+    }
+
+    fn defer_pinned_releases(
+        inner: &mut SchedulerInner,
+        locations: impl IntoIterator<Item = SpillRef>,
+    ) -> Vec<SpillRef> {
+        let mut released = Vec::new();
+        for location in locations {
+            if inner.pinned_segments.contains_key(&location.segment_id) {
+                inner
+                    .deferred_releases
+                    .entry(location.segment_id)
+                    .or_default()
+                    .push(location);
+            } else {
+                released.push(location);
             }
         }
-        result
+        released
+    }
+
+    fn release_pieces(&self, pieces: Vec<PendingPiece>, rotate_if_empty: bool) -> Result<()> {
+        if pieces.is_empty() {
+            return Ok(());
+        }
+        let locations = Self::take_releases(&mut self.lock(), pieces);
+        self.release_locations(locations, rotate_if_empty)
+    }
+
+    fn release_locations(&self, locations: Vec<SpillRef>, rotate_if_empty: bool) -> Result<()> {
+        if locations.is_empty() && !rotate_if_empty {
+            return Ok(());
+        }
+        self.update_store(|store| {
+            let mut result = Ok(());
+            for location in locations {
+                if let Err(error) = store.release(location) {
+                    result = Err(error);
+                }
+            }
+            result?;
+            if rotate_if_empty
+                && store
+                    .active
+                    .as_ref()
+                    .is_some_and(|(id, _)| store.segments[id].live_count == 0)
+            {
+                store.rotate_segment()?;
+            }
+            Ok(())
+        })
+    }
+
+    fn pin_piece(inner: &mut SchedulerInner, piece: &PendingPiece) {
+        if let PieceStorage::Spilled(location) = piece.storage {
+            *inner
+                .pinned_segments
+                .entry(location.segment_id)
+                .or_default() += 1;
+        }
+    }
+
+    fn unpin_pieces<'a>(&self, pieces: impl IntoIterator<Item = &'a PendingPiece>) -> Result<()> {
+        let mut inner = self.lock();
+        let mut released = Vec::new();
+        for piece in pieces {
+            if let PieceStorage::Spilled(location) = piece.storage {
+                let id = location.segment_id;
+                let count = inner.pinned_segments.get_mut(&id).unwrap();
+                *count -= 1;
+                if *count == 0 {
+                    inner.pinned_segments.remove(&id);
+                    released.extend(inner.deferred_releases.remove(&id).into_iter().flatten());
+                }
+            }
+        }
+        drop(inner);
+        let rotate = !released.is_empty();
+        self.release_locations(released, rotate)
     }
 
     pub(crate) fn piece_payload(
@@ -1102,18 +1325,20 @@ impl MemberWriteScheduler {
         member_id: u32,
         piece: &PendingPiece,
     ) -> Result<Arc<Vec<u8>>> {
-        Self::read_piece(&self.lock().store, member_id, piece)
+        if let PieceStorage::Ram(data) = &piece.storage {
+            return Ok(Arc::clone(data));
+        }
+        Self::pin_piece(&mut self.lock(), piece);
+        let result = self.read_piece(member_id, piece);
+        let cleanup = self.unpin_pieces([piece]);
+        result.and_then(|data| cleanup.map(|()| data))
     }
 
-    fn read_piece(
-        store: &SpillStore,
-        member_id: u32,
-        piece: &PendingPiece,
-    ) -> Result<Arc<Vec<u8>>> {
+    fn read_piece(&self, member_id: u32, piece: &PendingPiece) -> Result<Arc<Vec<u8>>> {
         match &piece.storage {
             PieceStorage::Ram(data) => Ok(Arc::clone(data)),
             PieceStorage::Spilled(location) => {
-                let record = store.read(*location)?;
+                let record = self.spill_io.lock().unwrap().read(*location)?;
                 if record.member_id != member_id
                     || record.key != piece.key
                     || record.epoch != piece.epoch
@@ -1153,7 +1378,7 @@ impl MemberWriteScheduler {
         key: RowKey,
         mask: u16,
     ) -> Result<Option<(u16, Vec<u8>, CrcRow)>> {
-        let inner = self.lock();
+        let mut inner = self.lock();
         let Some(versions) = inner
             .lanes
             .get(&member_id)
@@ -1163,58 +1388,79 @@ impl MemberWriteScheduler {
         };
         let mut remaining = mask;
         let mut crcs = versions.last_key_value().unwrap().1.row_crcs;
-        let mut data = vec![0; mask.count_ones() as usize * CLUSTER_SIZE];
+        let mut pieces = Vec::new();
         for piece in versions.values().rev() {
             let selected = remaining & piece.cluster_mask;
             if selected == 0 {
                 continue;
             }
-            let payload = Self::read_piece(&inner.store, member_id, piece)?;
-            for (slot, crc) in crcs.iter_mut().enumerate().take(STRIPE_CLUSTERS) {
-                let bit = 1u16 << slot;
-                if selected & bit != 0 {
-                    let src = (piece.cluster_mask & (bit - 1)).count_ones() as usize * CLUSTER_SIZE;
-                    let dst = (mask & (bit - 1)).count_ones() as usize * CLUSTER_SIZE;
-                    data[dst..dst + CLUSTER_SIZE]
-                        .copy_from_slice(&payload[src..src + CLUSTER_SIZE]);
-                    *crc = piece.row_crcs[slot];
-                }
-            }
+            pieces.push((selected, piece.clone()));
             remaining &= !selected;
             if remaining == 0 {
                 break;
             }
         }
-        let covered = mask & !remaining;
-        if covered == 0 {
-            return Ok(None);
+        for (_, piece) in &pieces {
+            Self::pin_piece(&mut inner, piece);
         }
-        if remaining != 0 {
-            data = (0..STRIPE_CLUSTERS)
-                .filter(|&slot| mask & (1 << slot) != 0)
-                .zip(data.chunks_exact(CLUSTER_SIZE))
-                .filter(|(slot, _)| covered & (1 << slot) != 0)
-                .flat_map(|(_, bytes)| bytes.iter().copied())
-                .collect();
-        }
-        Ok(Some((covered, data, crcs)))
+        drop(inner);
+        let result = (|| {
+            let mut data = vec![0; mask.count_ones() as usize * CLUSTER_SIZE];
+            for (selected, piece) in &pieces {
+                let payload = self.read_piece(member_id, piece)?;
+                for (slot, crc) in crcs.iter_mut().enumerate().take(STRIPE_CLUSTERS) {
+                    let bit = 1u16 << slot;
+                    if selected & bit != 0 {
+                        let src =
+                            (piece.cluster_mask & (bit - 1)).count_ones() as usize * CLUSTER_SIZE;
+                        let dst = (mask & (bit - 1)).count_ones() as usize * CLUSTER_SIZE;
+                        data[dst..dst + CLUSTER_SIZE]
+                            .copy_from_slice(&payload[src..src + CLUSTER_SIZE]);
+                        *crc = piece.row_crcs[slot];
+                    }
+                }
+            }
+            let covered = mask & !remaining;
+            if covered == 0 {
+                return Ok(None);
+            }
+            if remaining != 0 {
+                data = (0..STRIPE_CLUSTERS)
+                    .filter(|&slot| mask & (1 << slot) != 0)
+                    .zip(data.chunks_exact(CLUSTER_SIZE))
+                    .filter(|(slot, _)| covered & (1 << slot) != 0)
+                    .flat_map(|(_, bytes)| bytes.iter().copied())
+                    .collect();
+            }
+            Ok(Some((covered, data, crcs)))
+        })();
+        let cleanup = self.unpin_pieces(pieces.iter().map(|(_, piece)| piece));
+        result.and_then(|data| cleanup.map(|()| data))
     }
 
     pub(crate) fn mark_stale(&self, member_id: u32) -> Result<()> {
         let mut inner = self.lock();
+        let lane = inner
+            .lanes
+            .entry(member_id)
+            .or_insert_with(|| MemberLane::new((self.clock)()));
+        let rotate = Self::mark_lane_stale(lane);
         self.changed.notify_all();
         self.wb_wake.notify();
-        Self::mark_stale_locked(&mut inner, member_id)
+        drop(inner);
+        if rotate {
+            self.update_store(SpillStore::rotate_segment)?;
+        }
+        Ok(())
     }
 
-    fn mark_stale_locked(inner: &mut SchedulerInner, member_id: u32) -> Result<()> {
-        let lane = inner.lanes.entry(member_id).or_insert_with(MemberLane::new);
+    fn mark_lane_stale(lane: &mut MemberLane) -> bool {
         if lane.health == LaneHealth::Stale {
-            return Ok(());
+            return false;
         }
         lane.health = LaneHealth::Stale;
         lane.straggler = false;
-        inner.store.rotate_segment()
+        true
     }
 
     pub(crate) fn cancel_row(&self, key: RowKey) -> Result<()> {
@@ -1243,7 +1489,9 @@ impl MemberWriteScheduler {
         self.refresh_health(&mut inner);
         self.changed.notify_all();
         self.wb_wake.notify();
-        Self::release_pieces(&mut inner.store, released)
+        let locations = Self::take_releases(&mut inner, released);
+        drop(inner);
+        self.release_locations(locations, false)
     }
 
     pub(crate) fn has_pending_row(&self, key: RowKey) -> bool {
@@ -1260,6 +1508,24 @@ impl MemberWriteScheduler {
             .lanes
             .get(&member_id)
             .is_some_and(|lane| lane.straggler)
+    }
+
+    pub(crate) fn straggler_members(&self) -> BTreeSet<u32> {
+        let mut inner = self.lock();
+        self.refresh_health(&mut inner);
+        inner
+            .lanes
+            .iter()
+            .filter_map(|(&id, lane)| lane.straggler.then_some(id))
+            .collect()
+    }
+
+    pub(crate) fn slab_is_healthy(&self, members: &[u32]) -> bool {
+        let mut inner = self.lock();
+        self.refresh_health(&mut inner);
+        members
+            .iter()
+            .all(|id| inner.lanes.get(id).is_none_or(|lane| !lane.straggler))
     }
 
     pub(crate) fn wait_for_pacing(&self, slab_members: &[u32], max_wait: Duration) -> bool {
@@ -1292,27 +1558,30 @@ impl MemberWriteScheduler {
     }
 
     pub(crate) fn set_generation(&self, generation: u64) {
-        self.lock().store.pool_gen = generation;
+        self.spill_io.lock().unwrap().pool_gen = generation;
     }
 
     pub(crate) fn discard_old_segments(&self) -> Result<()> {
-        let mut inner = self.lock();
-        let paths = segment_paths(&inner.store.dir)?;
-        if !paths.is_empty() {
-            for path in paths.values() {
+        self.update_store(|store| {
+            for path in segment_paths(&store.dir)?.values() {
                 fs::remove_file(path)?;
                 sync_parent(path)?;
             }
-        }
-        inner.store.total_bytes = 0;
-        Ok(())
+            store.total_bytes = 0;
+            Ok(())
+        })
     }
 
-    /// Zero means no configured budget. Retained stale records cannot be
-    /// drained by active lanes, so they do not keep active writers waiting.
-    pub(crate) fn wait_for_spill_budget(&self, max_wait: Duration) -> bool {
+    /// Retained stale records cannot be drained by active lanes.
+    pub(crate) fn wait_for_spill_budget(&self, slab_members: &[u32], max_wait: Duration) -> bool {
         self.wait_until(max_wait, |inner| {
-            if inner.spill_budget == 0 {
+            self.refresh_health(inner);
+            if inner.spill_budget == 0
+                || (!slab_members.is_empty()
+                    && slab_members
+                        .iter()
+                        .all(|id| inner.lanes.get(id).is_none_or(|lane| !lane.straggler)))
+            {
                 return true;
             }
             let active_segments: HashSet<_> = inner
@@ -1331,7 +1600,7 @@ impl MemberWriteScheduler {
                 .collect();
             let active_bytes = active_segments
                 .into_iter()
-                .map(|id| inner.store.segments[&id].bytes)
+                .map(|id| inner.segment_bytes.get(&id).copied().unwrap_or(0))
                 .sum::<u64>();
             active_bytes < inner.spill_budget
         })
@@ -1358,76 +1627,21 @@ impl MemberWriteScheduler {
         }
     }
 
-    fn spill_selected(
-        inner: &mut SchedulerInner,
-        id: u32,
-        selected: impl Fn(RowKey) -> bool,
-    ) -> Result<()> {
-        let SchedulerInner { lanes, store, .. } = inner;
-        let lane = lanes.get_mut(&id).unwrap();
-        let mut written = Vec::new();
-        let result = (|| {
-            for (&key, versions) in &lane.latest_index {
-                if selected(key) {
-                    for piece in versions.values().filter(|piece| !piece.durable) {
-                        written.push((key, piece.epoch, store.append(id, piece)?));
+    pub(crate) fn spill_rows_durable(&self, selected: impl Fn(RowKey) -> bool) -> Result<()> {
+        let mut candidates = BTreeMap::new();
+        {
+            let inner = self.lock();
+            for (&id, lane) in &inner.lanes {
+                for (&key, versions) in &lane.latest_index {
+                    if selected(key) {
+                        for piece in versions.values().filter(|piece| !piece.durable) {
+                            candidates.insert((id, key, piece.epoch), (lane.health, piece.clone()));
+                        }
                     }
                 }
             }
-            if !written.is_empty() {
-                store.sync_active()?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            for (_, _, location) in written {
-                let _ = store.release(location);
-            }
-            return Err(error);
         }
-        for (key, epoch, location) in written {
-            let piece = lane
-                .latest_index
-                .get_mut(&key)
-                .unwrap()
-                .get_mut(&epoch)
-                .unwrap();
-            lane.indexed_ram_bytes -= piece.ram_bytes();
-            piece.storage = PieceStorage::Spilled(location);
-            piece.durable = true;
-            if let Some(flight) = lane
-                .in_flight
-                .iter_mut()
-                .find(|flight| flight.piece.key == key && flight.piece.epoch == epoch)
-            {
-                flight.piece = piece.clone();
-            }
-            if let Some(queued) = lane
-                .queue
-                .iter_mut()
-                .find(|queued| queued.key == key && queued.epoch == epoch)
-            {
-                *queued = piece.clone();
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn spill_rows_durable(&self, selected: impl Fn(RowKey) -> bool) -> Result<()> {
-        let mut inner = self.lock();
-        let members: Vec<_> = inner.lanes.keys().copied().collect();
-        for id in members {
-            let stale = inner.lanes[&id].health == LaneHealth::Stale;
-            if stale {
-                inner.store.rotate_segment()?;
-            }
-            Self::spill_selected(&mut inner, id, &selected)?;
-            if stale {
-                inner.store.rotate_segment()?;
-            }
-        }
-        self.changed.notify_all();
-        Ok(())
+        self.persist_spills(candidates)
     }
 
     pub(crate) fn stats(&self) -> SchedulerStats {
@@ -1435,9 +1649,15 @@ impl MemberWriteScheduler {
     }
 
     #[cfg(all(test, windows))]
+    #[allow(dead_code)]
     pub(crate) fn with_lock_for_test<T>(&self, op: impl FnOnce() -> T) -> T {
         let _guard = self.lock();
         op()
+    }
+
+    #[cfg(all(test, windows))]
+    pub(crate) fn before_spill_sync_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_spill_sync.lock().unwrap() = Some(Box::new(hook));
     }
 
     pub(crate) fn try_stats(&self) -> Option<SchedulerStats> {
@@ -1448,7 +1668,7 @@ impl MemberWriteScheduler {
     fn stats_locked(&self, inner: &mut SchedulerInner) -> SchedulerStats {
         let mut stats = SchedulerStats {
             ram_bytes: Self::ram_bytes(inner),
-            spill_bytes: inner.store.total_bytes(),
+            spill_bytes: inner.spill_bytes,
             ..SchedulerStats::default()
         };
         self.refresh_health(inner);
@@ -1640,6 +1860,32 @@ mod tests {
     }
 
     #[test]
+    fn saturated_lanes_become_stragglers_when_all_stop_making_progress() {
+        static BASE: OnceLock<Instant> = OnceLock::new();
+        static MILLIS: AtomicU64 = AtomicU64::new(0);
+        fn clock() -> Instant {
+            *BASE.get_or_init(Instant::now) + Duration::from_millis(MILLIS.load(Ordering::Relaxed))
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut scheduler = scheduler(dir.path(), 100);
+        scheduler.clock = clock;
+        scheduler.register_members([1, 2]);
+        for row in 0..FAST_LANE_RAM_CAP {
+            for id in [1, 2] {
+                scheduler
+                    .enqueue_piece(id, piece(row as u8, 1, 1), 1)
+                    .unwrap();
+            }
+        }
+        assert!(!scheduler.wait_for_pacing(&[1, 2], Duration::ZERO));
+        MILLIS.store(249, Ordering::Relaxed);
+        assert!(!scheduler.wait_for_pacing(&[1, 2], Duration::ZERO));
+        MILLIS.store(250, Ordering::Relaxed);
+        assert!(scheduler.wait_for_pacing(&[1, 2], Duration::ZERO));
+        assert_eq!(scheduler.straggler_members(), BTreeSet::from([1, 2]));
+    }
+
+    #[test]
     fn reads_ram_spill_and_patches_and_persists_every_remaining_piece() {
         let dir = tempfile::tempdir().unwrap();
         let scheduler = scheduler(dir.path(), 100);
@@ -1696,13 +1942,13 @@ mod tests {
         scheduler
             .spill_rows_durable(|key| key.stripe_idx == (total - 1) as u8)
             .unwrap();
-        assert!(!scheduler.wait_for_spill_budget(Duration::ZERO));
+        assert!(!scheduler.wait_for_spill_budget(&[], Duration::ZERO));
         std::thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::channel();
             let pacing = scope.spawn(|| scheduler.wait_for_pacing(&[7], Duration::from_secs(5)));
             let scheduler_ref = &scheduler;
             scope.spawn(move || {
-                tx.send(scheduler_ref.wait_for_spill_budget(Duration::from_secs(5)))
+                tx.send(scheduler_ref.wait_for_spill_budget(&[], Duration::from_secs(5)))
                     .unwrap()
             });
             assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
@@ -1714,7 +1960,7 @@ mod tests {
         assert!(!scheduler
             .enqueue_piece(7, piece(total as u8, total as u64, 1), 1)
             .unwrap());
-        assert!(scheduler.lock().store.active.is_none());
+        assert!(scheduler.spill_io.lock().unwrap().active.is_none());
     }
 
     #[cfg(debug_assertions)]

@@ -822,33 +822,77 @@ impl State {
         allocator: &mut SlabAllocator,
         kind: SlabKind,
     ) -> Result<(Arc<SlabIoRuntime>, Slab)> {
+        self.begin_create_slab_with_placement(allocator, kind, false)
+    }
+
+    pub(super) fn begin_create_slab_with_placement(
+        &mut self,
+        allocator: &mut SlabAllocator,
+        kind: SlabKind,
+        healthy_only: bool,
+    ) -> Result<(Arc<SlabIoRuntime>, Slab)> {
+        self.begin_create_slab_for_placement(allocator, kind, healthy_only, None)
+    }
+
+    pub(super) fn begin_create_slab_excluding(
+        &mut self,
+        abandoned: u32,
+        excluded: &BTreeSet<u32>,
+    ) -> Result<(Arc<SlabIoRuntime>, Slab)> {
+        // The current cache accounts for the first slab. A refresh could wait
+        // on the very member this allocation needs to bypass.
+        if self.disk_free_cache.is_none() {
+            return Err(PoolError::OutOfSpace(
+                "no cached capacity for slab replacement".into(),
+            ));
+        }
+        let mut allocator = self.allocator_from_disk_cache()?;
+        self.begin_create_slab_for_placement(
+            &mut allocator,
+            SlabKind::Large,
+            false,
+            Some((abandoned, excluded)),
+        )
+    }
+
+    fn begin_create_slab_for_placement(
+        &mut self,
+        allocator: &mut SlabAllocator,
+        kind: SlabKind,
+        healthy_only: bool,
+        replacement: Option<(u32, &BTreeSet<u32>)>,
+    ) -> Result<(Arc<SlabIoRuntime>, Slab)> {
         let id = self.db.connection().query_row(
             "SELECT next_slab_id FROM pool_state WHERE id=1",
             [],
             |r| r.get(0),
         )?;
-        self.probe_roots();
+        if replacement.is_none() {
+            self.probe_roots();
+        }
         self.check_write_members()?;
+        let excluded = replacement.map(|(_, members)| members);
         let speeds = self.io.member_write_speeds();
         self.apply_placement_eligibility(allocator.members_mut());
-        let mut slab = match allocator.allocate_slab(id, kind) {
-            Ok(slab) => slab,
-            Err(PoolError::OutOfSpace(_)) => {
-                self.refresh_disk_free()?;
-                let disk = &self.disk_free_cache.as_ref().unwrap().1;
-                for capacity in allocator.members_mut() {
-                    capacity.available_bytes = self
-                        .roots
-                        .get(&capacity.member_id)
-                        .and_then(|member| disk.get(&member.location.root))
-                        .copied()
-                        .unwrap_or(0);
+        let mut slab =
+            match self.allocate_slab_with_placement(allocator, id, kind, healthy_only, excluded) {
+                Ok(slab) => slab,
+                Err(PoolError::OutOfSpace(_)) if replacement.is_none() => {
+                    self.refresh_disk_free()?;
+                    let disk = &self.disk_free_cache.as_ref().unwrap().1;
+                    for capacity in allocator.members_mut() {
+                        capacity.available_bytes = self
+                            .roots
+                            .get(&capacity.member_id)
+                            .and_then(|member| disk.get(&member.location.root))
+                            .copied()
+                            .unwrap_or(0);
+                    }
+                    self.apply_placement_eligibility(allocator.members_mut());
+                    self.allocate_slab_with_placement(allocator, id, kind, healthy_only, excluded)?
                 }
-                self.apply_placement_eligibility(allocator.members_mut());
-                allocator.allocate_slab(id, kind)?
-            }
-            Err(error) => return Err(error),
-        };
+                Err(error) => return Err(error),
+            };
         if kind == SlabKind::Large {
             let pending = self.pending_write_bytes(None, None)?;
             if allocator.small_writable_bytes() < pending {
@@ -861,9 +905,18 @@ impl State {
                     return Err(promised_space());
                 }
                 self.sync_meta_wal_and_release_quarantine()?;
-                let mut retry = self.allocator()?;
-                self.apply_placement_eligibility(retry.members_mut());
-                let retry_slab = retry.allocate_slab(id, kind)?;
+                let mut retry = if replacement.is_some() {
+                    self.allocator_from_disk_cache()?
+                } else {
+                    self.allocator()?
+                };
+                let retry_slab = self.allocate_slab_with_placement(
+                    &mut retry,
+                    id,
+                    kind,
+                    healthy_only,
+                    excluded,
+                )?;
                 if retry.small_writable_bytes() < pending {
                     return Err(promised_space());
                 }
@@ -878,6 +931,15 @@ impl State {
             .flat_map(|id| id.to_le_bytes())
             .collect();
         self.commit(|tx| {
+            if let Some((abandoned, _)) = replacement {
+                let changed = tx.execute(
+                    "UPDATE slabs SET state=3 WHERE slab_id=?1 AND state=2",
+                    [abandoned],
+                )?;
+                if changed != 1 {
+                    return Err(invalid("slab replacement requires a Creating slab"));
+                }
+            }
             tx.execute(
                 "UPDATE pool_state SET next_slab_id=next_slab_id+1 WHERE id=1",
                 [],
@@ -888,6 +950,10 @@ impl State {
             )?;
             store_member_write_speeds(tx, &speeds)
         })?;
+        if let Some((abandoned, _)) = replacement {
+            // Like ordinary reclaim, state=3 maps to Draining in the placement cache.
+            self.slab_cache.get_mut(&abandoned).unwrap().state = SlabState::Draining;
+        }
         // Test fixtures can refresh the slab map from SQL at commit time.
         self.remove_cached_slab(id);
         for &id in &slab.members {
@@ -909,6 +975,36 @@ impl State {
         }
         self.check_creating_members(&slab)?;
         Ok((Arc::clone(&self.io), slab))
+    }
+
+    fn allocate_slab_with_placement(
+        &self,
+        allocator: &mut SlabAllocator,
+        id: u32,
+        kind: SlabKind,
+        healthy_only: bool,
+        excluded: Option<&BTreeSet<u32>>,
+    ) -> Result<Slab> {
+        let allocate = |allocator: &mut SlabAllocator, stragglers: &BTreeSet<u32>| {
+            self.apply_placement_eligibility(allocator.members_mut());
+            for member in allocator.members_mut() {
+                member.online &= !stragglers.contains(&member.member_id)
+                    && excluded.is_none_or(|ids| !ids.contains(&member.member_id));
+            }
+            let result = allocator.allocate_slab(id, kind);
+            self.apply_placement_eligibility(allocator.members_mut());
+            result
+        };
+        if self.wb_enabled() || healthy_only {
+            let stragglers = self.scheduler.straggler_members();
+            if !stragglers.is_empty() || healthy_only {
+                let result = allocate(allocator, &stragglers);
+                if healthy_only || !matches!(result, Err(PoolError::OutOfSpace(_))) {
+                    return result;
+                }
+            }
+        }
+        allocate(allocator, &BTreeSet::new())
     }
 
     fn check_creating_members(&mut self, slab: &Slab) -> Result<()> {
@@ -994,23 +1090,10 @@ impl State {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn allocate_wb_fresh_row(&mut self, kind: SlabKind) -> Result<RowKey> {
-        if let Some(&key) = self
-            .wb_reserved
-            .keys()
-            .find(|&&key| self.valid_wb_reservation(key, kind))
-        {
+        if let Some(key) = self.find_wb_fresh_row(kind)? {
             return Ok(key);
-        }
-        let eligible = self.placement_members();
-        if let Some(key) = self.free_wb_row(kind, &eligible) {
-            return Ok(key);
-        }
-        if self.has_placeable_quarantined_row(kind, &eligible) {
-            self.sync_meta_wal_and_release_quarantine()?;
-            if let Some(key) = self.free_wb_row(kind, &eligible) {
-                return Ok(key);
-            }
         }
         let mut allocator = self.allocator()?;
         let slab = self.create_slab(&mut allocator, kind)?;
@@ -1018,6 +1101,25 @@ impl State {
             slab_id: slab.slab_id,
             stripe_idx: 0,
         })
+    }
+
+    pub(super) fn find_wb_fresh_row(&mut self, kind: SlabKind) -> Result<Option<RowKey>> {
+        if let Some(&key) = self
+            .wb_reserved
+            .keys()
+            .find(|&&key| self.valid_wb_reservation(key, kind))
+        {
+            return Ok(Some(key));
+        }
+        let eligible = self.placement_members();
+        if let Some(key) = self.free_wb_row(kind, &eligible) {
+            return Ok(Some(key));
+        }
+        if self.has_placeable_quarantined_row(kind, &eligible) {
+            self.sync_meta_wal_and_release_quarantine()?;
+            return Ok(self.free_wb_row(kind, &eligible));
+        }
+        Ok(None)
     }
 
     fn free_wb_row(&self, kind: SlabKind, eligible: &BTreeSet<u32>) -> Option<RowKey> {

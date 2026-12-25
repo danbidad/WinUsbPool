@@ -451,6 +451,7 @@ pub(crate) struct State {
     unflushed_rows: usize,
     diagnostic_unflushed_clusters: u64,
     pub(crate) slab_cache: BTreeMap<u32, Slab>,
+    pub(crate) abandoned_slab_creates: BTreeMap<u32, Vec<Completion<()>>>,
     committed_slabs: BTreeMap<u32, u64>,
     pub(crate) stripe_masks_cache: BTreeMap<(u32, u8), u128>,
     pub(crate) free_rows_fifo: VecDeque<(u32, u8)>,
@@ -812,6 +813,11 @@ enum WriteStep {
     FlushQueued,
     DrainStage,
     Done(FileEntry, DrainAction),
+}
+
+enum WbSmallStep<T> {
+    Done(T),
+    Create,
 }
 
 enum CompressedRowStep {

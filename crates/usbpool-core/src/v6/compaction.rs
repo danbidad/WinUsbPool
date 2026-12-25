@@ -40,6 +40,14 @@ impl State {
     }
 
     fn reclaim_slab(&mut self, slab: &Slab) -> Result<bool> {
+        if let Some(pending) = self.abandoned_slab_creates.get_mut(&slab.slab_id) {
+            // A late create must finish before deletion. Never wait on it with pool state held.
+            pending.retain_mut(|job| job.try_wait().is_none());
+            if !pending.is_empty() {
+                return Ok(false);
+            }
+            self.abandoned_slab_creates.remove(&slab.slab_id);
+        }
         self.checkpoint_released_rows()?;
         if self.wb_slab_busy(slab.slab_id)
             || self

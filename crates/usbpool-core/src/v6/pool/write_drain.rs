@@ -371,6 +371,7 @@ impl Inner {
         for file in ids {
             loop {
                 self.flush_queued_rows_locked("compression")?;
+                let mut small_tail = false;
                 let step = self.with(|state| {
                     state.writable()?;
                     state.schedule_compression(file, force)?;
@@ -396,18 +397,23 @@ impl Inner {
                                 .is_some_and(|cu| cu.encoded.is_some())
                         })
                     {
-                        state.admit_compressed_small_tail(file)?;
-                    }
-                    if matches!(step, CompressedRowStep::Create) {
-                        let mut allocator = state.allocator()?;
-                        return match state.create_slab(&mut allocator, SlabKind::Large) {
-                            Ok(_) => Ok(CompressedRowStep::Published),
-                            Err(PoolError::OutOfSpace(_)) => Ok(CompressedRowStep::Idle),
-                            Err(error) => Err(error),
-                        };
+                        small_tail = true;
                     }
                     Ok(step)
                 })?;
+                if small_tail {
+                    let mut creation = None;
+                    loop {
+                        match self.with(|state| {
+                            state.admit_compressed_small_tail(file, creation.take())
+                        })? {
+                            WbSmallStep::Done(()) => break,
+                            WbSmallStep::Create => {
+                                creation = Some(self.create_small_slab_unlocked())
+                            }
+                        }
+                    }
+                }
                 match step {
                     CompressedRowStep::Idle => break,
                     CompressedRowStep::Wait(generation) if force => {
@@ -424,7 +430,17 @@ impl Inner {
                     }
                     CompressedRowStep::Wait(_) => break,
                     CompressedRowStep::Published => {}
-                    CompressedRowStep::Create => unreachable!(),
+                    CompressedRowStep::Create => {
+                        match self.create_slab_unlocked(SlabKind::Large, |state, allocator| {
+                            state
+                                .begin_create_slab(allocator, SlabKind::Large)
+                                .map(Some)
+                        }) {
+                            Ok(()) => {}
+                            Err(PoolError::OutOfSpace(_)) => break,
+                            Err(error) => return Err(error),
+                        }
+                    }
                 }
             }
         }
@@ -498,9 +514,57 @@ impl Inner {
         self.drain_locked(file, reason)
     }
 
+    fn create_slab_unlocked(
+        &self,
+        kind: SlabKind,
+        prepare: impl FnOnce(
+            &mut State,
+            &mut SlabAllocator,
+        ) -> Result<Option<(Arc<SlabIoRuntime>, Slab)>>,
+    ) -> Result<()> {
+        let Some(((io, slab), cached_at)) = self.with(|state| {
+            state.writable()?;
+            let mut allocator = state.allocator()?;
+            Ok(prepare(state, &mut allocator)?.map(|work| {
+                debug_assert_eq!(work.1.kind, kind);
+                (work, state.disk_free_cache.as_ref().map(|(at, _)| *at))
+            }))
+        })?
+        else {
+            return Ok(());
+        };
+        self.complete_slab_unlocked(io, slab, cached_at)
+    }
+
+    fn complete_slab_unlocked(
+        &self,
+        io: Arc<SlabIoRuntime>,
+        slab: Slab,
+        cached_at: Option<Instant>,
+    ) -> Result<()> {
+        let results = io.ensure_slab_members(slab.members.iter().copied(), slab.slab_id, true);
+        self.publish_slab_creation(&slab, cached_at, results)
+    }
+
+    fn publish_slab_creation(
+        &self,
+        slab: &Slab,
+        cached_at: Option<Instant>,
+        results: Vec<Result<()>>,
+    ) -> Result<()> {
+        self.with(|state| {
+            // A concurrent space query can sample free bytes before the slab exists on USB.
+            if state.disk_free_cache.as_ref().map(|(at, _)| *at) != cached_at {
+                state.invalidate_capacity();
+                state.disk_free_cache = None;
+            }
+            state.complete_creating(slab, true, results)
+        })
+    }
+
     fn create_large_slab_unlocked(&self, file: u64) -> Result<()> {
         let _drain = self.lock_drain_during_resync("create_large_slab");
-        let Some(((io, slab), cached_at)) = self.with_file_for_write(file, |state| {
+        let Some(((io, slab), cached_at, wb)) = self.with_file_for_write(file, |state| {
             state.can_write()?;
             if !state.full_rows(file)? {
                 return Ok(None);
@@ -517,39 +581,140 @@ impl Inner {
             Ok(Some((
                 work,
                 state.disk_free_cache.as_ref().map(|(at, _)| *at),
+                state.wb_enabled(),
             )))
         })?
         else {
             return Ok(());
         };
-        let results = io.ensure_slab_members(slab.members.iter().copied(), slab.slab_id, true);
-        self.with(|state| {
-            // A concurrent space query can sample free bytes before the slab exists on USB.
-            if state.disk_free_cache.as_ref().map(|(at, _)| *at) != cached_at {
-                state.invalidate_capacity();
-                state.disk_free_cache = None;
+        if !wb {
+            return self.complete_slab_unlocked(io, slab, cached_at);
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut pending = Vec::new();
+        let jobs: Vec<_> = slab
+            .members
+            .iter()
+            .map(|&id| io.enqueue_ensure_slab(id, slab.slab_id, true))
+            .collect();
+        let mut completed: Vec<_> = jobs
+            .into_iter()
+            .enumerate()
+            .map(|(idx, job)| match job {
+                Ok(job) => {
+                    match job.wait_timeout(deadline.saturating_duration_since(Instant::now())) {
+                        Some(result) => Some(result),
+                        None => {
+                            pending.push((idx, job));
+                            None
+                        }
+                    }
+                }
+                Err(error) => Some(Err(error)),
+            })
+            .collect();
+        if !pending.is_empty() && completed.iter().flatten().all(Result::is_ok) {
+            let slow_members = pending.iter().map(|&(idx, _)| slab.members[idx]).collect();
+            let replacement = self.with(|state| {
+                state.writable()?;
+                let work = match state.begin_create_slab_excluding(slab.slab_id, &slow_members) {
+                    Ok(work) => work,
+                    Err(PoolError::OutOfSpace(_) | PoolError::MissingMembers { .. }) => {
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                };
+                state.abandoned_slab_creates.insert(
+                    slab.slab_id,
+                    std::mem::take(&mut pending)
+                        .into_iter()
+                        .map(|(_, job)| job)
+                        .collect(),
+                );
+                Ok(Some((
+                    work,
+                    state.disk_free_cache.as_ref().map(|(at, _)| *at),
+                )))
+            })?;
+            if let Some(((io, replacement), cached_at)) = replacement {
+                return self.complete_slab_unlocked(io, replacement, cached_at);
             }
-            state.complete_creating(&slab, true, results)
+        }
+
+        for (idx, job) in pending {
+            completed[idx] = Some(job.wait());
+        }
+        self.publish_slab_creation(
+            &slab,
+            cached_at,
+            completed.into_iter().map(Option::unwrap).collect(),
+        )
+    }
+
+    fn create_small_slab_unlocked(&self) -> Result<()> {
+        self.create_slab_unlocked(SlabKind::Small, |state, allocator| {
+            if state.find_wb_fresh_row(SlabKind::Small)?.is_some() {
+                return Ok(None);
+            }
+            state
+                .begin_create_slab(allocator, SlabKind::Small)
+                .map(Some)
         })
+    }
+
+    fn create_healthy_large_slab_unlocked(&self, file: u64) -> Result<bool> {
+        let _drain = self.lock_drain_during_resync("create_healthy_large_slab");
+        let result = self.create_slab_unlocked(SlabKind::Large, |state, allocator| {
+            if !state.wb_enabled() || state.has_healthy_large_row(file) {
+                return Ok(None);
+            }
+            state
+                .begin_create_slab_with_placement(allocator, SlabKind::Large, true)
+                .map(Some)
+        });
+        match result {
+            Ok(()) => self.with(|state| Ok(state.has_healthy_large_row(file))),
+            Err(PoolError::OutOfSpace(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn background_drain(&self) -> Result<()> {
         self.drain_compressed_streams(None, false, false)?;
-        let raw_fallback = self.with(|state| {
+        self.with(|state| {
             state.writable()?;
             if state.wb_quarantine_wait(Instant::now()) == Some(Duration::ZERO) {
                 state.sync_meta_wal_and_release_quarantine()?;
             }
-            for _ in 0..WB_ADMISSION_ROWS {
-                if state.wb_small_wait(Instant::now()) != Some(Duration::ZERO) {
+            Ok(())
+        })?;
+        let mut raw_fallback = None;
+        for _ in 0..WB_ADMISSION_ROWS {
+            let mut creation = None;
+            let step = loop {
+                let step = self.with(|state| {
+                    state.writable()?;
+                    if state.wb_small_wait(Instant::now()) != Some(Duration::ZERO) {
+                        return Ok(None);
+                    }
+                    state.assemble_wb_small_row_step(creation.take()).map(Some)
+                })?;
+                match step {
+                    Some(WbSmallStep::Create) => creation = Some(self.create_small_slab_unlocked()),
+                    Some(WbSmallStep::Done(file)) => break Some(file),
+                    None => break None,
+                }
+            };
+            match step {
+                Some(None) => {}
+                Some(Some(file)) => {
+                    raw_fallback = Some(file);
                     break;
                 }
-                if let Some(file) = state.assemble_wb_small_row()? {
-                    return Ok(Some(file));
-                }
+                None => break,
             }
-            Ok(None)
-        })?;
+        }
         if let Some(file) = raw_fallback {
             self.drain_locked(Some(file), "wb_small_raw_fallback")?;
         }
@@ -2699,7 +2864,7 @@ impl State {
         eligible: &'a BTreeSet<u32>,
         file: Option<u64>,
     ) -> impl Iterator<Item = (&'a Slab, u8)> + 'a {
-        self.free_rows_fifo.iter().filter_map(move |&(id, row)| {
+        let rows = self.free_rows_fifo.iter().filter_map(move |&(id, row)| {
             let slab = &self.slab_cache[&id];
             let key = RowKey {
                 slab_id: id,
@@ -2728,7 +2893,26 @@ impl State {
                 && slab.state == SlabState::Active
                 && slab.members.iter().all(|id| eligible.contains(id)))
             .then_some((slab, row))
-        })
+        });
+        let stragglers = Arc::new(if self.wb_enabled() {
+            self.scheduler.straggler_members()
+        } else {
+            BTreeSet::new()
+        });
+        let healthy = {
+            let stragglers = Arc::clone(&stragglers);
+            move |(slab, _): &(&Slab, u8)| slab.members.iter().all(|id| !stragglers.contains(id))
+        };
+        rows.clone()
+            .filter(healthy.clone())
+            .chain(rows.filter(move |row| !stragglers.is_empty() && !healthy(row)))
+    }
+
+    fn has_healthy_large_row(&self, file: u64) -> bool {
+        let eligible = self.placement_members();
+        let mut rows = self.free_large_rows(&eligible, Some(file));
+        rows.next()
+            .is_some_and(|(slab, _)| self.scheduler.slab_is_healthy(&slab.members))
     }
 
     fn full_row_chunks(bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
@@ -4000,6 +4184,7 @@ impl State {
         let dirty = self.stage.used_bytes()? != 0 || self.streams.non_empty_count() != 0;
         if idle && !dirty {
             if self.maintained_tx != self.tx_seq
+                || !self.abandoned_slab_creates.is_empty()
                 || self
                     .slab_cache
                     .values()
@@ -4197,10 +4382,18 @@ impl V6Pool {
             })?;
             if let Some(members) = wb_members {
                 let scheduler = &self.inner.scheduler;
-                while !scheduler.wait_for_pacing(&members, WB_FLUSH_IDLE)
-                    || !scheduler.wait_for_spill_budget(WB_FLUSH_IDLE)
-                {
+                if !scheduler.wait_for_spill_budget(&members, Duration::ZERO) {
+                    if self.inner.create_healthy_large_slab_unlocked(file)? {
+                        continue;
+                    }
+                    if !scheduler.wait_for_spill_budget(&members, WB_FLUSH_IDLE) {
+                        self.with(|s| s.writable())?;
+                        continue;
+                    }
+                }
+                if !scheduler.wait_for_pacing(&members, WB_FLUSH_IDLE) {
                     self.with(|s| s.writable())?;
+                    continue;
                 }
             }
             let mut wake_quarantine = false;
@@ -4385,9 +4578,20 @@ impl V6Pool {
                 && !s.read_only
                 && s.config.max_cache_bytes != 0)
         })? {
-            if self.with(|s| s.admit_wb_file_for_flush(file))? {
-                self.inner
-                    .drain_locked(Some(file), "wb_small_raw_fallback")?;
+            let mut creation = None;
+            loop {
+                match self
+                    .with(|state| state.admit_wb_file_for_flush_step(file, creation.take()))?
+                {
+                    WbSmallStep::Create => creation = Some(self.inner.create_small_slab_unlocked()),
+                    WbSmallStep::Done(raw) => {
+                        if raw {
+                            self.inner
+                                .drain_locked(Some(file), "wb_small_raw_fallback")?;
+                        }
+                        break;
+                    }
+                }
             }
             return self.with(|s| s.sync_wb_locally(Some(file)));
         }

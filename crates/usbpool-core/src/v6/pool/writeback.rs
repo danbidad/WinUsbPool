@@ -1198,10 +1198,26 @@ impl State {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn assemble_wb_small_row(&mut self) -> Result<Option<u64>> {
+        let mut creation = None;
+        loop {
+            match self.assemble_wb_small_row_step(creation.take())? {
+                WbSmallStep::Done(file) => return Ok(file),
+                WbSmallStep::Create => {
+                    creation = Some(self.allocate_wb_fresh_row(SlabKind::Small).map(|_| ()));
+                }
+            }
+        }
+    }
+
+    pub(super) fn assemble_wb_small_row_step(
+        &mut self,
+        creation: Option<Result<()>>,
+    ) -> Result<WbSmallStep<Option<u64>>> {
         self.make_wb_headroom(None)?;
         if self.streams.oldest_closed_at().is_none() {
-            return Ok(None);
+            return Ok(WbSmallStep::Done(None));
         }
 
         // Leading sparse-only streams need neither a slab nor a scheduler entry.
@@ -1240,18 +1256,21 @@ impl State {
                 self.streams.forget(file);
                 self.nodes.get_mut().remove(file);
             }
-            return Ok(None);
+            return Ok(WbSmallStep::Done(None));
         }
 
-        let key = match self.allocate_wb_fresh_row(SlabKind::Small) {
-            Ok(key) => key,
+        let key = match self.wb_small_row_after_creation(creation) {
+            Ok(Some(key)) => key,
+            Ok(None) => return Ok(WbSmallStep::Create),
             Err(PoolError::OutOfSpace(_)) => {
                 if !self.quarantine_slots.is_empty() {
                     self.sync_meta_wal_and_release_quarantine()?;
                 }
                 let file = self.streams.closed_files().next().unwrap();
                 self.spill_stream(file)?;
-                return Ok((self.compression != CompressionCodec::None).then_some(file));
+                return Ok(WbSmallStep::Done(
+                    (self.compression != CompressionCodec::None).then_some(file),
+                ));
             }
             Err(error) => return Err(error),
         };
@@ -1267,18 +1286,25 @@ impl State {
         if self.background_ram_available()? < headroom {
             let file = self.streams.closed_files().next().unwrap();
             self.spill_stream(file)?;
-            return Ok(None);
+            return Ok(WbSmallStep::Done(None));
         }
         self.assembly_reserved_bytes += headroom;
         let result = self.submit_wb_small_row(key, &slab, width, None);
         self.assembly_reserved_bytes -= headroom;
-        result.map(|()| None)
+        result.map(|()| WbSmallStep::Done(None))
     }
 
-    pub(super) fn admit_compressed_small_tail(&mut self, file: u64) -> Result<()> {
-        let key = match self.allocate_wb_fresh_row(SlabKind::Small) {
-            Ok(key) => key,
-            Err(PoolError::OutOfSpace(_) | PoolError::MissingMembers { .. }) => return Ok(()),
+    pub(super) fn admit_compressed_small_tail(
+        &mut self,
+        file: u64,
+        creation: Option<Result<()>>,
+    ) -> Result<WbSmallStep<()>> {
+        let key = match self.wb_small_row_after_creation(creation) {
+            Ok(Some(key)) => key,
+            Ok(None) => return Ok(WbSmallStep::Create),
+            Err(PoolError::OutOfSpace(_) | PoolError::MissingMembers { .. }) => {
+                return Ok(WbSmallStep::Done(()))
+            }
             Err(error) => return Err(error),
         };
         let slab = self.slab(key.slab_id)?;
@@ -1291,15 +1317,32 @@ impl State {
             self.assembly_reserved_bytes -= headroom;
             result?;
         }
-        Ok(())
+        Ok(WbSmallStep::Done(()))
     }
 
+    #[cfg(test)]
     pub(super) fn admit_wb_file_for_flush(&mut self, file: u64) -> Result<bool> {
+        let mut creation = None;
+        loop {
+            match self.admit_wb_file_for_flush_step(file, creation.take())? {
+                WbSmallStep::Done(raw) => return Ok(raw),
+                WbSmallStep::Create => {
+                    creation = Some(self.allocate_wb_fresh_row(SlabKind::Small).map(|_| ()));
+                }
+            }
+        }
+    }
+
+    pub(super) fn admit_wb_file_for_flush_step(
+        &mut self,
+        file: u64,
+        mut creation: Option<Result<()>>,
+    ) -> Result<WbSmallStep<bool>> {
         if self.compression == CompressionCodec::None
             && self.config.raid_mode == RaidMode::Raid0
             && self.expected.len() > 1
         {
-            return Ok(false);
+            return Ok(WbSmallStep::Done(false));
         }
         while let Some(stream) = self.streams.get(file) {
             if stream.bytes.is_empty()
@@ -1312,11 +1355,12 @@ impl State {
             if self.background_ram_available()? < WB_ASSEMBLY_HEADROOM {
                 break;
             }
-            let key = match self.allocate_wb_fresh_row(SlabKind::Small) {
-                Ok(key) => key,
+            let key = match self.wb_small_row_after_creation(creation.take()) {
+                Ok(Some(key)) => key,
+                Ok(None) => return Ok(WbSmallStep::Create),
                 Err(PoolError::OutOfSpace(_)) if self.compression != CompressionCodec::None => {
                     self.spill_stream(file)?;
-                    return Ok(true);
+                    return Ok(WbSmallStep::Done(true));
                 }
                 Err(PoolError::OutOfSpace(_) | PoolError::MissingMembers { .. }) => break,
                 Err(error) => return Err(error),
@@ -1333,7 +1377,17 @@ impl State {
             self.assembly_reserved_bytes -= headroom;
             result?;
         }
-        Ok(false)
+        Ok(WbSmallStep::Done(false))
+    }
+
+    fn wb_small_row_after_creation(
+        &mut self,
+        creation: Option<Result<()>>,
+    ) -> Result<Option<RowKey>> {
+        if let Some(result) = creation {
+            result?;
+        }
+        self.find_wb_fresh_row(SlabKind::Small)
     }
 
     fn submit_wb_small_row(
